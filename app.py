@@ -27,6 +27,7 @@ SUPPORTED_EXTENSIONS = {
     ".tif", ".tiff", ".tm2", ".webp", ".tex",
 }
 UNFILED_LABEL = "(Unfiled)"
+PAGE_SIZE_OPTIONS = (25, 50, 100, 250, 500)
 CSV_FIELDS = (
     "record_type", "id", "game", "path", "file_name", "description", "tags",
     "folder", "width", "height", "alpha", "alpha_behavior", "alpha_notes",
@@ -735,6 +736,16 @@ class TextureDatabaseApp:
         ttk.Label(paging, textvariable=self.page_status, anchor="center").pack(
             side="left", fill="x", expand=True
         )
+        ttk.Label(paging, text="Rows:").pack(side="left", padx=(8, 3))
+        self.page_size_picker = ttk.Combobox(
+            paging,
+            state="readonly",
+            width=5,
+            values=[str(size) for size in PAGE_SIZE_OPTIONS],
+        )
+        self.page_size_picker.set(str(self.page_size))
+        self.page_size_picker.bind("<<ComboboxSelected>>", self.change_page_size)
+        self.page_size_picker.pack(side="left")
         self.next_page_button = ttk.Button(paging, text="Next →", command=self.next_page)
         self.next_page_button.pack(side="right")
 
@@ -856,6 +867,17 @@ class TextureDatabaseApp:
         self.refresh()
 
     def reset_page(self) -> None:
+        self.current_page = 1
+        self.refresh()
+
+    def change_page_size(self, _event: Any = None) -> None:
+        try:
+            page_size = int(self.page_size_picker.get())
+        except ValueError:
+            return
+        if page_size not in PAGE_SIZE_OPTIONS or page_size == self.page_size:
+            return
+        self.page_size = page_size
         self.current_page = 1
         self.refresh()
 

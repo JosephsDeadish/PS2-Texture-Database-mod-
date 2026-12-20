@@ -41,8 +41,9 @@ itself has no third-party Python dependencies.
 - Click a table heading to sort by game, filename, dimensions, alpha, source
   availability, or folder; click it again to reverse the order. Unknown values
   stay at the end, and sorting only changes the displayed order.
-- Large result sets are shown 100 textures per page. Use Previous/Next to
-  browse; changing search terms or filters returns to the first page.
+- Large result sets are paged. Choose 25, 50, 100, 250, or 500 rows per page
+  and use Previous/Next to browse; changing search terms, filters, or page size
+  returns to the first page.
 - Create nested database folders using names such as `World/Grass`. These are
   catalog labels; original texture files are not moved or changed. Use the
   quick folder assignment selector on a selected texture to place it in an

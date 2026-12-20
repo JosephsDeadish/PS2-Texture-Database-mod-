@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 
 import app
 from app import (
+    PAGE_SIZE_OPTIONS,
     TextureCatalog,
     TextureDatabaseApp,
     image_metadata,
@@ -288,6 +289,30 @@ class TextureCatalogTests(unittest.TestCase):
         window.previous_page()
         self.assertEqual(window.current_page, 1)
         self.assertEqual(window.refresh.call_count, 2)
+
+    def test_page_size_change_resets_to_first_page_and_refreshes(self):
+        window = object.__new__(TextureDatabaseApp)
+        window.page_size = 100
+        window.current_page = 4
+        window.page_size_picker = Mock()
+        window.page_size_picker.get.return_value = "50"
+        window.refresh = Mock()
+        window.change_page_size()
+        self.assertEqual(window.page_size, 50)
+        self.assertEqual(window.current_page, 1)
+        window.refresh.assert_called_once_with()
+        self.assertIn(window.page_size, PAGE_SIZE_OPTIONS)
+
+    def test_invalid_page_size_does_not_change_pagination(self):
+        window = object.__new__(TextureDatabaseApp)
+        window.page_size = 100
+        window.current_page = 3
+        window.page_size_picker = Mock()
+        window.page_size_picker.get.return_value = "75"
+        window.refresh = Mock()
+        window.change_page_size()
+        self.assertEqual((window.page_size, window.current_page), (100, 3))
+        window.refresh.assert_not_called()
 
     def test_catalog_tracks_changes_until_successful_save(self):
         catalog = TextureCatalog()
