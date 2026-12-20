@@ -1,8 +1,11 @@
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
-from app import TextureCatalog, image_metadata
+import app
+from app import TextureCatalog, TextureDatabaseApp, image_metadata
 
 
 class TextureCatalogTests(unittest.TestCase):
@@ -95,6 +98,17 @@ class TextureCatalogTests(unittest.TestCase):
         _, added_other_game = catalog.add({"game": "Other", "path": "a.png", "sha256": "abc"})
         self.assertEqual((added_first, added_duplicate, added_other_game), (True, False, True))
 
+    def test_catalog_tracks_changes_until_successful_save(self):
+        catalog = TextureCatalog()
+        self.assertFalse(catalog.is_dirty)
+        catalog.add({"game": "Game", "path": "a.png"})
+        self.assertTrue(catalog.is_dirty)
+        with tempfile.TemporaryDirectory() as temporary:
+            catalog.save(Path(temporary) / "database.json")
+        self.assertFalse(catalog.is_dirty)
+        catalog.add_folder("World/Grass")
+        self.assertTrue(catalog.is_dirty)
+
     def test_loading_duplicate_rows_keeps_one_and_combines_metadata(self):
         catalog = TextureCatalog([
             {"game": "Game", "path": "a.png", "sha256": "abc", "tags": ["grass"]},
@@ -167,6 +181,39 @@ class ImageMetadataTests(unittest.TestCase):
             data[28:30] = (32).to_bytes(2, "little")
             image.write_bytes(data)
             self.assertEqual(image_metadata(image), {"width": 16, "height": 8, "alpha": None})
+
+
+class UnsavedChangesTests(unittest.TestCase):
+    def setUp(self):
+        self.window = object.__new__(TextureDatabaseApp)
+        self.window.catalog = TextureCatalog()
+        self.window.catalog.add({"game": "Game", "path": "texture.png"})
+        self.window.root = Mock()
+        self.window.save_database = Mock(return_value=True)
+
+    def test_save_choice_must_succeed_before_replacing_catalog(self):
+        dialog = SimpleNamespace(askyesnocancel=Mock(return_value=True))
+        with patch.object(app, "messagebox", dialog):
+            self.assertTrue(self.window.confirm_replace_catalog())
+        self.window.save_database.assert_called_once_with()
+
+        self.window.save_database.return_value = False
+        with patch.object(app, "messagebox", dialog):
+            self.assertFalse(self.window.confirm_replace_catalog())
+
+    def test_cancel_prevents_replacing_or_closing(self):
+        dialog = SimpleNamespace(askyesnocancel=Mock(return_value=None))
+        with patch.object(app, "messagebox", dialog):
+            self.assertFalse(self.window.confirm_replace_catalog())
+            self.window.close()
+        self.window.root.destroy.assert_not_called()
+
+    def test_discard_allows_close_without_saving(self):
+        dialog = SimpleNamespace(askyesnocancel=Mock(return_value=False))
+        with patch.object(app, "messagebox", dialog):
+            self.window.close()
+        self.window.root.destroy.assert_called_once_with()
+        self.window.save_database.assert_not_called()
 
 
 if __name__ == "__main__":

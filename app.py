@@ -253,6 +253,17 @@ class TextureCatalog:
         folder_names.update(entry["folder"] for entry in self.textures if entry["folder"])
         self.folders = sorted(folder_names, key=str.casefold)
         self._reindex()
+        self._dirty = False
+
+    @property
+    def is_dirty(self) -> bool:
+        return self._dirty
+
+    def mark_dirty(self) -> None:
+        self._dirty = True
+
+    def mark_saved(self) -> None:
+        self._dirty = False
 
     def _reindex(self) -> None:
         index: dict[tuple[str, str, str], dict[str, Any]] = {}
@@ -318,6 +329,7 @@ class TextureCatalog:
             with path.open("w", encoding="utf-8") as stream:
                 json.dump(data, stream, indent=2, ensure_ascii=False)
                 stream.write("\n")
+            self.mark_saved()
             return
 
         dialect = csv.excel_tab if path.suffix.lower() == ".txt" else csv.excel
@@ -331,6 +343,7 @@ class TextureCatalog:
                 row["record_type"] = "texture"
                 row["tags"] = "; ".join(entry["tags"])
                 writer.writerow(row)
+        self.mark_saved()
 
     def add_folder(self, name: str) -> bool:
         folder = name.strip().strip("/\\")
@@ -338,6 +351,7 @@ class TextureCatalog:
             return False
         self.folders.append(folder)
         self.folders.sort(key=str.casefold)
+        self.mark_dirty()
         return True
 
     def add(self, raw: dict[str, Any]) -> tuple[dict[str, Any], bool]:
@@ -349,10 +363,14 @@ class TextureCatalog:
         key = _entry_key(entry)
         existing = self._index.get(key)
         if existing is not None:
+            previous = existing.copy()
             _combine_metadata(existing, entry, combine_descriptions=False)
+            if existing != previous:
+                self.mark_dirty()
             return existing, False
         self.textures.append(entry)
         self._index[key] = entry
+        self.mark_dirty()
         return entry, True
 
     def scan(self, root: str | Path, game: str) -> tuple[int, int]:
@@ -386,7 +404,10 @@ class TextureCatalog:
 
     def merge(self, other: "TextureCatalog") -> tuple[int, int]:
         self._reindex()
+        previous_folders = self.folders.copy()
         self.folders = sorted(set(self.folders).union(other.folders), key=str.casefold)
+        if self.folders != previous_folders:
+            self.mark_dirty()
         added = merged = 0
         used_ids = {entry["id"] for entry in self.textures}
         for incoming in other.textures:
@@ -400,8 +421,12 @@ class TextureCatalog:
                 self.textures.append(current)
                 self._index[key] = current
                 added += 1
+                self.mark_dirty()
                 continue
+            previous = current.copy()
             _combine_metadata(current, incoming)
+            if current != previous:
+                self.mark_dirty()
             merged += 1
         return added, merged
 
@@ -427,6 +452,7 @@ class TextureDatabaseApp:
         self.database_path: Path | None = None
         self._detail_id: str | None = None
         self._build_ui()
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.refresh()
 
     def _build_ui(self) -> None:
@@ -528,7 +554,12 @@ class TextureDatabaseApp:
         self.status.set(
             f"{len(self.catalog.textures)} textures · {len(games)} games · "
             f"{len(self.catalog.folders)} folders"
+            + (" · Unsaved changes" if self.catalog.is_dirty else "")
             + (f" · {self.database_path}" if self.database_path else " · New database")
+        )
+        self.root.title(
+            ("* " if self.catalog.is_dirty else "") + "PS2 Texture Database"
+            + (f" — {self.database_path.name}" if self.database_path else "")
         )
 
     def _selected_entry(self) -> dict[str, Any] | None:
@@ -571,6 +602,7 @@ class TextureDatabaseApp:
             self.catalog.textures.remove(entry)
             entry = duplicate
         self.catalog._reindex()
+        self.catalog.mark_dirty()
         self.refresh()
         self.table.selection_set(entry["id"])
         self._detail_id = None
@@ -583,6 +615,8 @@ class TextureDatabaseApp:
         )
         if not filename:
             return
+        if not self.confirm_replace_catalog():
+            return
         try:
             catalog = TextureCatalog.load(filename)
         except (OSError, ValueError, json.JSONDecodeError, csv.Error) as error:
@@ -593,18 +627,18 @@ class TextureDatabaseApp:
         self._detail_id = None
         self.refresh()
 
-    def save_database(self) -> None:
+    def save_database(self) -> bool:
         if self.database_path is None:
-            self.save_as()
-            return
+            return self.save_as()
         try:
             self.catalog.save(self.database_path)
         except OSError as error:
             messagebox.showerror("Could not save database", str(error))
-            return
+            return False
         self.refresh()
+        return True
 
-    def save_as(self) -> None:
+    def save_as(self) -> bool:
         filename = filedialog.asksaveasfilename(
             title="Save texture database",
             defaultextension=".json",
@@ -612,9 +646,27 @@ class TextureDatabaseApp:
                        ("Tab-separated text database", "*.txt")),
         )
         if not filename:
-            return
+            return False
         self.database_path = Path(filename)
-        self.save_database()
+        return self.save_database()
+
+    def confirm_replace_catalog(self) -> bool:
+        if not self.catalog.is_dirty:
+            return True
+        answer = messagebox.askyesnocancel(
+            "Unsaved changes",
+            "Save changes to the current texture database before continuing?",
+            parent=self.root,
+        )
+        if answer is None:
+            return False
+        if answer:
+            return self.save_database()
+        return True
+
+    def close(self) -> None:
+        if self.confirm_replace_catalog():
+            self.root.destroy()
 
     def merge_database(self) -> None:
         filename = filedialog.askopenfilename(

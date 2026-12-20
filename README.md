@@ -37,6 +37,8 @@ itself has no third-party Python dependencies.
   belong to different games.
 - Keep each game in its own database if desired, then merge those files into a
   master database at any time.
+- Unsaved edits are shown in the window title and status bar. Opening another
+  database or closing the app offers Save, Discard, or Cancel first.
 
 The database stores catalog records and paths; it does not copy texture assets.
 Moving a texture later may make its saved path stale, but the catalog record
