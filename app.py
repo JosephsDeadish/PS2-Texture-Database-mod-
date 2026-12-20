@@ -466,7 +466,7 @@ class TextureDatabaseApp:
         file_menu.add_command(label="Import and merge database…", command=self.merge_database)
         file_menu.add_command(label="Export readable text report…", command=self.export_report)
         file_menu.add_separator()
-        file_menu.add_command(label="Exit", command=self.root.destroy)
+        file_menu.add_command(label="Exit", command=self.close)
         menu.add_cascade(label="File", menu=file_menu)
         self.root.config(menu=menu)
 
@@ -584,6 +584,8 @@ class TextureDatabaseApp:
         if not entry:
             messagebox.showinfo("Select a texture", "Select a texture before editing its details.")
             return
+        previous = entry.copy()
+        previous_folders = self.catalog.folders.copy()
         entry["game"] = self.detail_vars["game"].get().strip() or "Unassigned"
         entry["description"] = self.detail_vars["description"].get().strip()
         entry["tags"] = list(dict.fromkeys(
@@ -602,7 +604,8 @@ class TextureDatabaseApp:
             self.catalog.textures.remove(entry)
             entry = duplicate
         self.catalog._reindex()
-        self.catalog.mark_dirty()
+        if duplicate or entry != previous or self.catalog.folders != previous_folders:
+            self.catalog.mark_dirty()
         self.refresh()
         self.table.selection_set(entry["id"])
         self._detail_id = None
@@ -647,8 +650,13 @@ class TextureDatabaseApp:
         )
         if not filename:
             return False
+        previous_path = self.database_path
         self.database_path = Path(filename)
-        return self.save_database()
+        if self.save_database():
+            return True
+        self.database_path = previous_path
+        self.refresh()
+        return False
 
     def confirm_replace_catalog(self) -> bool:
         if not self.catalog.is_dirty:

@@ -215,6 +215,33 @@ class UnsavedChangesTests(unittest.TestCase):
         self.window.root.destroy.assert_called_once_with()
         self.window.save_database.assert_not_called()
 
+    def test_saving_unchanged_details_does_not_mark_catalog_dirty(self):
+        entry = self.window.catalog.textures[0]
+        self.window.catalog.mark_saved()
+        self.window.table = Mock()
+        self.window.table.selection.return_value = (entry["id"],)
+        self.window.detail_vars = {
+            "game": Mock(get=lambda: entry["game"]),
+            "description": Mock(get=lambda: entry["description"]),
+            "tags": Mock(get=lambda: ", ".join(entry["tags"])),
+            "folder": Mock(get=lambda: entry["folder"]),
+        }
+        self.window.refresh = Mock()
+        self.window.on_select = Mock()
+        self.window.save_details()
+        self.assertFalse(self.window.catalog.is_dirty)
+
+    def test_failed_save_as_keeps_the_previous_database_path(self):
+        previous = Path("previous.json")
+        self.window.database_path = previous
+        self.window.refresh = Mock()
+        self.window.save_database = Mock(return_value=False)
+        dialog = SimpleNamespace(asksaveasfilename=Mock(return_value="unwritable.json"))
+        with patch.object(app, "filedialog", dialog):
+            self.assertFalse(self.window.save_as())
+        self.assertEqual(self.window.database_path, previous)
+        self.window.refresh.assert_called_once_with()
+
 
 if __name__ == "__main__":
     unittest.main()
