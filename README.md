@@ -123,6 +123,7 @@ while the workflow run is available.
   controls for tips and right-click fields or table cells to copy. Texture
   details provide copy buttons for the filename, filename stem (often the
   PCSX2 texture identifier), and file SHA-256; these are distinct identifiers.
+  Use the mouse wheel over the details panel to scroll through its fields.
 
 The database stores catalog records and paths; it does not copy texture assets.
 Moving a texture later may make its saved path stale, but the catalog record
