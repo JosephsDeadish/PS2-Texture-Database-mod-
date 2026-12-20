@@ -247,6 +247,11 @@ def _entry_key(entry: dict[str, Any]) -> tuple[str, str, str]:
     return game, "path", os.path.normcase(os.path.normpath(entry["path"])).casefold()
 
 
+def _game_label(entry: dict[str, Any]) -> str:
+    game, serial = entry["game"], entry["game_serial"]
+    return f"{game} ({serial})" if serial and serial not in game else game
+
+
 def _combine_metadata(
     current: dict[str, Any], incoming: dict[str, Any], combine_descriptions: bool = True
 ) -> None:
@@ -674,6 +679,7 @@ class TextureCatalog:
         dimensions: str = "All dimensions",
     ) -> list[dict[str, Any]]:
         words = query.casefold().split()
+        exact_game_label = any(_game_label(entry) == game for entry in self.textures)
 
         def dimension_matches(entry: dict[str, Any]) -> bool:
             width, height = entry["width"], entry["height"]
@@ -693,7 +699,8 @@ class TextureCatalog:
 
         return [
             entry for entry in self.textures
-            if (game == "All games" or entry["game"] == game)
+            if (game == "All games" or _game_label(entry) == game or
+                (not exact_game_label and entry["game"] == game))
             and (folder == "All folders" or
                  (not entry["folder"] if folder == UNFILED_LABEL else entry["folder"] == folder))
             and dimension_matches(entry)
@@ -708,7 +715,12 @@ class TextureCatalog:
     def for_game(self, game: str) -> "TextureCatalog":
         if not game or game == "All games":
             raise ValueError("Choose a specific game to export.")
-        textures = [entry.copy() for entry in self.textures if entry["game"] == game]
+        textures = [entry.copy() for entry in self.textures if _game_label(entry) == game]
+        if not textures:
+            matches = [entry for entry in self.textures if entry["game"] == game]
+            if len({_game_label(entry) for entry in matches}) > 1:
+                raise ValueError("Multiple game serials share this name. Choose a specific game in the Game selector.")
+            textures = [entry.copy() for entry in matches]
         if not textures:
             raise ValueError(f'No textures are cataloged for "{game}".')
         referenced_folders = [entry["folder"] for entry in textures if entry["folder"]]
@@ -1121,7 +1133,7 @@ class TextureDatabaseApp:
         selected = self.table.selection()[0] if self.table.selection() else None
         for row in self.table.get_children():
             self.table.delete(row)
-        games = sorted({entry["game"] for entry in self.catalog.textures}, key=str.casefold)
+        games = sorted({_game_label(entry) for entry in self.catalog.textures}, key=str.casefold)
         options = ["All games", *games]
         current_filter = self.game_filter.get() if hasattr(self, "game_filter") else "All games"
         self.game_filter["values"] = options
@@ -1151,11 +1163,8 @@ class TextureDatabaseApp:
                           if entry["width"] and entry["height"] else "Unknown")
             alpha = "Yes" if entry["alpha"] is True else "No" if entry["alpha"] is False else "Unknown"
             file_status = "Available" if self.catalog.file_available(entry) else "Missing"
-            game = entry["game"]
-            if entry["game_serial"] and entry["game_serial"] not in game:
-                game += f' ({entry["game_serial"]})'
             self.table.insert("", "end", iid=entry["id"], values=(
-                game, entry["file_name"], dimensions, alpha, file_status, entry["folder"],
+                _game_label(entry), entry["file_name"], dimensions, alpha, file_status, entry["folder"],
             ))
         if selected and self.table.exists(selected):
             self.table.selection_set(selected)

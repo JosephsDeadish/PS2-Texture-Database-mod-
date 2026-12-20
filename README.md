@@ -69,8 +69,9 @@ while the workflow run is available.
   in notes for review; older records default to “Unknown / not tested.”
 - Search terms match across the game, filename, path, description, tags, and
   subfolder. Multiple words narrow the results; the game and folder selectors
-  filter them. The folder selector includes unfiled textures and keeps empty
-  folders visible so they can be assigned later.
+  filter them. The game selector shows serials so editions with the same title
+  can be filtered or exported separately. The folder selector includes unfiled
+  textures and keeps empty folders visible so they can be assigned later.
 - The dimensions selector filters square, landscape, portrait, or unknown-size
   textures and combines with the text, game, and folder filters.
 - Click a table heading to sort by game, filename, dimensions, alpha, source

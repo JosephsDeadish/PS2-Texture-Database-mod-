@@ -46,6 +46,26 @@ class CatalogIdentityTests(unittest.TestCase):
         self.assertEqual(catalog.merge(other), (1, 1))
         self.assertEqual(len(catalog.textures), 2)
 
+    def test_game_filter_and_export_distinguish_serials_with_the_same_title(self):
+        catalog = TextureCatalog([
+            {"game": "Game", "game_serial": "SLUS-12345", "path": "a.png"},
+            {"game": "Game", "game_serial": "SLES-12345", "path": "b.png"},
+            {"game": "Game", "game_serial": "", "path": "c.png"},
+        ])
+        self.assertEqual(
+            [entry["file_name"] for entry in catalog.search(game="Game (SLUS-12345)")],
+            ["a.png"],
+        )
+        self.assertEqual(
+            [entry["file_name"] for entry in catalog.for_game("Game (SLES-12345)").textures],
+            ["b.png"],
+        )
+        self.assertEqual([entry["file_name"] for entry in catalog.search(game="Game")], ["c.png"])
+
+        catalog.remove(catalog.textures[-1]["id"])
+        with self.assertRaisesRegex(ValueError, "Multiple game serials"):
+            catalog.for_game("Game")
+
     def test_serial_and_source_kind_survive_each_export_format(self):
         catalog = TextureCatalog([{
             "game": "Game", "game_serial": "SLUS_123.45", "source_kind": "dump",
