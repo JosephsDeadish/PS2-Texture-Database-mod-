@@ -168,6 +168,26 @@ class TextureCatalogTests(unittest.TestCase):
         _, added_other_game = catalog.add({"game": "Other", "path": "a.png", "sha256": "abc"})
         self.assertEqual((added_first, added_duplicate, added_other_game), (True, False, True))
 
+    def test_remove_updates_index_and_allows_adding_same_content_again(self):
+        catalog = TextureCatalog([{
+            "game": "Game", "path": "texture.png", "sha256": "same-hash",
+        }])
+        texture_id = catalog.textures[0]["id"]
+        self.assertTrue(catalog.remove(texture_id))
+        self.assertTrue(catalog.is_dirty)
+        self.assertEqual(catalog.textures, [])
+        _, added_again = catalog.add({
+            "game": "Game", "path": "moved.png", "sha256": "same-hash",
+        })
+        self.assertTrue(added_again)
+
+    def test_remove_unknown_id_is_a_no_op(self):
+        catalog = TextureCatalog([{"game": "Game", "path": "texture.png"}])
+        original = [row.copy() for row in catalog.textures]
+        self.assertFalse(catalog.remove("unknown-id"))
+        self.assertEqual(catalog.textures, original)
+        self.assertFalse(catalog.is_dirty)
+
     def test_catalog_tracks_changes_until_successful_save(self):
         catalog = TextureCatalog()
         self.assertFalse(catalog.is_dirty)

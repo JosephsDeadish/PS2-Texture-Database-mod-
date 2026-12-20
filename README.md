@@ -27,6 +27,8 @@ itself has no third-party Python dependencies.
 - The list marks original source files as available or missing. Use
   **Relink / locate file** to point a catalog entry at a moved texture; its path,
   name, content hash, and readable image metadata are refreshed.
+- Use **Remove texture from database** to remove a mistaken record. This only
+  removes the catalog entry; it never deletes the original texture file.
 - Alpha-channel presence is file metadata, not a prediction of game rendering.
   Record what you observe in-game: transparent pixels disappearing, partial
   transparency working, alpha being ignored/appearing black, or a

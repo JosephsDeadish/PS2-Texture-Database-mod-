@@ -407,6 +407,15 @@ class TextureCatalog:
         self.mark_dirty()
         return entry, True
 
+    def remove(self, texture_id: str) -> bool:
+        entry = next((row for row in self.textures if row["id"] == texture_id), None)
+        if entry is None:
+            return False
+        self.textures.remove(entry)
+        self._reindex()
+        self.mark_dirty()
+        return True
+
     def relink(self, texture_id: str, filename: str | Path) -> dict[str, Any]:
         path = Path(filename).expanduser().resolve()
         if not path.is_file():
@@ -659,6 +668,10 @@ class TextureDatabaseApp:
         self.folder_hint.pack(anchor="w", pady=(0, 8))
         self.save_detail_button = ttk.Button(right, text="Save texture details", command=self.save_details)
         self.save_detail_button.pack(anchor="w")
+        self.remove_texture_button = ttk.Button(
+            right, text="Remove texture from database…", command=self.remove_texture
+        )
+        self.remove_texture_button.pack(anchor="w", pady=(8, 0))
 
         self.status = tk.StringVar()
         ttk.Label(self.root, textvariable=self.status, relief="sunken", anchor="w", padding=(8, 4)).pack(fill="x")
@@ -744,15 +757,35 @@ class TextureDatabaseApp:
         )
         if duplicate:
             _combine_metadata(duplicate, entry)
-            self.catalog.textures.remove(entry)
+            self.catalog.remove(entry["id"])
             entry = duplicate
-        self.catalog._reindex()
         if duplicate or entry != previous or self.catalog.folders != previous_folders:
             self.catalog.mark_dirty()
         self.refresh()
         self.table.selection_set(entry["id"])
         self._detail_id = None
         self.on_select()
+
+    def remove_texture(self) -> None:
+        entry = self._selected_entry()
+        if not entry:
+            messagebox.showinfo("Select a texture", "Select a texture to remove from this database.")
+            return
+        if not messagebox.askyesno(
+            "Remove texture",
+            f'Remove "{entry["file_name"]}" from this database?\n\n'
+            "The original file will not be deleted.",
+            parent=self.root,
+        ):
+            return
+        self.catalog.remove(entry["id"])
+        self._detail_id = None
+        for variable in self.detail_vars.values():
+            variable.set("")
+        self.alpha_notes_text.delete("1.0", "end")
+        self.path_label.configure(text="Select a texture to edit its details.")
+        self.file_status.configure(text="")
+        self.refresh()
 
     def relink_file(self) -> None:
         entry = self._selected_entry()
