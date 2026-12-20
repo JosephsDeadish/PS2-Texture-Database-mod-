@@ -12,7 +12,7 @@ class CatalogIdentityTests(unittest.TestCase):
             root = Path(temporary)
             dump = root / "SLUS_203.12" / "organized dumps" / "chair.png"
             replacement = root / "SLUS_203.12" / "replacements" / "chair.png"
-            unknown = root / "SLES-99999" / "dump" / "grass.png"
+            unknown = root / "SLES-99999" / "dumped" / "grass.png"
             unassigned = root / "misc" / "dirt.png"
             for path in (dump, replacement, unknown, unassigned):
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -24,6 +24,7 @@ class CatalogIdentityTests(unittest.TestCase):
             self.assertEqual(entries["chair.png"]["game"], "Grand Theft Auto III")
             self.assertEqual(entries["chair.png"]["source_kind"], "dump")
             self.assertEqual(entries["grass.png"]["game"], "SLES-99999")
+            self.assertEqual(entries["grass.png"]["source_kind"], "dump")
             self.assertEqual(entries["dirt.png"]["game"], "Unassigned")
             self.assertEqual(len(catalog.search("slus-20312")), 1)
 

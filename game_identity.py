@@ -34,7 +34,7 @@ _KNOWN_TITLES = {
 }
 
 _DUMP_COMPONENTS = frozenset({
-    "dump", "dumps", "texture dump", "texture dumps",
+    "dump", "dumps", "dumped", "dumped textures", "texture dump", "texture dumps",
     "organized", "organized textures", "organized dump", "organized dumps",
     "organised", "organised textures", "organised dump", "organised dumps",
 })
