@@ -122,7 +122,9 @@ while the workflow run is available.
   to be the same game; assign their serials before merging if appropriate.
 - **Compare database** previews which textures are new, which match, and where
   matching records have different descriptions, tags, folders, dimensions, or
-  alpha annotations. Comparing does not alter either database; use Import and
+  alpha annotations. Its resizable, scrollable window shows all new textures and
+  differences with counts. Select and copy text, right-click for copy options,
+  or use **Copy all**. Comparing does not alter either database; use Import and
   merge afterward if you want to combine them.
 - Keep each game in its own database if desired, then merge those files into a
   master database at any time.

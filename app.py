@@ -879,6 +879,7 @@ class TextureDatabaseApp:
         self._detail_id: str | None = None
         self._scan_active = False
         self._scan_results: queue.Queue[tuple[TextureCatalog | None, int, Exception | None]] = queue.Queue()
+        self._comparison_texts: set[Any] = set()
         self.page_size = 100
         self.current_page = 1
         self._build_ui()
@@ -1150,12 +1151,14 @@ class TextureDatabaseApp:
                 widget.after_cancel(widget._tooltip_after_id)
                 widget._tooltip_after_id = None
             if widget._tooltip_window is not None:
-                widget._tooltip_window.destroy()
+                if widget._tooltip_window.winfo_exists():
+                    widget._tooltip_window.destroy()
                 widget._tooltip_window = None
 
         widget.bind("<Enter>", show, add="+")
         widget.bind("<Leave>", hide, add="+")
         widget.bind("<ButtonPress>", hide, add="+")
+        widget.bind("<Destroy>", hide, add="+")
 
     def _show_tooltip(self, widget: Any, text: str) -> None:
         if not widget.winfo_exists():
@@ -1283,7 +1286,16 @@ class TextureDatabaseApp:
         )
         self.style.configure("Treeview.Heading", background=background, foreground=foreground)
         self.style.map("Treeview", background=[("selected", selected)], foreground=[("selected", foreground)])
+        for text in self._comparison_texts:
+            self._theme_comparison_text(text, background, field, foreground, selected)
         self._update_theme_button()
+
+    @staticmethod
+    def _theme_comparison_text(text: Any, background: str, field: str,
+                               foreground: str, selected: str) -> None:
+        text.winfo_toplevel().configure(background=background)
+        text.configure(background=field, foreground=foreground, insertbackground=foreground,
+                       selectbackground=selected, selectforeground=foreground)
 
     def refresh(self) -> None:
         selected = self.table.selection()[0] if self.table.selection() else None
@@ -1663,26 +1675,66 @@ class TextureDatabaseApp:
             messagebox.showerror("Could not compare database", str(error))
             return
         result = self.catalog.compare(other)
-        lines = [
-            f'Textures only in the selected database: {result["new_count"]}',
-            f'Matching textures: {result["shared_count"]}',
-            f'Matching textures with metadata differences: {result["different_count"]}',
-        ]
-        if result["new_textures"]:
-            lines.extend(("", "New texture examples:"))
-            for entry in result["new_textures"][:5]:
-                lines.append(f'  {entry["game"]}: {entry["file_name"]}')
-            if result["new_count"] > 5:
-                lines.append(f'  …and {result["new_count"] - 5} more')
-        if result["differences"]:
-            lines.extend(("", "Metadata difference examples:"))
-            for entry in result["differences"][:5]:
-                lines.append(
-                    f'  {entry["game"]}: {entry["file_name"]} — {", ".join(entry["fields"])}'
-                )
-            if result["different_count"] > 5:
-                lines.append(f'  …and {result["different_count"] - 5} more')
-        messagebox.showinfo("Database comparison", "\n".join(lines))
+        self._show_database_comparison(result)
+
+    def _show_database_comparison(self, result: dict[str, Any]) -> None:
+        window = tk.Toplevel(self.root)
+        window.title("Database comparison")
+        window.geometry("850x600")
+        window.minsize(400, 250)
+
+        frame = ttk.Frame(window, padding=8)
+        frame.pack(fill="both", expand=True)
+        text = tk.Text(frame, wrap="none", undo=False)
+        vertical = ttk.Scrollbar(frame, orient="vertical", command=text.yview)
+        horizontal = ttk.Scrollbar(frame, orient="horizontal", command=text.xview)
+        text.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        frame.rowconfigure(0, weight=1)
+        frame.columnconfigure(0, weight=1)
+        text.grid(row=0, column=0, sticky="nsew")
+        vertical.grid(row=0, column=1, sticky="ns")
+        horizontal.grid(row=1, column=0, sticky="ew")
+
+        def lines() -> Iterable[str]:
+            yield from (
+                f'Textures only in the selected database: {result["new_count"]}',
+                f'Matching textures: {result["shared_count"]}',
+                f'Matching textures with metadata differences: {result["different_count"]}',
+                "", "New textures:",
+            )
+            for entry in result["new_textures"]:
+                yield f'  {entry["game"]}: {entry["file_name"]}'
+            if not result["new_textures"]:
+                yield "  (None)"
+            yield ""
+            yield "Metadata differences:"
+            for entry in result["differences"]:
+                yield f'  {entry["game"]}: {entry["file_name"]} — {", ".join(entry["fields"])}'
+            if not result["differences"]:
+                yield "  (None)"
+
+        text.insert("1.0", "\n".join(lines()))
+        text.configure(state="disabled")
+        self._comparison_texts.add(text)
+        text.bind("<Destroy>", lambda event: self._comparison_texts.discard(text), add="+")
+        self._bind_copy_menu(text)
+
+        def select_all(_event: Any) -> str:
+            self._select_widget_all(text)
+            return "break"
+
+        text.bind("<Control-a>", select_all)
+        text.bind("<Command-a>", select_all)
+        self._attach_tooltip(text, "Select text to copy, or right-click for copy options.")
+        copy_all = ttk.Button(frame, text="Copy all",
+                              command=lambda: self._copy_to_clipboard(text.get("1.0", "end-1c")))
+        copy_all.grid(row=2, column=0, sticky="e", pady=(8, 0))
+        self._attach_tooltip(copy_all, "Copy the entire comparison to the clipboard.")
+        dark = self.dark_mode.get()
+        self._theme_comparison_text(
+            text, "#22262c" if dark else "#f2f3f5", "#30363f" if dark else "#ffffff",
+            "#e7e9ec" if dark else "#202124", "#3d5874" if dark else "#c8def3",
+        )
 
     def assign_game_serial(self) -> None:
         game = self.game_filter.get()
