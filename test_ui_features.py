@@ -96,5 +96,147 @@ class TextureReferenceFieldTests(unittest.TestCase):
                 self.window.copy_menu.reset_mock()
 
 
+class ComparisonWindowTests(unittest.TestCase):
+    def setUp(self):
+        self.window = object.__new__(TextureDatabaseApp)
+        self.window.root = Mock()
+        self.window.style = Mock()
+        self.window.detail_canvas = Mock()
+        self.window.alpha_notes_text = Mock()
+        self.window.copy_menu = Mock()
+        self.window.dark_mode = Mock()
+        self.window.dark_mode.get.return_value = False
+        self.window._comparison_texts = set()
+        self.texts = []
+        self.windows = []
+        self.buttons = []
+
+        class Text:
+            def __init__(text, master, **kwargs):
+                text.options = kwargs
+                text.window = self.windows[-1]
+                text.configure = Mock()
+                text.bind = Mock()
+                text.grid = Mock()
+                text.yview = Mock()
+                text.xview = Mock()
+                text.tag_add = Mock()
+                text.selection = ""
+                self.texts.append(text)
+
+            def insert(text, index, value):
+                text.content = value
+
+            def get(text, first, last):
+                return text.selection if first == "sel.first" else text.content
+
+            def tag_ranges(text, tag):
+                return (1, 2) if text.selection else ()
+
+            def winfo_toplevel(text):
+                return text.window
+
+        self.Text = Text
+
+        def make_window(*args, **kwargs):
+            window = Mock()
+            self.windows.append(window)
+            return window
+
+        def make_button(*args, **kwargs):
+            button = Mock()
+            button.command = kwargs["command"]
+            self.buttons.append(button)
+            return button
+
+        self.tk_patch = patch.object(app, "tk", SimpleNamespace(Text=Text, Toplevel=make_window))
+        self.ttk_patch = patch.object(app, "ttk", SimpleNamespace(
+            Frame=Mock(), Scrollbar=Mock(), Button=make_button, Label=type("Label", (), {}),
+        ))
+        self.tk_patch.start()
+        self.ttk_patch.start()
+        self.addCleanup(self.tk_patch.stop)
+        self.addCleanup(self.ttk_patch.stop)
+
+    @staticmethod
+    def result(size=8):
+        return {
+            "new_count": size, "shared_count": size, "different_count": size,
+            "new_textures": [{"game": "Game", "file_name": f"new-{i}.png"}
+                             for i in range(size)],
+            "differences": [{"game": "Game", "file_name": f"diff-{i}.png",
+                             "fields": ["tags", "alpha notes"]} for i in range(size)],
+        }
+
+    @staticmethod
+    def binding(widget, sequence):
+        return next(call.args[1] for call in widget.bind.call_args_list
+                    if call.args[0] == sequence)
+
+    def test_complete_read_only_report_selection_and_copy(self):
+        self.window._show_database_comparison(self.result(1000))
+        text = self.texts[0]
+        self.assertIn("Textures only in the selected database: 1000", text.content)
+        self.assertIn("Matching textures: 1000", text.content)
+        self.assertIn("Matching textures with metadata differences: 1000", text.content)
+        self.assertIn("New textures:\n  Game: new-0.png", text.content)
+        self.assertIn("Game: new-999.png", text.content)
+        self.assertIn("Game: diff-999.png — tags, alpha notes", text.content)
+        text.configure.assert_any_call(state="disabled")
+        self.assertEqual(text.options["wrap"], "none")
+        self.buttons[0].command()
+        self.window.root.clipboard_append.assert_called_with(text.content)
+        self.assertEqual(self.binding(text, "<Control-a>")(None), "break")
+        text.tag_add.assert_called_with("sel", "1.0", "end-1c")
+        text.selection = "selected text"
+        self.binding(text, "<Button-3>")(SimpleNamespace(widget=text, x_root=0, y_root=0))
+        self.window.copy_menu.add_command.call_args_list[0].kwargs["command"]()
+        self.window.root.clipboard_append.assert_called_with("selected text")
+
+    def test_empty_sections_and_independent_window_lifecycle_and_themes(self):
+        self.window.dark_mode.get.return_value = True
+        self.window._show_database_comparison(self.result(0))
+        self.window._show_database_comparison(self.result(1))
+        first, second = self.texts
+        self.assertIn("New textures:\n  (None)", first.content)
+        self.assertIn("Metadata differences:\n  (None)", first.content)
+        first.configure.assert_any_call(
+            background="#30363f", foreground="#e7e9ec", insertbackground="#e7e9ec",
+            selectbackground="#3d5874", selectforeground="#e7e9ec",
+        )
+        self.binding(first, "<Destroy>")(SimpleNamespace(widget=first))
+        self.assertEqual(self.window._comparison_texts, {second})
+        first.configure.reset_mock()
+        self.window.dark_mode.get.return_value = False
+        self.window._apply_theme()
+        first.configure.assert_not_called()
+        second.configure.assert_any_call(
+            background="#ffffff", foreground="#202124", insertbackground="#202124",
+            selectbackground="#c8def3", selectforeground="#202124",
+        )
+        self.binding(second, "<Destroy>")(SimpleNamespace(widget=second))
+        self.assertFalse(self.window._comparison_texts)
+        self.window._apply_theme()
+
+    def test_compare_cancel_error_and_success(self):
+        self.window.catalog = Mock()
+        with patch.object(app, "filedialog", create=True) as dialog, \
+             patch.object(app, "messagebox", create=True) as messages, \
+             patch.object(app.TextureCatalog, "load") as load:
+            dialog.askopenfilename.return_value = ""
+            self.window.compare_database()
+            load.assert_not_called()
+            dialog.askopenfilename.return_value = "other.json"
+            load.side_effect = ValueError("invalid")
+            self.window.compare_database()
+            messages.showerror.assert_called_once_with("Could not compare database", "invalid")
+            self.assertFalse(self.texts)
+            load.side_effect = None
+            self.window.catalog.compare.return_value = self.result(1)
+            self.window.compare_database()
+            self.window.catalog.compare.assert_called_once_with(load.return_value)
+            self.assertEqual(len(self.texts), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
