@@ -613,6 +613,19 @@ class TextureCatalog:
             ).casefold() for word in words)
         ]
 
+    def for_game(self, game: str) -> "TextureCatalog":
+        if not game or game == "All games":
+            raise ValueError("Choose a specific game to export.")
+        textures = [entry.copy() for entry in self.textures if entry["game"] == game]
+        if not textures:
+            raise ValueError(f'No textures are cataloged for "{game}".')
+        referenced_folders = [entry["folder"] for entry in textures if entry["folder"]]
+        folders = [
+            folder for folder in self.folders
+            if any(parent == folder or parent.startswith(folder + "/") for parent in referenced_folders)
+        ]
+        return TextureCatalog(textures, folders)
+
 
 class TextureDatabaseApp:
     def __init__(self, root: tk.Tk) -> None:
@@ -639,6 +652,7 @@ class TextureDatabaseApp:
         file_menu.add_separator()
         file_menu.add_command(label="Import and merge database…", command=self.merge_database)
         file_menu.add_command(label="Compare database…", command=self.compare_database)
+        file_menu.add_command(label="Export selected game database…", command=self.export_game_database)
         file_menu.add_command(label="Export readable text report…", command=self.export_report)
         file_menu.add_separator()
         file_menu.add_command(label="Exit", command=self.close)
@@ -1034,6 +1048,40 @@ class TextureDatabaseApp:
             if result["different_count"] > 5:
                 lines.append(f'  …and {result["different_count"] - 5} more')
         messagebox.showinfo("Database comparison", "\n".join(lines))
+
+    def export_game_database(self) -> None:
+        game = self.game_filter.get()
+        if game == "All games":
+            game = simpledialog.askstring(
+                "Choose game",
+                "Enter the exact game name to export (or use the Game selector first):",
+                parent=self.root,
+            )
+        if not game:
+            return
+        try:
+            catalog = self.catalog.for_game(game.strip())
+        except ValueError as error:
+            messagebox.showerror("Could not export game", str(error))
+            return
+        filename = filedialog.asksaveasfilename(
+            title=f"Export {game} database",
+            initialfile=f"{game}.json",
+            defaultextension=".json",
+            filetypes=(("JSON database", "*.json"), ("CSV database", "*.csv"),
+                       ("Tab-separated text database", "*.txt")),
+        )
+        if not filename:
+            return
+        try:
+            catalog.save(filename)
+        except OSError as error:
+            messagebox.showerror("Could not export game", str(error))
+            return
+        messagebox.showinfo(
+            "Game database exported",
+            f'Exported {len(catalog.textures)} textures for "{game}" to:\n{filename}',
+        )
 
     def export_report(self) -> None:
         filename = filedialog.asksaveasfilename(

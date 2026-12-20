@@ -59,6 +59,8 @@ itself has no third-party Python dependencies.
   merge afterward if you want to combine them.
 - Keep each game in its own database if desired, then merge those files into a
   master database at any time.
+- **Export selected game database** creates a separate editable JSON, CSV, or
+  tab-separated database for one game without changing the open master catalog.
 - Unsaved edits are shown in the window title and status bar. Opening another
   database or closing the app offers Save, Discard, or Cancel first.
 

@@ -212,6 +212,21 @@ class TextureCatalogTests(unittest.TestCase):
         self.assertEqual(catalog.search(folder="Empty"), [])
         self.assertEqual(len(catalog.search(folder="All folders")), 3)
 
+    def test_for_game_exports_only_selected_game_and_referenced_folders(self):
+        catalog = TextureCatalog([
+            {"game": "Game A", "path": "a.png", "folder": "World/Grass"},
+            {"game": "Game B", "path": "b.png", "folder": "Characters"},
+        ], ["World/Grass", "World", "Unused"])
+        original = [row.copy() for row in catalog.textures]
+        game_catalog = catalog.for_game("Game A")
+        self.assertEqual([row["game"] for row in game_catalog.textures], ["Game A"])
+        self.assertEqual(game_catalog.folders, ["World", "World/Grass"])
+        self.assertEqual(catalog.textures, original)
+        with self.assertRaisesRegex(ValueError, "specific game"):
+            catalog.for_game("All games")
+        with self.assertRaisesRegex(ValueError, "No textures"):
+            catalog.for_game("Missing Game")
+
     def test_sorting_uses_numeric_dimensions_and_keeps_unknown_last(self):
         catalog = TextureCatalog([
             {"game": "Game", "path": "wide.png", "width": 256, "height": 64},
