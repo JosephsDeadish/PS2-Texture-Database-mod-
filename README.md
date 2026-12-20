@@ -38,6 +38,8 @@ itself has no third-party Python dependencies.
   subfolder. Multiple words narrow the results; the game and folder selectors
   filter them. The folder selector includes unfiled textures and keeps empty
   folders visible so they can be assigned later.
+- The dimensions selector filters square, landscape, portrait, or unknown-size
+  textures and combines with the text, game, and folder filters.
 - Click a table heading to sort by game, filename, dimensions, alpha, source
   availability, or folder; click it again to reverse the order. Unknown values
   stay at the end, and sorting only changes the displayed order.

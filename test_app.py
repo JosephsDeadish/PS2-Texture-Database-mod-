@@ -219,6 +219,37 @@ class TextureCatalogTests(unittest.TestCase):
         self.assertEqual(catalog.search(folder="Empty"), [])
         self.assertEqual(len(catalog.search(folder="All folders")), 3)
 
+    def test_dimension_filter_handles_orientation_unknown_and_combined_filters(self):
+        catalog = TextureCatalog([
+            {"game": "Game A", "path": "square.png", "width": 64, "height": 64, "folder": "UI"},
+            {"game": "Game A", "path": "landscape.png", "width": 128, "height": 64, "folder": "UI"},
+            {"game": "Game B", "path": "portrait.png", "width": 64, "height": 128, "folder": "World"},
+            {"game": "Game A", "path": "unknown.png", "width": 0, "height": None, "folder": "UI"},
+        ])
+        self.assertEqual(
+            [entry["file_name"] for entry in catalog.search(dimensions="Square")],
+            ["square.png"],
+        )
+        self.assertEqual(
+            [entry["file_name"] for entry in catalog.search(dimensions="Landscape")],
+            ["landscape.png"],
+        )
+        self.assertEqual(
+            [entry["file_name"] for entry in catalog.search(dimensions="Portrait")],
+            ["portrait.png"],
+        )
+        self.assertEqual(
+            [entry["file_name"] for entry in catalog.search(dimensions="Unknown")],
+            ["unknown.png"],
+        )
+        combined = catalog.search(
+            "landscape", game="Game A", folder="UI", dimensions="Landscape"
+        )
+        self.assertEqual([entry["file_name"] for entry in combined], ["landscape.png"])
+        self.assertEqual(len(catalog.textures), 4)
+        with self.assertRaisesRegex(ValueError, "Unknown dimension filter"):
+            catalog.search(dimensions="Panorama")
+
     def test_for_game_exports_only_selected_game_and_referenced_folders(self):
         catalog = TextureCatalog([
             {"game": "Game A", "path": "a.png", "folder": "World/Grass"},

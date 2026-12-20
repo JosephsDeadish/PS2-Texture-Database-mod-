@@ -28,6 +28,7 @@ SUPPORTED_EXTENSIONS = {
 }
 UNFILED_LABEL = "(Unfiled)"
 PAGE_SIZE_OPTIONS = (25, 50, 100, 250, 500)
+DIMENSION_FILTERS = ("All dimensions", "Square", "Landscape", "Portrait", "Unknown")
 CSV_FIELDS = (
     "record_type", "id", "game", "path", "file_name", "description", "tags",
     "folder", "width", "height", "alpha", "alpha_behavior", "alpha_notes",
@@ -614,14 +615,36 @@ class TextureCatalog:
         }
 
     def search(
-        self, query: str = "", game: str = "All games", folder: str = "All folders"
+        self,
+        query: str = "",
+        game: str = "All games",
+        folder: str = "All folders",
+        dimensions: str = "All dimensions",
     ) -> list[dict[str, Any]]:
         words = query.casefold().split()
+
+        def dimension_matches(entry: dict[str, Any]) -> bool:
+            width, height = entry["width"], entry["height"]
+            if dimensions == "All dimensions":
+                return True
+            if dimensions == "Unknown":
+                return not width or not height
+            if not width or not height:
+                return False
+            if dimensions == "Square":
+                return width == height
+            if dimensions == "Landscape":
+                return width > height
+            if dimensions == "Portrait":
+                return height > width
+            raise ValueError(f"Unknown dimension filter: {dimensions}")
+
         return [
             entry for entry in self.textures
             if (game == "All games" or entry["game"] == game)
             and (folder == "All folders" or
                  (not entry["folder"] if folder == UNFILED_LABEL else entry["folder"] == folder))
+            and dimension_matches(entry)
             and all(word in " ".join(
                 [entry["game"], entry["file_name"], entry["path"], entry["description"],
                  " ".join(entry["tags"]), entry["folder"], entry["alpha_behavior"],
@@ -699,6 +722,13 @@ class TextureDatabaseApp:
         self.folder_filter = ttk.Combobox(searchbar, state="readonly", width=22)
         self.folder_filter.pack(side="left", padx=(8, 0))
         self.folder_filter.bind("<<ComboboxSelected>>", lambda _event: self.reset_page())
+        ttk.Label(searchbar, text="Dimensions").pack(side="left", padx=(10, 0))
+        self.dimension_filter = ttk.Combobox(
+            searchbar, state="readonly", width=14, values=DIMENSION_FILTERS
+        )
+        self.dimension_filter.set(DIMENSION_FILTERS[0])
+        self.dimension_filter.pack(side="left", padx=(8, 0))
+        self.dimension_filter.bind("<<ComboboxSelected>>", lambda _event: self.reset_page())
 
         pane = ttk.Panedwindow(self.root, orient="horizontal")
         pane.pack(fill="both", expand=True, padx=10, pady=8)
@@ -813,10 +843,15 @@ class TextureDatabaseApp:
         current_folder = self.folder_filter.get() if hasattr(self, "folder_filter") else "All folders"
         self.folder_filter["values"] = folder_options
         self.folder_filter.set(current_folder if current_folder in folder_options else "All folders")
+        if self.dimension_filter.get() not in DIMENSION_FILTERS:
+            self.dimension_filter.set(DIMENSION_FILTERS[0])
         self.folder_picker["values"] = [UNFILED_LABEL, *self.catalog.folders]
         results = sort_textures(
             self.catalog.search(
-                self.search_var.get(), self.game_filter.get(), self.folder_filter.get()
+                self.search_var.get(),
+                self.game_filter.get(),
+                self.folder_filter.get(),
+                self.dimension_filter.get(),
             ),
             self.sort_column,
             self.sort_descending,
