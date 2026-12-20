@@ -59,7 +59,12 @@ while the workflow run is available.
   recognized names are marked as dumps; `replacements` folders are marked as
   replacements. Replacement folders are skipped during scans unless **Include
   replacements** is checked. Other files are still scanned and marked unknown.
-  Skipped-file counts also include duplicates and unreadable files.
+  Choose **Dumps only** to scan only recognized dump/organized folders,
+  including when the selected folder itself is a dump folder. This overrides
+  **Include replacements**. The deepest recognized folder determines the
+  classification, so a replacement folder inside a dump is excluded, while a
+  dump inside a replacement folder is included. Skipped-file counts include
+  excluded supported files, duplicates, and unreadable files.
 - **Add texture file** adds one file when it is outside the folder you want to
   scan. It records a serial from the entered game name or parent folders (and
   falls back to the file path), and the source kind from its parent folders.

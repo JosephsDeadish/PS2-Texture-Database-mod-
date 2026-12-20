@@ -271,6 +271,49 @@ class CatalogIdentityTests(unittest.TestCase):
                 sum(row["source_kind"] == "replacement" for row in catalog.textures), 1
             )
 
+    def test_dumps_only_scan_filters_by_deepest_classification_and_counts_skips(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            paths = [
+                root / "dump" / "direct.png",
+                root / "organized dumps" / "subfolder" / "nested.png",
+                root / "dump" / "replacements" / "excluded.png",
+                root / "replacements" / "organized" / "included.png",
+                root / "replacements" / "excluded.png",
+                root / "misc" / "unknown.png",
+            ]
+            for index, path in enumerate(paths):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(str(index).encode())
+            (root / "misc" / "ignored.txt").write_text("not a texture")
+
+            for include_replacements in (False, True):
+                with self.subTest(include_replacements=include_replacements):
+                    catalog = TextureCatalog()
+                    self.assertEqual(catalog.scan(
+                        root, "Game", include_replacements=include_replacements,
+                        dumps_only=True,
+                    ), (3, 3))
+                    self.assertEqual(
+                        {entry["file_name"] for entry in catalog.textures},
+                        {"direct.png", "nested.png", "included.png"},
+                    )
+                    self.assertTrue(all(entry["source_kind"] == "dump"
+                                        for entry in catalog.textures))
+                    self.assertEqual(catalog.scan(root, "Game", dumps_only=True), (0, 6))
+
+    def test_dumps_only_scans_selected_dump_root(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "dump"
+            (root / "replacements").mkdir(parents=True)
+            (root / "direct.png").write_bytes(b"direct")
+            (root / "replacements" / "excluded.png").write_bytes(b"replacement")
+            catalog = TextureCatalog()
+            self.assertEqual(catalog.scan(root, "Game", include_replacements=True,
+                                          dumps_only=True), (1, 1))
+            self.assertEqual(catalog.textures[0]["file_name"], "direct.png")
+            self.assertEqual(catalog.textures[0]["source_kind"], "dump")
+
     def test_auto_scan_suggests_unverified_folder_label_only_for_unambiguous_serial(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -390,9 +433,14 @@ class CatalogIdentityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             for serial in ("SLUS-20312", "SLES-12345"):
-                path = root / serial / "texture.png"
-                path.parent.mkdir()
+                path = root / serial / "dump" / "texture.png"
+                path.parent.mkdir(parents=True)
                 path.write_bytes(serial.encode())
+            unknown = root / "unknown.png"
+            unknown.write_bytes(b"unknown")
+            replacement = root / "replacements" / "texture.png"
+            replacement.parent.mkdir()
+            replacement.write_bytes(b"replacement")
             window = TextureDatabaseApp.__new__(TextureDatabaseApp)
             window.catalog = TextureCatalog([
                 {"game": "Custom GTA", "game_serial": "SLUS-20312", "path": "old-a"},
@@ -405,6 +453,15 @@ class CatalogIdentityTests(unittest.TestCase):
             window._scan_results = queue.Queue()
             main_thread = threading.get_ident()
             calls = []
+            flag_calls = []
+            flags = {"dumps_only": True, "include_replacements": True}
+            def read_flag(name):
+                flag_calls.append((name, threading.get_ident()))
+                return flags[name]
+            window.dumps_only = Mock()
+            window.dumps_only.get.side_effect = lambda: read_flag("dumps_only")
+            window.include_replacements = Mock()
+            window.include_replacements.get.side_effect = lambda: read_flag("include_replacements")
             original = window.catalog.serial_title_suggestions
             def snapshot():
                 calls.append(threading.get_ident())
@@ -421,14 +478,17 @@ class CatalogIdentityTests(unittest.TestCase):
                 window.scan_folder()
                 self.assertEqual(prompts.askstring.call_args.kwargs["initialvalue"], AUTO_DETECT_GAME)
                 window.catalog.textures[0]["game"] = "Edited after start"
+                flags["dumps_only"] = False
                 worker_args = thread_type.call_args.kwargs["args"]
                 thread = real_thread(target=window._scan_folder_worker, args=worker_args)
                 thread.start()
                 thread.join()
             scanned, skipped, error = window._scan_results.get_nowait()
             self.assertIsNone(error)
-            self.assertEqual(skipped, 0)
+            self.assertEqual(skipped, 2)
             self.assertEqual(calls, [main_thread, main_thread])
+            self.assertEqual(flag_calls, [("include_replacements", main_thread),
+                                          ("dumps_only", main_thread)])
             self.assertEqual({entry["game"] for entry in scanned.textures},
                              {"Custom GTA", "Edited during prompt"})
 

@@ -599,6 +599,7 @@ class TextureCatalog:
     def scan(
         self, root: str | Path, game: str, include_replacements: bool = False,
         title_suggestions: dict[str, str] | None = None,
+        dumps_only: bool = False,
     ) -> tuple[int, int]:
         root_path = Path(root).expanduser().resolve()
         if not root_path.is_dir():
@@ -611,7 +612,8 @@ class TextureCatalog:
                 continue
             try:
                 source_kind = classify_folder(path.parent) or ""
-                if source_kind == "replacement" and not include_replacements:
+                if ((dumps_only and source_kind != "dump")
+                        or (source_kind == "replacement" and not include_replacements)):
                     skipped += 1
                     continue
                 stat = path.stat()
@@ -999,12 +1001,6 @@ class TextureDatabaseApp:
         toolbar.pack(fill="x")
         self.scan_button = ttk.Button(toolbar, text="Scan folder…", command=self.scan_folder)
         self.scan_button.pack(side="left")
-        self.include_replacements = tk.BooleanVar(value=False)
-        replacements = ttk.Checkbutton(
-            toolbar, text="Include replacements", variable=self.include_replacements
-        )
-        replacements.pack(side="left", padx=(8, 2))
-        self._attach_tooltip(replacements, "Scans skip replacement folders unless this is checked.")
         ttk.Button(toolbar, text="Add texture file…", command=self.add_file).pack(side="left", padx=6)
         ttk.Button(toolbar, text="Create subfolder…", command=self.create_folder).pack(side="left")
         ttk.Button(toolbar, text="Save", command=self.save_database).pack(side="right")
@@ -1012,6 +1008,25 @@ class TextureDatabaseApp:
         self.theme_button.pack(side="right", padx=(0, 8))
         self._update_theme_button()
         self._attach_tooltip(self.theme_button, "Switch between light and dark appearance.")
+
+        scan_options = ttk.Frame(self.root, padding=(10, 0, 10, 4))
+        scan_options.pack(fill="x")
+        ttk.Label(scan_options, text="Scan options:").pack(side="left")
+        self.include_replacements = tk.BooleanVar(value=False)
+        replacements = ttk.Checkbutton(
+            scan_options, text="Include replacements", variable=self.include_replacements
+        )
+        replacements.pack(side="left", padx=(8, 2))
+        self._attach_tooltip(
+            replacements, "Include replacement folders unless Dumps only is checked."
+        )
+        self.dumps_only = tk.BooleanVar(value=False)
+        dumps_only = ttk.Checkbutton(scan_options, text="Dumps only", variable=self.dumps_only)
+        dumps_only.pack(side="left", padx=(8, 2))
+        self._attach_tooltip(
+            dumps_only,
+            "Scan only recognized dump/organized folders. Overrides Include replacements.",
+        )
 
         searchbar = ttk.Frame(self.root, padding=(10, 4))
         searchbar.pack(fill="x")
@@ -1977,6 +1992,7 @@ class TextureDatabaseApp:
         self._scan_include_replacements = (
             self.include_replacements.get() if hasattr(self, "include_replacements") else False
         )
+        self._scan_dumps_only = self.dumps_only.get() if hasattr(self, "dumps_only") else False
         self._scan_active = True
         self.scan_button.configure(state="disabled")
         self.status.set(f"Scanning {folder}… The app remains available while files are read.")
@@ -2000,6 +2016,7 @@ class TextureDatabaseApp:
             _, skipped = scanned.scan(
                 folder, game, include_replacements=getattr(self, "_scan_include_replacements", False),
                 title_suggestions=getattr(self, "_scan_title_suggestions", {}),
+                dumps_only=getattr(self, "_scan_dumps_only", False),
             )
         except Exception as error:
             self._scan_results.put((None, 0, error))
@@ -2033,7 +2050,7 @@ class TextureDatabaseApp:
         messagebox.showinfo(
             "Scan complete",
             f"Added {added} new textures; updated {merged} matching records; "
-            f"skipped {skipped} duplicates, replacements, or unreadable files.",
+            f"skipped {skipped} duplicates, excluded, or unreadable files.",
             parent=self.root,
         )
 
