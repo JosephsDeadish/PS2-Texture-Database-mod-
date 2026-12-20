@@ -977,6 +977,7 @@ class TextureDatabaseApp:
         self.root.option_add("*Font", "TkDefaultFont 10")
         self.dark_mode = tk.BooleanVar(value=False)
         self.style = ttk.Style(self.root)
+        self._tooltip_windows = set()
         self.copy_menu = tk.Menu(self.root, tearoff=False)
         menu = tk.Menu(self.root)
         file_menu = tk.Menu(menu, tearoff=False)
@@ -1025,10 +1026,12 @@ class TextureDatabaseApp:
         self.game_filter = ttk.Combobox(searchbar, state="readonly", width=22)
         self.game_filter.pack(side="left", padx=(8, 0))
         self.game_filter.bind("<<ComboboxSelected>>", lambda _event: self.reset_page())
+        self._attach_tooltip(self.game_filter, "Filter textures by game.")
         ttk.Label(searchbar, text="Folder").pack(side="left", padx=(10, 0))
         self.folder_filter = ttk.Combobox(searchbar, state="readonly", width=22)
         self.folder_filter.pack(side="left", padx=(8, 0))
         self.folder_filter.bind("<<ComboboxSelected>>", lambda _event: self.reset_page())
+        self._attach_tooltip(self.folder_filter, "Filter textures by database folder.")
         ttk.Label(searchbar, text="Dimensions").pack(side="left", padx=(10, 0))
         self.dimension_filter = ttk.Combobox(
             searchbar, state="readonly", width=14, values=DIMENSION_FILTERS
@@ -1036,6 +1039,7 @@ class TextureDatabaseApp:
         self.dimension_filter.set(DIMENSION_FILTERS[0])
         self.dimension_filter.pack(side="left", padx=(8, 0))
         self.dimension_filter.bind("<<ComboboxSelected>>", lambda _event: self.reset_page())
+        self._attach_tooltip(self.dimension_filter, "Filter textures by shape: square, landscape, portrait, or unknown.")
 
         pane = ttk.Panedwindow(self.root, orient="horizontal")
         pane.pack(fill="both", expand=True, padx=10, pady=8)
@@ -1084,6 +1088,7 @@ class TextureDatabaseApp:
         self.table.bind("<<TreeviewSelect>>", self.on_select)
         self.table.bind("<Button-3>", self._table_context_menu)
         self.table.bind("<Button-2>", self._table_context_menu)
+        self.table.bind("<Control-1>", self._table_context_menu)
         self._attach_tooltip(self.table, "Select a texture. Right-click a row to copy a cell or the full row.")
         paging = ttk.Frame(left, padding=(4, 6))
         paging.grid(row=2, column=0, columnspan=2, sticky="ew")
@@ -1129,10 +1134,12 @@ class TextureDatabaseApp:
             variable = self.reference_vars[name]
             value = ttk.Entry(reference, width=10, textvariable=variable, state="readonly")
             value.grid(row=row, column=1, sticky="ew", pady=2)
-            ttk.Button(
+            copy_button = ttk.Button(
                 reference, text="Copy", width=5,
                 command=lambda var=variable: self._copy_to_clipboard(var.get()),
-            ).grid(row=row, column=2, padx=(4, 0))
+            )
+            copy_button.grid(row=row, column=2, padx=(4, 0))
+            self._attach_tooltip(copy_button, f"Copy the {label.lower()} to the clipboard.")
             self._bind_copy_menu(value)
             self._attach_tooltip(value, "Filename without the extension; often the PCSX2 texture hash."
                                  if name == "texture_stem" else f"Select and copy the {label.lower()}.")
@@ -1142,8 +1149,7 @@ class TextureDatabaseApp:
         self.folder_picker.bind("<<ComboboxSelected>>", self.assign_selected_folder)
         self.path_label = ttk.Label(right, text="Select a texture to edit its details.", wraplength=340)
         self.path_label.pack(fill="x", pady=(0, 10))
-        self.path_label.bind("<Button-3>", self._widget_context_menu)
-        self.path_label.bind("<Button-2>", self._widget_context_menu)
+        self._bind_copy_menu(self.path_label)
         self._attach_tooltip(self.path_label, "Source file path. Right-click to copy.")
         self.file_status = ttk.Label(right, text="")
         self.file_status.pack(anchor="w", pady=(0, 6))
@@ -1193,7 +1199,12 @@ class TextureDatabaseApp:
         self._bind_detail_scrolling(self.detail_canvas)
 
         self.status = tk.StringVar()
-        ttk.Label(self.root, textvariable=self.status, relief="sunken", anchor="w", padding=(8, 4)).pack(fill="x")
+        self.status_label = ttk.Label(
+            self.root, textvariable=self.status, relief="sunken", anchor="w", padding=(8, 4)
+        )
+        self.status_label.pack(fill="x")
+        self._bind_copy_menu(self.status_label)
+        self._attach_tooltip(self.status_label, "Database status. Right-click to copy.")
         self._apply_theme()
 
     def _bind_detail_scrolling(self, widget: Any) -> None:
@@ -1236,6 +1247,8 @@ class TextureDatabaseApp:
                 widget.after_cancel(widget._tooltip_after_id)
                 widget._tooltip_after_id = None
             if widget._tooltip_window is not None:
+                tooltip_windows = getattr(self, "_tooltip_windows", set())
+                tooltip_windows.discard(widget._tooltip_window)
                 if widget._tooltip_window.winfo_exists():
                     widget._tooltip_window.destroy()
                 widget._tooltip_window = None
@@ -1250,24 +1263,43 @@ class TextureDatabaseApp:
             return
         tip = tk.Toplevel(widget)
         tip.wm_overrideredirect(True)
-        tip.wm_geometry(f"+{widget.winfo_rootx() + 12}+{widget.winfo_rooty() + widget.winfo_height() + 4}")
         background = "#30343b" if self.dark_mode.get() else "#fff8d5"
         foreground = "#f4f4f4" if self.dark_mode.get() else "#222222"
-        tk.Label(tip, text=text, justify="left", background=background, foreground=foreground,
-                 relief="solid", borderwidth=1, padx=6, pady=3).pack()
+        label = tk.Label(tip, text=text, justify="left", background=background, foreground=foreground,
+                         relief="solid", borderwidth=1, padx=6, pady=3)
+        label.pack()
+        tip.update_idletasks()
+        x = widget.winfo_rootx() + 12
+        y = widget.winfo_rooty() + widget.winfo_height() + 4
+        width = tip.winfo_reqwidth()
+        height = tip.winfo_reqheight()
+        try:
+            screen_width = widget.winfo_screenwidth()
+            screen_height = widget.winfo_screenheight()
+            x = max(0, min(x, screen_width - width))
+            y = max(0, min(y, screen_height - height))
+        except tk.TclError:
+            pass
+        tip.wm_geometry(f"+{x}+{y}")
         widget._tooltip_window = tip
+        tip._tooltip_label = label
+        tooltip_windows = getattr(self, "_tooltip_windows", set())
+        tooltip_windows.add(tip)
+        self._tooltip_windows = tooltip_windows
         widget._tooltip_after_id = None
 
     def _bind_copy_menu(self, widget: Any, editable: bool = False) -> None:
         widget.bind("<Button-3>", lambda event: self._widget_context_menu(event, editable), add="+")
         widget.bind("<Button-2>", lambda event: self._widget_context_menu(event, editable), add="+")
+        widget.bind("<Control-1>", lambda event: self._widget_context_menu(event, editable), add="+")
 
     def _widget_context_menu(self, event: Any, editable: bool = False) -> str:
         widget = event.widget
         menu = self.copy_menu
         menu.delete(0, "end")
         if isinstance(widget, ttk.Label):
-            text = widget.cget("text")
+            variable = widget.cget("textvariable")
+            text = str(widget.getvar(variable)) if variable else widget.cget("text")
         elif isinstance(widget, tk.Text):
             text = widget.get("sel.first", "sel.last") if widget.tag_ranges("sel") else widget.get("1.0", "end-1c")
         else:
@@ -1373,6 +1405,12 @@ class TextureDatabaseApp:
         self.style.map("Treeview", background=[("selected", selected)], foreground=[("selected", foreground)])
         for text in self._comparison_texts:
             self._theme_comparison_text(text, background, field, foreground, selected)
+        for tooltip in list(getattr(self, "_tooltip_windows", set())):
+            try:
+                tooltip._tooltip_label.configure(background=("#30343b" if dark else "#fff8d5"),
+                                                 foreground=("#f4f4f4" if dark else "#222222"))
+            except (AttributeError, tk.TclError):
+                getattr(self, "_tooltip_windows", set()).discard(tooltip)
         self._update_theme_button()
 
     @staticmethod

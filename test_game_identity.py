@@ -46,6 +46,17 @@ class SerialTests(unittest.TestCase):
         self.assertEqual(extract_serial(path), "SLUS-20312")
         self.assertEqual(extract_serial("/games/SCUS-97328.png"), "SCUS-97328")
 
+    def test_extracts_serial_after_common_filename_punctuation(self):
+        for path, expected in (
+            ("Disk 1 - SLUS-20312.iso", "SLUS-20312"),
+            ("SLUS.203.12.chd", "SLUS-20312"),
+            ("[SLES_537.02]_game.bin", "SLES-53702"),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(extract_serial(path), expected)
+        self.assertIsNone(extract_serial("myslus-20312.iso"))
+        self.assertIsNone(extract_serial("SLUS-20312extra.iso"))
+
     def test_distinct_serials_are_ambiguous_for_identity(self):
         path = "/SLUS-20312/other (SLES-53702)/image.png"
         self.assertEqual(extract_serials(path), ("SLUS-20312", "SLES-53702"))
@@ -127,6 +138,10 @@ class FolderTests(unittest.TestCase):
             (r"C:\games\SLUS-20312\dumps\World", "dump"),
             ("/games/organized/World", "dump"),
             ("/games/Texture_Dumps/World", "dump"),
+            ("/games/Dump_Texture/World", "dump"),
+            ("/games/Dumped Texture/World", "dump"),
+            ("/games/organized texture/World", "dump"),
+            ("/games/organised texture/World", "dump"),
             ("/games/organized dumps/World", "dump"),
             ("/games/organised dumps/World", "dump"),
             (r"C:\games\Replacements\World", "replacement"),

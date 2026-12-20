@@ -95,6 +95,99 @@ class TextureReferenceFieldTests(unittest.TestCase):
                 self.window.root.clipboard_append.assert_called_with(expected)
                 self.window.copy_menu.reset_mock()
 
+    def test_copy_menu_and_control_click_bindings(self):
+        widget = Mock()
+
+        self.window._bind_copy_menu(widget, editable=True)
+
+        sequences = [call.args[0] for call in widget.bind.call_args_list]
+        self.assertIn("<Button-3>", sequences)
+        self.assertIn("<Button-2>", sequences)
+        self.assertIn("<Control-1>", sequences)
+
+    def test_right_click_copies_current_label_textvariable(self):
+        self.window.root = Mock()
+        self.window.copy_menu = Mock()
+
+        class Label:
+            def cget(self, option):
+                return {"textvariable": "status", "text": ""}[option]
+
+            def getvar(self, name):
+                self.variable_read = name
+                return "42 textures · Unsaved changes"
+
+        label = Label()
+        event = SimpleNamespace(widget=label, x_root=0, y_root=0)
+        with patch.object(app, "ttk", SimpleNamespace(Label=Label)), patch.object(
+            app, "tk", SimpleNamespace(Text=list)
+        ):
+            self.window._widget_context_menu(event)
+            self.window.copy_menu.add_command.call_args_list[0].kwargs["command"]()
+
+        self.assertEqual(label.variable_read, "status")
+        self.window.root.clipboard_append.assert_called_once_with("42 textures · Unsaved changes")
+
+    def test_right_click_copies_static_label_text(self):
+        self.window.root = Mock()
+        self.window.copy_menu = Mock()
+
+        class Label:
+            def cget(self, option):
+                return {"textvariable": "", "text": "/textures/example.png"}[option]
+
+        event = SimpleNamespace(widget=Label(), x_root=0, y_root=0)
+        with patch.object(app, "ttk", SimpleNamespace(Label=Label)), patch.object(
+            app, "tk", SimpleNamespace(Text=list)
+        ):
+            self.window._widget_context_menu(event)
+            self.window.copy_menu.add_command.call_args_list[0].kwargs["command"]()
+
+        self.window.root.clipboard_append.assert_called_once_with("/textures/example.png")
+
+    def test_tooltip_is_clamped_to_screen_and_tracked_for_theme_updates(self):
+        widget = Mock()
+        widget.winfo_exists.return_value = True
+        widget.winfo_rootx.return_value = 790
+        widget.winfo_rooty.return_value = 590
+        widget.winfo_height.return_value = 20
+        widget.winfo_screenwidth.return_value = 800
+        widget.winfo_screenheight.return_value = 600
+
+        class Tip:
+            def __init__(tip, *args, **kwargs):
+                pass
+            def wm_overrideredirect(tip, *_args):
+                pass
+            def update_idletasks(tip):
+                pass
+            def winfo_reqwidth(tip):
+                return 200
+            def winfo_reqheight(tip):
+                return 30
+            def wm_geometry(tip, value):
+                tip.geometry = value
+
+        class Label:
+            def __init__(label, *args, **kwargs):
+                label.options = kwargs
+            def pack(label, **_kwargs):
+                pass
+            def configure(label, **kwargs):
+                label.options.update(kwargs)
+
+        self.window.dark_mode = Mock()
+        self.window.dark_mode.get.return_value = True
+        self.window._tooltip_windows = set()
+        with patch.object(app, "tk", SimpleNamespace(
+            Toplevel=Tip, Label=Label, TclError=Exception
+        )):
+            self.window._show_tooltip(widget, "Helpful text")
+
+        tip = next(iter(self.window._tooltip_windows))
+        self.assertEqual(tip.geometry, "+600+570")
+        self.assertEqual(tip._tooltip_label.options["background"], "#30343b")
+
 
 class ComparisonWindowTests(unittest.TestCase):
     def setUp(self):

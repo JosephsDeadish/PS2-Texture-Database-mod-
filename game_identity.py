@@ -34,9 +34,13 @@ _KNOWN_TITLES = {
 }
 
 _DUMP_COMPONENTS = frozenset({
-    "dump", "dumps", "dumped", "dumped textures", "texture dump", "texture dumps",
-    "organized", "organized textures", "organized dump", "organized dumps",
-    "organised", "organised textures", "organised dump", "organised dumps",
+    "dump", "dumps", "dumped",
+    "dump texture", "dump textures", "dumped texture", "dumped textures",
+    "texture dump", "texture dumps",
+    "organized", "organized texture", "organized textures",
+    "organized dump", "organized dumps",
+    "organised", "organised texture", "organised textures",
+    "organised dump", "organised dumps",
 })
 _REPLACEMENT_COMPONENTS = frozenset({
     "replacement", "replacements", "replacement texture", "replacement textures",
