@@ -35,9 +35,13 @@ itself has no third-party Python dependencies.
   game-specific result. Conflicting reports from merged catalogs are preserved
   in notes for review; older records default to “Unknown / not tested.”
 - Search terms match across the game, filename, path, description, tags, and
-  subfolder. Multiple words narrow the results; the game selector filters them.
+  subfolder. Multiple words narrow the results; the game and folder selectors
+  filter them. The folder selector includes unfiled textures and keeps empty
+  folders visible so they can be assigned later.
 - Create nested database folders using names such as `World/Grass`. These are
-  catalog labels; original texture files are not moved or changed.
+  catalog labels; original texture files are not moved or changed. Use the
+  quick folder assignment selector on a selected texture to place it in an
+  existing folder or mark it unfiled.
 - Save a catalog as JSON (recommended), CSV, or tab-separated `.txt`. JSON and
   tabular files can be opened in an editor or spreadsheet and re-imported.
   Empty folders are preserved in each format. The separate text report is for
