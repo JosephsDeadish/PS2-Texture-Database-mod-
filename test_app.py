@@ -79,6 +79,7 @@ class TextureCatalogTests(unittest.TestCase):
         catalog = TextureCatalog([{
             "game": "Game", "path": "textures/a.png", "tags": ["red", "tree"],
             "folder": "World/Trees", "width": 64, "height": 32, "alpha": False,
+            "alpha_behavior": "Partial transparency works", "alpha_notes": "Water test in level 2",
         }], ["Empty folder"])
         with tempfile.TemporaryDirectory() as temporary:
             for suffix in (".json", ".csv", ".txt"):
@@ -90,6 +91,36 @@ class TextureCatalogTests(unittest.TestCase):
                 self.assertIn("Empty folder", loaded.folders)
                 self.assertIn("World/Trees", loaded.folders)
                 self.assertEqual(loaded.textures[0]["width"], 64)
+                self.assertEqual(loaded.textures[0]["alpha_behavior"], "Partial transparency works")
+                self.assertEqual(loaded.textures[0]["alpha_notes"], "Water test in level 2")
+
+    def test_old_records_default_to_unverified_alpha_behavior(self):
+        catalog = TextureCatalog([{"game": "Game", "path": "a.png", "alpha": True}])
+        self.assertEqual(catalog.textures[0]["alpha_behavior"], "Unknown / not tested")
+
+    def test_search_includes_observed_alpha_behavior_and_notes(self):
+        catalog = TextureCatalog([{
+            "game": "Game", "path": "a.png",
+            "alpha_behavior": "Alpha ignored / renders black",
+            "alpha_notes": "Transparent pixels show a black square",
+        }])
+        self.assertEqual(len(catalog.search("black")), 1)
+        self.assertEqual(len(catalog.search("square")), 1)
+
+    def test_merge_preserves_and_flags_conflicting_alpha_observations(self):
+        catalog = TextureCatalog([{
+            "game": "Game", "path": "a.png", "sha256": "abc",
+            "alpha_behavior": "Transparent pixels disappear",
+        }])
+        other = TextureCatalog([{
+            "game": "Game", "path": "copy.png", "sha256": "abc",
+            "alpha_behavior": "Alpha ignored / renders black",
+        }])
+        catalog.merge(other)
+        entry = catalog.textures[0]
+        self.assertEqual(entry["alpha_behavior"], "Conflicting reports")
+        self.assertIn("Merged report: Transparent pixels disappear", entry["alpha_notes"])
+        self.assertIn("Merged report: Alpha ignored / renders black", entry["alpha_notes"])
 
     def test_add_uses_digest_for_per_game_duplicate_detection(self):
         catalog = TextureCatalog()
@@ -225,7 +256,10 @@ class UnsavedChangesTests(unittest.TestCase):
             "description": Mock(get=lambda: entry["description"]),
             "tags": Mock(get=lambda: ", ".join(entry["tags"])),
             "folder": Mock(get=lambda: entry["folder"]),
+            "alpha_behavior": Mock(get=lambda: entry["alpha_behavior"]),
         }
+        self.window.alpha_notes_text = Mock()
+        self.window.alpha_notes_text.get.return_value = entry["alpha_notes"]
         self.window.refresh = Mock()
         self.window.on_select = Mock()
         self.window.save_details()

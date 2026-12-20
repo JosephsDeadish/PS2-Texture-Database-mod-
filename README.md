@@ -22,7 +22,13 @@ itself has no third-party Python dependencies.
   records the file path, size, hash, and available width, height, and alpha
   metadata. Unknown format metadata is left as `Unknown`.
 - **Add texture file** adds one file when it is outside the folder you want to
-  scan. Select a row to edit its game, description, tags, and database subfolder.
+  scan. Select a row to edit its game, description, tags, database subfolder,
+  and observed in-game alpha behavior and notes.
+- Alpha-channel presence is file metadata, not a prediction of game rendering.
+  Record what you observe in-game: transparent pixels disappearing, partial
+  transparency working, alpha being ignored/appearing black, or a
+  game-specific result. Conflicting reports from merged catalogs are preserved
+  in notes for review; older records default to “Unknown / not tested.”
 - Search terms match across the game, filename, path, description, tags, and
   subfolder. Multiple words narrow the results; the game selector filters them.
 - Create nested database folders using names such as `World/Grass`. These are

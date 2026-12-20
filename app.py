@@ -28,7 +28,16 @@ SUPPORTED_EXTENSIONS = {
 }
 CSV_FIELDS = (
     "record_type", "id", "game", "path", "file_name", "description", "tags",
-    "folder", "width", "height", "alpha", "file_size", "sha256",
+    "folder", "width", "height", "alpha", "alpha_behavior", "alpha_notes",
+    "file_size", "sha256",
+)
+ALPHA_BEHAVIOR_OPTIONS = (
+    "Unknown / not tested",
+    "Transparent pixels disappear",
+    "Partial transparency works",
+    "Alpha ignored / renders black",
+    "Game-specific / other",
+    "Conflicting reports",
 )
 
 
@@ -182,6 +191,8 @@ def _clean_entry(raw: dict[str, Any]) -> dict[str, Any]:
         "width": _as_int(raw.get("width")),
         "height": _as_int(raw.get("height")),
         "alpha": _as_bool_or_none(raw.get("alpha")),
+        "alpha_behavior": str(raw.get("alpha_behavior") or ALPHA_BEHAVIOR_OPTIONS[0]).strip(),
+        "alpha_notes": str(raw.get("alpha_notes", "")).strip(),
         "file_size": _as_int(raw.get("file_size")),
         "sha256": str(raw.get("sha256", "")).strip().lower(),
     }
@@ -231,6 +242,29 @@ def _combine_metadata(
             current[field] = incoming[field]
     if current["alpha"] is None:
         current["alpha"] = incoming["alpha"]
+    current_behavior = current["alpha_behavior"]
+    incoming_behavior = incoming["alpha_behavior"]
+    unknown_behavior = ALPHA_BEHAVIOR_OPTIONS[0]
+    if current_behavior == unknown_behavior:
+        current["alpha_behavior"] = incoming_behavior
+    elif incoming_behavior != unknown_behavior and incoming_behavior != current_behavior:
+        reports = list(dict.fromkeys(
+            note for note in current["alpha_notes"].splitlines() if note.strip()
+        ))
+        for behavior in (current_behavior, incoming_behavior):
+            if behavior == "Conflicting reports":
+                continue
+            report = f"Merged report: {behavior}"
+            if report not in reports:
+                reports.append(report)
+        current["alpha_behavior"] = "Conflicting reports"
+        current["alpha_notes"] = "\n".join(reports)
+    if incoming["alpha_notes"]:
+        notes = current["alpha_notes"].splitlines()
+        for note in incoming["alpha_notes"].splitlines():
+            if note not in notes:
+                notes.append(note)
+        current["alpha_notes"] = "\n".join(notes)
     if not current["sha256"]:
         current["sha256"] = incoming["sha256"]
 
@@ -437,7 +471,8 @@ class TextureCatalog:
             if (game == "All games" or entry["game"] == game)
             and all(word in " ".join(
                 [entry["game"], entry["file_name"], entry["path"], entry["description"],
-                 " ".join(entry["tags"]), entry["folder"]]
+                 " ".join(entry["tags"]), entry["folder"], entry["alpha_behavior"],
+                 entry["alpha_notes"]]
             ).casefold() for word in words)
         ]
 
@@ -511,7 +546,8 @@ class TextureDatabaseApp:
 
         ttk.Label(right, text="Texture details", font=("TkDefaultFont", 13, "bold")).pack(anchor="w", pady=(0, 8))
         self.detail_vars = {
-            name: tk.StringVar() for name in ("game", "description", "tags", "folder")
+            name: tk.StringVar()
+            for name in ("game", "description", "tags", "folder", "alpha_behavior")
         }
         self.detail_entries: dict[str, ttk.Entry] = {}
         self.path_label = ttk.Label(right, text="Select a texture to edit its details.", wraplength=340)
@@ -524,6 +560,21 @@ class TextureDatabaseApp:
             entry = ttk.Entry(right, textvariable=self.detail_vars[name])
             entry.pack(fill="x", pady=(2, 8))
             self.detail_entries[name] = entry
+        ttk.Label(right, text="Observed in-game alpha behavior").pack(anchor="w")
+        behavior = ttk.Combobox(
+            right, textvariable=self.detail_vars["alpha_behavior"],
+            values=ALPHA_BEHAVIOR_OPTIONS,
+        )
+        behavior.pack(fill="x", pady=(2, 4))
+        ttk.Label(
+            right,
+            text="A texture's alpha channel alone cannot predict how a game renders it.",
+            foreground="#555",
+            wraplength=340,
+        ).pack(anchor="w", pady=(0, 6))
+        ttk.Label(right, text="Alpha test notes").pack(anchor="w")
+        self.alpha_notes_text = tk.Text(right, height=3, wrap="word")
+        self.alpha_notes_text.pack(fill="x", pady=(2, 8))
         self.folder_hint = ttk.Label(right, text="Tip: use paths like Characters/Player to nest folders.",
                                      foreground="#555")
         self.folder_hint.pack(anchor="w", pady=(0, 8))
@@ -578,6 +629,9 @@ class TextureDatabaseApp:
         self.detail_vars["description"].set(entry["description"])
         self.detail_vars["tags"].set(", ".join(entry["tags"]))
         self.detail_vars["folder"].set(entry["folder"])
+        self.detail_vars["alpha_behavior"].set(entry["alpha_behavior"])
+        self.alpha_notes_text.delete("1.0", "end")
+        self.alpha_notes_text.insert("1.0", entry["alpha_notes"])
 
     def save_details(self) -> None:
         entry = self._selected_entry()
@@ -592,6 +646,10 @@ class TextureDatabaseApp:
             tag.strip() for tag in re.split(r"[,;]", self.detail_vars["tags"].get()) if tag.strip()
         ))
         entry["folder"] = self.detail_vars["folder"].get().strip().strip("/\\")
+        entry["alpha_behavior"] = (
+            self.detail_vars["alpha_behavior"].get().strip() or ALPHA_BEHAVIOR_OPTIONS[0]
+        )
+        entry["alpha_notes"] = self.alpha_notes_text.get("1.0", "end-1c").strip()
         if entry["folder"]:
             self.catalog.add_folder(entry["folder"])
         duplicate = next(
@@ -719,6 +777,10 @@ class TextureDatabaseApp:
                         stream.write(f'  Description: {entry["description"]}\n')
                     if entry["tags"]:
                         stream.write(f'  Tags: {", ".join(entry["tags"])}\n')
+                    if entry["alpha_behavior"] != ALPHA_BEHAVIOR_OPTIONS[0]:
+                        stream.write(f'  In-game alpha behavior: {entry["alpha_behavior"]}\n')
+                    if entry["alpha_notes"]:
+                        stream.write(f'  Alpha notes: {entry["alpha_notes"]}\n')
                     stream.write("\n")
         except OSError as error:
             messagebox.showerror("Could not export report", str(error))
