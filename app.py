@@ -407,6 +407,38 @@ class TextureCatalog:
         self.mark_dirty()
         return entry, True
 
+    def relink(self, texture_id: str, filename: str | Path) -> dict[str, Any]:
+        path = Path(filename).expanduser().resolve()
+        if not path.is_file():
+            raise ValueError(f"Texture file does not exist: {path}")
+        entry = next((row for row in self.textures if row["id"] == texture_id), None)
+        if entry is None:
+            raise ValueError("The selected texture is no longer in this catalog.")
+        stat = path.stat()
+        entry.update({
+            "path": str(path),
+            "file_name": path.name,
+            "file_size": stat.st_size,
+            "sha256": _file_sha256(path),
+            **image_metadata(path),
+        })
+        duplicate = next(
+            (row for row in self.textures
+             if row is not entry and _entry_key(row) == _entry_key(entry)),
+            None,
+        )
+        if duplicate:
+            _combine_metadata(duplicate, entry)
+            self.textures.remove(entry)
+            entry = duplicate
+        self._reindex()
+        self.mark_dirty()
+        return entry
+
+    @staticmethod
+    def file_available(entry: dict[str, Any]) -> bool:
+        return bool(entry["path"] and Path(entry["path"]).is_file())
+
     def scan(self, root: str | Path, game: str) -> tuple[int, int]:
         root_path = Path(root).expanduser().resolve()
         if not root_path.is_dir():
@@ -530,11 +562,12 @@ class TextureDatabaseApp:
         right = ttk.Frame(pane, padding=12)
         pane.add(left, weight=3)
         pane.add(right, weight=2)
-        columns = ("game", "file", "size", "alpha", "folder")
+        columns = ("game", "file", "size", "alpha", "file_status", "folder")
         self.table = ttk.Treeview(left, columns=columns, show="headings", selectmode="browse")
         for column, title, width in (
             ("game", "Game", 150), ("file", "Texture", 210), ("size", "Dimensions", 90),
-            ("alpha", "Alpha", 65), ("folder", "Database folder", 160),
+            ("alpha", "Alpha", 65), ("file_status", "Source file", 80),
+            ("folder", "Database folder", 150),
         ):
             self.table.heading(column, text=title)
             self.table.column(column, width=width, minwidth=55)
@@ -552,6 +585,9 @@ class TextureDatabaseApp:
         self.detail_entries: dict[str, ttk.Entry] = {}
         self.path_label = ttk.Label(right, text="Select a texture to edit its details.", wraplength=340)
         self.path_label.pack(fill="x", pady=(0, 10))
+        self.file_status = ttk.Label(right, text="")
+        self.file_status.pack(anchor="w", pady=(0, 6))
+        ttk.Button(right, text="Relink / locate file…", command=self.relink_file).pack(anchor="w", pady=(0, 10))
         for name, label in (
             ("game", "Game"), ("description", "What is this texture?"),
             ("tags", "Search tags (comma separated)"), ("folder", "Database subfolder"),
@@ -597,8 +633,9 @@ class TextureDatabaseApp:
             dimensions = (f'{entry["width"]}×{entry["height"]}'
                           if entry["width"] and entry["height"] else "Unknown")
             alpha = "Yes" if entry["alpha"] is True else "No" if entry["alpha"] is False else "Unknown"
+            file_status = "Available" if self.catalog.file_available(entry) else "Missing"
             self.table.insert("", "end", iid=entry["id"], values=(
-                entry["game"], entry["file_name"], dimensions, alpha, entry["folder"],
+                entry["game"], entry["file_name"], dimensions, alpha, file_status, entry["folder"],
             ))
         if selected and self.table.exists(selected):
             self.table.selection_set(selected)
@@ -625,6 +662,11 @@ class TextureDatabaseApp:
             return
         self._detail_id = entry["id"]
         self.path_label.configure(text=entry["path"])
+        self.file_status.configure(
+            text="Source file is available" if self.catalog.file_available(entry)
+            else "Source file is missing — locate it to update this record",
+            foreground="#246b36" if self.catalog.file_available(entry) else "#a02b22",
+        )
         self.detail_vars["game"].set(entry["game"])
         self.detail_vars["description"].set(entry["description"])
         self.detail_vars["tags"].set(", ".join(entry["tags"]))
@@ -664,6 +706,27 @@ class TextureDatabaseApp:
         self.catalog._reindex()
         if duplicate or entry != previous or self.catalog.folders != previous_folders:
             self.catalog.mark_dirty()
+        self.refresh()
+        self.table.selection_set(entry["id"])
+        self._detail_id = None
+        self.on_select()
+
+    def relink_file(self) -> None:
+        entry = self._selected_entry()
+        if not entry:
+            messagebox.showinfo("Select a texture", "Select a texture whose source file you want to locate.")
+            return
+        filename = filedialog.askopenfilename(
+            title="Locate texture file",
+            initialdir=str(Path(entry["path"]).parent) if entry["path"] else None,
+        )
+        if not filename:
+            return
+        try:
+            entry = self.catalog.relink(entry["id"], filename)
+        except (OSError, ValueError) as error:
+            messagebox.showerror("Could not relink texture", str(error))
+            return
         self.refresh()
         self.table.selection_set(entry["id"])
         self._detail_id = None

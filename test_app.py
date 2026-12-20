@@ -164,6 +164,39 @@ class TextureCatalogTests(unittest.TestCase):
             catalog.scan(root, "Example Game")
             self.assertEqual(catalog.textures[0]["description"], "Grass in front yard")
 
+    def test_file_availability_and_relink_refresh_source_metadata(self):
+        catalog = TextureCatalog([{
+            "game": "Game", "path": "/missing/original.png", "description": "green grass",
+        }])
+        entry = catalog.textures[0]
+        self.assertFalse(catalog.file_available(entry))
+        with tempfile.TemporaryDirectory() as temporary:
+            texture = Path(temporary) / "replacement.png"
+            texture.write_bytes(
+                b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR"
+                + (24).to_bytes(4, "big") + (12).to_bytes(4, "big")
+                + bytes((8, 6, 0, 0, 0)) + b"\x00\x00\x00\x00"
+                + b"\x00\x00\x00\x00IEND\xaeB`\x82"
+            )
+            updated = catalog.relink(entry["id"], texture)
+            self.assertTrue(catalog.file_available(updated))
+            self.assertEqual(updated["path"], str(texture.resolve()))
+            self.assertEqual(updated["file_name"], "replacement.png")
+            self.assertEqual((updated["width"], updated["height"], updated["alpha"]), (24, 12, True))
+            self.assertTrue(updated["sha256"])
+            self.assertTrue(catalog.is_dirty)
+
+    def test_relink_rejects_missing_files_and_unknown_texture_ids(self):
+        catalog = TextureCatalog([{"game": "Game", "path": "old.png"}])
+        with tempfile.TemporaryDirectory() as temporary:
+            missing = Path(temporary) / "missing.png"
+            with self.assertRaisesRegex(ValueError, "does not exist"):
+                catalog.relink(catalog.textures[0]["id"], missing)
+            existing = Path(temporary) / "valid.png"
+            existing.write_bytes(b"texture")
+            with self.assertRaisesRegex(ValueError, "no longer"):
+                catalog.relink("unknown-id", existing)
+
 
 class ImageMetadataTests(unittest.TestCase):
     def test_png_parser_handles_transparency_chunk(self):

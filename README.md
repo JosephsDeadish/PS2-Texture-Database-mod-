@@ -24,6 +24,9 @@ itself has no third-party Python dependencies.
 - **Add texture file** adds one file when it is outside the folder you want to
   scan. Select a row to edit its game, description, tags, database subfolder,
   and observed in-game alpha behavior and notes.
+- The list marks original source files as available or missing. Use
+  **Relink / locate file** to point a catalog entry at a moved texture; its path,
+  name, content hash, and readable image metadata are refreshed.
 - Alpha-channel presence is file metadata, not a prediction of game rendering.
   Record what you observe in-game: transparent pixels disappearing, partial
   transparency working, alpha being ignored/appearing black, or a
@@ -48,7 +51,7 @@ itself has no third-party Python dependencies.
 
 The database stores catalog records and paths; it does not copy texture assets.
 Moving a texture later may make its saved path stale, but the catalog record
-and searchable metadata remain available.
+and searchable metadata remain available so it can be relinked.
 
 ## Tests
 
