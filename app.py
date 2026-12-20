@@ -114,20 +114,46 @@ def image_metadata(path: str | Path) -> dict[str, int | bool | None]:
         width = abs(int.from_bytes(data[18:22], "little", signed=True))
         height = abs(int.from_bytes(data[22:26], "little", signed=True))
         bits = int.from_bytes(data[28:30], "little")
-        alpha = bits == 32
+        header_size = int.from_bytes(data[14:18], "little") if len(data) >= 18 else 0
+        compression = int.from_bytes(data[30:34], "little") if len(data) >= 34 else 0
+        alpha_mask = (
+            int.from_bytes(data[66:70], "little")
+            if len(data) >= 70 and (header_size >= 56 or (header_size == 40 and compression == 6))
+            else 0
+        )
+        alpha = True if alpha_mask else None if bits == 32 else False
     elif data.startswith(b"DDS ") and len(data) >= 128:
         height, width = struct.unpack("<II", data[12:20])
         pixel_flags = int.from_bytes(data[80:84], "little")
         alpha_mask = int.from_bytes(data[104:108], "little")
-        alpha = bool(pixel_flags & 0x1 or alpha_mask)
-    elif data.startswith(b"TIM2") and len(data) >= 28:
-        width, height = struct.unpack("<HH", data[24:28])
+        fourcc = data[84:88]
+        if fourcc in (b"DXT2", b"DXT3", b"DXT4", b"DXT5"):
+            alpha = True
+        elif fourcc == b"DX10" and len(data) >= 148:
+            dxgi_format = int.from_bytes(data[128:132], "little")
+            alpha_mode = int.from_bytes(data[144:148], "little") & 0x7
+            if alpha_mode in (1, 2, 4):
+                alpha = True
+            elif alpha_mode == 3:
+                alpha = False
+            else:
+                alpha = dxgi_format in {
+                    1, 2, 3, 4, 5, 9, 10, 11, 12, 13, 14, 24, 25, 27,
+                    28, 29, 30, 31, 32, 65, 74, 75, 77, 78, 87, 90, 91, 98, 99,
+                }
+        elif fourcc == b"DXT1":
+            alpha = None
+        else:
+            alpha = bool(pixel_flags & 0x1 or alpha_mask)
+    elif data.startswith(b"TIM2") and len(data) >= 40:
+        width, height = struct.unpack("<HH", data[36:40])
     elif suffix in (".jpg", ".jpeg") or data.startswith(b"\xff\xd8"):
         width, height = _jpeg_dimensions(data)
         alpha = False if width and height else None
     elif suffix == ".tga" and len(data) >= 18:
         width, height = struct.unpack("<HH", data[12:16])
-        alpha = data[16] == 32
+        alpha_bits = data[17] & 0x0F
+        alpha = alpha_bits > 0 if data[16] in (16, 32) else False
     elif suffix == ".psd" and data.startswith(b"8BPS") and len(data) >= 22:
         height, width = struct.unpack(">II", data[14:22])
         alpha = int.from_bytes(data[12:14], "big") >= 4
@@ -135,11 +161,15 @@ def image_metadata(path: str | Path) -> dict[str, int | bool | None]:
 
 
 def _clean_entry(raw: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError("Each texture record must be an object.")
     path = str(raw.get("path", "")).strip()
     file_name = str(raw.get("file_name") or Path(path).name).strip()
     tags = raw.get("tags", [])
     if isinstance(tags, str):
         tags = [tag.strip() for tag in re.split(r"[;,]", tags) if tag.strip()]
+    elif not isinstance(tags, (list, tuple)):
+        raise ValueError("Texture tags must be a string or a list of strings.")
     tags = list(dict.fromkeys(str(tag).strip() for tag in tags if str(tag).strip()))
     entry: dict[str, Any] = {
         "id": str(raw.get("id") or uuid.uuid4()),
@@ -183,17 +213,26 @@ def _entry_key(entry: dict[str, Any]) -> tuple[str, str, str]:
     return game, "path", os.path.normcase(os.path.normpath(entry["path"])).casefold()
 
 
-def _combine_metadata(current: dict[str, Any], incoming: dict[str, Any]) -> None:
+def _combine_metadata(
+    current: dict[str, Any], incoming: dict[str, Any], combine_descriptions: bool = True
+) -> None:
     current["tags"] = list(dict.fromkeys(current["tags"] + incoming["tags"]))
-    descriptions = current["description"].split(" | ") if current["description"] else []
-    if incoming["description"] and incoming["description"] not in descriptions:
-        descriptions.append(incoming["description"])
-    current["description"] = " | ".join(descriptions)
+    if combine_descriptions:
+        descriptions = current["description"].split(" | ") if current["description"] else []
+        if incoming["description"] and incoming["description"] not in descriptions:
+            descriptions.append(incoming["description"])
+        current["description"] = " | ".join(descriptions)
+    elif not current["description"]:
+        current["description"] = incoming["description"]
     if not current["folder"]:
         current["folder"] = incoming["folder"]
-    for field in ("width", "height", "alpha", "file_size", "sha256"):
+    for field in ("width", "height", "file_size"):
         if current[field] in (None, "", 0):
             current[field] = incoming[field]
+    if current["alpha"] is None:
+        current["alpha"] = incoming["alpha"]
+    if not current["sha256"]:
+        current["sha256"] = incoming["sha256"]
 
 
 def _guess_description(path: Path, root: Path) -> str:
@@ -218,10 +257,14 @@ class TextureCatalog:
     def _reindex(self) -> None:
         index: dict[tuple[str, str, str], dict[str, Any]] = {}
         unique: list[dict[str, Any]] = []
+        used_ids: set[str] = set()
         for entry in self.textures:
             key = _entry_key(entry)
             existing = index.get(key)
             if existing is None:
+                while entry["id"] in used_ids:
+                    entry["id"] = str(uuid.uuid4())
+                used_ids.add(entry["id"])
                 index[key] = entry
                 unique.append(entry)
             else:
@@ -241,7 +284,11 @@ class TextureCatalog:
                 raise ValueError("Database JSON must contain a catalog object or texture list.")
             if data.get("schema_version", 1) != 1:
                 raise ValueError(f"Unsupported database schema version: {data.get('schema_version')}")
-            return cls(data.get("textures", []), data.get("folders", []))
+            textures = data.get("textures", [])
+            folders = data.get("folders", [])
+            if not isinstance(textures, list) or not isinstance(folders, list):
+                raise ValueError("Database textures and folders must be lists.")
+            return cls(textures, folders)
 
         with path.open(newline="", encoding="utf-8-sig") as stream:
             dialect = csv.excel_tab if path.suffix.lower() == ".txt" else csv.excel
@@ -302,7 +349,7 @@ class TextureCatalog:
         key = _entry_key(entry)
         existing = self._index.get(key)
         if existing is not None:
-            _combine_metadata(existing, entry)
+            _combine_metadata(existing, entry, combine_descriptions=False)
             return existing, False
         self.textures.append(entry)
         self._index[key] = entry
@@ -341,11 +388,15 @@ class TextureCatalog:
         self._reindex()
         self.folders = sorted(set(self.folders).union(other.folders), key=str.casefold)
         added = merged = 0
+        used_ids = {entry["id"] for entry in self.textures}
         for incoming in other.textures:
             key = _entry_key(incoming)
             current = self._index.get(key)
             if current is None:
                 current = _clean_entry(incoming)
+                while current["id"] in used_ids:
+                    current["id"] = str(uuid.uuid4())
+                used_ids.add(current["id"])
                 self.textures.append(current)
                 self._index[key] = current
                 added += 1
@@ -374,6 +425,7 @@ class TextureDatabaseApp:
         self.root.minsize(860, 520)
         self.catalog = TextureCatalog()
         self.database_path: Path | None = None
+        self._detail_id: str | None = None
         self._build_ui()
         self.refresh()
 
@@ -487,8 +539,9 @@ class TextureDatabaseApp:
 
     def on_select(self, _event: Any = None) -> None:
         entry = self._selected_entry()
-        if not entry:
+        if not entry or entry["id"] == self._detail_id:
             return
+        self._detail_id = entry["id"]
         self.path_label.configure(text=entry["path"])
         self.detail_vars["game"].set(entry["game"])
         self.detail_vars["description"].set(entry["description"])
@@ -520,6 +573,7 @@ class TextureDatabaseApp:
         self.catalog._reindex()
         self.refresh()
         self.table.selection_set(entry["id"])
+        self._detail_id = None
         self.on_select()
 
     def open_database(self) -> None:
@@ -536,6 +590,7 @@ class TextureDatabaseApp:
             return
         self.catalog = catalog
         self.database_path = Path(filename)
+        self._detail_id = None
         self.refresh()
 
     def save_database(self) -> None:

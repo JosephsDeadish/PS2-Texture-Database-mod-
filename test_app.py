@@ -49,6 +49,29 @@ class TextureCatalogTests(unittest.TestCase):
         self.assertEqual(first.textures[0]["tags"], ["nature", "outdoors"])
         self.assertIn("lawn", first.textures[0]["description"])
 
+    def test_merge_preserves_a_known_false_alpha_value(self):
+        for incoming_alpha in (True, None):
+            with self.subTest(incoming_alpha=incoming_alpha):
+                first = TextureCatalog([{
+                    "game": "Game", "path": "a.png", "sha256": "abc", "alpha": False,
+                }])
+                other = TextureCatalog([{
+                    "game": "Game", "path": "copy.png", "sha256": "abc", "alpha": incoming_alpha,
+                }])
+                first.merge(other)
+                self.assertIs(first.textures[0]["alpha"], False)
+
+    def test_merge_reassigns_colliding_ids_for_distinct_textures(self):
+        first = TextureCatalog([{
+            "id": "shared", "game": "Game A", "path": "a.png", "sha256": "a",
+        }])
+        other = TextureCatalog([{
+            "id": "shared", "game": "Game B", "path": "b.png", "sha256": "b",
+        }])
+        first.merge(other)
+        self.assertEqual(len(first.textures), 2)
+        self.assertEqual(len({entry["id"] for entry in first.textures}), 2)
+
     def test_json_and_csv_round_trip_include_folders(self):
         catalog = TextureCatalog([{
             "game": "Game", "path": "textures/a.png", "tags": ["red", "tree"],
@@ -80,6 +103,22 @@ class TextureCatalogTests(unittest.TestCase):
         self.assertEqual(len(catalog.textures), 1)
         self.assertEqual(catalog.textures[0]["tags"], ["grass", "green"])
 
+    def test_invalid_tag_data_is_reported_as_value_error(self):
+        with self.assertRaisesRegex(ValueError, "tags"):
+            TextureCatalog([{"path": "a.png", "tags": 5}])
+
+    def test_rescanning_does_not_append_a_new_guess_to_curated_description(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            image = root / "World" / "grass.png"
+            image.parent.mkdir()
+            image.write_bytes(b"texture data")
+            catalog = TextureCatalog()
+            catalog.scan(root, "Example Game")
+            catalog.textures[0]["description"] = "Grass in front yard"
+            catalog.scan(root, "Example Game")
+            self.assertEqual(catalog.textures[0]["description"], "Grass in front yard")
+
 
 class ImageMetadataTests(unittest.TestCase):
     def test_png_parser_handles_transparency_chunk(self):
@@ -93,6 +132,41 @@ class ImageMetadataTests(unittest.TestCase):
                 + b"\x00\x00\x00\x00IDAT"
             )
             self.assertEqual(image_metadata(image), {"width": 3, "height": 2, "alpha": True})
+
+    def test_tim2_uses_picture_header_dimensions(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            image = Path(temporary) / "texture.tm2"
+            data = bytearray(40)
+            data[:4] = b"TIM2"
+            data[24:28] = (4096).to_bytes(4, "little")
+            data[36:40] = (64).to_bytes(2, "little") + (32).to_bytes(2, "little")
+            image.write_bytes(data)
+            self.assertEqual(image_metadata(image), {"width": 64, "height": 32, "alpha": None})
+
+    def test_dxt5_is_recognized_as_having_alpha(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            image = Path(temporary) / "texture.dds"
+            data = bytearray(128)
+            data[:4] = b"DDS "
+            data[4:8] = (124).to_bytes(4, "little")
+            data[12:20] = (32).to_bytes(4, "little") + (64).to_bytes(4, "little")
+            data[76:80] = (32).to_bytes(4, "little")
+            data[80:84] = (4).to_bytes(4, "little")
+            data[84:88] = b"DXT5"
+            image.write_bytes(data)
+            self.assertEqual(image_metadata(image), {"width": 64, "height": 32, "alpha": True})
+
+    def test_bmp_does_not_assume_32bit_pixels_use_alpha(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            image = Path(temporary) / "texture.bmp"
+            data = bytearray(54)
+            data[:2] = b"BM"
+            data[14:18] = (40).to_bytes(4, "little")
+            data[18:22] = (16).to_bytes(4, "little", signed=True)
+            data[22:26] = (8).to_bytes(4, "little", signed=True)
+            data[28:30] = (32).to_bytes(2, "little")
+            image.write_bytes(data)
+            self.assertEqual(image_metadata(image), {"width": 16, "height": 8, "alpha": None})
 
 
 if __name__ == "__main__":
