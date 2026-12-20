@@ -474,6 +474,33 @@ class CatalogIdentityTests(unittest.TestCase):
             self.assertEqual(window.catalog.textures[1]["game"], "Custom GTA")
             self.assertEqual(window.catalog.textures[1]["game_serial"], "SLUS-20312")
 
+    def test_add_file_identity_prefers_entered_serial_then_parent_over_filename(self):
+        cases = (
+            ("SLUS-12345/dumps/SLES-54321.png", "SLES-99999", "SLES-99999", "dump"),
+            ("SLUS-12345/dumps/SLES-54321.png", "Game", "SLUS-12345", "dump"),
+            ("replacements/SLES-54321.png", "Game", "SLES-54321", "replacement"),
+            ("other/texture.png", "Game", "", ""),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            for relative, game, serial, kind in cases:
+                with self.subTest(relative=relative, game=game):
+                    path = Path(temporary) / relative
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(b"texture")
+                    window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+                    window.catalog = TextureCatalog()
+                    window.root = Mock()
+                    window.refresh = Mock()
+                    window.table = Mock()
+                    window.on_select = Mock()
+                    with patch("app.filedialog") as dialogs, patch("app.simpledialog") as prompts:
+                        dialogs.askopenfilename.return_value = str(path)
+                        prompts.askstring.return_value = game
+                        window.add_file()
+                    entry = window.catalog.textures[0]
+                    self.assertEqual(entry["game_serial"], serial)
+                    self.assertEqual(entry["source_kind"], kind)
+
     def test_same_serial_combines_spelling_variations_but_different_serials_do_not(self):
         catalog = TextureCatalog([{
             "game": "Game name", "path": "/SLUS-12345/dump/a.png", "sha256": "same",

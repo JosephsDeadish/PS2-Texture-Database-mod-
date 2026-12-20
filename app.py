@@ -1610,6 +1610,13 @@ class TextureDatabaseApp:
             self.root.destroy()
 
     def merge_database(self) -> None:
+        if getattr(self, "_scan_active", False):
+            messagebox.showinfo(
+                "Scan in progress",
+                "Wait for the folder scan to finish before merging another database.",
+                parent=self.root,
+            )
+            return
         filename = filedialog.askopenfilename(
             title="Choose a database to merge",
             filetypes=(("Database files", "*.json *.csv *.txt"), ("All files", "*.*")),
@@ -1621,21 +1628,18 @@ class TextureDatabaseApp:
         except (OSError, ValueError, json.JSONDecodeError, csv.Error) as error:
             messagebox.showerror("Could not import database", str(error))
             return
-        while True:
-            result = self.catalog.compare(imported)
-            if not messagebox.askokcancel(
-                "Confirm database merge",
-                f'Textures only in the selected database: {result["new_count"]}\n'
-                f'Matching textures: {result["shared_count"]}\n'
-                f'Matching textures with metadata differences: {result["different_count"]}\n\n'
-                "Matching metadata will be combined; conflicts may be reported. "
-                "Source files will not be changed.\n\n"
-                "Unsaved texture detail edits will be discarded if you proceed.",
-                parent=self.root,
-            ):
-                return
-            if self.catalog.compare(imported) == result:
-                break
+        result = self.catalog.compare(imported)
+        if not messagebox.askokcancel(
+            "Confirm database merge",
+            f'Textures only in the selected database: {result["new_count"]}\n'
+            f'Matching textures: {result["shared_count"]}\n'
+            f'Matching textures with metadata differences: {result["different_count"]}\n\n'
+            "Matching metadata will be combined; conflicts may be reported. "
+            "Source files will not be changed.\n\n"
+            "Unsaved texture detail edits will be discarded if you proceed.",
+            parent=self.root,
+        ):
+            return
         added, merged = self.catalog.merge(imported)
         self.table.selection_remove(*self.table.selection())
         self.clear_details()
@@ -1893,6 +1897,8 @@ class TextureDatabaseApp:
             metadata = image_metadata(path)
             entry, added = self.catalog.add({
                 "game": game.strip(), "path": str(path.resolve()), "file_name": path.name,
+                "game_serial": extract_serial(game.strip()) or serial or extract_serial(str(path.resolve())) or "",
+                "source_kind": classify_folder(path.parent) or "",
                 "description": path.stem.replace("_", " ").replace("-", " "),
                 "file_size": stat.st_size, "sha256": digest, **metadata,
             })

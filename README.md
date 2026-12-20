@@ -61,8 +61,10 @@ while the workflow run is available.
   replacements** is checked. Other files are still scanned and marked unknown.
   Skipped-file counts also include duplicates and unreadable files.
 - **Add texture file** adds one file when it is outside the folder you want to
-  scan. Select a row to edit its game, description, tags, database subfolder,
-  and observed in-game alpha behavior and notes.
+  scan. It records a serial from the entered game name or parent folders (and
+  falls back to the file path), and the source kind from its parent folders.
+  Select a row to edit its game, description, tags, database subfolder, and
+  observed in-game alpha behavior and notes.
 - The list marks original source files as available or missing. Use
   **Relink / locate file** to point a catalog entry at a moved texture; its path,
   name, content hash, and readable image metadata are refreshed.
@@ -111,7 +113,8 @@ while the workflow run is available.
   records are previewed before confirmation, including metadata differences;
   matching metadata is combined and conflicts may be reported. Proceeding
   discards unsaved texture detail edits; canceling leaves them untouched.
-  Source files are not changed. Matching
+  Wait for any folder scan to finish before merging. Source files are not
+  changed. Matching
   content with the same game serial is kept once even if game names are spelled
   differently; otherwise names must match. Matching uses the file SHA-256 when
   available, or its path when not. Identical textures can belong to different

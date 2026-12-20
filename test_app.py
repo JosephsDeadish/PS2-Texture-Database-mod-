@@ -1,3 +1,4 @@
+import copy
 import tempfile
 import unittest
 from pathlib import Path
@@ -469,6 +470,7 @@ class UnsavedChangesTests(unittest.TestCase):
         self.window.catalog = TextureCatalog()
         self.window.catalog.add({"game": "Game", "path": "texture.png"})
         self.window.root = Mock()
+        self.window._scan_active = False
         self.window.save_database = Mock(return_value=True)
 
     def test_save_choice_must_succeed_before_replacing_catalog(self):
@@ -524,6 +526,124 @@ class UnsavedChangesTests(unittest.TestCase):
             self.assertFalse(self.window.save_as())
         self.assertEqual(self.window.database_path, previous)
         self.window.refresh.assert_called_once_with()
+
+
+class MergePreviewTests(unittest.TestCase):
+    def setUp(self):
+        self.window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        self.window.catalog = TextureCatalog([{
+            "game": "Game", "path": "old.png", "sha256": "shared",
+            "description": "Original", "tags": ["old"],
+        }])
+        self.imported = TextureCatalog([
+            {"game": "Game", "path": "other.png", "sha256": "shared",
+             "description": "Imported", "tags": ["new"]},
+            {"game": "Game", "path": "new.png", "sha256": "new"},
+        ], ["Imported folder"])
+        self.window.root = Mock()
+        self.window._scan_active = False
+        self.window.table = Mock()
+        self.selection = [self.window.catalog.textures[0]["id"]]
+        self.window.table.selection.side_effect = lambda: tuple(self.selection)
+        self.window.table.selection_remove.side_effect = lambda *ids: self.selection.clear()
+        self.window.detail_vars = {"description": Mock()}
+        self.window.alpha_notes_text = Mock()
+        self.window.path_label = Mock()
+        self.window.file_status = Mock()
+        self.window.folder_picker = Mock()
+        self.window._detail_id = self.selection[0]
+        self.window.refresh = Mock()
+
+    def test_cancel_preserves_catalog_and_unsaved_details(self):
+        before = copy.deepcopy(self.window.catalog.textures)
+        selected = self.selection[:]
+        with (patch("app.filedialog") as dialogs,
+              patch.object(TextureCatalog, "load", return_value=self.imported) as load,
+              patch("app.messagebox") as messages,
+              patch.object(self.window.catalog, "merge", wraps=self.window.catalog.merge) as merge):
+            dialogs.askopenfilename.return_value = "selected.json"
+            messages.askokcancel.return_value = False
+            self.window.merge_database()
+        load.assert_called_once_with("selected.json")
+        merge.assert_not_called()
+        self.assertEqual(self.window.catalog.textures, before)
+        self.assertEqual(self.window.catalog.folders, [])
+        self.assertFalse(self.window.catalog.is_dirty)
+        self.assertEqual(self.selection, selected)
+        self.assertEqual(self.window._detail_id, selected[0])
+        self.window.detail_vars["description"].set.assert_not_called()
+        self.window.refresh.assert_not_called()
+        preview = messages.askokcancel.call_args.args[1]
+        for text in ("selected database: 1", "Matching textures: 1",
+                     "metadata differences: 1", "conflicts", "discarded", "Source files"):
+            self.assertIn(text, preview)
+
+    def test_confirm_merges_once_and_clears_stale_details(self):
+        with (patch("app.filedialog") as dialogs,
+              patch.object(TextureCatalog, "load", return_value=self.imported) as load,
+              patch("app.messagebox") as messages,
+              patch.object(self.window.catalog, "merge", wraps=self.window.catalog.merge) as merge):
+            dialogs.askopenfilename.return_value = "selected.json"
+            messages.askokcancel.return_value = True
+            self.window.merge_database()
+        load.assert_called_once_with("selected.json")
+        merge.assert_called_once_with(self.imported)
+        self.assertEqual(self.window.catalog.textures[0]["tags"], ["old", "new"])
+        self.assertEqual(len(self.window.catalog.textures), 2)
+        self.assertEqual(self.window.catalog.folders, ["Imported folder"])
+        self.assertEqual(self.selection, [])
+        self.assertIsNone(self.window._detail_id)
+        self.window.detail_vars["description"].set.assert_called_once_with("")
+        self.window.refresh.assert_called_once_with()
+        messages.showinfo.assert_called_once()
+        merged = copy.deepcopy(self.window.catalog.textures)
+        with patch("app.messagebox"):
+            self.window.save_details()
+        self.assertEqual(self.window.catalog.textures, merged)
+
+    def test_confirm_does_not_modify_imported_database_or_texture_file(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            texture = root / "texture.png"
+            texture.write_bytes(b"texture data")
+            source = root / "source.json"
+            TextureCatalog([{"game": "Game", "path": str(texture)}]).save(source)
+            before_database = source.read_bytes()
+            before_texture = texture.read_bytes()
+            with patch("app.filedialog") as dialogs, patch("app.messagebox") as messages:
+                dialogs.askopenfilename.return_value = str(source)
+                messages.askokcancel.return_value = True
+                self.window.merge_database()
+            self.assertEqual(source.read_bytes(), before_database)
+            self.assertEqual(texture.read_bytes(), before_texture)
+
+    def test_merge_is_blocked_during_scan(self):
+        self.window._scan_active = True
+        with (patch("app.filedialog") as dialogs,
+              patch("app.messagebox") as messages,
+              patch.object(self.window.catalog, "merge", wraps=self.window.catalog.merge) as merge):
+            self.window.merge_database()
+        dialogs.askopenfilename.assert_not_called()
+        messages.showinfo.assert_called_once()
+        messages.askokcancel.assert_not_called()
+        merge.assert_not_called()
+        self.assertTrue(self.selection)
+        self.window.detail_vars["description"].set.assert_not_called()
+
+    def test_file_cancel_and_invalid_file_do_not_prompt_or_mutate(self):
+        for filename in ("", "bad.json"):
+            with self.subTest(filename=filename):
+                before = copy.deepcopy(self.window.catalog.textures)
+                with (patch("app.filedialog") as dialogs,
+                      patch.object(TextureCatalog, "load", side_effect=ValueError("invalid")) as load,
+                      patch("app.messagebox") as messages):
+                    dialogs.askopenfilename.return_value = filename
+                    self.window.merge_database()
+                self.assertEqual(self.window.catalog.textures, before)
+                self.assertTrue(self.selection)
+                messages.askokcancel.assert_not_called()
+                self.assertEqual(load.call_count, bool(filename))
+                self.assertEqual(messages.showerror.call_count, bool(filename))
 
 
 class BackgroundScanTests(unittest.TestCase):
