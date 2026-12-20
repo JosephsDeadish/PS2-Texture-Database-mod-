@@ -13,20 +13,22 @@ class CatalogIdentityTests(unittest.TestCase):
             dump = root / "SLUS_203.12" / "organized dumps" / "chair.png"
             replacement = root / "SLUS_203.12" / "replacements" / "chair.png"
             unknown = root / "SLES-99999" / "dump" / "grass.png"
-            for path in (dump, replacement, unknown):
+            unassigned = root / "misc" / "dirt.png"
+            for path in (dump, replacement, unknown, unassigned):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(path.as_posix().encode())
             catalog = TextureCatalog()
-            self.assertEqual(catalog.scan(root, AUTO_DETECT_GAME), (2, 1))
+            self.assertEqual(catalog.scan(root, AUTO_DETECT_GAME), (3, 1))
             entries = {row["file_name"]: row for row in catalog.textures}
             self.assertEqual(entries["chair.png"]["game_serial"], "SLUS-20312")
             self.assertEqual(entries["chair.png"]["game"], "Grand Theft Auto III")
             self.assertEqual(entries["chair.png"]["source_kind"], "dump")
             self.assertEqual(entries["grass.png"]["game"], "SLES-99999")
+            self.assertEqual(entries["dirt.png"]["game"], "Unassigned")
             self.assertEqual(len(catalog.search("slus-20312")), 1)
 
             catalog = TextureCatalog()
-            self.assertEqual(catalog.scan(root, AUTO_DETECT_GAME, include_replacements=True), (3, 0))
+            self.assertEqual(catalog.scan(root, AUTO_DETECT_GAME, include_replacements=True), (4, 0))
             self.assertEqual(
                 sum(row["source_kind"] == "replacement" for row in catalog.textures), 1
             )
@@ -56,6 +58,19 @@ class CatalogIdentityTests(unittest.TestCase):
                     entry = TextureCatalog.load(path).textures[0]
                     self.assertEqual(entry["game_serial"], "SLUS-12345")
                     self.assertEqual(entry["source_kind"], "dump")
+
+    def test_relink_updates_source_kind_without_changing_game_identity(self):
+        catalog = TextureCatalog([{
+            "game": "Game", "game_serial": "SLUS-12345", "source_kind": "dump",
+            "path": "old.png",
+        }])
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "replacements" / "new.png"
+            path.parent.mkdir()
+            path.write_bytes(b"texture")
+            entry = catalog.relink(catalog.textures[0]["id"], path)
+            self.assertEqual(entry["source_kind"], "replacement")
+            self.assertEqual(entry["game_serial"], "SLUS-12345")
 
     def test_changing_game_identity_updates_duplicate_index(self):
         window = TextureDatabaseApp.__new__(TextureDatabaseApp)

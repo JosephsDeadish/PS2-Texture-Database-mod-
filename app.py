@@ -529,6 +529,7 @@ class TextureCatalog:
         entry.update({
             "path": str(path),
             "file_name": path.name,
+            "source_kind": classify_folder(path.parent) or "",
             "file_size": stat.st_size,
             "sha256": _file_sha256(path),
             **image_metadata(path),
@@ -570,7 +571,7 @@ class TextureCatalog:
                 folder = path.parent.relative_to(root_path).as_posix()
                 serial = extract_serial(path.parent)
                 texture_game = (
-                    (known_title(serial) or serial or "Unassigned")
+                    ((known_title(serial) or serial) if serial else "Unassigned")
                     if game == AUTO_DETECT_GAME else game
                 )
                 entry, was_added = self.add({
