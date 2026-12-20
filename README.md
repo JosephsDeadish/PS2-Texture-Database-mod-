@@ -112,7 +112,9 @@ while the workflow run is available.
   name when serial-less), then database folder or unfiled. It includes each
   record's identifiers, source and available annotations, with multiline notes
   indented. It does not change the catalog or texture files and is not an
-  editable or importable database.
+  editable or importable database. Export rejects the open database and
+  cataloged texture paths as destinations, including resolved aliases and,
+  where identifiable, hard links. Choose a separate report file.
 - **Import and merge** combines another user's or game's database. Matching
   records are previewed before confirmation, including metadata differences;
   matching metadata is combined and conflicts may be reported. Proceeding

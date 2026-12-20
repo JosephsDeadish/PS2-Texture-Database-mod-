@@ -934,6 +934,15 @@ def readable_report(textures: Iterable[dict[str, Any]]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _same_report_path(destination: str | Path, source: str | Path) -> bool:
+    if os.path.normcase(os.path.realpath(destination)) == os.path.normcase(os.path.realpath(source)):
+        return True
+    try:
+        return os.path.samefile(destination, source)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
 class TextureDatabaseApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
@@ -1894,6 +1903,14 @@ class TextureDatabaseApp:
         if not filename:
             return
         try:
+            protected_paths = [getattr(self, "database_path", None)]
+            protected_paths.extend(entry.get("path") for entry in self.catalog.textures)
+            if any(path and _same_report_path(filename, path) for path in protected_paths):
+                messagebox.showerror(
+                    "Could not export report",
+                    "Choose a destination that is not the open database or a cataloged texture.",
+                )
+                return
             with open(filename, "w", encoding="utf-8") as stream:
                 stream.write(readable_report(self.catalog.textures))
         except OSError as error:

@@ -1,4 +1,6 @@
 import copy
+import errno
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -78,6 +80,84 @@ class ReadableReportTests(unittest.TestCase):
         opener().write.assert_called_once_with(app.readable_report(window.catalog.textures))
         self.assertEqual(window.catalog.textures, before)
         self.assertFalse(window.catalog.is_dirty)
+
+    def test_export_protects_database_and_texture_paths_and_aliases(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            database, texture = root / "database.json", root / "texture.png"
+            database.write_text("database content", encoding="utf-8")
+            texture.write_bytes(b"texture content")
+            window = object.__new__(TextureDatabaseApp)
+            window.database_path = database
+            window.catalog = TextureCatalog([{"game": "Game", "path": str(texture)}])
+            before = copy.deepcopy(window.catalog.textures)
+            errors = Mock()
+            dialog = SimpleNamespace(asksaveasfilename=Mock())
+            with patch.object(app, "filedialog", dialog), patch.object(app, "messagebox", errors):
+                def check_protected(destination):
+                    errors.reset_mock()
+                    dialog.asksaveasfilename.return_value = str(destination)
+                    window.export_report()
+                    errors.showerror.assert_called_once_with(
+                        "Could not export report",
+                        "Choose a destination that is not the open database or a cataloged texture.",
+                    )
+                    self.assertEqual(database.read_text(encoding="utf-8"), "database content")
+                    self.assertEqual(texture.read_bytes(), b"texture content")
+
+                for destination in (database, texture):
+                    with self.subTest(destination=destination):
+                        check_protected(destination)
+
+                report = root / "report.txt"
+                report.write_text("old report", encoding="utf-8")
+                errors.reset_mock()
+                dialog.asksaveasfilename.return_value = str(report)
+                window.export_report()
+                self.assertEqual(report.read_text(encoding="utf-8"), app.readable_report(before))
+                errors.showerror.assert_not_called()
+                self.assertEqual(window.catalog.textures, before)
+                self.assertFalse(window.catalog.is_dirty)
+
+                for kind in ("symlink", "hardlink"):
+                    with self.subTest(alias=kind):
+                        alias = root / f"{kind}.txt"
+                        try:
+                            if kind == "symlink":
+                                alias.symlink_to(database)
+                            else:
+                                os.link(texture, alias)
+                        except NotImplementedError as error:
+                            self.skipTest(f"{kind} unavailable: {error}")
+                        except OSError as error:
+                            if (error.errno not in {
+                                errno.EACCES, errno.EPERM, errno.ENOSYS,
+                                errno.EOPNOTSUPP, errno.EROFS,
+                            } and getattr(error, "winerror", None) not in (1, 50, 1314)):
+                                raise
+                            self.skipTest(f"{kind} unavailable: {error}")
+                        check_protected(alias)
+
+    def test_export_rejects_missing_protected_path_and_handles_errors_and_cancel(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "missing.json"
+            window = object.__new__(TextureDatabaseApp)
+            window.database_path = path
+            window.catalog = TextureCatalog([{"game": "Game", "path": ""}])
+            dialog = SimpleNamespace(asksaveasfilename=Mock(return_value=str(path)))
+            errors = Mock()
+            with patch.object(app, "filedialog", dialog), patch.object(app, "messagebox", errors):
+                window.export_report()
+                self.assertFalse(path.exists())
+                errors.showerror.assert_called_once()
+                errors.reset_mock()
+                dialog.asksaveasfilename.return_value = ""
+                window.export_report()
+                errors.showerror.assert_not_called()
+                dialog.asksaveasfilename.return_value = str(path) + "-other"
+                with patch.object(app.os.path, "samefile", side_effect=PermissionError("access denied")):
+                    window.export_report()
+                errors.showerror.assert_called_once_with("Could not export report", "access denied")
 
 
 class TextureCatalogTests(unittest.TestCase):
