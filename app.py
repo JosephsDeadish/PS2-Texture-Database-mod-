@@ -392,7 +392,7 @@ class TextureCatalog:
     def mark_saved(self) -> None:
         self._dirty = False
 
-    def _reindex(self) -> None:
+    def _reindex(self, prefer_available_for_serial: str | None = None) -> None:
         index: dict[tuple[str, str, str], dict[str, Any]] = {}
         unique: list[dict[str, Any]] = []
         used_ids: set[str] = set()
@@ -406,7 +406,15 @@ class TextureCatalog:
                 index[key] = entry
                 unique.append(entry)
             else:
+                source = None
+                if prefer_available_for_serial and entry["game_serial"] == prefer_available_for_serial:
+                    source = existing
+                    if not self.file_available(existing) and self.file_available(entry):
+                        source = entry
+                    source = {field: source[field] for field in ("path", "file_name", "source_kind")}
                 _combine_metadata(existing, entry)
+                if source is not None:
+                    existing.update(source)
         self.textures = unique
         self._index = index
 
@@ -767,6 +775,35 @@ class TextureCatalog:
         _, labels = self._game_groups()
         return sorted(labels, key=lambda label: (label.casefold(), label))
 
+    def serial_assignment_count(self, game: str) -> int:
+        """Validate a selector label and count its serial-less records."""
+        groups, labels = self._game_groups()
+        identity = labels.get(game)
+        if game == "All games" or identity is None:
+            raise ValueError("Choose a specific game from the Game selector.")
+        if identity[0] != "name":
+            raise ValueError("The selected game already has a serial.")
+        return len(groups[identity])
+
+    def assign_game_serial(self, game: str, serial: str) -> int:
+        """Assign a serial to one selected serial-less group and combine duplicates.
+
+        Invalid labels and serials raise ValueError without modifying the catalog.
+        Returns the number of records assigned before deduplication.
+        """
+        count = self.serial_assignment_count(game)
+        normalized = normalize_serial(serial) if isinstance(serial, str) else None
+        if not normalized:
+            raise ValueError("Enter a valid game serial such as SLUS-12345.")
+        _, labels = self._game_groups()
+        identity = labels[game]
+        for entry in self.textures:
+            if _game_identity(entry) == identity:
+                entry["game_serial"] = normalized
+        self._reindex(prefer_available_for_serial=normalized)
+        self.mark_dirty()
+        return count
+
     @staticmethod
     def _resolve_games(game: str, groups: dict, labels: dict) -> set[tuple[str, str]]:
         if game in labels:
@@ -839,6 +876,7 @@ class TextureDatabaseApp:
         file_menu.add_command(label="Import and merge database…", command=self.merge_database)
         file_menu.add_command(label="Compare database…", command=self.compare_database)
         file_menu.add_command(label="Export selected game database…", command=self.export_game_database)
+        file_menu.add_command(label="Assign serial to selected game…", command=self.assign_game_serial)
         file_menu.add_command(label="Export readable text report…", command=self.export_report)
         file_menu.add_separator()
         file_menu.add_command(label="Exit", command=self.close)
@@ -1041,10 +1079,35 @@ class TextureDatabaseApp:
             right, text="Remove texture from database…", command=self.remove_texture
         )
         self.remove_texture_button.pack(anchor="w", pady=(8, 0))
+        self._bind_detail_scrolling(self.detail_canvas)
 
         self.status = tk.StringVar()
         ttk.Label(self.root, textvariable=self.status, relief="sunken", anchor="w", padding=(8, 4)).pack(fill="x")
         self._apply_theme()
+
+    def _bind_detail_scrolling(self, widget: Any) -> None:
+        if isinstance(widget, tk.Text):
+            return
+        if not getattr(widget, "_detail_scroll_bound", False):
+            for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                widget.bind(sequence, self._scroll_detail_canvas, add="+")
+            widget._detail_scroll_bound = True
+        for child in widget.winfo_children():
+            self._bind_detail_scrolling(child)
+
+    def _scroll_detail_canvas(self, event: Any) -> str:
+        if event.num == 4:
+            units = -1
+        elif event.num == 5:
+            units = 1
+        else:
+            scale = 1 if self.root.tk.call("tk", "windowingsystem") == "aqua" else 120
+            accumulated = getattr(self, "_detail_wheel_remainder", 0) - event.delta
+            units = int(accumulated / scale)
+            self._detail_wheel_remainder = accumulated - units * scale
+        if units:
+            self.detail_canvas.yview_scroll(units, "units")
+        return "break"
 
     def _attach_tooltip(self, widget: Any, text: str) -> None:
         widget._tooltip_after_id = None
@@ -1573,6 +1636,48 @@ class TextureDatabaseApp:
             if result["different_count"] > 5:
                 lines.append(f'  …and {result["different_count"] - 5} more')
         messagebox.showinfo("Database comparison", "\n".join(lines))
+
+    def assign_game_serial(self) -> None:
+        game = self.game_filter.get()
+        try:
+            count = self.catalog.serial_assignment_count(game)
+        except ValueError as error:
+            messagebox.showerror("Could not assign serial", str(error), parent=self.root)
+            return
+        serial = simpledialog.askstring(
+            "Assign game serial", f'Enter the game serial for "{game}":',
+            parent=self.root,
+        )
+        if serial is None:
+            return
+        normalized = normalize_serial(serial)
+        if not normalized:
+            messagebox.showerror(
+                "Invalid game serial", "Enter a valid game serial such as SLUS-12345.",
+                parent=self.root,
+            )
+            return
+        if not messagebox.askyesno(
+            "Confirm serial assignment",
+            f'Assign {normalized} to {count} texture record(s) in "{game}"?\n\n'
+            "Matching textures already in the target serial will merge, combining metadata. "
+            "Source texture files will not be changed.\n\n"
+            "Unsaved texture detail edits will be discarded if you proceed.",
+            parent=self.root,
+        ):
+            return
+        try:
+            self.catalog.assign_game_serial(game, normalized)
+        except ValueError as error:
+            messagebox.showerror("Could not assign serial", str(error), parent=self.root)
+            return
+        _, labels = self.catalog._game_groups()
+        target = next(label for label, identity in labels.items() if identity == ("serial", normalized))
+        self.table.selection_remove(*self.table.selection())
+        self.clear_details()
+        self.folder_picker.set("")
+        self.game_filter.set(target)
+        self.reset_page()
 
     def export_game_database(self) -> None:
         game = self.game_filter.get()

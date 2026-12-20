@@ -1,3 +1,4 @@
+import copy
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,6 +8,240 @@ from app import AUTO_DETECT_GAME, TextureCatalog, TextureDatabaseApp
 
 
 class CatalogIdentityTests(unittest.TestCase):
+    def test_bulk_serial_assignment_rejects_invalid_selection_and_serial_without_changes(self):
+        catalog = TextureCatalog([
+            {"game": "Game", "game_serial": "", "path": "a.png"},
+            {"game": "Game", "game_serial": "SLUS-12345", "path": "b.png"},
+            {"game": "Other", "game_serial": "SLES-12345", "path": "c.png"},
+        ])
+        before = copy.deepcopy(catalog.textures)
+        index = catalog._index.copy()
+        for game, serial in [
+            ("All games", "SLUS-12345"), ("", "SLUS-12345"),
+            ("Missing", "SLUS-12345"), ("Game (SLUS-12345)", "SLUS-12345"),
+            ("Other", "SLUS-12345"), ("Game", ""), ("Game", "SLUS-1234"),
+            ("Game", "text SLUS-12345"), ("Game", None),
+        ]:
+            with self.subTest(game=game, serial=serial):
+                with self.assertRaises(ValueError):
+                    catalog.assign_game_serial(game, serial)
+                self.assertEqual(catalog.textures, before)
+                self.assertEqual(catalog._index, index)
+                self.assertFalse(catalog.is_dirty)
+
+    def test_bulk_serial_assignment_only_accepts_exact_selector_labels(self):
+        catalog = TextureCatalog([
+            {"game": "All games", "game_serial": "", "path": "a.png"},
+            {"game": "Game (SLUS-12345)", "game_serial": "", "path": "b.png"},
+            {"game": "Game", "game_serial": "SLUS-12345", "path": "c.png"},
+            {"game": "Alternative", "game_serial": "SLUS-12345", "path": "d.png"},
+            {"game": "game (SLUS-12345)", "game_serial": "", "path": "e.png"},
+        ])
+        with self.assertRaises(ValueError):
+            catalog.assign_game_serial("Alternative", "SLUS-99999")
+        self.assertEqual(catalog.assign_game_serial("All games [no serial]", "slus_999.99"), 1)
+        entries = {entry["file_name"]: entry for entry in catalog.textures}
+        self.assertEqual(entries["a.png"]["game_serial"], "SLUS-99999")
+        self.assertEqual(entries["b.png"]["game_serial"], "")
+        self.assertEqual(entries["e.png"]["game_serial"], "")
+        self.assertEqual(entries["c.png"]["game_serial"], "SLUS-12345")
+
+    def test_bulk_serial_assignment_combines_duplicates_and_reindexes(self):
+        rows = [
+            {"id": "legacy", "game": "Legacy", "game_serial": "", "path": "a.png",
+             "sha256": "same", "description": "legacy description", "tags": ["legacy"],
+             "alpha_behavior": "Partial transparency works", "alpha_notes": "legacy note"},
+            {"id": "target", "game": "Target", "game_serial": "SLUS-12345", "path": "b.png",
+             "sha256": "same", "description": "target description", "tags": ["target"],
+             "width": 64, "alpha_behavior": "Alpha ignored / renders black",
+             "alpha_notes": "target note"},
+            {"game": "Legacy", "game_serial": "", "path": "unique.png", "sha256": "unique"},
+            {"game": "Other", "game_serial": "", "path": "other.png", "sha256": "same"},
+        ]
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
+                catalog = TextureCatalog(reversed(rows) if reverse else rows)
+                self.assertEqual(catalog.serial_assignment_count("Legacy"), 2)
+                self.assertEqual(catalog.assign_game_serial("Legacy", "slus_123.45"), 2)
+                self.assertTrue(catalog.is_dirty)
+                self.assertEqual(len(catalog.textures), 3)
+                combined = next(e for e in catalog.textures
+                                if e["game_serial"] == "SLUS-12345" and e["sha256"] == "same")
+                self.assertEqual(set(combined["tags"]), {"legacy", "target"})
+                self.assertEqual(set(combined["description"].split(" | ")),
+                                 {"legacy description", "target description"})
+                self.assertEqual(combined["width"], 64)
+                self.assertEqual(combined["alpha_behavior"], "Conflicting reports")
+                self.assertIn("legacy note", combined["alpha_notes"])
+                self.assertIn("target note", combined["alpha_notes"])
+                self.assertEqual(next(e for e in catalog.textures if e["game"] == "Other")["game_serial"], "")
+                _, added = catalog.add({"game": "New spelling", "game_serial": "SLUS-12345",
+                                        "path": "new.png", "sha256": "same"})
+                self.assertFalse(added)
+                _, added = catalog.add({"game": "Legacy", "game_serial": "",
+                                        "path": "new.png", "sha256": "unique"})
+                self.assertTrue(added)
+                with tempfile.TemporaryDirectory() as temporary:
+                    for extension in (".json", ".csv", ".txt"):
+                        path = Path(temporary) / ("catalog" + extension)
+                        catalog.save(path)
+                        loaded = TextureCatalog.load(path)
+                        self.assertEqual(len(loaded.textures), len(catalog.textures))
+                        restored = next(e for e in loaded.textures
+                                        if e["game_serial"] == "SLUS-12345" and e["sha256"] == "same")
+                        self.assertEqual(set(restored["tags"]), {"legacy", "target"})
+                        self.assertEqual(restored["alpha_behavior"], "Conflicting reports")
+
+    def test_bulk_serial_assignment_combines_path_matches_without_touching_source(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "texture.png"
+            path.write_bytes(b"original texture")
+            catalog = TextureCatalog([
+                {"game": "Legacy", "game_serial": "", "path": str(path), "tags": ["legacy"]},
+                {"game": "Target", "game_serial": "SLUS-12345", "path": str(path),
+                 "tags": ["target"]},
+            ])
+            self.assertEqual(catalog.assign_game_serial("Legacy", "SLUS-12345"), 1)
+            self.assertEqual(len(catalog.textures), 1)
+            self.assertEqual(set(catalog.textures[0]["tags"]), {"legacy", "target"})
+            self.assertEqual(path.read_bytes(), b"original texture")
+
+    def test_bulk_serial_assignment_prefers_available_collision_source(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            available = root / "available.png"
+            available.write_bytes(b"texture")
+            missing = root / "missing.png"
+            for reverse, legacy_available in ((False, False), (True, False),
+                                              (False, True), (True, True)):
+                with self.subTest(reverse=reverse, legacy_available=legacy_available):
+                    legacy_path, target_path = ((available, missing) if legacy_available
+                                                else (missing, available))
+                    rows = [
+                        {"id": "legacy", "game": "Legacy", "game_serial": "", "path": str(legacy_path),
+                         "file_name": "legacy-name.png", "source_kind": "dump", "sha256": "same",
+                         "tags": ["legacy"], "description": "legacy"},
+                        {"id": "target", "game": "Target", "game_serial": "SLUS-12345",
+                         "path": str(target_path), "file_name": "target-name.png",
+                         "source_kind": "replacement", "sha256": "same", "tags": ["target"],
+                         "description": "target"},
+                        {"game": "Other", "game_serial": "SLES-12345", "path": str(missing),
+                         "sha256": "same", "tags": ["other"]},
+                    ]
+                    catalog = TextureCatalog(reversed(rows) if reverse else rows)
+                    catalog.assign_game_serial("Legacy", "SLUS-12345")
+                    combined = next(e for e in catalog.textures if e["game_serial"] == "SLUS-12345")
+                    self.assertEqual((combined["path"], combined["file_name"], combined["source_kind"]),
+                                     (str(available), "legacy-name.png" if legacy_available else "target-name.png",
+                                      "dump" if legacy_available else "replacement"))
+                    self.assertEqual(set(combined["tags"]), {"legacy", "target"})
+                    self.assertEqual(set(combined["description"].split(" | ")), {"legacy", "target"})
+                    other = next(e for e in catalog.textures if e["game_serial"] == "SLES-12345")
+                    self.assertEqual((other["path"], other["tags"]), (str(missing), ["other"]))
+                    _, added = catalog.add({"game": "Target", "game_serial": "SLUS-12345",
+                                            "path": "another.png", "sha256": "same"})
+                    self.assertFalse(added)
+
+    def test_bulk_serial_assignment_keeps_first_source_when_both_missing(self):
+        rows = [
+            {"game": "Legacy", "game_serial": "", "path": "missing-a.png", "source_kind": "dump",
+             "sha256": "same", "tags": ["a"]},
+            {"game": "Target", "game_serial": "SLUS-12345", "path": "missing-b.png",
+             "source_kind": "replacement", "sha256": "same", "tags": ["b"]},
+        ]
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
+                ordered = list(reversed(rows)) if reverse else rows
+                catalog = TextureCatalog(ordered)
+                catalog.assign_game_serial("Legacy", "SLUS-12345")
+                combined = catalog.textures[0]
+                self.assertEqual(combined["path"], ordered[0]["path"])
+                self.assertEqual(combined["source_kind"], ordered[0]["source_kind"])
+                self.assertEqual(set(combined["tags"]), {"a", "b"})
+
+    def test_bulk_serial_assignment_keeps_first_source_when_both_available(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            paths = [Path(temporary) / "a.png", Path(temporary) / "b.png"]
+            for path in paths:
+                path.write_bytes(b"texture")
+            rows = [
+                {"game": "Legacy", "game_serial": "", "path": str(paths[0]), "sha256": "same"},
+                {"game": "Target", "game_serial": "SLUS-12345", "path": str(paths[1]), "sha256": "same"},
+            ]
+            for reverse in (False, True):
+                ordered = list(reversed(rows)) if reverse else rows
+                catalog = TextureCatalog(ordered)
+                catalog.assign_game_serial("Legacy", "SLUS-12345")
+                self.assertEqual(catalog.textures[0]["path"], ordered[0]["path"])
+
+    def test_normal_reindex_does_not_change_source_preference(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            available = root / "available.png"
+            available.write_bytes(b"texture")
+            missing = root / "missing.png"
+            catalog = TextureCatalog([
+                {"game": "Game", "game_serial": "SLUS-12345", "path": str(missing), "sha256": "same"},
+                {"game": "Game", "game_serial": "SLUS-12345", "path": str(available), "sha256": "same"},
+            ])
+            self.assertEqual(catalog.textures[0]["path"], str(missing))
+
+    def test_bulk_serial_assignment_prompt_and_confirmation(self):
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        window.catalog = TextureCatalog([
+            {"game": "Legacy", "game_serial": "", "path": "a.png"},
+            {"game": "Legacy", "game_serial": "", "path": "b.png"},
+            {"game": "Target", "game_serial": "SLUS-12345", "path": "c.png"},
+        ])
+        window.root = Mock()
+        window.game_filter = Mock()
+        window.game_filter.get.return_value = "Legacy"
+        window.reset_page = Mock()
+        window.table = Mock()
+        window.table.selection.return_value = ("selected-id",)
+        window.clear_details = Mock()
+        window.folder_picker = Mock()
+        with patch("app.simpledialog") as prompt, patch("app.messagebox") as messages:
+            for value in (None, "", "invalid"):
+                prompt.askstring.return_value = value
+                window.assign_game_serial()
+            messages.askyesno.assert_not_called()
+            self.assertFalse(window.catalog.is_dirty)
+            prompt.askstring.return_value = "slus_123.45"
+            messages.askyesno.return_value = False
+            window.assign_game_serial()
+            confirmation = messages.askyesno.call_args.args[1]
+            self.assertIn("2 texture", confirmation)
+            self.assertIn("SLUS-12345", confirmation)
+            self.assertIn("will merge", confirmation)
+            self.assertIn("Source texture files will not be changed", confirmation)
+            self.assertIn("Unsaved texture detail edits will be discarded", confirmation)
+            self.assertFalse(window.catalog.is_dirty)
+            window.clear_details.assert_not_called()
+            messages.askyesno.return_value = True
+            window.assign_game_serial()
+            self.assertTrue(window.catalog.is_dirty)
+            self.assertEqual(len(window.catalog.search(game=window.game_filter.set.call_args.args[0])), 3)
+            window.table.selection_remove.assert_called_once_with("selected-id")
+            window.clear_details.assert_called_once()
+            window.folder_picker.set.assert_called_once_with("")
+            window.reset_page.assert_called_once()
+
+    def test_bulk_serial_assignment_ui_rejects_unselected_and_serial_groups(self):
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        window.catalog = TextureCatalog([
+            {"game": "Target", "game_serial": "SLUS-12345", "path": "a.png"},
+        ])
+        window.root = Mock()
+        window.game_filter = Mock()
+        with patch("app.simpledialog") as prompt, patch("app.messagebox") as messages:
+            for game in ("All games", "Missing", "Target (SLUS-12345)"):
+                window.game_filter.get.return_value = game
+                window.assign_game_serial()
+            prompt.askstring.assert_not_called()
+            self.assertEqual(messages.showerror.call_count, 3)
+            self.assertFalse(window.catalog.is_dirty)
+
     def test_scan_detects_games_and_skips_replacements_by_default(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

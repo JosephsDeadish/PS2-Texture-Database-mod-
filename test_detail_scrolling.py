@@ -1,0 +1,150 @@
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import app
+from app import TextureDatabaseApp
+
+
+class Widget:
+    def __init__(self, *children):
+        self.children = children
+        self.bindings = {}
+
+    def bind(self, sequence, callback, add=None):
+        if add == "+":
+            self.bindings.setdefault(sequence, []).append(callback)
+        else:
+            self.bindings[sequence] = [callback]
+
+    def winfo_children(self):
+        return self.children
+
+    def emit(self, sequence, event):
+        for callback in self.bindings.get(sequence, ()):
+            if callback(event) == "break":
+                return "break"
+
+
+class Text(Widget):
+    pass
+
+
+class DetailScrollingTests(unittest.TestCase):
+    def setUp(self):
+        self.window = object.__new__(TextureDatabaseApp)
+        self.window.root = Mock()
+        self.window.detail_canvas = Mock()
+        self.window.root.tk.call.return_value = "win32"
+
+    def wheel(self, delta=0, num="??"):
+        return self.window._scroll_detail_canvas(SimpleNamespace(delta=delta, num=num))
+
+    def test_windows_delta_and_high_resolution_accumulation(self):
+        self.assertEqual(self.wheel(120), "break")
+        self.wheel(-240)
+        self.window.detail_canvas.yview_scroll.assert_any_call(-1, "units")
+        self.window.detail_canvas.yview_scroll.assert_called_with(2, "units")
+        self.window.detail_canvas.yview_scroll.reset_mock()
+        for _ in range(119):
+            self.wheel(1)
+        self.window.detail_canvas.yview_scroll.assert_not_called()
+        self.wheel(1)
+        self.window.detail_canvas.yview_scroll.assert_called_once_with(-1, "units")
+
+    def test_opposite_partial_deltas_cancel(self):
+        self.wheel(60)
+        self.wheel(-60)
+        self.window.detail_canvas.yview_scroll.assert_not_called()
+        self.wheel(-120)
+        self.window.detail_canvas.yview_scroll.assert_called_once_with(1, "units")
+
+    def test_macos_small_deltas_and_linux_buttons(self):
+        self.window.root.tk.call.return_value = "aqua"
+        self.wheel(1)
+        self.wheel(-3)
+        self.wheel(num=4)
+        self.wheel(num=5)
+        self.assertEqual(
+            self.window.detail_canvas.yview_scroll.call_args_list,
+            [unittest.mock.call(-1, "units"), unittest.mock.call(3, "units"),
+             unittest.mock.call(-1, "units"), unittest.mock.call(1, "units")],
+        )
+
+    def test_bindings_are_local_idempotent_and_leave_text_and_context_menu_alone(self):
+        context_menu = Mock()
+        entry = Widget()
+        label = Widget()
+        label.bind("<Button-2>", context_menu)
+        notes = Text()
+        outside_table = Widget()
+        frame = Widget(entry, label, notes)
+        canvas = Widget(frame)
+        existing = Mock()
+        entry.bind("<MouseWheel>", existing)
+        event = SimpleNamespace(delta=-120, num="??")
+
+        with patch.object(app, "tk", SimpleNamespace(Text=Text)):
+            self.window._bind_detail_scrolling(canvas)
+            self.window._bind_detail_scrolling(canvas)
+
+        for widget in (canvas, frame, entry, label):
+            self.window.detail_canvas.yview_scroll.reset_mock()
+            self.assertEqual(widget.emit("<MouseWheel>", event), "break")
+            self.window.detail_canvas.yview_scroll.assert_called_once_with(1, "units")
+            self.assertEqual(len(widget.bindings["<Button-4>"]), 1)
+            self.assertEqual(len(widget.bindings["<Button-5>"]), 1)
+        existing.assert_called_once_with(event)
+        self.assertEqual(notes.bindings, {})
+        self.assertEqual(outside_table.bindings, {})
+        label.emit("<Button-2>", event)
+        context_menu.assert_called_once_with(event)
+        self.window.root.bind_all.assert_not_called()
+
+
+@unittest.skipIf(app.tk is None, "Tkinter is unavailable")
+class DetailScrollingTkTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            self.root = app.tk.Tk()
+        except app.tk.TclError as error:
+            self.skipTest(f"Tk display is unavailable: {error}")
+        self.addCleanup(self.root.destroy)
+        self.root.geometry("1000x400")
+        self.window = TextureDatabaseApp(self.root)
+        self.root.update()
+
+    def test_details_scroll_without_intercepting_table_notes_or_right_click(self):
+        window = self.window
+        canvas = window.detail_canvas
+        frame = canvas.winfo_children()[0]
+        reference = next(child for child in frame.winfo_children()
+                         if isinstance(child, app.ttk.LabelFrame))
+        entry = next(child for child in reference.winfo_children()
+                     if isinstance(child, app.ttk.Entry))
+
+        canvas.yview_moveto(0)
+        self.root.update()
+        entry.event_generate("<MouseWheel>", delta=-120)
+        self.root.update()
+        self.assertGreater(canvas.yview()[0], 0)
+        canvas.yview_moveto(0)
+        canvas.event_generate("<Button-5>")
+        self.root.update()
+        self.assertGreater(canvas.yview()[0], 0)
+
+        before = canvas.yview()
+        window.alpha_notes_text.insert("1.0", "\n".join(str(i) for i in range(100)))
+        window.alpha_notes_text.yview_moveto(0)
+        window.table.event_generate("<MouseWheel>", delta=-120)
+        window.alpha_notes_text.event_generate("<MouseWheel>", delta=-120)
+        self.root.update()
+        self.assertEqual(canvas.yview(), before)
+        self.assertGreater(window.alpha_notes_text.yview()[0], 0)
+        self.assertFalse(window.alpha_notes_text.bind("<MouseWheel>"))
+        self.assertNotIn("_scroll_detail_canvas", window.path_label.bind("<Button-2>"))
+        self.assertTrue(window.path_label.bind("<Button-2>"))
+
+
+if __name__ == "__main__":
+    unittest.main()

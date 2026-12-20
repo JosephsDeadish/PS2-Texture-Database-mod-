@@ -77,6 +77,15 @@ while the workflow run is available.
   names within a serial group. Filtering and exporting preserve each record's
   game name and serial; they do not fill in missing serials. The folder selector
   includes unfiled textures and keeps empty folders visible for later assignment.
+- To reconcile a legacy serial-less game, select its specific group in the
+  **Game** filter, then choose **File → Assign serial to selected game**. Enter
+  a serial and confirm the number of records affected. Matching textures already
+  under that serial are merged with their metadata. When one matching source
+  file is available and the other is missing, its path, filename, and source
+  kind are retained; otherwise the first source is kept. Original texture files
+  are never changed. Unsaved texture detail edits are discarded when you proceed,
+  so save those edits first. This affects the whole selected game group,
+  regardless of other filters. Save the database to keep the changes.
 - The dimensions selector filters square, landscape, portrait, or unknown-size
   textures and combines with the text, game, and folder filters.
 - Click a table heading to sort by game, filename, dimensions, alpha, source
@@ -99,7 +108,7 @@ while the workflow run is available.
   differently; otherwise names must match. Matching uses the file SHA-256 when
   available, or its path when not. Identical textures can belong to different
   game serials. Records with a serial and records without one are not assumed
-  to be the same game; edit their serials before merging if appropriate.
+  to be the same game; assign their serials before merging if appropriate.
 - **Compare database** previews which textures are new, which match, and where
   matching records have different descriptions, tags, folders, dimensions, or
   alpha annotations. Comparing does not alter either database; use Import and
