@@ -526,5 +526,97 @@ class UnsavedChangesTests(unittest.TestCase):
         self.window.refresh.assert_called_once_with()
 
 
+class BackgroundScanTests(unittest.TestCase):
+    def setUp(self):
+        self.window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        self.window.catalog = TextureCatalog([{
+            "game": "Game", "path": "/old/grass.png", "sha256": "same",
+            "description": "My curated grass description",
+        }])
+        self.window.root = Mock()
+        self.window.scan_button = Mock()
+        self.window.status = Mock()
+        self.window.refresh = Mock()
+        self.window._scan_active = True
+        self.window._scan_results = app.queue.Queue()
+
+    def test_scan_results_preserve_curated_descriptions(self):
+        scanned = TextureCatalog([{
+            "game": "Game", "path": "/new/grass.png", "sha256": "same",
+            "description": "World / grass", "folder": "World", "tags": ["plant"],
+        }, {
+            "game": "Game", "path": "/new/dirt.png", "sha256": "new",
+            "description": "World / dirt", "folder": "World",
+        }])
+        self.window._scan_results.put((scanned, 1, None))
+
+        dialog = SimpleNamespace(showinfo=Mock())
+        with patch.object(app, "messagebox", dialog):
+            self.window._poll_scan_result()
+
+        self.assertEqual(len(self.window.catalog.textures), 2)
+        grass = next(row for row in self.window.catalog.textures if row["sha256"] == "same")
+        self.assertEqual(grass["description"], "My curated grass description")
+        self.assertEqual(grass["tags"], ["plant"])
+        self.assertEqual(self.window.catalog.folders, ["World"])
+        self.assertFalse(self.window._scan_active)
+        self.window.scan_button.configure.assert_called_once_with(state="normal")
+        self.window.refresh.assert_called_once_with()
+        self.assertIn(
+            "Added 1 new textures; updated 1 matching records",
+            dialog.showinfo.call_args.args[1],
+        )
+
+    def test_scan_errors_restore_controls_and_report_the_problem(self):
+        self.window._scan_results.put((None, 0, ValueError("folder unavailable")))
+
+        dialog = SimpleNamespace(showerror=Mock())
+        with patch.object(app, "messagebox", dialog):
+            self.window._poll_scan_result()
+
+        self.assertFalse(self.window._scan_active)
+        self.window.scan_button.configure.assert_called_once_with(state="normal")
+        self.window.status.set.assert_called_once_with("Could not scan folder: folder unavailable")
+        dialog.showerror.assert_called_once()
+
+    def test_database_replacement_is_blocked_until_scan_finishes(self):
+        dialogs = SimpleNamespace(askopenfilename=Mock())
+        messages = SimpleNamespace(showinfo=Mock())
+        with patch.object(app, "filedialog", dialogs), patch.object(app, "messagebox", messages):
+            self.window.open_database()
+
+        dialogs.askopenfilename.assert_not_called()
+        messages.showinfo.assert_called_once()
+
+    def test_application_cannot_close_mid_scan(self):
+        messages = SimpleNamespace(showinfo=Mock())
+        with patch.object(app, "messagebox", messages):
+            self.window.close()
+
+        self.window.root.destroy.assert_not_called()
+        messages.showinfo.assert_called_once()
+
+    def test_scan_starts_a_daemon_worker_and_schedules_ui_polling(self):
+        self.window._scan_active = False
+        dialogs = SimpleNamespace(askdirectory=Mock(return_value="/textures"))
+        prompts = SimpleNamespace(askstring=Mock(return_value="Example Game"))
+        with (
+            patch.object(app, "filedialog", dialogs),
+            patch.object(app, "simpledialog", prompts),
+            patch("app.threading.Thread") as thread_type,
+        ):
+            self.window.scan_folder()
+
+        thread_type.assert_called_once_with(
+            target=self.window._scan_folder_worker,
+            args=("/textures", "Example Game"),
+            daemon=True,
+        )
+        thread_type.return_value.start.assert_called_once_with()
+        self.window.root.after.assert_called_once_with(100, self.window._poll_scan_result)
+        self.assertTrue(self.window._scan_active)
+        self.window.scan_button.configure.assert_called_once_with(state="disabled")
+
+
 if __name__ == "__main__":
     unittest.main()

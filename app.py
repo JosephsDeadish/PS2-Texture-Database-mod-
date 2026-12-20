@@ -7,8 +7,10 @@ import csv
 import hashlib
 import json
 import os
+import queue
 import re
 import struct
+import threading
 import uuid
 from pathlib import Path
 from typing import Any, Iterable
@@ -675,6 +677,8 @@ class TextureDatabaseApp:
         self.catalog = TextureCatalog()
         self.database_path: Path | None = None
         self._detail_id: str | None = None
+        self._scan_active = False
+        self._scan_results: queue.Queue[tuple[TextureCatalog | None, int, Exception | None]] = queue.Queue()
         self.page_size = 100
         self.current_page = 1
         self._build_ui()
@@ -702,7 +706,8 @@ class TextureDatabaseApp:
 
         toolbar = ttk.Frame(self.root, padding=(10, 10, 10, 4))
         toolbar.pack(fill="x")
-        ttk.Button(toolbar, text="Scan folder…", command=self.scan_folder).pack(side="left")
+        self.scan_button = ttk.Button(toolbar, text="Scan folder…", command=self.scan_folder)
+        self.scan_button.pack(side="left")
         ttk.Button(toolbar, text="Add texture file…", command=self.add_file).pack(side="left", padx=6)
         ttk.Button(toolbar, text="Create subfolder…", command=self.create_folder).pack(side="left")
         ttk.Button(toolbar, text="Save", command=self.save_database).pack(side="right")
@@ -1049,6 +1054,13 @@ class TextureDatabaseApp:
         self.on_select()
 
     def open_database(self) -> None:
+        if self._scan_active:
+            messagebox.showinfo(
+                "Scan in progress",
+                "Wait for the folder scan to finish before opening another database.",
+                parent=self.root,
+            )
+            return
         filename = filedialog.askopenfilename(
             title="Open texture database",
             filetypes=(("Database files", "*.json *.csv *.txt"), ("All files", "*.*")),
@@ -1110,6 +1122,13 @@ class TextureDatabaseApp:
         return True
 
     def close(self) -> None:
+        if getattr(self, "_scan_active", False):
+            messagebox.showinfo(
+                "Scan in progress",
+                "Wait for the folder scan to finish before closing the application.",
+                parent=self.root,
+            )
+            return
         if self.confirm_replace_catalog():
             self.root.destroy()
 
@@ -1233,19 +1252,70 @@ class TextureDatabaseApp:
             messagebox.showerror("Could not export report", str(error))
 
     def scan_folder(self) -> None:
+        if self._scan_active:
+            return
         folder = filedialog.askdirectory(title="Choose a texture folder to scan")
         if not folder:
             return
         game = simpledialog.askstring("Game name", "Which PS2 game are these textures for?")
         if not game or not game.strip():
             return
+        self._scan_active = True
+        self.scan_button.configure(state="disabled")
+        self.status.set(f"Scanning {folder}… The app remains available while files are read.")
+        worker = threading.Thread(
+            target=self._scan_folder_worker,
+            args=(folder, game.strip()),
+            daemon=True,
+        )
         try:
-            added, skipped = self.catalog.scan(folder, game.strip())
-        except ValueError as error:
-            messagebox.showerror("Could not scan folder", str(error))
+            worker.start()
+        except RuntimeError as error:
+            self._scan_active = False
+            self.scan_button.configure(state="normal")
+            messagebox.showerror("Could not start folder scan", str(error), parent=self.root)
             return
+        self.root.after(100, self._poll_scan_result)
+
+    def _scan_folder_worker(self, folder: str, game: str) -> None:
+        try:
+            scanned = TextureCatalog()
+            _, skipped = scanned.scan(folder, game)
+        except Exception as error:
+            self._scan_results.put((None, 0, error))
+            return
+        self._scan_results.put((scanned, skipped, None))
+
+    def _poll_scan_result(self) -> None:
+        try:
+            scanned, skipped, error = self._scan_results.get_nowait()
+        except queue.Empty:
+            self.root.after(100, self._poll_scan_result)
+            return
+        if error is not None:
+            self._scan_active = False
+            self.scan_button.configure(state="normal")
+            self.status.set(f"Could not scan folder: {error}")
+            messagebox.showerror("Could not scan folder", str(error), parent=self.root)
+            return
+        assert scanned is not None
+        added = 0
+        merged = 0
+        for folder in scanned.folders:
+            self.catalog.add_folder(folder)
+        for entry in scanned.textures:
+            _, was_added = self.catalog.add(entry)
+            added += int(was_added)
+            merged += int(not was_added)
+        self._scan_active = False
+        self.scan_button.configure(state="normal")
         self.refresh()
-        messagebox.showinfo("Scan complete", f"Added {added} textures; skipped {skipped} duplicates or unreadable files.")
+        messagebox.showinfo(
+            "Scan complete",
+            f"Added {added} new textures; updated {merged} matching records; "
+            f"skipped {skipped} duplicates or unreadable files.",
+            parent=self.root,
+        )
 
     def add_file(self) -> None:
         filename = filedialog.askopenfilename(title="Choose a texture file")
