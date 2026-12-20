@@ -15,6 +15,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Iterable
 
+from game_identity import classify_folder, extract_serial, known_title, normalize_serial
+
 try:
     import tkinter as tk
     from tkinter import filedialog, messagebox, simpledialog, ttk
@@ -29,10 +31,11 @@ SUPPORTED_EXTENSIONS = {
     ".tif", ".tiff", ".tm2", ".webp", ".tex",
 }
 UNFILED_LABEL = "(Unfiled)"
+AUTO_DETECT_GAME = "Auto-detect from folders"
 PAGE_SIZE_OPTIONS = (25, 50, 100, 250, 500)
 DIMENSION_FILTERS = ("All dimensions", "Square", "Landscape", "Portrait", "Unknown")
 CSV_FIELDS = (
-    "record_type", "id", "game", "path", "file_name", "description", "tags",
+    "record_type", "id", "game", "game_serial", "source_kind", "path", "file_name", "description", "tags",
     "folder", "width", "height", "alpha", "alpha_behavior", "alpha_notes",
     "file_size", "sha256",
 )
@@ -179,6 +182,19 @@ def _clean_entry(raw: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("Each texture record must be an object.")
     path = str(raw.get("path", "")).strip()
     file_name = str(raw.get("file_name") or Path(path).name).strip()
+    game = str(raw.get("game") or "Unassigned").strip() or "Unassigned"
+    if "game_serial" in raw:
+        supplied_serial = str(raw.get("game_serial") or "").strip()
+        serial = normalize_serial(supplied_serial)
+        if supplied_serial and not serial:
+            raise ValueError(f"Invalid game serial: {supplied_serial}")
+    else:
+        serial = extract_serial(game) or extract_serial(path)
+    if game == "Unassigned" and serial:
+        game = known_title(serial) or serial
+    source_kind = str(raw.get("source_kind") or "").strip().lower()
+    if not source_kind:
+        source_kind = classify_folder("/".join(re.split(r"[/\\]", path)[:-1])) or ""
     tags = raw.get("tags", [])
     if isinstance(tags, str):
         tags = [tag.strip() for tag in re.split(r"[;,]", tags) if tag.strip()]
@@ -187,7 +203,9 @@ def _clean_entry(raw: dict[str, Any]) -> dict[str, Any]:
     tags = list(dict.fromkeys(str(tag).strip() for tag in tags if str(tag).strip()))
     entry: dict[str, Any] = {
         "id": str(raw.get("id") or uuid.uuid4()),
-        "game": str(raw.get("game") or "Unassigned").strip() or "Unassigned",
+        "game": game,
+        "game_serial": serial or "",
+        "source_kind": source_kind,
         "path": path,
         "file_name": file_name,
         "description": str(raw.get("description", "")).strip(),
@@ -222,7 +240,7 @@ def _as_bool_or_none(value: Any) -> bool | None:
 
 
 def _entry_key(entry: dict[str, Any]) -> tuple[str, str, str]:
-    game = entry["game"].casefold()
+    game = entry["game_serial"] or entry["game"].casefold()
     digest = entry["sha256"]
     if digest:
         return game, "sha256", digest
@@ -232,6 +250,14 @@ def _entry_key(entry: dict[str, Any]) -> tuple[str, str, str]:
 def _combine_metadata(
     current: dict[str, Any], incoming: dict[str, Any], combine_descriptions: bool = True
 ) -> None:
+    if not current["game_serial"]:
+        current["game_serial"] = incoming["game_serial"]
+    if current["game"] in ("Unassigned", current["game_serial"]) and incoming["game"] not in (
+        "Unassigned", incoming["game_serial"]
+    ):
+        current["game"] = incoming["game"]
+    if not current["source_kind"]:
+        current["source_kind"] = incoming["source_kind"]
     current["tags"] = list(dict.fromkeys(current["tags"] + incoming["tags"]))
     if combine_descriptions:
         descriptions = current["description"].split(" | ") if current["description"] else []
@@ -410,11 +436,18 @@ class TextureCatalog:
     def save(self, filename: str | Path) -> None:
         path = Path(filename)
         path.parent.mkdir(parents=True, exist_ok=True)
+        textures = sorted(
+            self.textures,
+            key=lambda entry: (
+                entry["game"].casefold(), entry["folder"].casefold(),
+                entry["file_name"].casefold(), entry["path"].casefold(), entry["id"],
+            ),
+        )
         if path.suffix.lower() == ".json":
             data = {
                 "schema_version": 1,
                 "folders": self.folders,
-                "textures": self.textures,
+                "textures": textures,
             }
             with path.open("w", encoding="utf-8") as stream:
                 json.dump(data, stream, indent=2, ensure_ascii=False)
@@ -428,7 +461,7 @@ class TextureCatalog:
             writer.writeheader()
             for folder in self.folders:
                 writer.writerow({"record_type": "folder", "folder": folder})
-            for entry in self.textures:
+            for entry in textures:
                 row = dict(entry)
                 row["record_type"] = "texture"
                 row["tags"] = "; ".join(entry["tags"])
@@ -517,7 +550,9 @@ class TextureCatalog:
     def file_available(entry: dict[str, Any]) -> bool:
         return bool(entry["path"] and Path(entry["path"]).is_file())
 
-    def scan(self, root: str | Path, game: str) -> tuple[int, int]:
+    def scan(
+        self, root: str | Path, game: str, include_replacements: bool = False
+    ) -> tuple[int, int]:
         root_path = Path(root).expanduser().resolve()
         if not root_path.is_dir():
             raise ValueError(f"Folder does not exist: {root_path}")
@@ -526,11 +561,22 @@ class TextureCatalog:
             if not path.is_file() or path.suffix.lower() not in SUPPORTED_EXTENSIONS:
                 continue
             try:
+                source_kind = classify_folder(path.parent) or ""
+                if source_kind == "replacement" and not include_replacements:
+                    skipped += 1
+                    continue
                 stat = path.stat()
                 metadata = image_metadata(path)
                 folder = path.parent.relative_to(root_path).as_posix()
+                serial = extract_serial(path.parent)
+                texture_game = (
+                    (known_title(serial) or serial or "Unassigned")
+                    if game == AUTO_DETECT_GAME else game
+                )
                 entry, was_added = self.add({
-                    "game": game,
+                    "game": texture_game,
+                    "game_serial": serial or "",
+                    "source_kind": source_kind,
                     "path": str(path.resolve()),
                     "file_name": path.name,
                     "description": _guess_description(path, root_path),
@@ -582,6 +628,9 @@ class TextureCatalog:
         shared = 0
         fields = (
             ("description", "description"),
+            ("game", "game name"),
+            ("game_serial", "game serial"),
+            ("source_kind", "source folder type"),
             ("tags", "tags"),
             ("folder", "folder"),
             ("width", "width"),
@@ -648,7 +697,8 @@ class TextureCatalog:
                  (not entry["folder"] if folder == UNFILED_LABEL else entry["folder"] == folder))
             and dimension_matches(entry)
             and all(word in " ".join(
-                [entry["game"], entry["file_name"], entry["path"], entry["description"],
+                [entry["game"], entry["game_serial"], entry["source_kind"],
+                 entry["file_name"], entry["path"], entry["description"],
                  " ".join(entry["tags"]), entry["folder"], entry["alpha_behavior"],
                  entry["alpha_notes"]]
             ).casefold() for word in words)
@@ -674,6 +724,13 @@ class TextureDatabaseApp:
         self.root.title("PS2 Texture Database")
         self.root.geometry("1120x700")
         self.root.minsize(860, 520)
+        icon_path = Path(__file__).resolve().parent / "assets" / "panda-icon.png"
+        if icon_path.is_file():
+            try:
+                self._app_icon = tk.PhotoImage(file=str(icon_path))
+                self.root.iconphoto(True, self._app_icon)
+            except tk.TclError:
+                pass
         self.catalog = TextureCatalog()
         self.database_path: Path | None = None
         self._detail_id: str | None = None
@@ -689,6 +746,9 @@ class TextureDatabaseApp:
 
     def _build_ui(self) -> None:
         self.root.option_add("*Font", "TkDefaultFont 10")
+        self.dark_mode = tk.BooleanVar(value=False)
+        self.style = ttk.Style(self.root)
+        self.copy_menu = tk.Menu(self.root, tearoff=False)
         menu = tk.Menu(self.root)
         file_menu = tk.Menu(menu, tearoff=False)
         file_menu.add_command(label="Open database…", command=self.open_database)
@@ -708,9 +768,19 @@ class TextureDatabaseApp:
         toolbar.pack(fill="x")
         self.scan_button = ttk.Button(toolbar, text="Scan folder…", command=self.scan_folder)
         self.scan_button.pack(side="left")
+        self.include_replacements = tk.BooleanVar(value=False)
+        replacements = ttk.Checkbutton(
+            toolbar, text="Include replacements", variable=self.include_replacements
+        )
+        replacements.pack(side="left", padx=(8, 2))
+        self._attach_tooltip(replacements, "Scans skip replacement folders unless this is checked.")
         ttk.Button(toolbar, text="Add texture file…", command=self.add_file).pack(side="left", padx=6)
         ttk.Button(toolbar, text="Create subfolder…", command=self.create_folder).pack(side="left")
         ttk.Button(toolbar, text="Save", command=self.save_database).pack(side="right")
+        self.theme_button = ttk.Button(toolbar, command=self.toggle_theme)
+        self.theme_button.pack(side="right", padx=(0, 8))
+        self._update_theme_button()
+        self._attach_tooltip(self.theme_button, "Switch between light and dark appearance.")
 
         searchbar = ttk.Frame(self.root, padding=(10, 4))
         searchbar.pack(fill="x")
@@ -718,6 +788,8 @@ class TextureDatabaseApp:
         self.search_var = tk.StringVar()
         search = ttk.Entry(searchbar, textvariable=self.search_var)
         search.pack(side="left", fill="x", expand=True, padx=(8, 12))
+        self._attach_tooltip(search, "Search game names, texture filenames, tags, and descriptions.")
+        self._bind_copy_menu(search, editable=True)
         self.search_var.trace_add("write", lambda *_: self.reset_page())
         ttk.Label(searchbar, text="Game").pack(side="left")
         self.game_filter = ttk.Combobox(searchbar, state="readonly", width=22)
@@ -738,9 +810,22 @@ class TextureDatabaseApp:
         pane = ttk.Panedwindow(self.root, orient="horizontal")
         pane.pack(fill="both", expand=True, padx=10, pady=8)
         left = ttk.Frame(pane)
-        right = ttk.Frame(pane, padding=12)
+        details = ttk.Frame(pane)
         pane.add(left, weight=3)
-        pane.add(right, weight=2)
+        pane.add(details, weight=1)
+        self.detail_canvas = tk.Canvas(details, width=390, highlightthickness=0)
+        detail_scroll = ttk.Scrollbar(details, orient="vertical", command=self.detail_canvas.yview)
+        detail_scroll.pack(side="right", fill="y")
+        self.detail_canvas.configure(yscrollcommand=detail_scroll.set)
+        self.detail_canvas.pack(fill="both", expand=True)
+        right = ttk.Frame(self.detail_canvas, padding=10)
+        content = self.detail_canvas.create_window(0, 0, anchor="nw", window=right)
+        self.detail_canvas.bind(
+            "<Configure>", lambda e: self.detail_canvas.itemconfigure(content, width=e.width)
+        )
+        right.bind("<Configure>", lambda e: self.detail_canvas.configure(
+            scrollregion=self.detail_canvas.bbox("all")
+        ))
         columns = ("game", "file", "size", "alpha", "file_status", "folder")
         self.column_labels = {
             "game": "Game",
@@ -759,12 +844,19 @@ class TextureDatabaseApp:
             self.table.heading(column, text=title, command=lambda col=column: self.sort_by(col))
             self.table.column(column, width=width, minwidth=55)
         scrollbar = ttk.Scrollbar(left, orient="vertical", command=self.table.yview)
-        self.table.configure(yscrollcommand=scrollbar.set)
-        self.table.pack(side="left", fill="both", expand=True)
-        scrollbar.pack(side="right", fill="y")
+        horizontal = ttk.Scrollbar(left, orient="horizontal", command=self.table.xview)
+        self.table.configure(yscrollcommand=scrollbar.set, xscrollcommand=horizontal.set)
+        left.rowconfigure(0, weight=1)
+        left.columnconfigure(0, weight=1)
+        self.table.grid(row=0, column=0, sticky="nsew")
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        horizontal.grid(row=1, column=0, sticky="ew")
         self.table.bind("<<TreeviewSelect>>", self.on_select)
+        self.table.bind("<Button-3>", self._table_context_menu)
+        self.table.bind("<Button-2>", self._table_context_menu)
+        self._attach_tooltip(self.table, "Select a texture. Right-click a row to copy a cell or the full row.")
         paging = ttk.Frame(left, padding=(4, 6))
-        paging.pack(fill="x")
+        paging.grid(row=2, column=0, columnspan=2, sticky="ew")
         self.previous_page_button = ttk.Button(paging, text="← Previous", command=self.previous_page)
         self.previous_page_button.pack(side="left")
         self.page_status = tk.StringVar()
@@ -784,49 +876,86 @@ class TextureDatabaseApp:
         self.next_page_button = ttk.Button(paging, text="Next →", command=self.next_page)
         self.next_page_button.pack(side="right")
 
-        ttk.Label(right, text="Texture details", font=("TkDefaultFont", 13, "bold")).pack(anchor="w", pady=(0, 8))
+        ttk.Label(right, text="Texture details", font=("TkDefaultFont", 14, "bold")).pack(anchor="w", pady=(0, 8))
         self.detail_vars = {
             name: tk.StringVar()
-            for name in ("game", "description", "tags", "folder", "alpha_behavior")
+            for name in ("game", "game_serial", "description", "tags", "folder", "alpha_behavior")
+        }
+        self.reference_vars = {
+            name: tk.StringVar()
+            for name in ("filename", "texture_stem", "sha256", "source_kind")
         }
         self.detail_entries: dict[str, ttk.Entry] = {}
+        reference = ttk.LabelFrame(right, text="Texture identifiers · right-click to copy", padding=8)
+        reference.pack(fill="x", pady=(0, 10))
+        reference.columnconfigure(1, weight=1)
+        for row, (name, label) in enumerate((
+            ("filename", "Filename"),
+            ("texture_stem", "Hash / stem"),
+            ("sha256", "File SHA-256"),
+            ("source_kind", "Source kind"),
+        )):
+            ttk.Label(reference, text=label).grid(row=row, column=0, sticky="w", padx=(0, 6))
+            variable = self.reference_vars[name]
+            value = ttk.Entry(reference, width=10, textvariable=variable, state="readonly")
+            value.grid(row=row, column=1, sticky="ew", pady=2)
+            ttk.Button(
+                reference, text="Copy", width=5,
+                command=lambda var=variable: self._copy_to_clipboard(var.get()),
+            ).grid(row=row, column=2, padx=(4, 0))
+            self._bind_copy_menu(value)
+            self._attach_tooltip(value, "Filename without the extension; often the PCSX2 texture hash."
+                                 if name == "texture_stem" else f"Select and copy the {label.lower()}.")
         ttk.Label(right, text="Quick folder assignment").pack(anchor="w")
         self.folder_picker = ttk.Combobox(right, state="readonly", width=34)
         self.folder_picker.pack(fill="x", pady=(2, 8))
         self.folder_picker.bind("<<ComboboxSelected>>", self.assign_selected_folder)
         self.path_label = ttk.Label(right, text="Select a texture to edit its details.", wraplength=340)
         self.path_label.pack(fill="x", pady=(0, 10))
+        self.path_label.bind("<Button-3>", self._widget_context_menu)
+        self.path_label.bind("<Button-2>", self._widget_context_menu)
+        self._attach_tooltip(self.path_label, "Source file path. Right-click to copy.")
         self.file_status = ttk.Label(right, text="")
         self.file_status.pack(anchor="w", pady=(0, 6))
-        ttk.Button(right, text="Relink / locate file…", command=self.relink_file).pack(anchor="w", pady=(0, 10))
+        relink = ttk.Button(right, text="Relink / locate file…", command=self.relink_file)
+        relink.pack(anchor="w", pady=(0, 10))
+        self._attach_tooltip(relink, "Choose the current source file for this database record.")
         for name, label in (
-            ("game", "Game"), ("description", "What is this texture?"),
+            ("game", "Game"), ("game_serial", "Game serial (e.g. SLUS-12345)"),
+            ("description", "What is this texture?"),
             ("tags", "Search tags (comma separated)"), ("folder", "Database subfolder"),
         ):
             ttk.Label(right, text=label).pack(anchor="w")
             entry = ttk.Entry(right, textvariable=self.detail_vars[name])
             entry.pack(fill="x", pady=(2, 8))
             self.detail_entries[name] = entry
+            self._bind_copy_menu(entry, editable=True)
+            self._attach_tooltip(entry, f"Edit {label.lower()}. Right-click for copy and paste options.")
         ttk.Label(right, text="Observed in-game alpha behavior").pack(anchor="w")
         behavior = ttk.Combobox(
             right, textvariable=self.detail_vars["alpha_behavior"],
             values=ALPHA_BEHAVIOR_OPTIONS,
         )
         behavior.pack(fill="x", pady=(2, 4))
+        self._bind_copy_menu(behavior, editable=True)
+        self._attach_tooltip(behavior, "Describe how the game renders this texture's alpha channel.")
         ttk.Label(
             right,
             text="A texture's alpha channel alone cannot predict how a game renders it.",
-            foreground="#555",
+            style="Hint.TLabel",
             wraplength=340,
         ).pack(anchor="w", pady=(0, 6))
         ttk.Label(right, text="Alpha test notes").pack(anchor="w")
         self.alpha_notes_text = tk.Text(right, height=3, wrap="word")
         self.alpha_notes_text.pack(fill="x", pady=(2, 8))
+        self._bind_copy_menu(self.alpha_notes_text, editable=True)
+        self._attach_tooltip(self.alpha_notes_text, "Add notes about alpha testing. Right-click for copy and paste.")
         self.folder_hint = ttk.Label(right, text="Tip: use paths like Characters/Player to nest folders.",
-                                     foreground="#555")
+                                     style="Hint.TLabel")
         self.folder_hint.pack(anchor="w", pady=(0, 8))
         self.save_detail_button = ttk.Button(right, text="Save texture details", command=self.save_details)
         self.save_detail_button.pack(anchor="w")
+        self._attach_tooltip(self.save_detail_button, "Save edits to the selected texture record.")
         self.remove_texture_button = ttk.Button(
             right, text="Remove texture from database…", command=self.remove_texture
         )
@@ -834,6 +963,158 @@ class TextureDatabaseApp:
 
         self.status = tk.StringVar()
         ttk.Label(self.root, textvariable=self.status, relief="sunken", anchor="w", padding=(8, 4)).pack(fill="x")
+        self._apply_theme()
+
+    def _attach_tooltip(self, widget: Any, text: str) -> None:
+        widget._tooltip_after_id = None
+        widget._tooltip_window = None
+
+        def show(_event: Any = None) -> None:
+            if widget._tooltip_after_id is not None:
+                widget.after_cancel(widget._tooltip_after_id)
+            widget._tooltip_after_id = widget.after(
+                550, lambda: self._show_tooltip(widget, text)
+            )
+
+        def hide(_event: Any = None) -> None:
+            if widget._tooltip_after_id is not None:
+                widget.after_cancel(widget._tooltip_after_id)
+                widget._tooltip_after_id = None
+            if widget._tooltip_window is not None:
+                widget._tooltip_window.destroy()
+                widget._tooltip_window = None
+
+        widget.bind("<Enter>", show, add="+")
+        widget.bind("<Leave>", hide, add="+")
+        widget.bind("<ButtonPress>", hide, add="+")
+
+    def _show_tooltip(self, widget: Any, text: str) -> None:
+        if not widget.winfo_exists():
+            return
+        tip = tk.Toplevel(widget)
+        tip.wm_overrideredirect(True)
+        tip.wm_geometry(f"+{widget.winfo_rootx() + 12}+{widget.winfo_rooty() + widget.winfo_height() + 4}")
+        background = "#30343b" if self.dark_mode.get() else "#fff8d5"
+        foreground = "#f4f4f4" if self.dark_mode.get() else "#222222"
+        tk.Label(tip, text=text, justify="left", background=background, foreground=foreground,
+                 relief="solid", borderwidth=1, padx=6, pady=3).pack()
+        widget._tooltip_window = tip
+        widget._tooltip_after_id = None
+
+    def _bind_copy_menu(self, widget: Any, editable: bool = False) -> None:
+        widget.bind("<Button-3>", lambda event: self._widget_context_menu(event, editable), add="+")
+        widget.bind("<Button-2>", lambda event: self._widget_context_menu(event, editable), add="+")
+
+    def _widget_context_menu(self, event: Any, editable: bool = False) -> str:
+        widget = event.widget
+        menu = self.copy_menu
+        menu.delete(0, "end")
+        if isinstance(widget, ttk.Label):
+            text = widget.cget("text")
+        elif isinstance(widget, tk.Text):
+            text = widget.get("sel.first", "sel.last") if widget.tag_ranges("sel") else widget.get("1.0", "end-1c")
+        else:
+            text = widget.get()
+            if widget.selection_present():
+                text = text[widget.index("sel.first"):widget.index("sel.last")]
+        menu.add_command(label="Copy", command=lambda: self._copy_to_clipboard(text))
+        if editable:
+            menu.add_command(label="Cut", command=lambda: widget.event_generate("<<Cut>>"))
+            menu.add_command(label="Paste", command=lambda: widget.event_generate("<<Paste>>"))
+        if not isinstance(widget, ttk.Label):
+            menu.add_separator()
+            menu.add_command(label="Select all", command=lambda: self._select_widget_all(widget))
+        menu.tk_popup(event.x_root, event.y_root)
+        return "break"
+
+    def _table_context_menu(self, event: Any) -> str:
+        row = self.table.identify_row(event.y)
+        column = self.table.identify_column(event.x)
+        if not row or not column or column == "#0":
+            return "break"
+        self.table.selection_set(row)
+        self.table.focus(row)
+        menu = self.copy_menu
+        menu.delete(0, "end")
+        menu.add_command(
+            label="Copy cell",
+            command=lambda: self._copy_to_clipboard(self.table.set(row, column)),
+        )
+        menu.add_command(
+            label="Copy row",
+            command=lambda: self._copy_to_clipboard("\t".join(map(str, self.table.item(row, "values")))),
+        )
+        entry = self._selected_entry()
+        if entry:
+            menu.add_command(label="Copy hash / filename stem",
+                             command=lambda: self._copy_to_clipboard(Path(entry["file_name"]).stem))
+            menu.add_command(label="Copy file SHA-256", state="normal" if entry["sha256"] else "disabled",
+                             command=lambda: self._copy_to_clipboard(entry["sha256"]))
+        menu.tk_popup(event.x_root, event.y_root)
+        return "break"
+
+    def _copy_to_clipboard(self, value: str) -> None:
+        if not value:
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(value)
+
+    @staticmethod
+    def _select_widget_all(widget: Any) -> None:
+        if isinstance(widget, tk.Text):
+            widget.tag_add("sel", "1.0", "end-1c")
+        else:
+            widget.selection_range(0, "end")
+            widget.icursor("end")
+
+    def toggle_theme(self) -> None:
+        self.dark_mode.set(not self.dark_mode.get())
+        self._apply_theme()
+
+    def _update_theme_button(self) -> None:
+        if hasattr(self, "theme_button"):
+            self.theme_button.configure(
+                text="☀ Light mode" if self.dark_mode.get() else "☾ Dark mode"
+            )
+
+    def _apply_theme(self) -> None:
+        dark = self.dark_mode.get()
+        self.style.theme_use("clam")
+        if dark:
+            background, foreground, field = "#22262c", "#e7e9ec", "#30363f"
+            selected, border = "#3d5874", "#454c55"
+        else:
+            background, foreground, field = "#f2f3f5", "#202124", "#ffffff"
+            selected, border = "#c8def3", "#c5c8cc"
+        self.root.configure(background=background)
+        self.detail_canvas.configure(background=background)
+        self.alpha_notes_text.configure(background=field, foreground=foreground,
+                                        insertbackground=foreground, selectbackground=selected,
+                                        selectforeground=foreground)
+        self.copy_menu.configure(background=field, foreground=foreground,
+                                 activebackground=selected, activeforeground=foreground)
+        self.style.configure(".", background=background, foreground=foreground)
+        self.style.configure("Hint.TLabel", foreground="#b9c2ce" if dark else "#555")
+        self.style.configure("Available.TLabel", foreground="#91deac" if dark else "#246b36")
+        self.style.configure("Missing.TLabel", foreground="#ffa69f" if dark else "#a02b22")
+        self.style.map("TCheckbutton", background=[("active", selected)])
+        self.style.configure("TFrame", background=background)
+        self.style.configure("TLabel", background=background, foreground=foreground)
+        self.style.configure("TLabelframe", background=background, foreground=foreground)
+        self.style.configure("TLabelframe.Label", background=background, foreground=foreground)
+        self.style.configure("TButton", background=field, foreground=foreground, bordercolor=border)
+        self.style.map("TButton", background=[("active", selected), ("pressed", selected)])
+        self.style.configure("TEntry", fieldbackground=field, foreground=foreground)
+        self.style.map("TEntry", fieldbackground=[("readonly", field)])
+        self.style.configure("TCombobox", fieldbackground=field, foreground=foreground)
+        self.style.map("TCombobox", fieldbackground=[("readonly", field)])
+        self.style.configure(
+            "Treeview", background=field, fieldbackground=field, foreground=foreground,
+            rowheight=25, bordercolor=border,
+        )
+        self.style.configure("Treeview.Heading", background=background, foreground=foreground)
+        self.style.map("Treeview", background=[("selected", selected)], foreground=[("selected", foreground)])
+        self._update_theme_button()
 
     def refresh(self) -> None:
         selected = self.table.selection()[0] if self.table.selection() else None
@@ -869,8 +1150,11 @@ class TextureDatabaseApp:
                           if entry["width"] and entry["height"] else "Unknown")
             alpha = "Yes" if entry["alpha"] is True else "No" if entry["alpha"] is False else "Unknown"
             file_status = "Available" if self.catalog.file_available(entry) else "Missing"
+            game = entry["game"]
+            if entry["game_serial"] and entry["game_serial"] not in game:
+                game += f' ({entry["game_serial"]})'
             self.table.insert("", "end", iid=entry["id"], values=(
-                entry["game"], entry["file_name"], dimensions, alpha, file_status, entry["folder"],
+                game, entry["file_name"], dimensions, alpha, file_status, entry["folder"],
             ))
         if selected and self.table.exists(selected):
             self.table.selection_set(selected)
@@ -942,23 +1226,41 @@ class TextureDatabaseApp:
             return
         self._detail_id = entry["id"]
         self.path_label.configure(text=entry["path"])
+        available = self.catalog.file_available(entry)
         self.file_status.configure(
-            text="Source file is available" if self.catalog.file_available(entry)
+            text="Source file is available" if available
             else "Source file is missing — locate it to update this record",
-            foreground="#246b36" if self.catalog.file_available(entry) else "#a02b22",
+            style="Available.TLabel" if available else "Missing.TLabel",
         )
         self.detail_vars["game"].set(entry["game"])
+        if "game_serial" in self.detail_vars:
+            self.detail_vars["game_serial"].set(entry.get("game_serial", ""))
         self.detail_vars["description"].set(entry["description"])
         self.detail_vars["tags"].set(", ".join(entry["tags"]))
         self.detail_vars["folder"].set(entry["folder"])
         self.folder_picker.set(entry["folder"] or UNFILED_LABEL)
         self.detail_vars["alpha_behavior"].set(entry["alpha_behavior"])
+        filename = entry["file_name"]
+        reference_vars = getattr(self, "reference_vars", {})
+        for field, value in (
+            ("filename", filename),
+            ("texture_stem", Path(filename).stem),
+            ("sha256", entry["sha256"]),
+            ("source_kind", {
+                "dump": "Dump",
+                "replacement": "Replacement",
+            }.get(entry.get("source_kind", ""), "Unknown")),
+        ):
+            if field in reference_vars:
+                reference_vars[field].set(value)
         self.alpha_notes_text.delete("1.0", "end")
         self.alpha_notes_text.insert("1.0", entry["alpha_notes"])
 
     def clear_details(self) -> None:
         self._detail_id = None
         for variable in self.detail_vars.values():
+            variable.set("")
+        for variable in getattr(self, "reference_vars", {}).values():
             variable.set("")
         self.alpha_notes_text.delete("1.0", "end")
         self.path_label.configure(text="Select a texture to edit its details.")
@@ -981,9 +1283,16 @@ class TextureDatabaseApp:
         if not entry:
             messagebox.showinfo("Select a texture", "Select a texture before editing its details.")
             return
+        serial_field = self.detail_vars.get("game_serial")
+        serial_text = serial_field.get().strip() if serial_field else entry["game_serial"]
+        serial = normalize_serial(serial_text) if serial_text else ""
+        if serial_text and not serial:
+            messagebox.showerror("Invalid game serial", "Enter a serial such as SLUS-12345, or leave it blank.")
+            return
         previous = entry.copy()
         previous_folders = self.catalog.folders.copy()
         entry["game"] = self.detail_vars["game"].get().strip() or "Unassigned"
+        entry["game_serial"] = serial
         entry["description"] = self.detail_vars["description"].get().strip()
         entry["tags"] = list(dict.fromkeys(
             tag.strip() for tag in re.split(r"[,;]", self.detail_vars["tags"].get()) if tag.strip()
@@ -1004,6 +1313,8 @@ class TextureDatabaseApp:
             _combine_metadata(duplicate, entry)
             self.catalog.remove(entry["id"])
             entry = duplicate
+        else:
+            self.catalog._reindex()
         if duplicate or entry != previous or self.catalog.folders != previous_folders:
             self.catalog.mark_dirty()
         self.refresh()
@@ -1231,11 +1542,15 @@ class TextureDatabaseApp:
             with open(filename, "w", encoding="utf-8") as stream:
                 stream.write("PS2 Texture Database\n=====================\n\n")
                 for entry in sorted(self.catalog.textures, key=lambda row: (
-                    row["game"].casefold(), row["file_name"].casefold()
+                    row["game"].casefold(), row["folder"].casefold(), row["file_name"].casefold()
                 )):
                     size = f'{entry["width"]}×{entry["height"]}' if entry["width"] else "Unknown size"
                     alpha = "yes" if entry["alpha"] is True else "no" if entry["alpha"] is False else "unknown"
                     stream.write(f'[{entry["game"]}] {entry["file_name"]} ({size}, alpha: {alpha})\n')
+                    if entry["game_serial"]:
+                        stream.write(f'  Game serial: {entry["game_serial"]}\n')
+                    if entry["source_kind"]:
+                        stream.write(f'  Source kind: {entry["source_kind"]}\n')
                     stream.write(f'  Path: {entry["path"]}\n')
                     if entry["folder"]:
                         stream.write(f'  Folder: {entry["folder"]}\n')
@@ -1257,9 +1572,17 @@ class TextureDatabaseApp:
         folder = filedialog.askdirectory(title="Choose a texture folder to scan")
         if not folder:
             return
-        game = simpledialog.askstring("Game name", "Which PS2 game are these textures for?")
+        serial = extract_serial(folder)
+        suggested_game = (known_title(serial) or serial) if serial else AUTO_DETECT_GAME
+        game = simpledialog.askstring(
+            "Game name", "Enter a game name, or use auto-detect for folders containing multiple games:",
+            initialvalue=suggested_game, parent=self.root,
+        )
         if not game or not game.strip():
             return
+        self._scan_include_replacements = (
+            self.include_replacements.get() if hasattr(self, "include_replacements") else False
+        )
         self._scan_active = True
         self.scan_button.configure(state="disabled")
         self.status.set(f"Scanning {folder}… The app remains available while files are read.")
@@ -1280,7 +1603,9 @@ class TextureDatabaseApp:
     def _scan_folder_worker(self, folder: str, game: str) -> None:
         try:
             scanned = TextureCatalog()
-            _, skipped = scanned.scan(folder, game)
+            _, skipped = scanned.scan(
+                folder, game, include_replacements=getattr(self, "_scan_include_replacements", False)
+            )
         except Exception as error:
             self._scan_results.put((None, 0, error))
             return
@@ -1313,7 +1638,7 @@ class TextureDatabaseApp:
         messagebox.showinfo(
             "Scan complete",
             f"Added {added} new textures; updated {merged} matching records; "
-            f"skipped {skipped} duplicates or unreadable files.",
+            f"skipped {skipped} duplicates, replacements, or unreadable files.",
             parent=self.root,
         )
 
@@ -1321,7 +1646,11 @@ class TextureDatabaseApp:
         filename = filedialog.askopenfilename(title="Choose a texture file")
         if not filename:
             return
-        game = simpledialog.askstring("Game name", "Which PS2 game is this texture for?")
+        serial = extract_serial(str(Path(filename).parent))
+        game = simpledialog.askstring(
+            "Game name", "Which PS2 game is this texture for?",
+            initialvalue=(known_title(serial) or serial) if serial else "", parent=self.root,
+        )
         if not game or not game.strip():
             return
         path = Path(filename)

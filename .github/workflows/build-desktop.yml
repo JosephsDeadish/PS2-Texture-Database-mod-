@@ -42,8 +42,17 @@ jobs:
       - name: Run tests
         run: python -m unittest -v
 
-      - name: Build standalone GUI application
-        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name PS2TextureDatabase app.py
+      - name: Build standalone Windows application
+        if: runner.os == 'Windows'
+        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name PS2TextureDatabase --icon=assets/panda-icon.ico --add-data "assets/panda-icon.png;assets" app.py
+
+      - name: Build standalone macOS application
+        if: runner.os == 'macOS'
+        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name PS2TextureDatabase --icon=assets/panda-icon.icns --add-data "assets/panda-icon.png:assets" app.py
+
+      - name: Build standalone Linux application
+        if: runner.os == 'Linux'
+        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name PS2TextureDatabase --add-data "assets/panda-icon.png:assets" app.py
 
       - name: Package Linux application
         if: runner.os == 'Linux'

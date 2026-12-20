@@ -43,6 +43,17 @@ while the workflow run is available.
   files, guesses a description from each filename and its parent folders, and
   records the file path, size, hash, and available width, height, and alpha
   metadata. Unknown format metadata is left as `Unknown`.
+- Scans recognize serials such as `SLUS_203.12` and `SLES-12345` in game
+  folders and normalize them to `SLUS-20312` and `SLES-12345`. The built-in
+  title list is small; known titles are suggested and unknown serials remain
+  visible as the game name. You can edit the game name and serial. Choose
+  **Auto-detect from folders** when scanning a folder containing several games.
+  Serial matching is based on folder names, not a verification of the game.
+- Folders named `dump`, `dumps`, `organized`, `organized dumps`, and similar
+  recognized names are marked as dumps; `replacements` folders are marked as
+  replacements. Replacement folders are skipped during scans unless **Include
+  replacements** is checked. Other files are still scanned and marked unknown.
+  Skipped-file counts also include duplicates and unreadable files.
 - **Add texture file** adds one file when it is outside the folder you want to
   scan. Select a row to edit its game, description, tags, database subfolder,
   and observed in-game alpha behavior and notes.
@@ -74,12 +85,15 @@ while the workflow run is available.
   existing folder or mark it unfiled.
 - Save a catalog as JSON (recommended), CSV, or tab-separated `.txt`. JSON and
   tabular files can be opened in an editor or spreadsheet and re-imported.
-  Empty folders are preserved in each format. The separate text report is for
-  easy reading and is not an editable database.
+  Entries are saved in game, folder, and filename order, without changing the
+  current view. Empty folders are preserved in each format. The separate text
+  report is for easy reading and is not an editable database.
 - **Import and merge** combines another user's or game's database. Matching
-  content in the same game is kept once (using SHA-256 when available), while
-  distinct descriptions and tags are combined. Identical textures can still
-  belong to different games.
+  content with the same game serial is kept once even if game names are spelled
+  differently; otherwise names must match. Matching uses the file SHA-256 when
+  available, or its path when not. Identical textures can belong to different
+  game serials. Records with a serial and records without one are not assumed
+  to be the same game; edit their serials before merging if appropriate.
 - **Compare database** previews which textures are new, which match, and where
   matching records have different descriptions, tags, folders, dimensions, or
   alpha annotations. Comparing does not alter either database; use Import and
@@ -90,6 +104,10 @@ while the workflow run is available.
   tab-separated database for one game without changing the open master catalog.
 - Unsaved edits are shown in the window title and status bar. Opening another
   database or closing the app offers Save, Discard, or Cancel first.
+- Use the upper-right button to switch between light and dark mode. Hover over
+  controls for tips and right-click fields or table cells to copy. Texture
+  details provide copy buttons for the filename, filename stem (often the
+  PCSX2 texture identifier), and file SHA-256; these are distinct identifiers.
 
 The database stores catalog records and paths; it does not copy texture assets.
 Moving a texture later may make its saved path stale, but the catalog record
