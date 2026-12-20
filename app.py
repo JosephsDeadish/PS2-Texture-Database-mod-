@@ -26,6 +26,7 @@ SUPPORTED_EXTENSIONS = {
     ".bmp", ".dds", ".gif", ".jpeg", ".jpg", ".png", ".psd", ".tga",
     ".tif", ".tiff", ".tm2", ".webp", ".tex",
 }
+UNFILED_LABEL = "(Unfiled)"
 CSV_FIELDS = (
     "record_type", "id", "game", "path", "file_name", "description", "tags",
     "folder", "width", "height", "alpha", "alpha_behavior", "alpha_notes",
@@ -388,6 +389,19 @@ class TextureCatalog:
         self.mark_dirty()
         return True
 
+    def assign_folder(self, texture_id: str, folder: str) -> bool:
+        entry = next((row for row in self.textures if row["id"] == texture_id), None)
+        if entry is None:
+            return False
+        folder = folder.strip().strip("/\\")
+        if entry["folder"] == folder:
+            return False
+        if folder:
+            self.add_folder(folder)
+        entry["folder"] = folder
+        self.mark_dirty()
+        return True
+
     def add(self, raw: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         entry = _clean_entry(raw)
         if not entry["path"]:
@@ -547,11 +561,15 @@ class TextureCatalog:
             "differences": differences,
         }
 
-    def search(self, query: str = "", game: str = "All games") -> list[dict[str, Any]]:
+    def search(
+        self, query: str = "", game: str = "All games", folder: str = "All folders"
+    ) -> list[dict[str, Any]]:
         words = query.casefold().split()
         return [
             entry for entry in self.textures
             if (game == "All games" or entry["game"] == game)
+            and (folder == "All folders" or
+                 (not entry["folder"] if folder == UNFILED_LABEL else entry["folder"] == folder))
             and all(word in " ".join(
                 [entry["game"], entry["file_name"], entry["path"], entry["description"],
                  " ".join(entry["tags"]), entry["folder"], entry["alpha_behavior"],
@@ -607,6 +625,10 @@ class TextureDatabaseApp:
         self.game_filter = ttk.Combobox(searchbar, state="readonly", width=22)
         self.game_filter.pack(side="left", padx=(8, 0))
         self.game_filter.bind("<<ComboboxSelected>>", lambda _event: self.refresh())
+        ttk.Label(searchbar, text="Folder").pack(side="left", padx=(10, 0))
+        self.folder_filter = ttk.Combobox(searchbar, state="readonly", width=22)
+        self.folder_filter.pack(side="left", padx=(8, 0))
+        self.folder_filter.bind("<<ComboboxSelected>>", lambda _event: self.refresh())
 
         pane = ttk.Panedwindow(self.root, orient="horizontal")
         pane.pack(fill="both", expand=True, padx=10, pady=8)
@@ -635,6 +657,10 @@ class TextureDatabaseApp:
             for name in ("game", "description", "tags", "folder", "alpha_behavior")
         }
         self.detail_entries: dict[str, ttk.Entry] = {}
+        ttk.Label(right, text="Quick folder assignment").pack(anchor="w")
+        self.folder_picker = ttk.Combobox(right, state="readonly", width=34)
+        self.folder_picker.pack(fill="x", pady=(2, 8))
+        self.folder_picker.bind("<<ComboboxSelected>>", self.assign_selected_folder)
         self.path_label = ttk.Label(right, text="Select a texture to edit its details.", wraplength=340)
         self.path_label.pack(fill="x", pady=(0, 10))
         self.file_status = ttk.Label(right, text="")
@@ -685,7 +711,14 @@ class TextureDatabaseApp:
         current_filter = self.game_filter.get() if hasattr(self, "game_filter") else "All games"
         self.game_filter["values"] = options
         self.game_filter.set(current_filter if current_filter in options else "All games")
-        for entry in self.catalog.search(self.search_var.get(), self.game_filter.get()):
+        folder_options = ["All folders", UNFILED_LABEL, *self.catalog.folders]
+        current_folder = self.folder_filter.get() if hasattr(self, "folder_filter") else "All folders"
+        self.folder_filter["values"] = folder_options
+        self.folder_filter.set(current_folder if current_folder in folder_options else "All folders")
+        self.folder_picker["values"] = [UNFILED_LABEL, *self.catalog.folders]
+        for entry in self.catalog.search(
+            self.search_var.get(), self.game_filter.get(), self.folder_filter.get()
+        ):
             dimensions = (f'{entry["width"]}×{entry["height"]}'
                           if entry["width"] and entry["height"] else "Unknown")
             alpha = "Yes" if entry["alpha"] is True else "No" if entry["alpha"] is False else "Unknown"
@@ -727,9 +760,22 @@ class TextureDatabaseApp:
         self.detail_vars["description"].set(entry["description"])
         self.detail_vars["tags"].set(", ".join(entry["tags"]))
         self.detail_vars["folder"].set(entry["folder"])
+        self.folder_picker.set(entry["folder"] or UNFILED_LABEL)
         self.detail_vars["alpha_behavior"].set(entry["alpha_behavior"])
         self.alpha_notes_text.delete("1.0", "end")
         self.alpha_notes_text.insert("1.0", entry["alpha_notes"])
+
+    def assign_selected_folder(self, _event: Any = None) -> None:
+        entry = self._selected_entry()
+        if not entry:
+            return
+        selected = self.folder_picker.get()
+        folder = "" if selected == UNFILED_LABEL else selected
+        if self.catalog.assign_folder(entry["id"], folder):
+            self.detail_vars["folder"].set(folder)
+            self._detail_id = entry["id"]
+            self.refresh()
+            self.table.selection_set(entry["id"])
 
     def save_details(self) -> None:
         entry = self._selected_entry()

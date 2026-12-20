@@ -188,6 +188,30 @@ class TextureCatalogTests(unittest.TestCase):
         self.assertEqual(catalog.textures, original)
         self.assertFalse(catalog.is_dirty)
 
+    def test_assign_folder_keeps_source_path_and_marks_dirty(self):
+        catalog = TextureCatalog([{
+            "game": "Game", "path": "/assets/grass.png",
+        }])
+        entry = catalog.textures[0]
+        original_path = entry["path"]
+        self.assertTrue(catalog.assign_folder(entry["id"], "World/Grass"))
+        self.assertEqual(entry["folder"], "World/Grass")
+        self.assertEqual(entry["path"], original_path)
+        self.assertIn("World/Grass", catalog.folders)
+        self.assertTrue(catalog.is_dirty)
+        self.assertFalse(catalog.assign_folder(entry["id"], "World/Grass"))
+
+    def test_search_filters_folders_including_unfiled_and_empty_folders(self):
+        catalog = TextureCatalog([
+            {"game": "Game", "path": "grass.png", "folder": "World/Grass"},
+            {"game": "Game", "path": "chair.png", "folder": "Objects"},
+            {"game": "Game", "path": "misc.png"},
+        ], ["Empty"])
+        self.assertEqual([entry["file_name"] for entry in catalog.search(folder="World/Grass")], ["grass.png"])
+        self.assertEqual([entry["file_name"] for entry in catalog.search(folder="(Unfiled)")], ["misc.png"])
+        self.assertEqual(catalog.search(folder="Empty"), [])
+        self.assertEqual(len(catalog.search(folder="All folders")), 3)
+
     def test_catalog_tracks_changes_until_successful_save(self):
         catalog = TextureCatalog()
         self.assertFalse(catalog.is_dirty)
