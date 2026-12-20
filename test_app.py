@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, mock_open, patch
 
 import app
 from app import (
@@ -14,6 +14,70 @@ from app import (
     paginate_textures,
     sort_textures,
 )
+
+
+class ReadableReportTests(unittest.TestCase):
+    def test_groups_by_serial_and_folder_preserving_metadata(self):
+        catalog = TextureCatalog([
+            {
+                "id": "1", "game": "Zeta", "game_serial": "SLUS_123.45",
+                "file_name": "ABCD.png", "path": "/dump/ABCD.png",
+                "folder": "World/Trees", "sha256": "abc", "source_kind": "dump",
+                "width": 64, "height": 32, "alpha": False,
+                "description": "First line\nSecond line", "tags": ["trees", "green"],
+                "alpha_behavior": "Partial transparency works", "alpha_notes": "one\ntwo",
+            },
+            {"id": "2", "game": "Alpha", "game_serial": "slus-12345", "path": "b.png"},
+            {"id": "3", "game": "Alpha", "game_serial": "SLES-12345", "path": "c.png",
+             "folder": "(Unfiled)"},
+            {"id": "4", "game": "Alpha", "game_serial": "", "path": "d.png"},
+        ])
+        before = copy.deepcopy(catalog.textures)
+        report = app.readable_report(catalog.textures)
+
+        self.assertEqual(report, app.readable_report(reversed(catalog.textures)))
+        self.assertEqual(catalog.textures, before)
+        self.assertFalse(catalog.is_dirty)
+        self.assertEqual(report.count("Game: Alpha [serial: SLUS-12345]"), 1)
+        group = report.split("Game: Alpha [serial: SLUS-12345]\n", 1)[1]
+        self.assertIn("    Game: Zeta", group)
+        self.assertIn("  Folder: (Unfiled)", group)
+        self.assertIn('  Folder: "World/Trees"', group)
+        self.assertIn("Game: Alpha [serial: SLES-12345]", report)
+        self.assertIn("Game: Alpha [no serial]", report)
+        self.assertIn('  Folder: "(Unfiled)"', report)
+        for expected in (
+            "Game serial: SLUS-12345", "PCSX2 filename stem: ABCD", "SHA-256: abc",
+            "Source kind: dump", "Path: /dump/ABCD.png", "Dimensions: 64×32",
+            "Alpha channel: no", "Description: First line\n      Second line",
+            "Tags: trees, green", "In-game alpha behavior: Partial transparency works",
+            "Alpha notes: one\n      two",
+        ):
+            self.assertIn(expected, report)
+
+    def test_empty_and_missing_fields(self):
+        self.assertEqual(app.readable_report([]), "PS2 Texture Database\n=====================\n\n")
+        report = app.readable_report([
+            {"game": "Unknown", "path": r"C:\textures\missing.png", "width": 16},
+            {"game": "Unknown", "path": "other.png", "height": 32},
+            {"game": "Unknown", "path": "third.png"},
+        ])
+        for expected in ("PCSX2 filename stem: missing", "Dimensions: 16×?",
+                         "Dimensions: ?×32", "Dimensions: Unknown", "Alpha channel: unknown"):
+            self.assertIn(expected, report)
+
+    def test_export_dialog_writes_report_only(self):
+        window = object.__new__(TextureDatabaseApp)
+        window.catalog = TextureCatalog([{"game": "Game", "path": "texture.png"}])
+        before = copy.deepcopy(window.catalog.textures)
+        opener = mock_open()
+        dialog = SimpleNamespace(asksaveasfilename=Mock(return_value="report.txt"))
+        with patch.object(app, "filedialog", dialog), patch("builtins.open", opener):
+            window.export_report()
+        opener.assert_called_once_with("report.txt", "w", encoding="utf-8")
+        opener().write.assert_called_once_with(app.readable_report(window.catalog.textures))
+        self.assertEqual(window.catalog.textures, before)
+        self.assertFalse(window.catalog.is_dirty)
 
 
 class TextureCatalogTests(unittest.TestCase):

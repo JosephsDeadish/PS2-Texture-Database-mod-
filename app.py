@@ -861,6 +861,79 @@ class TextureCatalog:
         return TextureCatalog(textures, folders)
 
 
+def readable_report(textures: Iterable[dict[str, Any]]) -> str:
+    """Render a read-only report without changing the catalog or source files."""
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for entry in textures:
+        game = str(entry.get("game") or "Unassigned")
+        serial = str(entry.get("game_serial") or "")
+        identity = _game_identity({
+            "game": game, "game_serial": normalize_serial(serial) or serial,
+        })
+        groups.setdefault(identity, []).append(entry)
+
+    def sort_text(value: str) -> tuple[str, str]:
+        return value.casefold(), value
+
+    def group_label(identity: tuple[str, str]) -> str:
+        kind, value = identity
+        if kind == "name":
+            return f"{value} [no serial]"
+        names = [str(entry.get("game") or "Unassigned") for entry in groups[identity]]
+        preferred = min(names, key=lambda name: (
+            name.casefold() in ("unassigned", value.casefold()), *sort_text(name),
+        ))
+        return f"{preferred} [serial: {value}]"
+
+    lines = ["PS2 Texture Database", "=====================", ""]
+
+    def field(label: str, value: Any) -> None:
+        parts = str(value).splitlines() or [""]
+        lines.append(f"    {label}: {parts[0]}")
+        lines.extend(f"      {part}" for part in parts[1:])
+
+    for identity in sorted(groups, key=lambda key: (*sort_text(group_label(key)), key)):
+        lines.append(f"Game: {group_label(identity)}")
+        folders: dict[str, list[dict[str, Any]]] = {}
+        for entry in groups[identity]:
+            folders.setdefault(str(entry.get("folder") or ""), []).append(entry)
+        for folder in sorted(folders, key=lambda name: (bool(name), *sort_text(name))):
+            lines.append(f'  Folder: "{folder}"' if folder else "  Folder: (Unfiled)")
+            for entry in sorted(folders[folder], key=lambda row: (
+                *sort_text(str(row.get("file_name") or "")),
+                *sort_text(str(row.get("path") or "")),
+                json.dumps(row, sort_keys=True, ensure_ascii=False, default=str),
+            )):
+                path = str(entry.get("path") or "")
+                filename = str(entry.get("file_name") or re.split(r"[/\\]", path)[-1])
+                lines.append(f'  - {filename or "(Unknown filename)"}')
+                field("Game", entry.get("game") or "Unassigned")
+                if entry.get("game_serial"):
+                    field("Game serial", entry["game_serial"])
+                field("PCSX2 filename stem", Path(filename).stem or "Unknown")
+                if entry.get("sha256"):
+                    field("SHA-256", entry["sha256"])
+                if entry.get("source_kind"):
+                    field("Source kind", entry["source_kind"])
+                field("Path", path or "Unknown")
+                width, height = entry.get("width"), entry.get("height")
+                size = f'{width if width is not None else "?"}×{height if height is not None else "?"}'
+                field("Dimensions", size if width is not None or height is not None else "Unknown")
+                alpha = entry.get("alpha")
+                field("Alpha channel", "yes" if alpha is True else "no" if alpha is False else "unknown")
+                if entry.get("description"):
+                    field("Description", entry["description"])
+                if entry.get("tags"):
+                    tags = entry["tags"]
+                    field("Tags", tags if isinstance(tags, str) else ", ".join(map(str, tags)))
+                if entry.get("alpha_behavior"):
+                    field("In-game alpha behavior", entry["alpha_behavior"])
+                if entry.get("alpha_notes"):
+                    field("Alpha notes", entry["alpha_notes"])
+                lines.append("")
+    return "\n".join(lines) + "\n"
+
+
 class TextureDatabaseApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
@@ -1822,29 +1895,7 @@ class TextureDatabaseApp:
             return
         try:
             with open(filename, "w", encoding="utf-8") as stream:
-                stream.write("PS2 Texture Database\n=====================\n\n")
-                for entry in sorted(self.catalog.textures, key=lambda row: (
-                    row["game"].casefold(), row["folder"].casefold(), row["file_name"].casefold()
-                )):
-                    size = f'{entry["width"]}×{entry["height"]}' if entry["width"] else "Unknown size"
-                    alpha = "yes" if entry["alpha"] is True else "no" if entry["alpha"] is False else "unknown"
-                    stream.write(f'[{entry["game"]}] {entry["file_name"]} ({size}, alpha: {alpha})\n')
-                    if entry["game_serial"]:
-                        stream.write(f'  Game serial: {entry["game_serial"]}\n')
-                    if entry["source_kind"]:
-                        stream.write(f'  Source kind: {entry["source_kind"]}\n')
-                    stream.write(f'  Path: {entry["path"]}\n')
-                    if entry["folder"]:
-                        stream.write(f'  Folder: {entry["folder"]}\n')
-                    if entry["description"]:
-                        stream.write(f'  Description: {entry["description"]}\n')
-                    if entry["tags"]:
-                        stream.write(f'  Tags: {", ".join(entry["tags"])}\n')
-                    if entry["alpha_behavior"] != ALPHA_BEHAVIOR_OPTIONS[0]:
-                        stream.write(f'  In-game alpha behavior: {entry["alpha_behavior"]}\n')
-                    if entry["alpha_notes"]:
-                        stream.write(f'  Alpha notes: {entry["alpha_notes"]}\n')
-                    stream.write("\n")
+                stream.write(readable_report(self.catalog.textures))
         except OSError as error:
             messagebox.showerror("Could not export report", str(error))
 

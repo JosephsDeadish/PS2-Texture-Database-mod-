@@ -107,8 +107,12 @@ while the workflow run is available.
 - Save a catalog as JSON (recommended), CSV, or tab-separated `.txt`. JSON and
   tabular files can be opened in an editor or spreadsheet and re-imported.
   Entries are saved in game, folder, and filename order, without changing the
-  current view. Empty folders are preserved in each format. The separate text
-  report is for easy reading and is not an editable database.
+  current view. Empty folders are preserved in each format. The separate readable
+  text report groups all textures by game identity (normalized serial, or exact
+  name when serial-less), then database folder or unfiled. It includes each
+  record's identifiers, source and available annotations, with multiline notes
+  indented. It does not change the catalog or texture files and is not an
+  editable or importable database.
 - **Import and merge** combines another user's or game's database. Matching
   records are previewed before confirmation, including metadata differences;
   matching metadata is combined and conflicts may be reported. Proceeding
