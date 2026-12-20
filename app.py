@@ -258,6 +258,15 @@ def _game_identity(entry: dict[str, Any]) -> tuple[str, str]:
     return ("serial", entry["game_serial"]) if entry["game_serial"] else ("name", entry["game"])
 
 
+def _suggest_game_title(
+    serial: str | None, folder: str | Path, catalog_titles: dict[str, str]
+) -> str | None:
+    if not serial:
+        return None
+    return (catalog_titles.get(serial) or known_title(serial)
+            or title_from_serial_folder(folder) or serial)
+
+
 def _combine_metadata(
     current: dict[str, Any], incoming: dict[str, Any], combine_descriptions: bool = True
 ) -> None:
@@ -570,12 +579,29 @@ class TextureCatalog:
     def file_available(entry: dict[str, Any]) -> bool:
         return bool(entry["path"] and Path(entry["path"]).is_file())
 
+    def serial_title_suggestions(self) -> dict[str, str]:
+        """Snapshot unambiguous human titles from explicitly assigned serials."""
+        titles: dict[str, dict[str, str]] = {}
+        for entry in self.textures:
+            serial = normalize_serial(entry["game_serial"])
+            title = entry["game"].strip()
+            if not serial or not title or title.casefold() == "unassigned" or normalize_serial(title):
+                continue
+            titles.setdefault(serial, {}).setdefault(title.casefold(), title)
+        return {
+            serial: next(iter(names.values()))
+            for serial, names in titles.items() if len(names) == 1
+        }
+
     def scan(
-        self, root: str | Path, game: str, include_replacements: bool = False
+        self, root: str | Path, game: str, include_replacements: bool = False,
+        title_suggestions: dict[str, str] | None = None,
     ) -> tuple[int, int]:
         root_path = Path(root).expanduser().resolve()
         if not root_path.is_dir():
             raise ValueError(f"Folder does not exist: {root_path}")
+        catalog_titles = (self.serial_title_suggestions() if title_suggestions is None
+                          else dict(title_suggestions))
         added = skipped = 0
         for path in root_path.rglob("*"):
             if not path.is_file() or path.suffix.lower() not in SUPPORTED_EXTENSIONS:
@@ -590,8 +616,7 @@ class TextureCatalog:
                 folder = path.parent.relative_to(root_path).as_posix()
                 serial = extract_serial(path.parent)
                 texture_game = (
-                    ((known_title(serial) or title_from_serial_folder(path.parent) or serial)
-                     if serial else "Unassigned")
+                    (_suggest_game_title(serial, path.parent, catalog_titles) or "Unassigned")
                     if game == AUTO_DETECT_GAME else game
                 )
                 entry, was_added = self.add({
@@ -1755,17 +1780,17 @@ class TextureDatabaseApp:
         folder = filedialog.askdirectory(title="Choose a texture folder to scan")
         if not folder:
             return
+        catalog = getattr(self, "catalog", None)
+        catalog_titles = catalog.serial_title_suggestions() if catalog is not None else {}
         serial = extract_serial(folder)
-        suggested_game = (
-            (known_title(serial) or title_from_serial_folder(folder) or serial)
-            if serial else AUTO_DETECT_GAME
-        )
+        suggested_game = _suggest_game_title(serial, folder, catalog_titles) or AUTO_DETECT_GAME
         game = simpledialog.askstring(
             "Game name", "Enter a game name, or use auto-detect for folders containing multiple games:",
             initialvalue=suggested_game, parent=self.root,
         )
         if not game or not game.strip():
             return
+        self._scan_title_suggestions = catalog.serial_title_suggestions() if catalog is not None else {}
         self._scan_include_replacements = (
             self.include_replacements.get() if hasattr(self, "include_replacements") else False
         )
@@ -1790,7 +1815,8 @@ class TextureDatabaseApp:
         try:
             scanned = TextureCatalog()
             _, skipped = scanned.scan(
-                folder, game, include_replacements=getattr(self, "_scan_include_replacements", False)
+                folder, game, include_replacements=getattr(self, "_scan_include_replacements", False),
+                title_suggestions=getattr(self, "_scan_title_suggestions", {}),
             )
         except Exception as error:
             self._scan_results.put((None, 0, error))
@@ -1833,10 +1859,12 @@ class TextureDatabaseApp:
         if not filename:
             return
         serial = extract_serial(str(Path(filename).parent))
+        catalog = getattr(self, "catalog", None)
+        catalog_titles = catalog.serial_title_suggestions() if catalog is not None else {}
         game = simpledialog.askstring(
             "Game name", "Which PS2 game is this texture for?",
-            initialvalue=(known_title(serial) or title_from_serial_folder(Path(filename).parent)
-                          or serial) if serial else "", parent=self.root,
+            initialvalue=_suggest_game_title(serial, Path(filename).parent, catalog_titles) or "",
+            parent=self.root,
         )
         if not game or not game.strip():
             return

@@ -1,5 +1,7 @@
 import copy
+import queue
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -313,6 +315,164 @@ class CatalogIdentityTests(unittest.TestCase):
                     dialogs.askopenfilename.return_value = str(Path(folder) / "texture.png")
                     window.add_file()
                     self.assertEqual(prompts.askstring.call_args.kwargs["initialvalue"], add_name)
+
+    def test_catalog_title_snapshot_ignores_generic_and_conflicting_names(self):
+        catalog = TextureCatalog([
+            {"game": "My Game", "game_serial": "SLUS-12345", "path": "a.png"},
+            {"game": "MY GAME", "game_serial": "slus_123.45", "path": "b.png"},
+            {"game": "unassigned", "game_serial": "SLUS-12345", "path": "c.png"},
+            {"game": "SLES_999.99", "game_serial": "SLUS-12345", "path": "d.png"},
+            {"game": "First", "game_serial": "SLES-12345", "path": "e.png"},
+            {"game": "First!", "game_serial": "SLES-12345", "path": "f.png"},
+            {"game": "Unassigned", "game_serial": "SLUS-99999", "path": "g.png"},
+            {"game": "No serial", "game_serial": "", "path": "SLUS-88888/h.png"},
+        ])
+        before = copy.deepcopy(catalog.textures)
+        snapshot = catalog.serial_title_suggestions()
+        self.assertEqual(snapshot, {"SLUS-12345": "My Game"})
+        self.assertEqual(catalog.textures, before)
+        catalog.textures[0]["game"] = "Edited"
+        self.assertEqual(snapshot, {"SLUS-12345": "My Game"})
+        self.assertNotIn("SLUS-12345", catalog.serial_title_suggestions())
+        catalog.remove(catalog.textures[0]["id"])
+        self.assertEqual(catalog.serial_title_suggestions()["SLUS-12345"], "MY GAME")
+        catalog.add({"game": "Different", "game_serial": "SLUS-12345", "path": "new.png"})
+        self.assertNotIn("SLUS-12345", catalog.serial_title_suggestions())
+
+    def test_auto_scan_uses_per_serial_snapshot_and_fallbacks(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            folders = [
+                "SLUS-20312 - Wrong Label", "SLES-12345 - Folder Title",
+                "SLUS-99999 - Folder Title", "SLES-99999",
+                "SLUS-11111 - First/SLES-22222 - Second",
+                "SCUS-97328 - Wrong Label",
+            ]
+            for index, folder in enumerate(folders):
+                path = root / folder / f"{index}.png"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(str(index).encode())
+            catalog = TextureCatalog([
+                {"game": "Custom GTA", "game_serial": "SLUS-20312", "path": "old-a"},
+                {"game": "Conflict A", "game_serial": "SLES-12345", "path": "old-b"},
+                {"game": "Conflict B", "game_serial": "SLES-12345", "path": "old-c"},
+                {"game": "Orphan", "game_serial": "", "path": "SLUS-99999/old-d"},
+                {"game": "Conflict A", "game_serial": "SCUS-97328", "path": "old-e"},
+                {"game": "Conflict B", "game_serial": "SCUS-97328", "path": "old-f"},
+            ])
+            before = copy.deepcopy(catalog.textures)
+            self.assertEqual(catalog.scan(root, AUTO_DETECT_GAME), (6, 0))
+            entries = {entry["file_name"]: entry for entry in catalog.textures}
+            self.assertEqual([entries[f"{n}.png"]["game"] for n in range(6)],
+                             ["Custom GTA", "Folder Title", "Folder Title",
+                              "SLES-99999", "Unassigned", "God of War"])
+            self.assertEqual(entries["4.png"]["game_serial"], "")
+            self.assertEqual(catalog.textures[:len(before)], before)
+
+    def test_direct_scan_snapshot_is_not_changed_by_new_records_or_edits(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "SLUS-12345"
+            root.mkdir()
+            for name in ("a.png", "b.png"):
+                (root / name).write_bytes(name.encode())
+            catalog = TextureCatalog([
+                {"game": "Original", "game_serial": "SLUS-12345", "path": "old"}
+            ])
+            def edit_during_scan(_path):
+                catalog.textures[0]["game"] = "Changed"
+                return {}
+            with patch("app.image_metadata", side_effect=edit_during_scan):
+                self.assertEqual(catalog.scan(root, AUTO_DETECT_GAME), (2, 0))
+            self.assertEqual([entry["game"] for entry in catalog.textures[1:]],
+                             ["Original", "Original"])
+
+    def test_scan_prompt_and_worker_use_ui_thread_snapshot(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for serial in ("SLUS-20312", "SLES-12345"):
+                path = root / serial / "texture.png"
+                path.parent.mkdir()
+                path.write_bytes(serial.encode())
+            window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+            window.catalog = TextureCatalog([
+                {"game": "Custom GTA", "game_serial": "SLUS-20312", "path": "old-a"},
+                {"game": "Other title", "game_serial": "SLES-12345", "path": "old-b"},
+            ])
+            window.root = Mock()
+            window.scan_button = Mock()
+            window.status = Mock()
+            window._scan_active = False
+            window._scan_results = queue.Queue()
+            main_thread = threading.get_ident()
+            calls = []
+            original = window.catalog.serial_title_suggestions
+            def snapshot():
+                calls.append(threading.get_ident())
+                return original()
+            real_thread = threading.Thread
+            with (patch.object(window.catalog, "serial_title_suggestions", side_effect=snapshot),
+                  patch("app.filedialog") as dialogs, patch("app.simpledialog") as prompts,
+                  patch("app.threading.Thread") as thread_type):
+                dialogs.askdirectory.return_value = str(root)
+                def accept_prompt(*args, **kwargs):
+                    window.catalog.textures[1]["game"] = "Edited during prompt"
+                    return AUTO_DETECT_GAME
+                prompts.askstring.side_effect = accept_prompt
+                window.scan_folder()
+                self.assertEqual(prompts.askstring.call_args.kwargs["initialvalue"], AUTO_DETECT_GAME)
+                window.catalog.textures[0]["game"] = "Edited after start"
+                worker_args = thread_type.call_args.kwargs["args"]
+                thread = real_thread(target=window._scan_folder_worker, args=worker_args)
+                thread.start()
+                thread.join()
+            scanned, skipped, error = window._scan_results.get_nowait()
+            self.assertIsNone(error)
+            self.assertEqual(skipped, 0)
+            self.assertEqual(calls, [main_thread, main_thread])
+            self.assertEqual({entry["game"] for entry in scanned.textures},
+                             {"Custom GTA", "Edited during prompt"})
+
+    def test_catalog_suggestions_in_prompts_and_cancel(self):
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        window.catalog = TextureCatalog([
+            {"game": "Custom GTA", "game_serial": "SLUS-20312", "path": "old"},
+        ])
+        window._scan_active = False
+        window.root = Mock()
+        with (patch("app.filedialog") as dialogs, patch("app.simpledialog") as prompts,
+              patch("app.threading.Thread") as thread_type):
+            dialogs.askdirectory.return_value = "SLUS-20312 - Wrong"
+            dialogs.askopenfilename.return_value = "SLUS-20312 - Wrong/texture.png"
+            prompts.askstring.return_value = None
+            window.scan_folder()
+            self.assertEqual(prompts.askstring.call_args.kwargs["initialvalue"], "Custom GTA")
+            window.add_file()
+            self.assertEqual(prompts.askstring.call_args.kwargs["initialvalue"], "Custom GTA")
+            thread_type.assert_not_called()
+            self.assertFalse(window._scan_active)
+            self.assertEqual(len(window.catalog.textures), 1)
+
+    def test_add_file_accepts_catalog_suggestion_without_renaming_existing_records(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "SLUS-20312" / "new.png"
+            path.parent.mkdir()
+            path.write_bytes(b"new")
+            window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+            window.catalog = TextureCatalog([
+                {"game": "Custom GTA", "game_serial": "SLUS-20312", "path": "old"},
+            ])
+            before = copy.deepcopy(window.catalog.textures[0])
+            window.root = Mock()
+            window.refresh = Mock()
+            window.table = Mock()
+            window.on_select = Mock()
+            with patch("app.filedialog") as dialogs, patch("app.simpledialog") as prompts:
+                dialogs.askopenfilename.return_value = str(path)
+                prompts.askstring.side_effect = lambda *args, **kwargs: kwargs["initialvalue"]
+                window.add_file()
+            self.assertEqual(window.catalog.textures[0], before)
+            self.assertEqual(window.catalog.textures[1]["game"], "Custom GTA")
+            self.assertEqual(window.catalog.textures[1]["game_serial"], "SLUS-20312")
 
     def test_same_serial_combines_spelling_variations_but_different_serials_do_not(self):
         catalog = TextureCatalog([{
