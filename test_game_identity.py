@@ -10,6 +10,7 @@ from game_identity import (
     known_title,
     normalize_serial,
     serial_for_title,
+    title_from_serial_folder,
 )
 
 
@@ -66,6 +67,61 @@ class SerialTests(unittest.TestCase):
 
 
 class FolderTests(unittest.TestCase):
+    def test_title_from_serial_folder_preserves_user_label(self):
+        for path, expected in (
+            ("/games/SLUS-12345 - Example Game/dump", "Example Game"),
+            (r"C:\games\Example Game [SLUS_123.45]\textures", "Example Game"),
+            (PureWindowsPath(r"C:\games\SLUS-12345 - Example: Game"), "Example: Game"),
+            ("/games/SLUS-20312 - Unverified Label", "Unverified Label"),
+            ("/Example Game (USA) [Rev 1] [SLUS-12345]", "Example Game (USA) [Rev 1]"),
+            ("/Example [SLUS-12345]/SLUS_123.45", "Example"),
+            ("/Example [SLUS-12345]/example [SLUS_123.45]", "Example"),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(title_from_serial_folder(path), expected)
+
+    def test_title_from_serial_folder_rejects_ambiguous_or_generic_labels(self):
+        for path in (
+            "/games/SLUS-12345",
+            "/games/[SLUS-12345]",
+            "/Example Game/SLUS-12345",
+            "/Example [SLUS-12345]/Other [SLES-54321]",
+            "/Example [SLUS-12345]/Other [SLUS-12345]",
+            "/SLUS-12345 - dump",
+            "/replacement textures [SLUS-12345]",
+            "/SLUS-12345 - Organized_Dumps",
+            "/SLUS-12345 - organized replacement textures",
+            "/SLUS-12345 (USA)",
+            "/SLES-12345 (Europe)",
+            "/SLUS-12345 (Japan) [Rev 1]",
+            "/SLUS-12345 [USA] [Revision 1.02]",
+            "/SLUS-12345 (Europe) [Rev A]",
+            "/SLUS-12345 (Japan) (Disc 2)",
+            "/SLUS-12345 [v1.0]",
+            "/SLUS-12345 - !!!",
+            "/Example Game/FAKE-12345",
+        ):
+            with self.subTest(path=path):
+                self.assertIsNone(title_from_serial_folder(path))
+
+    def test_title_from_serial_folder_recognizes_regional_video_markers(self):
+        for marker in ("NTSC-U", "NTSC-J", "NTSC-E", "ntsc_u", "NTSC J",
+                       "NTSC-U-C", "ntsc_u_c", "NTSC-UC", "PAL", "PAL-E"):
+            with self.subTest(marker=marker):
+                self.assertIsNone(title_from_serial_folder(
+                    f"/SLUS-12345 ({marker}) [Rev 1]"
+                ))
+                self.assertEqual(
+                    title_from_serial_folder(f"/Example Game ({marker}) [SLUS-12345]"),
+                    f"Example Game ({marker})",
+                )
+        self.assertEqual(title_from_serial_folder("/SLUS-12345 - U"), "U")
+        self.assertEqual(
+            title_from_serial_folder("/SLUS-12345 - NTSC-Ultra"), "NTSC-Ultra"
+        )
+        self.assertIsNone(title_from_serial_folder("/SLUS-12345 (NTSC-U/Example)"))
+        self.assertEqual(title_from_serial_folder("/SLUS-12345 - C"), "C")
+
     def test_recognizes_exact_components_case_insensitively(self):
         for path, expected in (
             (r"C:\games\SLUS-20312\dumps\World", "dump"),

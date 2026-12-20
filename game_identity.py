@@ -73,6 +73,54 @@ def extract_serial(path: str | os.PathLike[str]) -> str | None:
     return serials[0] if len(serials) == 1 else None
 
 
+def title_from_serial_folder(path: str | os.PathLike[str]) -> str | None:
+    """Return a user-provided title beside an unambiguous serial, or None.
+
+    Pass a directory path; both Windows and POSIX separators are supported.
+    The result is a folder label, not a verified or known catalog title.
+    Conflicting labels in different components are treated as ambiguous.
+    """
+    if extract_serial(path) is None:
+        return None
+
+    generic_words = {
+        "dump", "dumps", "dumped", "replacement", "replacements",
+        "organized", "organised", "texture", "textures", "ps2", "game",
+        "games", "folder", "folders", "usa", "us", "europe", "eu",
+        "japan", "jp", "uk", "asia", "australia", "world", "pal", "ntsc",
+    }
+    titles = {}
+    for component in re.split(r"[/\\]", os.fspath(path)):
+        matches = list(_SERIAL_IN_COMPONENT.finditer(component))
+        if not matches:
+            continue
+        label = component
+        for match in reversed(matches):
+            start, end = match.span()
+            if start and end < len(label) and (label[start - 1], label[end]) in {
+                ("[", "]"), ("(", ")"), ("{", "}"),
+            }:
+                start -= 1
+                end += 1
+            label = label[:start] + label[end:]
+        label = label.strip(" \t\r\n-_.")
+        without_revision = re.sub(
+            r"\b(?:rev(?:ision)?|v(?:ersion)?|disc|disk)[\s_.-]*"
+            r"(?:\d+(?:[._]\d+)*|[a-z])\b",
+            "", label, flags=re.IGNORECASE,
+        )
+        without_region = re.sub(
+            r"(?<![^\W_])(?:ntsc[\s_.-]+(?:u(?:[\s_.-]*c)?|[je])"
+            r"|pal[\s_.-]+[uje])(?![^\W_])",
+            "", without_revision, flags=re.IGNORECASE,
+        )
+        words = re.findall(r"[^\W_]+", without_region.casefold())
+        if not words or all(word in generic_words for word in words):
+            continue
+        titles.setdefault(label.casefold(), label)
+    return next(iter(titles.values())) if len(titles) == 1 else None
+
+
 def known_title(serial: str) -> str | None:
     """Return a vetted title for a standalone serial, or None when unknown."""
     normalized = normalize_serial(serial)

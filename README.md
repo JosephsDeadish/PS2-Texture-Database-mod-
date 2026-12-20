@@ -45,8 +45,10 @@ while the workflow run is available.
   metadata. Unknown format metadata is left as `Unknown`.
 - Scans recognize serials such as `SLUS_203.12` and `SLES-12345` in game
   folders and normalize them to `SLUS-20312` and `SLES-12345`. The built-in
-  title list is small; known titles are suggested and unknown serials remain
-  visible as the game name. You can edit the game name and serial. Choose
+  title list is small; known titles are suggested first. For unknown serials,
+  an unambiguous title next to the serial in a folder name is suggested instead;
+  this is only a folder label, not a verified game title. Otherwise the serial
+  remains visible as the game name. You can edit the game name and serial. Choose
   **Auto-detect from folders** when scanning a folder containing several games.
   Serial matching is based on folder names, not a verification of the game.
 - Folders named `dump`, `dumps`, `organized`, `organized dumps`, and similar
@@ -69,9 +71,12 @@ while the workflow run is available.
   in notes for review; older records default to “Unknown / not tested.”
 - Search terms match across the game, filename, path, description, tags, and
   subfolder. Multiple words narrow the results; the game and folder selectors
-  filter them. The game selector shows serials so editions with the same title
-  can be filtered or exported separately. The folder selector includes unfiled
-  textures and keeps empty folders visible so they can be assigned later.
+  filter them. The game selector groups records with the same normalized serial
+  under one deterministic label, even when their game names differ; different
+  serials and serial-less names remain separate. Search also matches alternative
+  names within a serial group. Filtering and exporting preserve each record's
+  game name and serial; they do not fill in missing serials. The folder selector
+  includes unfiled textures and keeps empty folders visible for later assignment.
 - The dimensions selector filters square, landscape, portrait, or unknown-size
   textures and combines with the text, game, and folder filters.
 - Click a table heading to sort by game, filename, dimensions, alpha, source

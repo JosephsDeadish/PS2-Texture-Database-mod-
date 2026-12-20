@@ -1,7 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from app import AUTO_DETECT_GAME, TextureCatalog, TextureDatabaseApp
 
@@ -34,6 +34,51 @@ class CatalogIdentityTests(unittest.TestCase):
                 sum(row["source_kind"] == "replacement" for row in catalog.textures), 1
             )
 
+    def test_auto_scan_suggests_unverified_folder_label_only_for_unambiguous_serial(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            paths = [
+                root / "SLUS-99999 - Custom Title" / "dump" / "a.png",
+                root / "SLUS-20312 - Wrong Label" / "dump" / "b.png",
+                root / "SLES-99999" / "dump" / "c.png",
+                root / "SLUS-11111 - First" / "SLES-22222 - Second" / "d.png",
+                root / "SLUS-33333 - First" / "SLUS-33333 - Second" / "e.png",
+            ]
+            for path in paths:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(path.name.encode())
+            catalog = TextureCatalog()
+            self.assertEqual(catalog.scan(root, AUTO_DETECT_GAME), (5, 0))
+            entries = {entry["file_name"]: entry for entry in catalog.textures}
+            self.assertEqual(entries["a.png"]["game"], "Custom Title")
+            self.assertEqual(entries["b.png"]["game"], "Grand Theft Auto III")
+            self.assertEqual(entries["c.png"]["game"], "SLES-99999")
+            self.assertEqual(entries["d.png"]["game"], "Unassigned")
+            self.assertEqual(entries["d.png"]["game_serial"], "")
+            self.assertEqual(entries["e.png"]["game"], "SLUS-33333")
+
+    def test_scan_and_add_prompts_suggest_folder_labels_conservatively(self):
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        window._scan_active = False
+        window.root = Mock()
+        cases = [
+            ("SLUS-99999 - Custom Title", "Custom Title", "Custom Title"),
+            ("SLUS-20312 - Wrong Label", "Grand Theft Auto III", "Grand Theft Auto III"),
+            ("SLUS-99999", "SLUS-99999", "SLUS-99999"),
+            ("SLUS-11111 - First/SLES-22222 - Second", AUTO_DETECT_GAME, ""),
+            ("SLUS-33333 - First/SLUS-33333 - Second", "SLUS-33333", "SLUS-33333"),
+        ]
+        with patch("app.filedialog") as dialogs, patch("app.simpledialog") as prompts:
+            prompts.askstring.return_value = None
+            for folder, scan_name, add_name in cases:
+                with self.subTest(folder=folder):
+                    dialogs.askdirectory.return_value = folder
+                    window.scan_folder()
+                    self.assertEqual(prompts.askstring.call_args.kwargs["initialvalue"], scan_name)
+                    dialogs.askopenfilename.return_value = str(Path(folder) / "texture.png")
+                    window.add_file()
+                    self.assertEqual(prompts.askstring.call_args.kwargs["initialvalue"], add_name)
+
     def test_same_serial_combines_spelling_variations_but_different_serials_do_not(self):
         catalog = TextureCatalog([{
             "game": "Game name", "path": "/SLUS-12345/dump/a.png", "sha256": "same",
@@ -65,6 +110,54 @@ class CatalogIdentityTests(unittest.TestCase):
         catalog.remove(catalog.textures[-1]["id"])
         with self.assertRaisesRegex(ValueError, "Multiple game serials"):
             catalog.for_game("Game")
+
+    def test_selector_search_and_export_group_serial_with_alternative_names(self):
+        rows = [
+            {"game": "SLUS-12345", "game_serial": "SLUS-12345", "path": "a.png"},
+            {"game": "Zeta spelling", "game_serial": "slus_123.45", "path": "b.png"},
+            {"game": "Alpha spelling", "game_serial": "SLUS-12345", "path": "c.png"},
+            {"game": "Alpha spelling", "game_serial": "SLES-12345", "path": "d.png"},
+            {"game": "Alpha spelling", "game_serial": "", "path": "e.png"},
+        ]
+        catalog = TextureCatalog(rows)
+        options = catalog.game_options()
+        self.assertEqual(options, TextureCatalog(reversed(rows)).game_options())
+        self.assertEqual(options, [
+            "Alpha spelling", "Alpha spelling (SLES-12345)", "Alpha spelling (SLUS-12345)",
+        ])
+        for label in ("Alpha spelling (SLUS-12345)", "Zeta spelling (SLUS-12345)",
+                      "Zeta spelling", "SLUS-12345"):
+            with self.subTest(label=label):
+                self.assertEqual([e["file_name"] for e in catalog.search(game=label)],
+                                 ["a.png", "b.png", "c.png"])
+                self.assertEqual([e["file_name"] for e in catalog.for_game(label).textures],
+                                 ["a.png", "b.png", "c.png"])
+        self.assertEqual([e["file_name"] for e in catalog.search("zeta", game=options[2])],
+                         ["a.png", "b.png", "c.png"])
+        self.assertEqual([e["file_name"] for e in catalog.search("zeta b.png")], ["b.png"])
+        self.assertEqual([e["file_name"] for e in catalog.search("zeta alpha c.png")], ["c.png"])
+        self.assertEqual(catalog.search("zeta alpha d.png"), [])
+        self.assertEqual([e["game"] for e in catalog.for_game(options[2]).textures],
+                         ["SLUS-12345", "Zeta spelling", "Alpha spelling"])
+        self.assertEqual([e["game"] for e in catalog.textures], [row["game"] for row in rows])
+        self.assertEqual(catalog.textures[-1]["game_serial"], "")
+
+    def test_selector_labels_do_not_collide_with_names_or_all_games(self):
+        catalog = TextureCatalog([
+            {"game": "Game", "game_serial": "SLUS-12345", "path": "a.png"},
+            {"game": "Game (SLUS-12345)", "game_serial": "", "path": "b.png"},
+            {"game": "All games", "game_serial": "", "path": "c.png"},
+            {"game": "All games [no serial]", "game_serial": "", "path": "d.png"},
+        ])
+        options = catalog.game_options()
+        self.assertEqual(len(options), 4)
+        self.assertEqual(len(set(options + ["All games"])), 5)
+        self.assertEqual(
+            {catalog.search(game=option)[0]["file_name"] for option in options},
+            {"a.png", "b.png", "c.png", "d.png"},
+        )
+        for option in options:
+            self.assertEqual(len(catalog.for_game(option).textures), 1)
 
     def test_serial_and_source_kind_survive_each_export_format(self):
         catalog = TextureCatalog([{

@@ -15,7 +15,9 @@ import uuid
 from pathlib import Path
 from typing import Any, Iterable
 
-from game_identity import classify_folder, extract_serial, known_title, normalize_serial
+from game_identity import (
+    classify_folder, extract_serial, known_title, normalize_serial, title_from_serial_folder,
+)
 
 try:
     import tkinter as tk
@@ -250,6 +252,10 @@ def _entry_key(entry: dict[str, Any]) -> tuple[str, str, str]:
 def _game_label(entry: dict[str, Any]) -> str:
     game, serial = entry["game"], entry["game_serial"]
     return f"{game} ({serial})" if serial and serial not in game else game
+
+
+def _game_identity(entry: dict[str, Any]) -> tuple[str, str]:
+    return ("serial", entry["game_serial"]) if entry["game_serial"] else ("name", entry["game"])
 
 
 def _combine_metadata(
@@ -576,7 +582,8 @@ class TextureCatalog:
                 folder = path.parent.relative_to(root_path).as_posix()
                 serial = extract_serial(path.parent)
                 texture_game = (
-                    ((known_title(serial) or serial) if serial else "Unassigned")
+                    ((known_title(serial) or title_from_serial_folder(path.parent) or serial)
+                     if serial else "Unassigned")
                     if game == AUTO_DETECT_GAME else game
                 )
                 entry, was_added = self.add({
@@ -679,7 +686,13 @@ class TextureCatalog:
         dimensions: str = "All dimensions",
     ) -> list[dict[str, Any]]:
         words = query.casefold().split()
-        exact_game_label = any(_game_label(entry) == game for entry in self.textures)
+        groups, labels = self._game_groups()
+        selected = self._resolve_games(game, groups, labels) if game != "All games" else set()
+        remaining_words = {}
+        if words:
+            for identity, entries in groups.items():
+                names = " ".join({entry["game"].casefold() for entry in entries})
+                remaining_words[identity] = tuple(word for word in words if word not in names)
 
         def dimension_matches(entry: dict[str, Any]) -> bool:
             width, height = entry["width"], entry["height"]
@@ -697,30 +710,85 @@ class TextureCatalog:
                 return height > width
             raise ValueError(f"Unknown dimension filter: {dimensions}")
 
+        def words_match(entry: dict[str, Any]) -> bool:
+            remaining = remaining_words.get(_game_identity(entry), ())
+            if not remaining:
+                return True
+            fields = " ".join(
+                [entry["game_serial"], entry["source_kind"], entry["file_name"],
+                 entry["path"], entry["description"], " ".join(entry["tags"]),
+                 entry["folder"], entry["alpha_behavior"], entry["alpha_notes"]]
+            ).casefold()
+            return all(word in fields for word in remaining)
+
         return [
             entry for entry in self.textures
-            if (game == "All games" or _game_label(entry) == game or
-                (not exact_game_label and entry["game"] == game))
+            if (game == "All games" or _game_identity(entry) in selected)
             and (folder == "All folders" or
                  (not entry["folder"] if folder == UNFILED_LABEL else entry["folder"] == folder))
             and dimension_matches(entry)
-            and all(word in " ".join(
-                [entry["game"], entry["game_serial"], entry["source_kind"],
-                 entry["file_name"], entry["path"], entry["description"],
-                 " ".join(entry["tags"]), entry["folder"], entry["alpha_behavior"],
-                 entry["alpha_notes"]]
-            ).casefold() for word in words)
+            and words_match(entry)
         ]
+
+    def _game_groups(self) -> tuple[dict, dict]:
+        groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for entry in self.textures:
+            groups.setdefault(_game_identity(entry), []).append(entry)
+
+        labels: dict[str, tuple[str, str]] = {}
+        used = {"All games"}
+        # Preserve serial-less names when a serial label would otherwise collide.
+        for identity in sorted(groups):
+            kind, value = identity
+            entries = groups[identity]
+            if kind == "name":
+                label = value
+            else:
+                preferred = min(
+                    (entry["game"] for entry in entries),
+                    key=lambda name: (
+                        name.casefold() in ("unassigned", value.casefold()),
+                        name.casefold(), name,
+                    ),
+                )
+                label = _game_label({"game": preferred, "game_serial": value})
+            candidate = label
+            suffix = "no serial" if kind == "name" else value
+            number = 1
+            while candidate in used:
+                candidate = f"{label} [{suffix}]" if number == 1 else f"{label} [{suffix} {number}]"
+                number += 1
+            used.add(candidate)
+            labels[candidate] = identity
+        return groups, labels
+
+    def game_options(self) -> list[str]:
+        """Return unique selector labels for the catalog's game identities."""
+        _, labels = self._game_groups()
+        return sorted(labels, key=lambda label: (label.casefold(), label))
+
+    @staticmethod
+    def _resolve_games(game: str, groups: dict, labels: dict) -> set[tuple[str, str]]:
+        if game in labels:
+            return {labels[game]}
+        # Accept historical per-record labels and exact names as API aliases.
+        matches = {
+            identity for identity, entries in groups.items()
+            if any(_game_label(entry) == game for entry in entries)
+        }
+        return matches or {
+            identity for identity, entries in groups.items()
+            if any(entry["game"] == game for entry in entries)
+        }
 
     def for_game(self, game: str) -> "TextureCatalog":
         if not game or game == "All games":
             raise ValueError("Choose a specific game to export.")
-        textures = [entry.copy() for entry in self.textures if _game_label(entry) == game]
-        if not textures:
-            matches = [entry for entry in self.textures if entry["game"] == game]
-            if len({_game_label(entry) for entry in matches}) > 1:
-                raise ValueError("Multiple game serials share this name. Choose a specific game in the Game selector.")
-            textures = [entry.copy() for entry in matches]
+        groups, labels = self._game_groups()
+        matches = self._resolve_games(game, groups, labels)
+        if len(matches) > 1:
+            raise ValueError("Multiple game serials share this name. Choose a specific game in the Game selector.")
+        textures = [entry.copy() for entry in self.textures if _game_identity(entry) in matches]
         if not textures:
             raise ValueError(f'No textures are cataloged for "{game}".')
         referenced_folders = [entry["folder"] for entry in textures if entry["folder"]]
@@ -1133,7 +1201,7 @@ class TextureDatabaseApp:
         selected = self.table.selection()[0] if self.table.selection() else None
         for row in self.table.get_children():
             self.table.delete(row)
-        games = sorted({_game_label(entry) for entry in self.catalog.textures}, key=str.casefold)
+        games = self.catalog.game_options()
         options = ["All games", *games]
         current_filter = self.game_filter.get() if hasattr(self, "game_filter") else "All games"
         self.game_filter["values"] = options
@@ -1583,7 +1651,10 @@ class TextureDatabaseApp:
         if not folder:
             return
         serial = extract_serial(folder)
-        suggested_game = (known_title(serial) or serial) if serial else AUTO_DETECT_GAME
+        suggested_game = (
+            (known_title(serial) or title_from_serial_folder(folder) or serial)
+            if serial else AUTO_DETECT_GAME
+        )
         game = simpledialog.askstring(
             "Game name", "Enter a game name, or use auto-detect for folders containing multiple games:",
             initialvalue=suggested_game, parent=self.root,
@@ -1659,7 +1730,8 @@ class TextureDatabaseApp:
         serial = extract_serial(str(Path(filename).parent))
         game = simpledialog.askstring(
             "Game name", "Which PS2 game is this texture for?",
-            initialvalue=(known_title(serial) or serial) if serial else "", parent=self.root,
+            initialvalue=(known_title(serial) or title_from_serial_folder(Path(filename).parent)
+                          or serial) if serial else "", parent=self.root,
         )
         if not game or not game.strip():
             return
