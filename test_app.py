@@ -5,7 +5,13 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import app
-from app import TextureCatalog, TextureDatabaseApp, image_metadata, sort_textures
+from app import (
+    TextureCatalog,
+    TextureDatabaseApp,
+    image_metadata,
+    paginate_textures,
+    sort_textures,
+)
 
 
 class TextureCatalogTests(unittest.TestCase):
@@ -252,6 +258,36 @@ class TextureCatalogTests(unittest.TestCase):
                 self.assertEqual(ordered[-1]["file_name"], "unknown.png")
         with self.assertRaisesRegex(ValueError, "Unknown texture sort column"):
             sort_textures(catalog.textures, "unsupported")
+
+    def test_pagination_covers_boundaries_and_empty_or_out_of_range_pages(self):
+        entries = [{"id": str(index)} for index in range(5)]
+        first, pages = paginate_textures(entries, 1, 2)
+        middle, _ = paginate_textures(entries, 2, 2)
+        last, _ = paginate_textures(entries, 3, 2)
+        beyond, _ = paginate_textures(entries, 4, 2)
+        empty, empty_pages = paginate_textures([], 1, 2)
+        self.assertEqual([row["id"] for row in first], ["0", "1"])
+        self.assertEqual([row["id"] for row in middle], ["2", "3"])
+        self.assertEqual([row["id"] for row in last], ["4"])
+        self.assertEqual((pages, beyond), (3, []))
+        self.assertEqual((empty, empty_pages), ([], 0))
+        with self.assertRaisesRegex(ValueError, "Page size"):
+            paginate_textures(entries, 1, 0)
+        with self.assertRaisesRegex(ValueError, "Page number"):
+            paginate_textures(entries, 0, 2)
+
+    def test_page_navigation_updates_page_and_refreshes(self):
+        window = object.__new__(TextureDatabaseApp)
+        window.current_page = 1
+        window.refresh = Mock()
+        window.previous_page()
+        window.next_page()
+        self.assertEqual(window.current_page, 2)
+        window.previous_page()
+        self.assertEqual(window.current_page, 1)
+        window.previous_page()
+        self.assertEqual(window.current_page, 1)
+        self.assertEqual(window.refresh.call_count, 2)
 
     def test_catalog_tracks_changes_until_successful_save(self):
         catalog = TextureCatalog()

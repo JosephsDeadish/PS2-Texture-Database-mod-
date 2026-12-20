@@ -313,6 +313,21 @@ def sort_textures(
     return [entry for _, entry in known] + unknown
 
 
+def paginate_textures(
+    entries: Iterable[dict[str, Any]], page: int, page_size: int
+) -> tuple[list[dict[str, Any]], int]:
+    if page_size < 1:
+        raise ValueError("Page size must be at least one.")
+    if page < 1:
+        raise ValueError("Page number must be at least one.")
+    rows = list(entries)
+    page_count = (len(rows) + page_size - 1) // page_size
+    if page > page_count:
+        return [], page_count
+    start = (page - 1) * page_size
+    return rows[start:start + page_size], page_count
+
+
 class TextureCatalog:
     """In-memory database with import, export, scanning, and deduplicating merge."""
 
@@ -636,6 +651,8 @@ class TextureDatabaseApp:
         self.catalog = TextureCatalog()
         self.database_path: Path | None = None
         self._detail_id: str | None = None
+        self.page_size = 100
+        self.current_page = 1
         self._build_ui()
         self.sort_column = "game"
         self.sort_descending = False
@@ -672,15 +689,15 @@ class TextureDatabaseApp:
         self.search_var = tk.StringVar()
         search = ttk.Entry(searchbar, textvariable=self.search_var)
         search.pack(side="left", fill="x", expand=True, padx=(8, 12))
-        self.search_var.trace_add("write", lambda *_: self.refresh())
+        self.search_var.trace_add("write", lambda *_: self.reset_page())
         ttk.Label(searchbar, text="Game").pack(side="left")
         self.game_filter = ttk.Combobox(searchbar, state="readonly", width=22)
         self.game_filter.pack(side="left", padx=(8, 0))
-        self.game_filter.bind("<<ComboboxSelected>>", lambda _event: self.refresh())
+        self.game_filter.bind("<<ComboboxSelected>>", lambda _event: self.reset_page())
         ttk.Label(searchbar, text="Folder").pack(side="left", padx=(10, 0))
         self.folder_filter = ttk.Combobox(searchbar, state="readonly", width=22)
         self.folder_filter.pack(side="left", padx=(8, 0))
-        self.folder_filter.bind("<<ComboboxSelected>>", lambda _event: self.refresh())
+        self.folder_filter.bind("<<ComboboxSelected>>", lambda _event: self.reset_page())
 
         pane = ttk.Panedwindow(self.root, orient="horizontal")
         pane.pack(fill="both", expand=True, padx=10, pady=8)
@@ -710,6 +727,16 @@ class TextureDatabaseApp:
         self.table.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
         self.table.bind("<<TreeviewSelect>>", self.on_select)
+        paging = ttk.Frame(left, padding=(4, 6))
+        paging.pack(fill="x")
+        self.previous_page_button = ttk.Button(paging, text="← Previous", command=self.previous_page)
+        self.previous_page_button.pack(side="left")
+        self.page_status = tk.StringVar()
+        ttk.Label(paging, textvariable=self.page_status, anchor="center").pack(
+            side="left", fill="x", expand=True
+        )
+        self.next_page_button = ttk.Button(paging, text="Next →", command=self.next_page)
+        self.next_page_button.pack(side="right")
 
         ttk.Label(right, text="Texture details", font=("TkDefaultFont", 13, "bold")).pack(anchor="w", pady=(0, 8))
         self.detail_vars = {
@@ -783,7 +810,10 @@ class TextureDatabaseApp:
             self.sort_column,
             self.sort_descending,
         )
-        for entry in results:
+        total_pages = max(1, (len(results) + self.page_size - 1) // self.page_size)
+        self.current_page = min(self.current_page, total_pages)
+        page_results, _ = paginate_textures(results, self.current_page, self.page_size)
+        for entry in page_results:
             dimensions = (f'{entry["width"]}×{entry["height"]}'
                           if entry["width"] and entry["height"] else "Unknown")
             alpha = "Yes" if entry["alpha"] is True else "No" if entry["alpha"] is False else "Unknown"
@@ -793,9 +823,11 @@ class TextureDatabaseApp:
             ))
         if selected and self.table.exists(selected):
             self.table.selection_set(selected)
+        elif selected:
+            self.clear_details()
         self.status.set(
             f"{len(self.catalog.textures)} textures · {len(games)} games · "
-            f"{len(self.catalog.folders)} folders · Showing {len(results)}"
+            f"{len(self.catalog.folders)} folders · {len(results)} matching"
             + ("" if results else " · No matches — adjust the search or filters")
             + (" · Unsaved changes" if self.catalog.is_dirty else "")
             + (f" · {self.database_path}" if self.database_path else " · New database")
@@ -803,6 +835,12 @@ class TextureDatabaseApp:
         for column, label in self.column_labels.items():
             marker = (" ▼" if self.sort_descending else " ▲") if column == self.sort_column else ""
             self.table.heading(column, text=label + marker)
+        self.page_status.set(
+            f"Page {self.current_page} of {total_pages} · Showing "
+            f"{len(page_results)} of {len(results)}"
+        )
+        self.previous_page_button.configure(state="normal" if self.current_page > 1 else "disabled")
+        self.next_page_button.configure(state="normal" if self.current_page < total_pages else "disabled")
         self.root.title(
             ("* " if self.catalog.is_dirty else "") + "PS2 Texture Database"
             + (f" — {self.database_path.name}" if self.database_path else "")
@@ -814,6 +852,20 @@ class TextureDatabaseApp:
         else:
             self.sort_column = column
             self.sort_descending = False
+        self.current_page = 1
+        self.refresh()
+
+    def reset_page(self) -> None:
+        self.current_page = 1
+        self.refresh()
+
+    def previous_page(self) -> None:
+        if self.current_page > 1:
+            self.current_page -= 1
+            self.refresh()
+
+    def next_page(self) -> None:
+        self.current_page += 1
         self.refresh()
 
     def _selected_entry(self) -> dict[str, Any] | None:
@@ -841,6 +893,14 @@ class TextureDatabaseApp:
         self.detail_vars["alpha_behavior"].set(entry["alpha_behavior"])
         self.alpha_notes_text.delete("1.0", "end")
         self.alpha_notes_text.insert("1.0", entry["alpha_notes"])
+
+    def clear_details(self) -> None:
+        self._detail_id = None
+        for variable in self.detail_vars.values():
+            variable.set("")
+        self.alpha_notes_text.delete("1.0", "end")
+        self.path_label.configure(text="Select a texture to edit its details.")
+        self.file_status.configure(text="")
 
     def assign_selected_folder(self, _event: Any = None) -> None:
         entry = self._selected_entry()
