@@ -24,3 +24,24 @@ class CatalogOrganizationTests(unittest.TestCase):
                         ["a.png", "b.png", "z.png"],
                     )
         self.assertEqual([row["file_name"] for row in catalog.textures], original)
+
+    def test_saving_groups_name_variants_by_serial_and_then_by_folder(self):
+        catalog = TextureCatalog([
+            {"game": "Zebra spelling", "game_serial": "SLUS-12345",
+             "path": "z.png", "folder": "World"},
+            {"game": "Middle game", "path": "m.png"},
+            {"game": "Alpha spelling", "game_serial": "SLUS-12345",
+             "path": "a.png", "folder": "Objects"},
+        ])
+        original = [row["file_name"] for row in catalog.textures]
+        with tempfile.TemporaryDirectory() as temporary:
+            for suffix in (".json", ".csv", ".txt"):
+                with self.subTest(suffix=suffix):
+                    path = Path(temporary) / ("catalog" + suffix)
+                    catalog.save(path)
+                    loaded = TextureCatalog.load(path)
+                    self.assertEqual(
+                        [row["file_name"] for row in loaded.textures],
+                        ["a.png", "z.png", "m.png"],
+                    )
+        self.assertEqual([row["file_name"] for row in catalog.textures], original)

@@ -464,10 +464,13 @@ class TextureCatalog:
     def save(self, filename: str | Path) -> None:
         path = Path(filename)
         path.parent.mkdir(parents=True, exist_ok=True)
+        _, labels = self._game_groups()
+        group_labels = {identity: label for label, identity in labels.items()}
         textures = sorted(
             self.textures,
             key=lambda entry: (
-                entry["game"].casefold(), entry["folder"].casefold(),
+                group_labels[_game_identity(entry)].casefold(),
+                _game_identity(entry), entry["folder"].casefold(),
                 entry["file_name"].casefold(), entry["path"].casefold(), entry["id"],
             ),
         )

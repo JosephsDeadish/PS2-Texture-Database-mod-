@@ -106,8 +106,9 @@ while the workflow run is available.
   existing folder or mark it unfiled.
 - Save a catalog as JSON (recommended), CSV, or tab-separated `.txt`. JSON and
   tabular files can be opened in an editor or spreadsheet and re-imported.
-  Entries are saved in game, folder, and filename order, without changing the
-  current view. Empty folders are preserved in each format. The separate readable
+  Entries are saved by game identity, folder, and filename, keeping spelling
+  variants of the same serial together without changing the current view.
+  Empty folders are preserved in each format. The separate readable
   text report groups all textures by game identity (normalized serial, or exact
   name when serial-less), then database folder or unfiled. It includes each
   record's identifiers, source and available annotations, with multiline notes
