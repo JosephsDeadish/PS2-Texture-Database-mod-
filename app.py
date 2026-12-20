@@ -496,6 +496,48 @@ class TextureCatalog:
             merged += 1
         return added, merged
 
+    def compare(self, other: "TextureCatalog") -> dict[str, Any]:
+        """Summarize additions and metadata differences without changing either catalog."""
+        current_by_key = {_entry_key(entry): entry for entry in self.textures}
+        new_textures: list[dict[str, str]] = []
+        differences: list[dict[str, Any]] = []
+        shared = 0
+        fields = (
+            ("description", "description"),
+            ("tags", "tags"),
+            ("folder", "folder"),
+            ("width", "width"),
+            ("height", "height"),
+            ("alpha", "alpha channel"),
+            ("alpha_behavior", "in-game alpha behavior"),
+            ("alpha_notes", "alpha notes"),
+        )
+        for incoming in other.textures:
+            current = current_by_key.get(_entry_key(incoming))
+            if current is None:
+                new_textures.append({
+                    "game": incoming["game"],
+                    "file_name": incoming["file_name"],
+                })
+                continue
+            shared += 1
+            changed_fields = [
+                label for field, label in fields if current[field] != incoming[field]
+            ]
+            if changed_fields:
+                differences.append({
+                    "game": incoming["game"],
+                    "file_name": incoming["file_name"],
+                    "fields": changed_fields,
+                })
+        return {
+            "new_count": len(new_textures),
+            "shared_count": shared,
+            "different_count": len(differences),
+            "new_textures": new_textures,
+            "differences": differences,
+        }
+
     def search(self, query: str = "", game: str = "All games") -> list[dict[str, Any]]:
         words = query.casefold().split()
         return [
@@ -531,6 +573,7 @@ class TextureDatabaseApp:
         file_menu.add_command(label="Save database as…", command=self.save_as)
         file_menu.add_separator()
         file_menu.add_command(label="Import and merge database…", command=self.merge_database)
+        file_menu.add_command(label="Compare database…", command=self.compare_database)
         file_menu.add_command(label="Export readable text report…", command=self.export_report)
         file_menu.add_separator()
         file_menu.add_command(label="Exit", command=self.close)
@@ -815,6 +858,40 @@ class TextureDatabaseApp:
             "Merge complete",
             f"Added {added} textures; combined details for {merged} matching textures.",
         )
+
+    def compare_database(self) -> None:
+        filename = filedialog.askopenfilename(
+            title="Choose a database to compare",
+            filetypes=(("Database files", "*.json *.csv *.txt"), ("All files", "*.*")),
+        )
+        if not filename:
+            return
+        try:
+            other = TextureCatalog.load(filename)
+        except (OSError, ValueError, json.JSONDecodeError, csv.Error) as error:
+            messagebox.showerror("Could not compare database", str(error))
+            return
+        result = self.catalog.compare(other)
+        lines = [
+            f'Textures only in the selected database: {result["new_count"]}',
+            f'Matching textures: {result["shared_count"]}',
+            f'Matching textures with metadata differences: {result["different_count"]}',
+        ]
+        if result["new_textures"]:
+            lines.extend(("", "New texture examples:"))
+            for entry in result["new_textures"][:5]:
+                lines.append(f'  {entry["game"]}: {entry["file_name"]}')
+            if result["new_count"] > 5:
+                lines.append(f'  …and {result["new_count"] - 5} more')
+        if result["differences"]:
+            lines.extend(("", "Metadata difference examples:"))
+            for entry in result["differences"][:5]:
+                lines.append(
+                    f'  {entry["game"]}: {entry["file_name"]} — {", ".join(entry["fields"])}'
+                )
+            if result["different_count"] > 5:
+                lines.append(f'  …and {result["different_count"] - 5} more')
+        messagebox.showinfo("Database comparison", "\n".join(lines))
 
     def export_report(self) -> None:
         filename = filedialog.asksaveasfilename(

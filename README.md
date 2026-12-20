@@ -44,6 +44,10 @@ itself has no third-party Python dependencies.
   content in the same game is kept once (using SHA-256 when available), while
   distinct descriptions and tags are combined. Identical textures can still
   belong to different games.
+- **Compare database** previews which textures are new, which match, and where
+  matching records have different descriptions, tags, folders, dimensions, or
+  alpha annotations. Comparing does not alter either database; use Import and
+  merge afterward if you want to combine them.
 - Keep each game in its own database if desired, then merge those files into a
   master database at any time.
 - Unsaved edits are shown in the window title and status bar. Opening another

@@ -122,6 +122,45 @@ class TextureCatalogTests(unittest.TestCase):
         self.assertIn("Merged report: Transparent pixels disappear", entry["alpha_notes"])
         self.assertIn("Merged report: Alpha ignored / renders black", entry["alpha_notes"])
 
+    def test_compare_reports_new_shared_and_changed_records_without_mutation(self):
+        current = TextureCatalog([
+            {
+                "game": "Game", "path": "/first/shared.png", "sha256": "shared-hash",
+                "description": "wood chair", "tags": ["chair"],
+            },
+            {"game": "Game", "path": "/first/old.png", "sha256": "old-hash"},
+        ])
+        other = TextureCatalog([
+            {
+                "game": "Game", "path": "/second/shared.png", "sha256": "shared-hash",
+                "description": "wood chair", "tags": ["chair", "furniture"],
+            },
+            {"game": "Game", "path": "/second/new.png", "sha256": "new-hash"},
+        ])
+        original_current = [entry.copy() for entry in current.textures]
+        original_other = [entry.copy() for entry in other.textures]
+
+        result = current.compare(other)
+
+        self.assertEqual(result["new_count"], 1)
+        self.assertEqual(result["shared_count"], 1)
+        self.assertEqual(result["different_count"], 1)
+        self.assertEqual(result["new_textures"], [{"game": "Game", "file_name": "new.png"}])
+        self.assertEqual(result["differences"][0]["fields"], ["tags"])
+        self.assertEqual(current.textures, original_current)
+        self.assertEqual(other.textures, original_other)
+
+    def test_compare_uses_game_and_content_identity(self):
+        current = TextureCatalog([{
+            "game": "Game A", "path": "texture.png", "sha256": "same-hash",
+        }])
+        other = TextureCatalog([
+            {"game": "Game B", "path": "copy.png", "sha256": "same-hash"},
+            {"game": "Game A", "path": "copy.png", "sha256": "same-hash"},
+        ])
+        result = current.compare(other)
+        self.assertEqual((result["new_count"], result["shared_count"]), (1, 1))
+
     def test_add_uses_digest_for_per_game_duplicate_detection(self):
         catalog = TextureCatalog()
         _, added_first = catalog.add({"game": "Game", "path": "a.png", "sha256": "abc"})
