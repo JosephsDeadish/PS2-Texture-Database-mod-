@@ -1,2 +1,51 @@
-# PS2-Texture-Database-mod-
-PS2 Texture Database mod 
+# PS2 Texture Database
+
+A local desktop catalog for organizing and finding PlayStation 2 game textures.
+The application uses Python's standard library only; it does not need a network
+connection, package installation, or external image editor.
+
+## Run
+
+Install Python 3.10 or newer with Tk support, then run:
+
+```sh
+python app.py
+```
+
+On some Linux distributions Tk is packaged separately from Python. The program
+itself has no third-party Python dependencies.
+
+## Use
+
+- **Scan folder** recursively finds common image formats and PS2 `.tm2` / `.tex`
+  files, guesses a description from each filename and its parent folders, and
+  records the file path, size, hash, and available width, height, and alpha
+  metadata. Unknown format metadata is left as `Unknown`.
+- **Add texture file** adds one file when it is outside the folder you want to
+  scan. Select a row to edit its game, description, tags, and database subfolder.
+- Search terms match across the game, filename, path, description, tags, and
+  subfolder. Multiple words narrow the results; the game selector filters them.
+- Create nested database folders using names such as `World/Grass`. These are
+  catalog labels; original texture files are not moved or changed.
+- Save a catalog as JSON (recommended), CSV, or tab-separated `.txt`. JSON and
+  tabular files can be opened in an editor or spreadsheet and re-imported.
+  Empty folders are preserved in each format. The separate text report is for
+  easy reading and is not an editable database.
+- **Import and merge** combines another user's or game's database. Matching
+  content in the same game is kept once (using SHA-256 when available), while
+  distinct descriptions and tags are combined. Identical textures can still
+  belong to different games.
+- Keep each game in its own database if desired, then merge those files into a
+  master database at any time.
+
+The database stores catalog records and paths; it does not copy texture assets.
+Moving a texture later may make its saved path stale, but the catalog record
+and searchable metadata remain available.
+
+## Tests
+
+Run the dependency-free tests with:
+
+```sh
+python -m unittest -v
+```

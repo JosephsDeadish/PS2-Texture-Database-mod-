@@ -1,0 +1,99 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from app import TextureCatalog, image_metadata
+
+
+class TextureCatalogTests(unittest.TestCase):
+    def test_scans_images_and_records_png_dimensions_and_alpha(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            image = root / "World" / "grass.png"
+            image.parent.mkdir()
+            image.write_bytes(
+                b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR"
+                + (16).to_bytes(4, "big") + (8).to_bytes(4, "big")
+                + bytes((8, 6, 0, 0, 0)) + b"\x00\x00\x00\x00"
+                + b"\x00\x00\x00\x00IEND\xaeB`\x82"
+            )
+            catalog = TextureCatalog()
+            added, skipped = catalog.scan(root, "Example Game")
+            self.assertEqual((added, skipped), (1, 0))
+            entry = catalog.textures[0]
+            self.assertEqual((entry["width"], entry["height"], entry["alpha"]), (16, 8, True))
+            self.assertEqual(entry["folder"], "World")
+            self.assertIn("grass", entry["description"])
+
+    def test_search_matches_words_across_game_description_and_tags(self):
+        catalog = TextureCatalog([{
+            "game": "The Sims", "path": "textures/chair.png",
+            "description": "wooden dining chair", "tags": ["furniture", "interior"],
+        }])
+        self.assertEqual(len(catalog.search("sims chair")), 1)
+        self.assertEqual(len(catalog.search("wood furniture")), 1)
+        self.assertEqual(len(catalog.search("wood grass")), 0)
+
+    def test_merge_deduplicates_content_and_combines_user_metadata(self):
+        first = TextureCatalog([{
+            "game": "Game", "path": "/first/texture.png", "sha256": "abc",
+            "description": "green grass", "tags": ["nature"],
+        }])
+        second = TextureCatalog([{
+            "game": "game", "path": "/second/texture.png", "sha256": "abc",
+            "description": "lawn", "tags": ["outdoors"],
+        }])
+        added, merged = first.merge(second)
+        self.assertEqual((added, merged), (0, 1))
+        self.assertEqual(len(first.textures), 1)
+        self.assertEqual(first.textures[0]["tags"], ["nature", "outdoors"])
+        self.assertIn("lawn", first.textures[0]["description"])
+
+    def test_json_and_csv_round_trip_include_folders(self):
+        catalog = TextureCatalog([{
+            "game": "Game", "path": "textures/a.png", "tags": ["red", "tree"],
+            "folder": "World/Trees", "width": 64, "height": 32, "alpha": False,
+        }], ["Empty folder"])
+        with tempfile.TemporaryDirectory() as temporary:
+            for suffix in (".json", ".csv", ".txt"):
+                destination = Path(temporary) / f"catalog{suffix}"
+                catalog.save(destination)
+                loaded = TextureCatalog.load(destination)
+                self.assertEqual(loaded.textures[0]["tags"], ["red", "tree"])
+                self.assertEqual(loaded.textures[0]["alpha"], False)
+                self.assertIn("Empty folder", loaded.folders)
+                self.assertIn("World/Trees", loaded.folders)
+                self.assertEqual(loaded.textures[0]["width"], 64)
+
+    def test_add_uses_digest_for_per_game_duplicate_detection(self):
+        catalog = TextureCatalog()
+        _, added_first = catalog.add({"game": "Game", "path": "a.png", "sha256": "abc"})
+        _, added_duplicate = catalog.add({"game": "Game", "path": "renamed.png", "sha256": "abc"})
+        _, added_other_game = catalog.add({"game": "Other", "path": "a.png", "sha256": "abc"})
+        self.assertEqual((added_first, added_duplicate, added_other_game), (True, False, True))
+
+    def test_loading_duplicate_rows_keeps_one_and_combines_metadata(self):
+        catalog = TextureCatalog([
+            {"game": "Game", "path": "a.png", "sha256": "abc", "tags": ["grass"]},
+            {"game": "game", "path": "renamed.png", "sha256": "abc", "tags": ["green"]},
+        ])
+        self.assertEqual(len(catalog.textures), 1)
+        self.assertEqual(catalog.textures[0]["tags"], ["grass", "green"])
+
+
+class ImageMetadataTests(unittest.TestCase):
+    def test_png_parser_handles_transparency_chunk(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            image = Path(temporary) / "palette.png"
+            image.write_bytes(
+                b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR"
+                + (3).to_bytes(4, "big") + (2).to_bytes(4, "big")
+                + bytes((8, 3, 0, 0, 0)) + b"\x00\x00\x00\x00"
+                + b"\x00\x00\x00\x01tRNS\x00\x00\x00\x00\x00"
+                + b"\x00\x00\x00\x00IDAT"
+            )
+            self.assertEqual(image_metadata(image), {"width": 3, "height": 2, "alpha": True})
+
+
+if __name__ == "__main__":
+    unittest.main()
