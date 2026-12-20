@@ -753,7 +753,7 @@ class TextureCatalog:
             fields = " ".join(
                 [entry["game_serial"], entry["source_kind"], entry["file_name"],
                  entry["path"], entry["description"], " ".join(entry["tags"]),
-                 entry["folder"], entry["alpha_behavior"], entry["alpha_notes"]]
+                 entry["folder"], entry["alpha_behavior"], entry["alpha_notes"], entry["sha256"]]
             ).casefold()
             return all(word in fields for word in remaining)
 
@@ -1019,7 +1019,7 @@ class TextureDatabaseApp:
         self.search_var = tk.StringVar()
         search = ttk.Entry(searchbar, textvariable=self.search_var)
         search.pack(side="left", fill="x", expand=True, padx=(8, 12))
-        self._attach_tooltip(search, "Search game names, texture filenames, tags, and descriptions.")
+        self._attach_tooltip(search, "Search game names, filenames, hashes, tags, and descriptions.")
         self._bind_copy_menu(search, editable=True)
         self.search_var.trace_add("write", lambda *_: self.reset_page())
         ttk.Label(searchbar, text="Game").pack(side="left")

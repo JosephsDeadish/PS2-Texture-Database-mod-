@@ -75,7 +75,7 @@ while the workflow run is available.
   transparency working, alpha being ignored/appearing black, or a
   game-specific result. Conflicting reports from merged catalogs are preserved
   in notes for review; older records default to “Unknown / not tested.”
-- Search terms match across the game, filename, path, description, tags, and
+- Search terms match across the game, filename, file SHA-256, path, description, tags, and
   subfolder. Multiple words narrow the results; the game and folder selectors
   filter them. The game selector groups records with the same normalized serial
   under one deterministic label, even when their game names differ; different

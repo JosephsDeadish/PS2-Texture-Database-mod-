@@ -189,6 +189,18 @@ class TextureCatalogTests(unittest.TestCase):
         self.assertEqual(len(catalog.search("wood furniture")), 1)
         self.assertEqual(len(catalog.search("wood grass")), 0)
 
+    def test_search_matches_file_hash_with_other_filters(self):
+        catalog = TextureCatalog([
+            {"game": "Game", "path": "a.png", "sha256": "abc123def456", "folder": "World"},
+            {"game": "Game", "path": "b.png", "sha256": "789abcdef000", "folder": "Other"},
+            {"game": "Other", "path": "c.png", "sha256": "abc123def456", "folder": "World"},
+        ])
+        self.assertEqual(
+            [entry["file_name"] for entry in catalog.search("ABC123", game="Game", folder="World")],
+            ["a.png"],
+        )
+        self.assertEqual([entry["file_name"] for entry in catalog.search("def456 b.png")], [])
+
     def test_merge_deduplicates_content_and_combines_user_metadata(self):
         first = TextureCatalog([{
             "game": "Game", "path": "/first/texture.png", "sha256": "abc",
