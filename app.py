@@ -277,6 +277,42 @@ def _guess_description(path: Path, root: Path) -> str:
     return " / ".join(part for part in labels if part and part != ".")
 
 
+def sort_textures(
+    entries: Iterable[dict[str, Any]], column: str, descending: bool = False
+) -> list[dict[str, Any]]:
+    fields = {
+        "game": ("game",),
+        "file": ("file_name",),
+        "folder": ("folder",),
+        "file_status": ("path",),
+        "size": ("width", "height"),
+        "alpha": ("alpha",),
+    }
+    if column not in fields:
+        raise ValueError(f"Unknown texture sort column: {column}")
+
+    def value(entry: dict[str, Any]) -> Any:
+        if column == "file_status":
+            return TextureCatalog.file_available(entry)
+        parts = tuple(entry[field] for field in fields[column])
+        if column == "alpha":
+            return None if parts[0] is None else parts[0]
+        if column == "size":
+            return None if any(part is None for part in parts) else parts
+        return parts[0].casefold()
+
+    known: list[tuple[Any, dict[str, Any]]] = []
+    unknown: list[dict[str, Any]] = []
+    for entry in entries:
+        item_value = value(entry)
+        if item_value is None or item_value == "":
+            unknown.append(entry)
+        else:
+            known.append((item_value, entry))
+    known.sort(key=lambda item: item[0], reverse=descending)
+    return [entry for _, entry in known] + unknown
+
+
 class TextureCatalog:
     """In-memory database with import, export, scanning, and deduplicating merge."""
 
@@ -588,6 +624,8 @@ class TextureDatabaseApp:
         self.database_path: Path | None = None
         self._detail_id: str | None = None
         self._build_ui()
+        self.sort_column = "game"
+        self.sort_descending = False
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.refresh()
 
@@ -637,13 +675,21 @@ class TextureDatabaseApp:
         pane.add(left, weight=3)
         pane.add(right, weight=2)
         columns = ("game", "file", "size", "alpha", "file_status", "folder")
+        self.column_labels = {
+            "game": "Game",
+            "file": "Texture",
+            "size": "Dimensions",
+            "alpha": "Alpha",
+            "file_status": "Source file",
+            "folder": "Database folder",
+        }
         self.table = ttk.Treeview(left, columns=columns, show="headings", selectmode="browse")
         for column, title, width in (
             ("game", "Game", 150), ("file", "Texture", 210), ("size", "Dimensions", 90),
             ("alpha", "Alpha", 65), ("file_status", "Source file", 80),
             ("folder", "Database folder", 150),
         ):
-            self.table.heading(column, text=title)
+            self.table.heading(column, text=title, command=lambda col=column: self.sort_by(col))
             self.table.column(column, width=width, minwidth=55)
         scrollbar = ttk.Scrollbar(left, orient="vertical", command=self.table.yview)
         self.table.configure(yscrollcommand=scrollbar.set)
@@ -716,9 +762,14 @@ class TextureDatabaseApp:
         self.folder_filter["values"] = folder_options
         self.folder_filter.set(current_folder if current_folder in folder_options else "All folders")
         self.folder_picker["values"] = [UNFILED_LABEL, *self.catalog.folders]
-        for entry in self.catalog.search(
-            self.search_var.get(), self.game_filter.get(), self.folder_filter.get()
-        ):
+        results = sort_textures(
+            self.catalog.search(
+                self.search_var.get(), self.game_filter.get(), self.folder_filter.get()
+            ),
+            self.sort_column,
+            self.sort_descending,
+        )
+        for entry in results:
             dimensions = (f'{entry["width"]}×{entry["height"]}'
                           if entry["width"] and entry["height"] else "Unknown")
             alpha = "Yes" if entry["alpha"] is True else "No" if entry["alpha"] is False else "Unknown"
@@ -730,14 +781,26 @@ class TextureDatabaseApp:
             self.table.selection_set(selected)
         self.status.set(
             f"{len(self.catalog.textures)} textures · {len(games)} games · "
-            f"{len(self.catalog.folders)} folders"
+            f"{len(self.catalog.folders)} folders · Showing {len(results)}"
+            + ("" if results else " · No matches — adjust the search or filters")
             + (" · Unsaved changes" if self.catalog.is_dirty else "")
             + (f" · {self.database_path}" if self.database_path else " · New database")
         )
+        for column, label in self.column_labels.items():
+            marker = (" ▼" if self.sort_descending else " ▲") if column == self.sort_column else ""
+            self.table.heading(column, text=label + marker)
         self.root.title(
             ("* " if self.catalog.is_dirty else "") + "PS2 Texture Database"
             + (f" — {self.database_path.name}" if self.database_path else "")
         )
+
+    def sort_by(self, column: str) -> None:
+        if column == self.sort_column:
+            self.sort_descending = not self.sort_descending
+        else:
+            self.sort_column = column
+            self.sort_descending = False
+        self.refresh()
 
     def _selected_entry(self) -> dict[str, Any] | None:
         selected = self.table.selection()

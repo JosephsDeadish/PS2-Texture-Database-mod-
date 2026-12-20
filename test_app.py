@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import app
-from app import TextureCatalog, TextureDatabaseApp, image_metadata
+from app import TextureCatalog, TextureDatabaseApp, image_metadata, sort_textures
 
 
 class TextureCatalogTests(unittest.TestCase):
@@ -211,6 +211,32 @@ class TextureCatalogTests(unittest.TestCase):
         self.assertEqual([entry["file_name"] for entry in catalog.search(folder="(Unfiled)")], ["misc.png"])
         self.assertEqual(catalog.search(folder="Empty"), [])
         self.assertEqual(len(catalog.search(folder="All folders")), 3)
+
+    def test_sorting_uses_numeric_dimensions_and_keeps_unknown_last(self):
+        catalog = TextureCatalog([
+            {"game": "Game", "path": "wide.png", "width": 256, "height": 64},
+            {"game": "Game", "path": "small.png", "width": 64, "height": 128},
+            {"game": "Game", "path": "unknown.png"},
+        ])
+        original_order = [row["id"] for row in catalog.textures]
+        ascending = sort_textures(catalog.textures, "size")
+        descending = sort_textures(catalog.textures, "size", descending=True)
+        self.assertEqual([row["file_name"] for row in ascending], ["small.png", "wide.png", "unknown.png"])
+        self.assertEqual([row["file_name"] for row in descending], ["wide.png", "small.png", "unknown.png"])
+        self.assertEqual([row["id"] for row in catalog.textures], original_order)
+
+    def test_sorting_alpha_keeps_unknown_last_for_both_directions(self):
+        catalog = TextureCatalog([
+            {"game": "Game", "path": "unknown.png", "alpha": None},
+            {"game": "Game", "path": "yes.png", "alpha": True},
+            {"game": "Game", "path": "no.png", "alpha": False},
+        ])
+        for descending in (False, True):
+            with self.subTest(descending=descending):
+                ordered = sort_textures(catalog.textures, "alpha", descending)
+                self.assertEqual(ordered[-1]["file_name"], "unknown.png")
+        with self.assertRaisesRegex(ValueError, "Unknown texture sort column"):
+            sort_textures(catalog.textures, "unsupported")
 
     def test_catalog_tracks_changes_until_successful_save(self):
         catalog = TextureCatalog()

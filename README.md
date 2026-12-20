@@ -38,6 +38,9 @@ itself has no third-party Python dependencies.
   subfolder. Multiple words narrow the results; the game and folder selectors
   filter them. The folder selector includes unfiled textures and keeps empty
   folders visible so they can be assigned later.
+- Click a table heading to sort by game, filename, dimensions, alpha, source
+  availability, or folder; click it again to reverse the order. Unknown values
+  stay at the end, and sorting only changes the displayed order.
 - Create nested database folders using names such as `World/Grass`. These are
   catalog labels; original texture files are not moved or changed. Use the
   quick folder assignment selector on a selected texture to place it in an
