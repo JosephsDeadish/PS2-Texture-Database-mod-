@@ -15,6 +15,28 @@ python app.py
 On some Linux distributions Tk is packaged separately from Python. The program
 itself has no third-party Python dependencies.
 
+## Download a ready-to-run app
+
+Every push, pull request, and manual run builds standalone applications for
+Windows, Linux, and macOS:
+
+1. Open this repository's **Actions** tab and select **Build desktop app**.
+2. Open the latest successful run for your branch.
+3. Download the matching artifact under **Artifacts**:
+   `ps2-texture-database-windows`, `ps2-texture-database-linux`, or
+   `ps2-texture-database-macos`.
+4. On Windows, run `PS2TextureDatabase.exe`. On Linux, extract the `.tar.gz`
+   and run `PS2TextureDatabase`. On macOS, extract the ZIP and open
+   `PS2TextureDatabase.app`.
+
+The app and Python/Tk runtime are bundled; Python and third-party packages are
+not needed on the test computer. Builds are unsigned, so the operating system
+may show its usual first-run security warning. Linux builds require a compatible
+system display environment and system libraries, and may not run on older
+distributions. The macOS build targets the architecture of GitHub's macOS
+runner. These CI artifacts are temporary (kept for 90 days), so download them
+while the workflow run is available.
+
 ## Use
 
 - **Scan folder** recursively finds common image formats and PS2 `.tm2` / `.tex`
