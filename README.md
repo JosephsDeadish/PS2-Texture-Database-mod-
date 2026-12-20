@@ -108,6 +108,10 @@ while the workflow run is available.
   current view. Empty folders are preserved in each format. The separate text
   report is for easy reading and is not an editable database.
 - **Import and merge** combines another user's or game's database. Matching
+  records are previewed before confirmation, including metadata differences;
+  matching metadata is combined and conflicts may be reported. Proceeding
+  discards unsaved texture detail edits; canceling leaves them untouched.
+  Source files are not changed. Matching
   content with the same game serial is kept once even if game names are spelled
   differently; otherwise names must match. Matching uses the file SHA-256 when
   available, or its path when not. Identical textures can belong to different
