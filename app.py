@@ -267,6 +267,29 @@ def _suggest_game_title(
             or title_from_serial_folder(folder) or serial)
 
 
+def _load_serial_title_mapping(path: str | Path) -> dict[str, str]:
+    """Read and validate a complete serial/title CSV before returning it."""
+    titles: dict[str, str] = {}
+    with open(path, encoding="utf-8-sig", newline="") as stream:
+        reader = csv.reader(stream, strict=True)
+        header = next(reader, None)
+        if not header or [field.strip().casefold() for field in header] != ["serial", "title"]:
+            raise ValueError("CSV must have the headers serial,title.")
+        for row in reader:
+            if len(row) != 2:
+                raise ValueError(f"Line {reader.line_num}: expected a serial and title.")
+            serial = normalize_serial(row[0])
+            title = row[1].strip()
+            if not serial:
+                raise ValueError(f"Line {reader.line_num}: invalid serial {row[0]!r}.")
+            if not title:
+                raise ValueError(f"Line {reader.line_num}: title must not be blank.")
+            if serial in titles and titles[serial].casefold() != title.casefold():
+                raise ValueError(f"Line {reader.line_num}: conflicting titles for {serial}.")
+            titles.setdefault(serial, title)
+    return titles
+
+
 def _combine_metadata(
     current: dict[str, Any], incoming: dict[str, Any], combine_descriptions: bool = True
 ) -> None:
@@ -965,6 +988,7 @@ class TextureDatabaseApp:
             except tk.TclError:
                 pass
         self.catalog = TextureCatalog()
+        self._user_title_mapping: dict[str, str] = {}
         self.database_path: Path | None = None
         self._detail_id: str | None = None
         self._scan_active = False
@@ -991,6 +1015,7 @@ class TextureDatabaseApp:
         file_menu.add_command(label="Save database as…", command=self.save_as)
         file_menu.add_separator()
         file_menu.add_command(label="Import and merge database…", command=self.merge_database)
+        file_menu.add_command(label="Load serial/title mapping…", command=self.load_serial_title_mapping)
         file_menu.add_command(label="Compare database…", command=self.compare_database)
         file_menu.add_command(label="Export selected game database…", command=self.export_game_database)
         file_menu.add_command(label="Assign serial to selected game…", command=self.assign_game_serial)
@@ -1694,6 +1719,34 @@ class TextureDatabaseApp:
         self._detail_id = None
         self.on_select()
 
+    def load_serial_title_mapping(self) -> None:
+        filename = filedialog.askopenfilename(
+            title="Load serial/title mapping",
+            filetypes=(("CSV files", "*.csv"), ("All files", "*.*")),
+        )
+        if not filename:
+            return
+        try:
+            titles = _load_serial_title_mapping(filename)
+        except (OSError, UnicodeError, ValueError, csv.Error) as error:
+            messagebox.showerror("Could not load serial/title mapping", str(error), parent=self.root)
+            return
+        self._user_title_mapping = titles
+        count = len(titles)
+        messagebox.showinfo(
+            "Serial/title mapping loaded",
+            f"Loaded {count} serial/title {'mapping' if count == 1 else 'mappings'} "
+            "for this app session only.",
+            parent=self.root,
+        )
+
+    def _title_suggestions(self) -> dict[str, str]:
+        titles = dict(getattr(self, "_user_title_mapping", {}))
+        catalog = getattr(self, "catalog", None)
+        if catalog is not None:
+            titles.update(catalog.serial_title_suggestions())
+        return titles
+
     def open_database(self) -> None:
         if self._scan_active:
             messagebox.showinfo(
@@ -2004,8 +2057,7 @@ class TextureDatabaseApp:
         folder = filedialog.askdirectory(title="Choose a texture folder to scan")
         if not folder:
             return
-        catalog = getattr(self, "catalog", None)
-        catalog_titles = catalog.serial_title_suggestions() if catalog is not None else {}
+        catalog_titles = self._title_suggestions()
         serial = extract_serial(folder)
         suggested_game = _suggest_game_title(serial, folder, catalog_titles) or AUTO_DETECT_GAME
         game = simpledialog.askstring(
@@ -2014,7 +2066,7 @@ class TextureDatabaseApp:
         )
         if not game or not game.strip():
             return
-        self._scan_title_suggestions = catalog.serial_title_suggestions() if catalog is not None else {}
+        self._scan_title_suggestions = self._title_suggestions()
         self._scan_include_replacements = (
             self.include_replacements.get() if hasattr(self, "include_replacements") else False
         )
@@ -2085,8 +2137,7 @@ class TextureDatabaseApp:
         if not filename:
             return
         serial = extract_serial(str(Path(filename).parent))
-        catalog = getattr(self, "catalog", None)
-        catalog_titles = catalog.serial_title_suggestions() if catalog is not None else {}
+        catalog_titles = self._title_suggestions()
         game = simpledialog.askstring(
             "Game name", "Which PS2 game is this texture for?",
             initialvalue=_suggest_game_title(serial, Path(filename).parent, catalog_titles) or "",

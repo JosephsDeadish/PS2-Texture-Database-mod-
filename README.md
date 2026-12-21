@@ -48,13 +48,27 @@ while the workflow run is available.
   unambiguous human title already in the catalog is suggested first, including
   for **Add texture file**. Case-only variants agree; different spellings are
   ambiguous, and generic unassigned or serial-only names are ignored. Otherwise,
-  the small built-in title list is used, followed by an unambiguous title next
+  a user-supplied mapping is used if available, then the small built-in title
+  list, followed by an unambiguous title next
   to the serial in a folder name. This is only a folder label, not a verified
   game title. Otherwise the serial remains visible as the game name. Suggestions
   use a snapshot taken when a scan starts and do not rename existing records.
   You can edit the game name and serial. Choose
   **Auto-detect from folders** when scanning a folder containing several games.
   Serial matching is based on folder names, not a verification of the game.
+- **File → Load serial/title mapping** loads an optional UTF-8 CSV (a BOM is
+  accepted), for example:
+
+  ```csv
+  serial,title
+  SLUS-12345,Game Name
+  ```
+
+  Serials are normalized; blank titles, invalid serials, and conflicting
+  duplicate titles reject the entire file. Case-only duplicate titles are
+  accepted. Loading replaces the prior mapping for this app session; a
+  header-only file clears it. The mapping is not saved in the database, and
+  loading it does not change existing records.
 - Folders named `dump`, `dumps`, `organized`, `organized dumps`, and similar
   recognized names are marked as dumps; `replacements` folders are marked as
   replacements. Replacement folders are skipped during scans unless **Include

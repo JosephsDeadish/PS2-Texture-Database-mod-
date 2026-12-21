@@ -1,4 +1,5 @@
 import copy
+import csv
 import queue
 import tempfile
 import threading
@@ -6,10 +7,140 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from app import AUTO_DETECT_GAME, TextureCatalog, TextureDatabaseApp
+from app import AUTO_DETECT_GAME, TextureCatalog, TextureDatabaseApp, _load_serial_title_mapping
 
 
 class CatalogIdentityTests(unittest.TestCase):
+    def test_serial_title_mapping_csv_validation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "titles.csv"
+            path.write_text(
+                '\ufeffserial,title\nslus_123.45,"A, Game"\nSLUS-12345,"a, game"\n'
+                'SLES-54321,Édition\n', encoding="utf-8"
+            )
+            self.assertEqual(_load_serial_title_mapping(path),
+                             {"SLUS-12345": "A, Game", "SLES-54321": "Édition"})
+            for content in (
+                "", "wrong,title\nSLUS-12345,Game\n", "serial,title\ninvalid,Game\n",
+                "serial,title\nSLUS-12345,  \n", "serial,title\nSLUS-12345\n",
+                "serial,title\nSLUS-12345,Game,extra\n",
+                "serial,title\nSLUS-12345,Game\nslus_123.45,Other\n",
+                'serial,title\nSLUS-12345,"unterminated\n',
+            ):
+                with self.subTest(content=content):
+                    path.write_text(content, encoding="utf-8")
+                    with self.assertRaises((ValueError, csv.Error)):
+                        _load_serial_title_mapping(path)
+
+    def test_load_mapping_is_atomic_session_only_and_cancel_safe(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "titles.csv"
+            window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+            window.root = Mock()
+            window.catalog = TextureCatalog([{"game": "Existing", "path": "old"}])
+            window._user_title_mapping = {"SLUS-99999": "Previous"}
+            before = copy.deepcopy(window.catalog.textures)
+            with patch("app.filedialog") as dialogs, patch("app.messagebox") as messages:
+                dialogs.askopenfilename.return_value = ""
+                window.load_serial_title_mapping()
+                self.assertEqual(window._user_title_mapping, {"SLUS-99999": "Previous"})
+                messages.showinfo.assert_not_called()
+                dialogs.askopenfilename.return_value = str(path)
+                for content in (b"serial,title\nSLUS-12345,New\nbad,Invalid\n",
+                                b"serial,title\n\xff,Invalid\n"):
+                    path.write_bytes(content)
+                    window.load_serial_title_mapping()
+                    self.assertEqual(window._user_title_mapping, {"SLUS-99999": "Previous"})
+                self.assertEqual(messages.showerror.call_count, 2)
+                messages.showinfo.assert_not_called()
+                path.write_text("serial,title\nSLUS-12345,New\nslus_123.45,new\n",
+                                encoding="utf-8")
+                window.load_serial_title_mapping()
+                messages.showinfo.assert_called_once_with(
+                    "Serial/title mapping loaded",
+                    "Loaded 1 serial/title mapping for this app session only.",
+                    parent=window.root,
+                )
+            self.assertEqual(window._user_title_mapping, {"SLUS-12345": "New"})
+            self.assertEqual(window.catalog.textures, before)
+            self.assertFalse(window.catalog.is_dirty)
+
+    def test_mapping_used_in_single_folder_scan_and_added_file(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary) / "SLUS-20312 - Folder Title"
+            folder.mkdir()
+            path = folder / "texture.png"
+            path.write_bytes(b"texture")
+            window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+            window.catalog = TextureCatalog()
+            window._user_title_mapping = {"SLUS-20312": "Mapped GTA"}
+            window.root = Mock()
+            window._scan_active = False
+            window.refresh = Mock()
+            window.table = Mock()
+            window.on_select = Mock()
+            with patch("app.filedialog") as dialogs, patch("app.simpledialog") as prompts:
+                dialogs.askdirectory.return_value = str(folder)
+                prompts.askstring.return_value = None
+                window.scan_folder()
+                self.assertEqual(prompts.askstring.call_args.kwargs["initialvalue"], "Mapped GTA")
+                dialogs.askopenfilename.return_value = str(path)
+                prompts.askstring.side_effect = lambda *args, **kwargs: kwargs["initialvalue"]
+                window.add_file()
+            self.assertEqual(window.catalog.textures[0]["game"], "Mapped GTA")
+
+    def test_mapping_suggestions_and_worker_snapshot(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for serial in ("SLUS-20312", "SLES-12345", "SLUS-99999", "SCUS-97328"):
+                path = root / (serial + " - Folder Title") / "texture.png"
+                path.parent.mkdir()
+                path.write_bytes(serial.encode())
+            window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+            window.catalog = TextureCatalog([
+                {"game": "Catalog GTA", "game_serial": "SLUS-20312", "path": "old"},
+                {"game": "First", "game_serial": "SLES-12345", "path": "old-a"},
+                {"game": "Second", "game_serial": "SLES-12345", "path": "old-b"},
+            ])
+            before = copy.deepcopy(window.catalog.textures)
+            window._user_title_mapping = {
+                "SLUS-20312": "Mapped GTA", "SLES-12345": "Mapped Title",
+                "SLUS-99999": "Mapped Unknown",
+            }
+            window.root = Mock()
+            window.scan_button = Mock()
+            window.status = Mock()
+            window._scan_active = False
+            window._scan_results = queue.Queue()
+            real_thread = threading.Thread
+            with (patch("app.filedialog") as dialogs, patch("app.simpledialog") as prompts,
+                  patch("app.threading.Thread") as thread_type):
+                dialogs.askdirectory.return_value = str(root)
+                prompts.askstring.return_value = AUTO_DETECT_GAME
+                window.scan_folder()
+                args = thread_type.call_args.kwargs["args"]
+                window._user_title_mapping["SLES-12345"] = "Changed"
+                window.catalog.textures[0]["game"] = "Changed"
+                thread = real_thread(target=window._scan_folder_worker, args=args)
+                thread.start()
+                thread.join()
+                scanned, _, error = window._scan_results.get_nowait()
+                self.assertIsNone(error)
+                self.assertEqual(
+                    {entry["game_serial"]: entry["game"] for entry in scanned.textures},
+                    {"SLUS-20312": "Catalog GTA", "SLES-12345": "Mapped Title",
+                     "SLUS-99999": "Mapped Unknown", "SCUS-97328": "God of War"},
+                )
+                window.catalog.textures[0]["game"] = before[0]["game"]
+                dialogs.askopenfilename.return_value = str(
+                    root / "SLES-12345 - Folder Title" / "texture.png"
+                )
+                prompts.askstring.return_value = None
+                window.add_file()
+                self.assertEqual(prompts.askstring.call_args.kwargs["initialvalue"], "Changed")
+            self.assertEqual(window.catalog.textures, before)
+            self.assertFalse(window.catalog.is_dirty)
+
     def test_bulk_serial_assignment_rejects_invalid_selection_and_serial_without_changes(self):
         catalog = TextureCatalog([
             {"game": "Game", "game_serial": "", "path": "a.png"},
