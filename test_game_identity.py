@@ -140,12 +140,16 @@ class FolderTests(unittest.TestCase):
             ("/games/Texture_Dumps/World", "dump"),
             ("/games/Dump_Texture/World", "dump"),
             ("/games/Dumped Texture/World", "dump"),
+            ("/games/Textures Dumped/World", "dump"),
+            ("/games/Organized Dumped Textures/World", "dump"),
+            ("/games/Organised_Texture_Dumps/World", "dump"),
             ("/games/organized texture/World", "dump"),
             ("/games/organised texture/World", "dump"),
             ("/games/organized dumps/World", "dump"),
             ("/games/organised dumps/World", "dump"),
             (r"C:\games\Replacements\World", "replacement"),
             ("/games/replacement-textures/World", "replacement"),
+            ("/games/texture replacements/World", "replacement"),
         ):
             with self.subTest(path=path):
                 self.assertEqual(classify_folder(path), expected)

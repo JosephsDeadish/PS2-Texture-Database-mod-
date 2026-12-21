@@ -314,6 +314,21 @@ class CatalogIdentityTests(unittest.TestCase):
             self.assertEqual(catalog.textures[0]["file_name"], "direct.png")
             self.assertEqual(catalog.textures[0]["source_kind"], "dump")
 
+    def test_scan_classifies_additional_dump_and_replacement_folder_names(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for folder in ("SLUS-20312/Organized Dumped Textures",
+                           "SLUS-20312/Texture Replacements"):
+                path = root / folder / "texture.png"
+                path.parent.mkdir(parents=True)
+                path.write_bytes(folder.encode())
+            catalog = TextureCatalog()
+            self.assertEqual(catalog.scan(root, AUTO_DETECT_GAME), (1, 1))
+            entry = catalog.textures[0]
+            self.assertEqual(entry["source_kind"], "dump")
+            self.assertEqual(entry["game_serial"], "SLUS-20312")
+            self.assertEqual(entry["game"], "Grand Theft Auto III")
+
     def test_auto_scan_suggests_unverified_folder_label_only_for_unambiguous_serial(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
