@@ -67,8 +67,18 @@ while the workflow run is available.
   Serials are normalized; blank titles, invalid serials, and conflicting
   duplicate titles reject the entire file. Case-only duplicate titles are
   accepted. Loading replaces the prior mapping for this app session; a
-  header-only file clears it. The mapping is not saved in the database, and
-  loading it does not change existing records.
+  header-only file clears it. By default nothing is saved between sessions.
+  Choose **File → Remember current title mapping** to save a snapshot of the
+  validated mapping for future launches. Loading another CSV remains
+  session-only until you explicitly remember it again.
+  **File → Forget saved title mapping** removes that snapshot without changing
+  the current session. An unreadable or invalid saved mapping is ignored.
+  The mapping data (not its CSV path) is stored separately from catalogs in
+  the user's local config directory: `LOCALAPPDATA` on Windows (falling back
+  to `~/AppData/Local`), `~/Library/Application Support` on macOS, or an
+  absolute `XDG_CONFIG_HOME` on other systems (falling back to `~/.config`),
+  under `PS2-Texture-Database/title-mapping.json`. It is not saved in the
+  database, and loading or remembering it does not change existing records.
 - Folders named `dump`, `dumps`, `organized`, `organized dumps`, and similar
   recognized names are marked as dumps; `replacements` folders are marked as
   replacements. Replacement folders are skipped during scans unless **Include

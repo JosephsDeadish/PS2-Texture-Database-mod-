@@ -10,6 +10,8 @@ import os
 import queue
 import re
 import struct
+import sys
+import tempfile
 import threading
 import uuid
 from pathlib import Path
@@ -288,6 +290,75 @@ def _load_serial_title_mapping(path: str | Path) -> dict[str, str]:
                 raise ValueError(f"Line {reader.line_num}: conflicting titles for {serial}.")
             titles.setdefault(serial, title)
     return titles
+
+
+def _title_mapping_config_path() -> Path:
+    """Choose a per-user configuration location without depending on the cwd."""
+    if sys.platform == "win32":
+        configured = os.environ.get("LOCALAPPDATA", "")
+        base = (Path(configured) if configured and Path(configured).is_absolute()
+                else Path.home() / "AppData" / "Local")
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+    else:
+        configured = os.environ.get("XDG_CONFIG_HOME", "")
+        base = (Path(configured) if configured and Path(configured).is_absolute()
+                else Path.home() / ".config")
+    return base / "PS2-Texture-Database" / "title-mapping.json"
+
+
+def _validate_saved_title_mapping(data: Any) -> dict[str, str]:
+    if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 1:
+        raise ValueError("Invalid title mapping configuration.")
+    titles = data.get("titles")
+    if not isinstance(titles, dict):
+        raise ValueError("Invalid title mapping configuration.")
+    validated = {}
+    for serial, title in titles.items():
+        if (not isinstance(serial, str) or normalize_serial(serial) != serial
+                or not isinstance(title, str) or not title.strip() or title != title.strip()):
+            raise ValueError("Invalid title mapping configuration.")
+        validated[serial] = title
+    return validated
+
+
+def _read_saved_title_mapping() -> dict[str, str]:
+    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("Duplicate configuration key.")
+            result[key] = value
+        return result
+
+    try:
+        with _title_mapping_config_path().open(encoding="utf-8") as stream:
+            return _validate_saved_title_mapping(json.load(stream, object_pairs_hook=unique_object))
+    except (OSError, UnicodeError, ValueError, RecursionError, RuntimeError):
+        return {}
+
+
+def _save_title_mapping(titles: dict[str, str]) -> None:
+    data = {"version": 1, "titles": titles}
+    _validate_saved_title_mapping(data)
+    path = _title_mapping_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=".title-mapping-", delete=False
+        ) as stream:
+            temporary = Path(stream.name)
+            json.dump(data, stream, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _combine_metadata(
@@ -997,7 +1068,7 @@ class TextureDatabaseApp:
             except tk.TclError:
                 pass
         self.catalog = TextureCatalog()
-        self._user_title_mapping: dict[str, str] = {}
+        self._user_title_mapping: dict[str, str] = _read_saved_title_mapping()
         self.database_path: Path | None = None
         self._detail_id: str | None = None
         self._scan_active = False
@@ -1026,6 +1097,8 @@ class TextureDatabaseApp:
         file_menu.add_separator()
         file_menu.add_command(label="Import and merge database…", command=self.merge_database)
         file_menu.add_command(label="Load serial/title mapping…", command=self.load_serial_title_mapping)
+        file_menu.add_command(label="Remember current title mapping…", command=self.remember_title_mapping)
+        file_menu.add_command(label="Forget saved title mapping…", command=self.forget_title_mapping)
         file_menu.add_command(label="Compare database…", command=self.compare_database)
         file_menu.add_command(label="Export selected game database…", command=self.export_game_database)
         file_menu.add_command(label="Assign serial to selected game…", command=self.assign_game_serial)
@@ -1790,6 +1863,31 @@ class TextureDatabaseApp:
         if catalog is not None:
             titles.update(catalog.serial_title_suggestions())
         return titles
+
+    def remember_title_mapping(self) -> None:
+        try:
+            _save_title_mapping(self._user_title_mapping)
+        except (OSError, ValueError, RuntimeError) as error:
+            messagebox.showerror("Could not remember title mapping", str(error), parent=self.root)
+            return
+        messagebox.showinfo(
+            "Title mapping remembered",
+            "The current mapping will be loaded in future sessions. Later changes are session-only "
+            "unless you remember them again.",
+            parent=self.root,
+        )
+
+    def forget_title_mapping(self) -> None:
+        try:
+            _title_mapping_config_path().unlink(missing_ok=True)
+        except (OSError, RuntimeError) as error:
+            messagebox.showerror("Could not forget title mapping", str(error), parent=self.root)
+            return
+        messagebox.showinfo(
+            "Saved title mapping forgotten",
+            "The current session mapping has not been changed.",
+            parent=self.root,
+        )
 
     def open_database(self) -> None:
         if self._scan_active:
