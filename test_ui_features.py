@@ -18,7 +18,8 @@ class TextureReferenceFieldTests(unittest.TestCase):
             for name in ("game", "game_serial", "description", "tags", "folder", "alpha_behavior")
         }
         self.window.reference_vars = {
-            name: Mock() for name in ("filename", "texture_stem", "sha256", "source_kind")
+            name: Mock()
+            for name in ("filename", "texture_stem", "sha256", "source_kind", "serial_candidates")
         }
         self.window.folder_picker = Mock()
         self.window.alpha_notes_text = Mock()
@@ -52,10 +53,46 @@ class TextureReferenceFieldTests(unittest.TestCase):
         self.window.reference_vars["sha256"].set.assert_called_once_with(entry["sha256"])
         self.window.reference_vars["source_kind"].set.assert_called_once_with("Dump")
 
+    def test_folder_candidates_ignore_filename_and_support_windows_paths(self):
+        self.assertEqual(
+            app._serial_candidates_label("/textures/SLUS-12345.png"),
+            "No serial candidates found in parent folders.",
+        )
+        self.assertEqual(
+            app._serial_candidates_label(r"C:\Games\SLUS_123.45\textures\file.png"),
+            "Unverified folder candidate (display only; saved serial unchanged): SLUS-12345",
+        )
+
+    def test_folder_candidates_are_distinct_ordered_and_display_only(self):
+        path = r"C:\Games\SLUS-12345\SLUS_123.45\Other (SLES-54321)\file.png"
+        self.assertEqual(
+            app._serial_candidates_label(path),
+            "Unverified distinct folder candidates (display only; saved serial unchanged): "
+            "SLUS-12345, SLES-54321",
+        )
+
+    def test_folder_candidates_do_not_replace_an_explicit_game_serial(self):
+        entry = {
+            "id": "assigned", "path": r"C:\Games\SLES-54321\texture.png",
+            "file_name": "texture.png", "game": "Example", "game_serial": "SLUS-12345",
+            "source_kind": "dump", "description": "A texture", "tags": [], "folder": "",
+            "alpha_behavior": "Unknown / not tested", "alpha_notes": "", "sha256": "",
+        }
+        self.window._selected_entry = Mock(return_value=entry)
+
+        self.window.on_select()
+
+        self.window.detail_vars["game_serial"].set.assert_called_once_with("SLUS-12345")
+        self.window.reference_vars["serial_candidates"].set.assert_called_once_with(
+            "Unverified folder candidate (display only; saved serial unchanged): SLES-54321"
+        )
+        self.assertEqual(entry["game_serial"], "SLUS-12345")
+
     def test_clear_details_resets_reference_identifiers(self):
         self.window.detail_vars = {"game": Mock(), "game_serial": Mock()}
         self.window.reference_vars = {
-            name: Mock() for name in ("filename", "texture_stem", "sha256", "source_kind")
+            name: Mock()
+            for name in ("filename", "texture_stem", "sha256", "source_kind", "serial_candidates")
         }
 
         self.window.clear_details()

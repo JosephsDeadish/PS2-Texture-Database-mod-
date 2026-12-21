@@ -184,8 +184,14 @@ while the workflow run is available.
 - Use the upper-right button to switch between light and dark mode. Hover over
   controls for tips and right-click fields or table cells to copy. Texture
   details provide copy buttons for the filename, filename stem (often the
-  PCSX2 texture identifier), and file SHA-256; these are distinct identifiers.
-  Use the mouse wheel over the details panel to scroll through its fields.
+  PCSX2 texture identifier), file SHA-256, and serial candidates found in the
+  texture's parent folders. Candidate diagnostics recognize both Windows and
+  POSIX path separators, ignore the filename, and show distinct candidates
+  as unverified, informational suggestions; this details display does not
+  assign or modify the saved serial, including when it differs from a
+  candidate. Scanning may still assign an unambiguous serial as described
+  above. Use the mouse wheel over the details panel to scroll through its
+  fields.
 
 The database stores catalog records and paths; it does not copy texture assets.
 Moving a texture later may make its saved path stale, but the catalog record

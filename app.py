@@ -18,7 +18,8 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from game_identity import (
-    classify_folder, extract_serial, known_title, normalize_serial, title_from_serial_folder,
+    classify_folder, extract_serial, extract_serials, known_title, normalize_serial,
+    title_from_serial_folder,
 )
 
 try:
@@ -69,6 +70,27 @@ def _png_metadata(data: bytes) -> tuple[int | None, int | None, bool | None]:
             break
         offset += size + 12
     return width, height, has_alpha
+
+
+def _serial_candidates_from_parent_folders(path: str | os.PathLike[str]) -> tuple[str, ...]:
+    components = re.split(r"[/\\]", os.fspath(path))
+    return tuple(dict.fromkeys(
+        serial
+        for component in components[:-1]
+        for serial in extract_serials(component)
+    ))
+
+
+def _serial_candidates_label(path: str | os.PathLike[str]) -> str:
+    candidates = _serial_candidates_from_parent_folders(path)
+    if not candidates:
+        return "No serial candidates found in parent folders."
+    if len(candidates) == 1:
+        return f"Unverified folder candidate (display only; saved serial unchanged): {candidates[0]}"
+    return (
+        "Unverified distinct folder candidates (display only; saved serial unchanged): "
+        + ", ".join(candidates)
+    )
 
 
 def _jpeg_dimensions(data: bytes) -> tuple[int | None, int | None]:
@@ -1276,7 +1298,7 @@ class TextureDatabaseApp:
         }
         self.reference_vars = {
             name: tk.StringVar()
-            for name in ("filename", "texture_stem", "sha256", "source_kind")
+            for name in ("filename", "texture_stem", "sha256", "source_kind", "serial_candidates")
         }
         self.detail_entries: dict[str, ttk.Entry] = {}
         reference = ttk.LabelFrame(right, text="Texture identifiers · right-click to copy", padding=8)
@@ -1287,6 +1309,7 @@ class TextureDatabaseApp:
             ("texture_stem", "Hash / stem"),
             ("sha256", "File SHA-256"),
             ("source_kind", "Source kind"),
+            ("serial_candidates", "Folder serial candidates"),
         )):
             ttk.Label(reference, text=label).grid(row=row, column=0, sticky="w", padx=(0, 6))
             variable = self.reference_vars[name]
@@ -1299,8 +1322,14 @@ class TextureDatabaseApp:
             copy_button.grid(row=row, column=2, padx=(4, 0))
             self._attach_tooltip(copy_button, f"Copy the {label.lower()} to the clipboard.")
             self._bind_copy_menu(value)
-            self._attach_tooltip(value, "Filename without the extension; often the PCSX2 texture hash."
-                                 if name == "texture_stem" else f"Select and copy the {label.lower()}.")
+            tooltip = (
+                "Filename without the extension; often the PCSX2 texture hash."
+                if name == "texture_stem" else
+                "Unverified serials found in parent folders only; this display does not modify the saved serial."
+                if name == "serial_candidates" else
+                f"Select and copy the {label.lower()}."
+            )
+            self._attach_tooltip(value, tooltip)
         ttk.Label(right, text="Quick folder assignment").pack(anchor="w")
         self.folder_picker = ttk.Combobox(right, state="readonly", width=34)
         self.folder_picker.pack(fill="x", pady=(2, 8))
@@ -1735,6 +1764,7 @@ class TextureDatabaseApp:
                 "dump": "Dump",
                 "replacement": "Replacement",
             }.get(entry.get("source_kind", ""), "Unknown")),
+            ("serial_candidates", _serial_candidates_label(entry.get("path", ""))),
         ):
             if field in reference_vars:
                 reference_vars[field].set(value)
