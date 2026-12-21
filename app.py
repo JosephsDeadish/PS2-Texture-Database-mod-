@@ -722,9 +722,9 @@ class TextureCatalog:
                 })
                 continue
             shared += 1
-            changed_fields = [
-                label for field, label in fields if current[field] != incoming[field]
-            ]
+            changed = [(field, label) for field, label in fields
+                       if current[field] != incoming[field]]
+            changed_fields = [label for _, label in changed]
             if changed_fields:
                 differences.append({
                     "game": incoming["game"],
@@ -733,6 +733,15 @@ class TextureCatalog:
                     "current_game": current["game"],
                     "incoming_game": incoming["game"],
                     "game_serial": incoming["game_serial"] or current["game_serial"],
+                    "field_values": {
+                        label: {
+                            "current": current[field][:] if isinstance(current[field], list)
+                            else current[field],
+                            "selected": incoming[field][:] if isinstance(incoming[field], list)
+                            else incoming[field],
+                        }
+                        for field, label in changed
+                    },
                 })
         return {
             "new_count": len(new_textures),
@@ -1971,6 +1980,17 @@ class TextureDatabaseApp:
                         name_lines = entry[key].splitlines() or [""]
                         yield f"    {label}: {name_lines[0]}"
                         yield from (f"      {line}" for line in name_lines[1:])
+                for field in entry["fields"]:
+                    values = entry.get("field_values", {}).get(field)
+                    if values is None:
+                        continue
+                    yield f"    {field}:"
+                    for label, key in (("Current", "current"), ("Selected", "selected")):
+                        if key in values:
+                            value = json.dumps(values[key], ensure_ascii=False)
+                            for separator in ("\x85", "\u2028", "\u2029"):
+                                value = value.replace(separator, f"\\u{ord(separator):04x}")
+                            yield f"      {label}: {value}"
             if not result["differences"]:
                 yield "  (None)"
 

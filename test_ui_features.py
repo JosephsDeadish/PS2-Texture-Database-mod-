@@ -351,6 +351,31 @@ class ComparisonWindowTests(unittest.TestCase):
         self.assertNotIn("Game serial:", report)
         self.assertNotIn("None", report)
 
+    def test_comparison_displays_copyable_unambiguous_values(self):
+        current = app.TextureCatalog([{
+            "game": "Game", "path": "a.png", "sha256": "same",
+            "description": 'line one\n\n  "line two"\r\n',
+            "tags": [], "width": 0, "alpha": False, "alpha_notes": "",
+        }])
+        selected = app.TextureCatalog([{
+            "game": "Game", "path": "b.png", "sha256": "same",
+            "description": "other\u2028next\x85end\u2029done", "tags": ["a,b", "c"], "width": None,
+            "alpha": None, "alpha_notes": "note\nnext",
+        }])
+        self.window._show_database_comparison(current.compare(selected))
+        report = self.texts[0].content
+        for expected in (
+            '    description:\n      Current: "line one\\n\\n  \\"line two\\""\n'
+            '      Selected: "other\\u2028next\\u0085end\\u2029done"',
+            '    tags:\n      Current: []\n      Selected: ["a,b", "c"]',
+            '    width:\n      Current: 0\n      Selected: null',
+            '    alpha channel:\n      Current: false\n      Selected: null',
+            '    alpha notes:\n      Current: ""\n      Selected: "note\\nnext"',
+        ):
+            self.assertIn(expected, report)
+        self.buttons[0].command()
+        self.window.root.clipboard_append.assert_called_with(report)
+
     def test_compare_cancel_error_and_success(self):
         self.window.catalog = Mock()
         with patch.object(app, "filedialog", create=True) as dialog, \

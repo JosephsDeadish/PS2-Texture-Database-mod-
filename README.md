@@ -151,14 +151,17 @@ while the workflow run is available.
   game serials. Records with a serial and records without one are not assumed
   to be the same game; assign their serials before merging if appropriate.
 - **Compare database** previews which textures are new, which match, and where
-  matching records have different descriptions, tags, folders, dimensions, or
-  alpha annotations. Its resizable, scrollable window shows all new textures and
-  differences with counts. When matching records have different game spellings,
-  it shows both actual game names, labeled by current and selected database,
-  and the game serial when available. Multiline names have indented continuation
-  lines. Select and copy text, right-click for copy options,
+  matching records have different metadata. Its resizable, scrollable window
+  shows all new textures and differences with counts and current versus selected
+  values for each changed field, including descriptions, tags, folder, dimensions,
+  alpha annotations, source type, and game name. Values use JSON notation:
+  `""`, `[]`, `null`, `false`, and `0` are distinct, and newlines and other
+  control characters are escaped so copied values remain unambiguous. When
+  matching records have different game spellings, it also shows both actual
+  game names and the game serial when available. Select and copy text, right-click for copy options,
   or use **Copy all**. Comparing does not alter either database; use Import and
-  merge afterward if you want to combine them.
+  merge afterward if you want to combine them. The merge review uses the same
+  comparison; the displayed values are inputs, not a prediction of merged values.
 - Keep each game in its own database if desired, then merge those files into a
   master database at any time.
 - **Export selected game database** creates a separate editable JSON, CSV, or

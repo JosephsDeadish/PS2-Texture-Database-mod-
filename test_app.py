@@ -343,11 +343,49 @@ class TextureCatalogTests(unittest.TestCase):
             "fields": ["game name", "tags"],
             "current_game": "Original spelling", "incoming_game": "Alternate\nspelling",
             "game_serial": "SLUS-12345",
+            "field_values": {
+                "game name": {"current": "Original spelling", "selected": "Alternate\nspelling"},
+                "tags": {"current": ["current"], "selected": ["selected"]},
+            },
         }])
         self.assertEqual((current.textures, other.textures), before)
         self.assertFalse(current.is_dirty)
         self.assertFalse(other.is_dirty)
         self.assertEqual(current.compare(current)["different_count"], 0)
+
+    def test_compare_captures_each_changed_value_as_an_independent_snapshot(self):
+        current = TextureCatalog([{
+            "game": "Old", "game_serial": "SLUS-12345", "path": "a.png", "sha256": "same",
+            "description": "", "tags": [], "folder": "", "source_kind": "dump",
+            "width": 0, "height": None, "alpha": False, "alpha_notes": "one\n\nthree",
+        }])
+        selected = TextureCatalog([{
+            "game": "New", "game_serial": "SLUS-12345", "path": "b.png", "sha256": "same",
+            "description": "new", "tags": ["a,b", "quoted"], "folder": "World",
+            "source_kind": "replacement", "width": None, "height": 32, "alpha": None,
+            "alpha_behavior": "Partial transparency works", "alpha_notes": "updated",
+        }])
+        before = copy.deepcopy((current.textures, selected.textures))
+        difference = current.compare(selected)["differences"][0]
+        self.assertEqual(difference["field_values"], {
+            "description": {"current": "", "selected": "new"},
+            "game name": {"current": "Old", "selected": "New"},
+            "source folder type": {"current": "dump", "selected": "replacement"},
+            "tags": {"current": [], "selected": ["a,b", "quoted"]},
+            "folder": {"current": "", "selected": "World"},
+            "width": {"current": 0, "selected": None},
+            "height": {"current": None, "selected": 32},
+            "alpha channel": {"current": False, "selected": None},
+            "in-game alpha behavior": {
+                "current": "Unknown / not tested", "selected": "Partial transparency works",
+            },
+            "alpha notes": {"current": "one\n\nthree", "selected": "updated"},
+        })
+        self.assertEqual(difference["fields"], list(difference["field_values"]))
+        difference["field_values"]["tags"]["selected"].append("changed")
+        self.assertEqual((current.textures, selected.textures), before)
+        self.assertFalse(current.is_dirty)
+        self.assertFalse(selected.is_dirty)
 
     def test_add_uses_digest_for_per_game_duplicate_detection(self):
         catalog = TextureCatalog()
@@ -875,12 +913,16 @@ class MergePreviewTests(unittest.TestCase):
         self.window._bind_copy_menu = Mock()
         observations = []
 
-        def close_preview():
+        def close_preview(attempt=0):
             windows = [child for child in root.winfo_children()
                        if isinstance(child, app.tk.Toplevel)]
-            observations.append((len(windows), root.grab_current() is windows[0],
+            if (not windows or root.grab_current() is not windows[0]) and attempt < 100:
+                root.after(10, lambda: close_preview(attempt + 1))
+                return
+            observations.append((len(windows), bool(windows) and root.grab_current() is windows[0],
                                  len(self.window._comparison_texts)))
-            windows[0].destroy()
+            if windows:
+                windows[0].destroy()
 
         def confirm(*args, **kwargs):
             if not observations:
