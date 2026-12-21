@@ -117,7 +117,8 @@ while the workflow run is available.
   availability, or folder; click it again to reverse the order. Unknown values
   stay at the end, and sorting only changes the displayed order.
 - Large result sets are paged. Choose 25, 50, 100, 250, or 500 rows per page
-  and use Previous/Next to browse; changing search terms, filters, or page size
+  and use Previous/Next to browse. With the table focused, Alt-Left and
+  Alt-Right also change pages. Changing search terms, filters, or page size
   returns to the first page.
 - Create nested database folders using names such as `World/Grass`. These are
   catalog labels; original texture files are not moved or changed. Use the

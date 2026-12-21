@@ -1138,7 +1138,11 @@ class TextureDatabaseApp:
         self.table.bind("<Button-3>", self._table_context_menu)
         self.table.bind("<Button-2>", self._table_context_menu)
         self.table.bind("<Control-1>", self._table_context_menu)
-        self._attach_tooltip(self.table, "Select a texture. Right-click a row to copy a cell or the full row.")
+        self.table.bind("<Alt-Left>", self._previous_page_shortcut)
+        self.table.bind("<Alt-Right>", self._next_page_shortcut)
+        self._attach_tooltip(
+            self.table, "Select a texture. Right-click to copy; use Alt-Left/Alt-Right to change pages."
+        )
         paging = ttk.Frame(left, padding=(4, 6))
         paging.grid(row=2, column=0, columnspan=2, sticky="ew")
         self.previous_page_button = ttk.Button(paging, text="← Previous", command=self.previous_page)
@@ -1565,9 +1569,17 @@ class TextureDatabaseApp:
             self.current_page -= 1
             self.refresh()
 
+    def _previous_page_shortcut(self, _event: Any) -> str:
+        self.previous_page()
+        return "break"
+
     def next_page(self) -> None:
         self.current_page += 1
         self.refresh()
+
+    def _next_page_shortcut(self, _event: Any) -> str:
+        self.next_page()
+        return "break"
 
     def _selected_entry(self) -> dict[str, Any] | None:
         selected = self.table.selection()
