@@ -311,6 +311,14 @@ class ComparisonWindowTests(unittest.TestCase):
         self.assertFalse(self.window._comparison_texts)
         self.window._apply_theme()
 
+    def test_failed_comparison_construction_destroys_window(self):
+        with patch.object(self.window, "_populate_database_comparison",
+                          side_effect=RuntimeError("failed")):
+            with self.assertRaisesRegex(RuntimeError, "failed"):
+                self.window._show_database_comparison(self.result())
+        self.windows[0].destroy.assert_called_once()
+        self.assertFalse(self.window._comparison_texts)
+
     def test_both_actual_names_serial_and_other_differences_can_be_copied(self):
         current = app.TextureCatalog([{
             "game": "Current\nGame", "game_serial": "SLUS-12345",

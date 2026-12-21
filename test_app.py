@@ -742,7 +742,7 @@ class MergePreviewTests(unittest.TestCase):
               patch("app.messagebox") as messages,
               patch.object(self.window.catalog, "merge", wraps=self.window.catalog.merge) as merge):
             dialogs.askopenfilename.return_value = "selected.json"
-            messages.askokcancel.return_value = False
+            messages.askyesnocancel.return_value = None
             self.window.merge_database()
         load.assert_called_once_with("selected.json")
         merge.assert_not_called()
@@ -753,10 +753,10 @@ class MergePreviewTests(unittest.TestCase):
         self.assertEqual(self.window._detail_id, selected[0])
         self.window.detail_vars["description"].set.assert_not_called()
         self.window.refresh.assert_not_called()
-        preview = messages.askokcancel.call_args.args[1]
+        preview = messages.askyesnocancel.call_args.args[1]
         for text in ("selected database: 1", "Matching textures: 1",
                      "metadata differences: 1", "conflicts", "discarded", "Source files",
-                     "cancel and use Compare database", "both game names", "same file"):
+                     "review the full comparison", "both game names", "Cancel"):
             self.assertIn(text, preview)
 
     def test_confirm_merges_once_and_clears_stale_details(self):
@@ -765,7 +765,7 @@ class MergePreviewTests(unittest.TestCase):
               patch("app.messagebox") as messages,
               patch.object(self.window.catalog, "merge", wraps=self.window.catalog.merge) as merge):
             dialogs.askopenfilename.return_value = "selected.json"
-            messages.askokcancel.return_value = True
+            messages.askyesnocancel.return_value = True
             self.window.merge_database()
         load.assert_called_once_with("selected.json")
         merge.assert_called_once_with(self.imported)
@@ -782,6 +782,139 @@ class MergePreviewTests(unittest.TestCase):
             self.window.save_details()
         self.assertEqual(self.window.catalog.textures, merged)
 
+    def test_review_then_cancel_or_merge_without_reselecting(self):
+        for final_answer in (None, True):
+            with self.subTest(final_answer=final_answer):
+                self.setUp()
+                before = copy.deepcopy(self.window.catalog.textures)
+                expected = self.window.catalog.compare(self.imported)
+                preview = Mock()
+                preview.winfo_exists.return_value = False
+                with (patch("app.filedialog") as dialogs,
+                      patch.object(TextureCatalog, "load", return_value=self.imported) as load,
+                      patch("app.messagebox") as messages,
+                      patch.object(self.window, "_show_database_comparison",
+                                   return_value=preview) as show,
+                      patch.object(self.window.catalog, "merge",
+                                   wraps=self.window.catalog.merge) as merge):
+                    dialogs.askopenfilename.return_value = "selected.json"
+                    messages.askyesnocancel.side_effect = [False, False, final_answer]
+                    self.window.merge_database()
+                dialogs.askopenfilename.assert_called_once()
+                load.assert_called_once_with("selected.json")
+                self.assertEqual(show.call_count, 2)
+                show.assert_any_call(expected)
+                self.assertEqual(preview.transient.call_count, 2)
+                self.assertEqual(preview.wait_visibility.call_count, 2)
+                self.assertEqual(preview.grab_set.call_count, 2)
+                self.assertEqual(self.window.root.wait_window.call_count, 2)
+                self.assertEqual(merge.call_count, int(final_answer is True))
+                if final_answer is None:
+                    self.assertEqual(self.window.catalog.textures, before)
+                    self.assertIsNotNone(self.window._detail_id)
+                    self.window.detail_vars["description"].set.assert_not_called()
+                    self.window.refresh.assert_not_called()
+                else:
+                    self.assertEqual(len(self.window.catalog.textures), 2)
+                    self.assertIsNone(self.window._detail_id)
+
+    def test_comparison_error_aborts_and_destroys_window(self):
+        class FakeTclError(Exception):
+            pass
+
+        preview = Mock()
+        preview.grab_set.side_effect = FakeTclError("grab failed")
+        preview.winfo_exists.return_value = True
+        with (patch("app.filedialog") as dialogs,
+              patch.object(TextureCatalog, "load", return_value=self.imported),
+              patch("app.messagebox") as messages,
+              patch.object(app, "tk", SimpleNamespace(TclError=FakeTclError)),
+              patch.object(self.window, "_show_database_comparison", return_value=preview),
+              patch.object(self.window.catalog, "merge") as merge):
+            dialogs.askopenfilename.return_value = "selected.json"
+            messages.askyesnocancel.return_value = False
+            self.window.merge_database()
+        preview.destroy.assert_called_once()
+        messages.showerror.assert_called_once_with(
+            "Could not show comparison", "grab failed", parent=self.window.root)
+        merge.assert_not_called()
+        self.window.detail_vars["description"].set.assert_not_called()
+
+    def test_comparison_creation_error_aborts_merge(self):
+        class FakeTclError(Exception):
+            pass
+
+        with (patch("app.filedialog") as dialogs,
+              patch.object(TextureCatalog, "load", return_value=self.imported),
+              patch("app.messagebox") as messages,
+              patch.object(app, "tk", SimpleNamespace(TclError=FakeTclError)),
+              patch.object(self.window, "_show_database_comparison",
+                           side_effect=FakeTclError("display failed")),
+              patch.object(self.window.catalog, "merge") as merge):
+            dialogs.askopenfilename.return_value = "selected.json"
+            messages.askyesnocancel.return_value = False
+            self.window.merge_database()
+        messages.showerror.assert_called_once_with(
+            "Could not show comparison", "display failed", parent=self.window.root)
+        merge.assert_not_called()
+        self.window.detail_vars["description"].set.assert_not_called()
+
+    def test_real_comparison_is_modal_and_releases_widgets_on_close(self):
+        if app.tk is None:
+            self.skipTest("Tk unavailable")
+        try:
+            root = app.tk.Tk()
+        except app.tk.TclError:
+            self.skipTest("Tk display unavailable")
+        self.addCleanup(root.destroy)
+        self.window.root = root
+        self.window._comparison_texts = set()
+        self.window.dark_mode = Mock()
+        self.window.dark_mode.get.return_value = False
+        self.window._attach_tooltip = Mock()
+        self.window._bind_copy_menu = Mock()
+        observations = []
+
+        def close_preview():
+            windows = [child for child in root.winfo_children()
+                       if isinstance(child, app.tk.Toplevel)]
+            observations.append((len(windows), root.grab_current() is windows[0],
+                                 len(self.window._comparison_texts)))
+            windows[0].destroy()
+
+        def confirm(*args, **kwargs):
+            if not observations:
+                root.after(10, close_preview)
+                return False
+            return None
+
+        with (patch("app.filedialog") as dialogs,
+              patch.object(TextureCatalog, "load", return_value=self.imported),
+              patch("app.messagebox") as messages,
+              patch.object(self.window.catalog, "merge") as merge):
+            dialogs.askopenfilename.return_value = "selected.json"
+            messages.askyesnocancel.side_effect = confirm
+            self.window.merge_database()
+        self.assertEqual(observations, [(1, True, 1)])
+        self.assertIsNone(root.grab_current())
+        self.assertFalse(self.window._comparison_texts)
+        merge.assert_not_called()
+
+    def test_scan_started_during_confirmation_blocks_merge(self):
+        with (patch("app.filedialog") as dialogs,
+              patch.object(TextureCatalog, "load", return_value=self.imported),
+              patch("app.messagebox") as messages,
+              patch.object(self.window.catalog, "merge") as merge):
+            dialogs.askopenfilename.return_value = "selected.json"
+            def confirm(*args, **kwargs):
+                self.window._scan_active = True
+                return True
+            messages.askyesnocancel.side_effect = confirm
+            self.window.merge_database()
+        merge.assert_not_called()
+        messages.showinfo.assert_called_once()
+        self.window.detail_vars["description"].set.assert_not_called()
+
     def test_confirm_does_not_modify_imported_database_or_texture_file(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -791,9 +924,12 @@ class MergePreviewTests(unittest.TestCase):
             TextureCatalog([{"game": "Game", "path": str(texture)}]).save(source)
             before_database = source.read_bytes()
             before_texture = texture.read_bytes()
-            with patch("app.filedialog") as dialogs, patch("app.messagebox") as messages:
+            preview = Mock()
+            preview.winfo_exists.return_value = False
+            with (patch("app.filedialog") as dialogs, patch("app.messagebox") as messages,
+                  patch.object(self.window, "_show_database_comparison", return_value=preview)):
                 dialogs.askopenfilename.return_value = str(source)
-                messages.askokcancel.return_value = True
+                messages.askyesnocancel.side_effect = [False, True]
                 self.window.merge_database()
             self.assertEqual(source.read_bytes(), before_database)
             self.assertEqual(texture.read_bytes(), before_texture)
@@ -806,7 +942,7 @@ class MergePreviewTests(unittest.TestCase):
             self.window.merge_database()
         dialogs.askopenfilename.assert_not_called()
         messages.showinfo.assert_called_once()
-        messages.askokcancel.assert_not_called()
+        messages.askyesnocancel.assert_not_called()
         merge.assert_not_called()
         self.assertTrue(self.selection)
         self.window.detail_vars["description"].set.assert_not_called()
@@ -822,7 +958,7 @@ class MergePreviewTests(unittest.TestCase):
                     self.window.merge_database()
                 self.assertEqual(self.window.catalog.textures, before)
                 self.assertTrue(self.selection)
-                messages.askokcancel.assert_not_called()
+                messages.askyesnocancel.assert_not_called()
                 self.assertEqual(load.call_count, bool(filename))
                 self.assertEqual(messages.showerror.call_count, bool(filename))
 

@@ -1858,18 +1858,42 @@ class TextureDatabaseApp:
             messagebox.showerror("Could not import database", str(error))
             return
         result = self.catalog.compare(imported)
-        if not messagebox.askokcancel(
-            "Confirm database merge",
-            f'Textures only in the selected database: {result["new_count"]}\n'
-            f'Matching textures: {result["shared_count"]}\n'
-            f'Matching textures with metadata differences: {result["different_count"]}\n\n'
-            "For detailed differences, including both game names, cancel and use "
-            "Compare database with this same file before merging.\n\n"
-            "Matching metadata will be combined; conflicts may be reported. "
-            "Source files will not be changed.\n\n"
-            "Unsaved texture detail edits will be discarded if you proceed.",
-            parent=self.root,
-        ):
+        while True:
+            answer = messagebox.askyesnocancel(
+                "Confirm database merge",
+                f'Textures only in the selected database: {result["new_count"]}\n'
+                f'Matching textures: {result["shared_count"]}\n'
+                f'Matching textures with metadata differences: {result["different_count"]}\n\n'
+                "Yes: merge. No: review the full comparison, including both game names. "
+                "Cancel: do not merge.\n\n"
+                "Matching metadata will be combined; conflicts may be reported. "
+                "Source files will not be changed.\n\n"
+                "Unsaved texture detail edits will be discarded if you proceed.",
+                parent=self.root,
+            )
+            if answer is None:
+                return
+            if answer:
+                break
+            try:
+                window = self._show_database_comparison(result)
+                try:
+                    window.transient(self.root)
+                    window.wait_visibility()
+                    window.grab_set()
+                    self.root.wait_window(window)
+                finally:
+                    if window.winfo_exists():
+                        window.destroy()
+            except tk.TclError as error:
+                messagebox.showerror("Could not show comparison", str(error), parent=self.root)
+                return
+        if getattr(self, "_scan_active", False):
+            messagebox.showinfo(
+                "Scan in progress",
+                "Wait for the folder scan to finish before merging another database.",
+                parent=self.root,
+            )
             return
         added, merged = self.catalog.merge(imported)
         self.table.selection_remove(*self.table.selection())
@@ -1896,8 +1920,16 @@ class TextureDatabaseApp:
         result = self.catalog.compare(other)
         self._show_database_comparison(result)
 
-    def _show_database_comparison(self, result: dict[str, Any]) -> None:
+    def _show_database_comparison(self, result: dict[str, Any]) -> tk.Toplevel:
         window = tk.Toplevel(self.root)
+        try:
+            self._populate_database_comparison(window, result)
+        except Exception:
+            window.destroy()
+            raise
+        return window
+
+    def _populate_database_comparison(self, window: tk.Toplevel, result: dict[str, Any]) -> None:
         window.title("Database comparison")
         window.geometry("850x600")
         window.minsize(400, 250)
@@ -1944,8 +1976,8 @@ class TextureDatabaseApp:
 
         text.insert("1.0", "\n".join(lines()))
         text.configure(state="disabled")
-        self._comparison_texts.add(text)
         text.bind("<Destroy>", lambda event: self._comparison_texts.discard(text), add="+")
+        self._comparison_texts.add(text)
         self._bind_copy_menu(text)
 
         def select_all(_event: Any) -> str:

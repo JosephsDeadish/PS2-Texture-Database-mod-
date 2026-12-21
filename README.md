@@ -137,9 +137,10 @@ while the workflow run is available.
   cataloged texture paths as destinations, including resolved aliases and,
   where identifiable, hard links. Choose a separate report file.
 - **Import and merge** combines another user's or game's database. Matching
-  record and metadata-difference counts are shown in the confirmation;
-  cancel and use **Compare database** with the same file to review detailed
-  differences before merging. The detailed preview does not open automatically.
+  record and metadata-difference counts are shown in the confirmation. Choose
+  **No** to review the full comparison, then close it to return to the same
+  confirmation and choose **Yes** to merge or **Cancel** to stop. The file
+  does not need to be selected again.
   Matching metadata is combined and conflicts may be reported. Proceeding
   discards unsaved texture detail edits; canceling leaves them untouched.
   Wait for any folder scan to finish before merging. Source files are not
