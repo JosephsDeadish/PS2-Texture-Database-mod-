@@ -41,7 +41,7 @@ class SerialTests(unittest.TestCase):
                     self.assertIsNone(extract_serial(value))
 
     def test_extracts_path_components_and_deduplicates(self):
-        path = PureWindowsPath(r"C:\Games\GTA III [slus_203.12]\SLUS-20312\texture.png")
+        path = PureWindowsPath(r"C:\Games\Final Fantasy X [slus_203.12]\SLUS-20312\texture.png")
         self.assertEqual(extract_serials(path), ("SLUS-20312",))
         self.assertEqual(extract_serial(path), "SLUS-20312")
         self.assertEqual(extract_serial("/games/SCUS-97328.png"), "SCUS-97328")
@@ -64,12 +64,24 @@ class SerialTests(unittest.TestCase):
 
     def test_known_titles_do_not_guess(self):
         self.assertEqual(known_title("slus_209.46"), "Grand Theft Auto: San Andreas")
-        self.assertEqual(known_title("SCUS-97328"), "God of War")
+        self.assertEqual(known_title("SCUS-97328"), "Gran Turismo 4")
+        self.assertEqual(known_title("SCUS-97399"), "God of War")
+        self.assertEqual(known_title("SLUS-20312"), "Final Fantasy X")
+        self.assertEqual(known_title("SLUS-20062"), "Grand Theft Auto III")
+        self.assertEqual(known_title("SLES-50358"), "Devil May Cry")
+        self.assertEqual(known_title("SLES-50385"), "Metal Gear Solid 2: Sons of Liberty")
+        self.assertEqual(known_title("SLES-82032"), "Metal Gear Solid 3: Snake Eater")
+        self.assertEqual(known_title("SLPS-25198"), "Kingdom Hearts: Final Mix")
+        self.assertEqual(known_title("SLPS-25250"), "Final Fantasy X-2")
+        self.assertEqual(known_title("SLUS-20144"), "Metal Gear Solid 2: Sons of Liberty")
+        self.assertEqual(known_title("SLUS-20669"), "Resident Evil: Dead Aim")
+        self.assertEqual(known_title("SLUS-20777"), "Obscure")
         self.assertIsNone(known_title("SLUS-99999"))
         self.assertIsNone(known_title("unknown"))
 
     def test_reverse_lookup_requires_an_exact_unambiguous_known_title(self):
-        self.assertEqual(serial_for_title("  god of war  "), "SCUS-97328")
+        self.assertEqual(serial_for_title("  god of war  "), "SCUS-97399")
+        self.assertIsNone(serial_for_title("Metal Gear Solid 2: Sons of Liberty"))
         self.assertIsNone(serial_for_title("God of"))
         self.assertIsNone(serial_for_title("God of War!"))
         self.assertIsNone(serial_for_title("Unknown"))

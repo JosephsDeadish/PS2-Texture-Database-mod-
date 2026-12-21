@@ -129,7 +129,7 @@ class CatalogIdentityTests(unittest.TestCase):
                 self.assertEqual(
                     {entry["game_serial"]: entry["game"] for entry in scanned.textures},
                     {"SLUS-20312": "Catalog GTA", "SLES-12345": "Mapped Title",
-                     "SLUS-99999": "Mapped Unknown", "SCUS-97328": "God of War"},
+                     "SLUS-99999": "Mapped Unknown", "SCUS-97328": "Gran Turismo 4"},
                 )
                 window.catalog.textures[0]["game"] = before[0]["game"]
                 dialogs.askopenfilename.return_value = str(
@@ -389,7 +389,7 @@ class CatalogIdentityTests(unittest.TestCase):
             self.assertEqual(catalog.scan(root, AUTO_DETECT_GAME), (3, 1))
             entries = {row["file_name"]: row for row in catalog.textures}
             self.assertEqual(entries["chair.png"]["game_serial"], "SLUS-20312")
-            self.assertEqual(entries["chair.png"]["game"], "Grand Theft Auto III")
+            self.assertEqual(entries["chair.png"]["game"], "Final Fantasy X")
             self.assertEqual(entries["chair.png"]["source_kind"], "dump")
             self.assertEqual(entries["grass.png"]["game"], "SLES-99999")
             self.assertEqual(entries["grass.png"]["source_kind"], "dump")
@@ -458,7 +458,7 @@ class CatalogIdentityTests(unittest.TestCase):
             entry = catalog.textures[0]
             self.assertEqual(entry["source_kind"], "dump")
             self.assertEqual(entry["game_serial"], "SLUS-20312")
-            self.assertEqual(entry["game"], "Grand Theft Auto III")
+            self.assertEqual(entry["game"], "Final Fantasy X")
 
     def test_auto_scan_suggests_unverified_folder_label_only_for_unambiguous_serial(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -477,7 +477,7 @@ class CatalogIdentityTests(unittest.TestCase):
             self.assertEqual(catalog.scan(root, AUTO_DETECT_GAME), (5, 0))
             entries = {entry["file_name"]: entry for entry in catalog.textures}
             self.assertEqual(entries["a.png"]["game"], "Custom Title")
-            self.assertEqual(entries["b.png"]["game"], "Grand Theft Auto III")
+            self.assertEqual(entries["b.png"]["game"], "Final Fantasy X")
             self.assertEqual(entries["c.png"]["game"], "SLES-99999")
             self.assertEqual(entries["d.png"]["game"], "Unassigned")
             self.assertEqual(entries["d.png"]["game_serial"], "")
@@ -489,7 +489,7 @@ class CatalogIdentityTests(unittest.TestCase):
         window.root = Mock()
         cases = [
             ("SLUS-99999 - Custom Title", "Custom Title", "Custom Title"),
-            ("SLUS-20312 - Wrong Label", "Grand Theft Auto III", "Grand Theft Auto III"),
+            ("SLUS-20312 - Wrong Label", "Final Fantasy X", "Final Fantasy X"),
             ("SLUS-99999", "SLUS-99999", "SLUS-99999"),
             ("SLUS-11111 - First/SLES-22222 - Second", AUTO_DETECT_GAME, ""),
             ("SLUS-33333 - First/SLUS-33333 - Second", "SLUS-33333", "SLUS-33333"),
@@ -554,7 +554,7 @@ class CatalogIdentityTests(unittest.TestCase):
             entries = {entry["file_name"]: entry for entry in catalog.textures}
             self.assertEqual([entries[f"{n}.png"]["game"] for n in range(6)],
                              ["Custom GTA", "Folder Title", "Folder Title",
-                              "SLES-99999", "Unassigned", "God of War"])
+                              "SLES-99999", "Unassigned", "Gran Turismo 4"])
             self.assertEqual(entries["4.png"]["game_serial"], "")
             self.assertEqual(catalog.textures[:len(before)], before)
 

@@ -25,11 +25,23 @@ _SERIAL_IN_COMPONENT = re.compile(
     re.IGNORECASE | re.ASCII,
 )
 
+# Serial/title pairs checked against the PCSX2 game index:
+# https://github.com/PCSX2/pcsx2/blob/a0bee91d7894c2b18c9bd5dee5577edb0d2c2fbf/bin/resources/GameIndex.yaml
 _KNOWN_TITLES = {
-    "SCUS-97328": "God of War",
+    "SCUS-97328": "Gran Turismo 4",
+    "SCUS-97399": "God of War",
     "SCUS-97481": "God of War II",
-    "SLUS-20312": "Grand Theft Auto III",
+    "SLES-50358": "Devil May Cry",
+    "SLES-50385": "Metal Gear Solid 2: Sons of Liberty",
+    "SLES-82032": "Metal Gear Solid 3: Snake Eater",
+    "SLPS-25198": "Kingdom Hearts: Final Mix",
+    "SLPS-25250": "Final Fantasy X-2",
+    "SLUS-20062": "Grand Theft Auto III",
+    "SLUS-20144": "Metal Gear Solid 2: Sons of Liberty",
+    "SLUS-20312": "Final Fantasy X",
     "SLUS-20552": "Grand Theft Auto: Vice City",
+    "SLUS-20669": "Resident Evil: Dead Aim",
+    "SLUS-20777": "Obscure",
     "SLUS-20946": "Grand Theft Auto: San Andreas",
 }
 

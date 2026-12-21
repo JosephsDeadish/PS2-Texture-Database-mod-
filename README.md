@@ -53,6 +53,9 @@ while the workflow run is available.
   to the serial in a folder name. This is only a folder label, not a verified
   game title. Otherwise the serial remains visible as the game name. Suggestions
   use a snapshot taken when a scan starts and do not rename existing records.
+  Earlier versions incorrectly suggested Grand Theft Auto III for SLUS-20312
+  and God of War for SCUS-97328. Review and correct existing records with
+  those serials; their saved titles take precedence over built-in suggestions.
   You can edit the game name and serial. Choose
   **Auto-detect from folders** when scanning a folder containing several games.
   Serial matching is based on folder names, not a verification of the game.
