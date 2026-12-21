@@ -3,6 +3,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import app
@@ -21,13 +22,14 @@ class TitleMappingPersistenceTests(unittest.TestCase):
     def new_window(self):
         with (patch.object(TextureDatabaseApp, "_build_ui"),
               patch.object(TextureDatabaseApp, "refresh"),
-              patch("app.tk.PhotoImage")):
+              patch.object(app, "tk", SimpleNamespace(PhotoImage=Mock(), TclError=Exception))):
             return TextureDatabaseApp(Mock())
 
     def load_csv(self, window, text):
         csv_path = Path(self.directory.name) / "mapping.csv"
         csv_path.write_text(text, encoding="utf-8")
-        with patch("app.filedialog.askopenfilename", return_value=str(csv_path)):
+        with patch.object(app, "filedialog") as dialog:
+            dialog.askopenfilename.return_value = str(csv_path)
             window.load_serial_title_mapping()
 
     @patch("app.messagebox")
