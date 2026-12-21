@@ -375,6 +375,88 @@ class CatalogIdentityTests(unittest.TestCase):
             self.assertEqual(messages.showerror.call_count, 3)
             self.assertFalse(window.catalog.is_dirty)
 
+    def test_rename_serial_group_preserves_records_and_round_trips(self):
+        catalog = TextureCatalog([
+            {"game": "Grand Theft Auto III", "game_serial": "SLUS-20312", "path": "a.png"},
+            {"game": "Wrong spelling", "game_serial": "SLUS-20312", "path": "b.png"},
+            {"game": "Final Fantasy X", "game_serial": "SLES-12345", "path": "a.png"},
+            {"game": "Grand Theft Auto III", "game_serial": "", "path": "a.png"},
+        ])
+        before = copy.deepcopy(catalog.textures)
+        game = next(label for label in catalog.game_options() if "SLUS-20312" in label)
+        for invalid_game in ("All games", "Missing", "Grand Theft Auto III"):
+            with self.subTest(game=invalid_game), self.assertRaises(ValueError):
+                catalog.rename_serial_group(invalid_game, "Final Fantasy X")
+        for invalid_title in ("", "  ", None):
+            with self.subTest(title=invalid_title), self.assertRaises(ValueError):
+                catalog.rename_serial_group(game, invalid_title)
+        self.assertEqual(catalog.textures, before)
+        self.assertFalse(catalog.is_dirty)
+        self.assertEqual(catalog.rename_serial_group(game, " Final Fantasy X "), 2)
+        self.assertTrue(catalog.is_dirty)
+        for previous, current in zip(before, catalog.textures):
+            expected = copy.deepcopy(previous)
+            if expected["game_serial"] == "SLUS-20312":
+                expected["game"] = "Final Fantasy X"
+            self.assertEqual(current, expected)
+        self.assertEqual(catalog.serial_title_suggestions()["SLUS-20312"], "Final Fantasy X")
+        game = next(label for label in catalog.game_options() if "SLUS-20312" in label)
+        catalog.mark_saved()
+        self.assertEqual(catalog.rename_serial_group(game, "Final Fantasy X"), 0)
+        self.assertFalse(catalog.is_dirty)
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "catalog.json"
+            catalog.save(path)
+            self.assertEqual(
+                {row["id"]: row for row in TextureCatalog.load(path).textures},
+                {row["id"]: row for row in catalog.textures},
+            )
+
+    def test_rename_serial_group_confirmation_and_cancellation(self):
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        window.catalog = TextureCatalog([
+            {"game": "Old", "game_serial": "SLUS-20312", "path": "a"},
+            {"game": "Different", "game_serial": "SLUS-20312", "path": "b"},
+            {"game": "Other", "game_serial": "SLES-12345", "path": "c"},
+        ])
+        window.root = Mock()
+        window.game_filter = Mock()
+        window.game_filter.get.return_value = next(
+            label for label in window.catalog.game_options() if "SLUS-20312" in label
+        )
+        window.table = Mock()
+        window.table.selection.return_value = ("selected-id",)
+        window.clear_details = Mock()
+        window.folder_picker = Mock()
+        window.reset_page = Mock()
+        with patch("app.simpledialog") as prompt, patch("app.messagebox") as messages:
+            window._scan_active = True
+            window.rename_serial_group()
+            prompt.askstring.assert_not_called()
+            window._scan_active = False
+            for value in (None, "  "):
+                prompt.askstring.return_value = value
+                window.rename_serial_group()
+            self.assertEqual(prompt.askstring.call_args.kwargs["initialvalue"], "Final Fantasy X")
+            messages.askyesno.assert_not_called()
+            prompt.askstring.return_value = "Final Fantasy X"
+            messages.askyesno.return_value = False
+            window.rename_serial_group()
+            confirmation = messages.askyesno.call_args.args[1]
+            self.assertIn("2 texture record(s)", confirmation)
+            self.assertIn("regardless of other filters", confirmation)
+            self.assertIn("Unsaved texture detail edits", confirmation)
+            self.assertFalse(window.catalog.is_dirty)
+            window.clear_details.assert_not_called()
+            messages.askyesno.return_value = True
+            window.rename_serial_group()
+            self.assertEqual([e["game"] for e in window.catalog.textures],
+                             ["Final Fantasy X", "Final Fantasy X", "Other"])
+            self.assertEqual(window.game_filter.set.call_args.args[0], "Final Fantasy X (SLUS-20312)")
+            window.table.selection_remove.assert_called_once_with("selected-id")
+            window.clear_details.assert_called_once()
+            window.reset_page.assert_called_once()
+
     def test_scan_detects_games_and_skips_replacements_by_default(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

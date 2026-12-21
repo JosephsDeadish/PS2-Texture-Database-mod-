@@ -945,6 +945,27 @@ class TextureCatalog:
             raise ValueError("The selected game already has a serial.")
         return len(groups[identity])
 
+    def serial_group(self, game: str) -> tuple[str, list[dict[str, Any]]]:
+        """Return the serial and records for one selected serial-bearing group."""
+        groups, labels = self._game_groups()
+        identity = labels.get(game)
+        if game == "All games" or identity is None or identity[0] != "serial":
+            raise ValueError("Choose a specific game with a serial from the Game selector.")
+        return identity[1], groups[identity]
+
+    def rename_serial_group(self, game: str, title: str) -> int:
+        """Rename records for one serial without merging or changing their identity."""
+        _, entries = self.serial_group(game)
+        title = title.strip() if isinstance(title, str) else ""
+        if not title:
+            raise ValueError("Enter a non-empty game title.")
+        changed = [entry for entry in entries if entry["game"] != title]
+        for entry in changed:
+            entry["game"] = title
+        if changed:
+            self.mark_dirty()
+        return len(changed)
+
     def assign_game_serial(self, game: str, serial: str) -> int:
         """Assign a serial to one selected serial-less group and combine duplicates.
 
@@ -1126,6 +1147,7 @@ class TextureDatabaseApp:
         file_menu.add_command(label="Compare database…", command=self.compare_database)
         file_menu.add_command(label="Export selected game database…", command=self.export_game_database)
         file_menu.add_command(label="Assign serial to selected game…", command=self.assign_game_serial)
+        file_menu.add_command(label="Rename selected serial game…", command=self.rename_serial_group)
         file_menu.add_command(label="Export readable text report…", command=self.export_report)
         file_menu.add_separator()
         file_menu.add_command(label="Exit", command=self.close)
@@ -2180,6 +2202,47 @@ class TextureDatabaseApp:
             text, "#22262c" if dark else "#f2f3f5", "#30363f" if dark else "#ffffff",
             "#e7e9ec" if dark else "#202124", "#3d5874" if dark else "#c8def3",
         )
+
+    def rename_serial_group(self) -> None:
+        if getattr(self, "_scan_active", False):
+            messagebox.showerror("Could not rename game", "Wait for the scan to finish.", parent=self.root)
+            return
+        game = self.game_filter.get()
+        try:
+            serial, entries = self.catalog.serial_group(game)
+        except ValueError as error:
+            messagebox.showerror("Could not rename game", str(error), parent=self.root)
+            return
+        title = simpledialog.askstring(
+            "Rename serial game", f'Enter the title for {serial}:',
+            initialvalue=known_title(serial) or entries[0]["game"], parent=self.root,
+        )
+        if title is None:
+            return
+        title = title.strip()
+        if not title:
+            messagebox.showerror("Invalid game title", "Enter a non-empty game title.", parent=self.root)
+            return
+        count = sum(entry["game"] != title for entry in entries)
+        if not count:
+            return
+        if not messagebox.askyesno(
+            "Confirm game rename",
+            f'Change the game title to "{title}" for {count} texture record(s) with {serial}?\n\n'
+            "This replaces their existing game names, regardless of other filters. "
+            "Serials, other metadata, and source files will not be changed.\n\n"
+            "Unsaved texture detail edits will be discarded if you proceed.",
+            parent=self.root,
+        ):
+            return
+        self.catalog.rename_serial_group(game, title)
+        _, labels = self.catalog._game_groups()
+        target = next(label for label, identity in labels.items() if identity == ("serial", serial))
+        self.table.selection_remove(*self.table.selection())
+        self.clear_details()
+        self.folder_picker.set("")
+        self.game_filter.set(target)
+        self.reset_page()
 
     def assign_game_serial(self) -> None:
         game = self.game_filter.get()

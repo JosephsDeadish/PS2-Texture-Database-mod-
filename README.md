@@ -56,6 +56,12 @@ while the workflow run is available.
   Earlier versions incorrectly suggested Grand Theft Auto III for SLUS-20312
   and God of War for SCUS-97328. Review and correct existing records with
   those serials; their saved titles take precedence over built-in suggestions.
+  To correct an entire serial group, select it in **Game**, then choose
+  **File → Rename selected serial game**. Review the suggested title and
+  confirm the number of records to change. This replaces their existing game
+  names regardless of other filters, but does not change serials, other
+  metadata, or source files. Save the database to keep the correction.
+  Unsaved texture detail edits are discarded when you proceed.
   You can edit the game name and serial. Choose
   **Auto-detect from folders** when scanning a folder containing several games.
   Serial matching is based on folder names, not a verification of the game.
