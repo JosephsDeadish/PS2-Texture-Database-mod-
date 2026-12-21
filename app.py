@@ -707,6 +707,9 @@ class TextureCatalog:
                     "game": incoming["game"],
                     "file_name": incoming["file_name"],
                     "fields": changed_fields,
+                    "current_game": current["game"],
+                    "incoming_game": incoming["game"],
+                    "game_serial": incoming["game_serial"] or current["game_serial"],
                 })
         return {
             "new_count": len(new_textures),
@@ -1795,6 +1798,8 @@ class TextureDatabaseApp:
             f'Textures only in the selected database: {result["new_count"]}\n'
             f'Matching textures: {result["shared_count"]}\n'
             f'Matching textures with metadata differences: {result["different_count"]}\n\n'
+            "For detailed differences, including both game names, cancel and use "
+            "Compare database with this same file before merging.\n\n"
             "Matching metadata will be combined; conflicts may be reported. "
             "Source files will not be changed.\n\n"
             "Unsaved texture detail edits will be discarded if you proceed.",
@@ -1858,7 +1863,17 @@ class TextureDatabaseApp:
             yield ""
             yield "Metadata differences:"
             for entry in result["differences"]:
-                yield f'  {entry["game"]}: {entry["file_name"]} — {", ".join(entry["fields"])}'
+                summary = f'{entry["game"]}: {entry["file_name"]} — {", ".join(entry["fields"])}'
+                yield from (f"  {line}" for line in summary.splitlines())
+                if ("game name" in entry["fields"]
+                        and "current_game" in entry and "incoming_game" in entry):
+                    if entry.get("game_serial"):
+                        yield f'    Game serial: {entry["game_serial"]}'
+                    for label, key in (("Current database game name", "current_game"),
+                                       ("Selected database game name", "incoming_game")):
+                        name_lines = entry[key].splitlines() or [""]
+                        yield f"    {label}: {name_lines[0]}"
+                        yield from (f"      {line}" for line in name_lines[1:])
             if not result["differences"]:
                 yield "  (None)"
 

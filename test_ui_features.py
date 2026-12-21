@@ -311,6 +311,38 @@ class ComparisonWindowTests(unittest.TestCase):
         self.assertFalse(self.window._comparison_texts)
         self.window._apply_theme()
 
+    def test_both_actual_names_serial_and_other_differences_can_be_copied(self):
+        current = app.TextureCatalog([{
+            "game": "Current\nGame", "game_serial": "SLUS-12345",
+            "path": "a.png", "sha256": "shared", "description": "old",
+        }])
+        selected = app.TextureCatalog([{
+            "game": "Selected\r\nSpelling", "game_serial": "SLUS-12345",
+            "path": "b.png", "sha256": "shared", "description": "new",
+        }])
+        self.window._show_database_comparison(current.compare(selected))
+        report = self.texts[0].content
+        self.assertIn("description, game name", report)
+        self.assertIn("    Game serial: SLUS-12345", report)
+        self.assertIn("    Current database game name: Current\n      Game", report)
+        self.assertIn("    Selected database game name: Selected\n      Spelling", report)
+        self.buttons[0].command()
+        self.window.root.clipboard_append.assert_called_with(report)
+
+    def test_legacy_name_difference_and_missing_serial_are_safe(self):
+        result = self.result(2)
+        result["differences"][0]["fields"] = ["game name", "tags"]
+        result["differences"][1].update(
+            fields=["game name", "alpha notes"], current_game="Old", incoming_game="New")
+        self.window._show_database_comparison(result)
+        report = self.texts[0].content
+        self.assertIn("Game: diff-0.png — game name, tags", report)
+        self.assertIn("Game: diff-1.png — game name, alpha notes", report)
+        self.assertIn("Current database game name: Old", report)
+        self.assertIn("Selected database game name: New", report)
+        self.assertNotIn("Game serial:", report)
+        self.assertNotIn("None", report)
+
     def test_compare_cancel_error_and_success(self):
         self.window.catalog = Mock()
         with patch.object(app, "filedialog", create=True) as dialog, \

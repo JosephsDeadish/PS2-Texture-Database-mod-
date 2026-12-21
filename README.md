@@ -122,8 +122,10 @@ while the workflow run is available.
   cataloged texture paths as destinations, including resolved aliases and,
   where identifiable, hard links. Choose a separate report file.
 - **Import and merge** combines another user's or game's database. Matching
-  records are previewed before confirmation, including metadata differences;
-  matching metadata is combined and conflicts may be reported. Proceeding
+  record and metadata-difference counts are shown in the confirmation;
+  cancel and use **Compare database** with the same file to review detailed
+  differences before merging. The detailed preview does not open automatically.
+  Matching metadata is combined and conflicts may be reported. Proceeding
   discards unsaved texture detail edits; canceling leaves them untouched.
   Wait for any folder scan to finish before merging. Source files are not
   changed. Matching
@@ -135,7 +137,10 @@ while the workflow run is available.
 - **Compare database** previews which textures are new, which match, and where
   matching records have different descriptions, tags, folders, dimensions, or
   alpha annotations. Its resizable, scrollable window shows all new textures and
-  differences with counts. Select and copy text, right-click for copy options,
+  differences with counts. When matching records have different game spellings,
+  it shows both actual game names, labeled by current and selected database,
+  and the game serial when available. Multiline names have indented continuation
+  lines. Select and copy text, right-click for copy options,
   or use **Copy all**. Comparing does not alter either database; use Import and
   merge afterward if you want to combine them.
 - Keep each game in its own database if desired, then merge those files into a

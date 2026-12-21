@@ -325,6 +325,30 @@ class TextureCatalogTests(unittest.TestCase):
         result = current.compare(other)
         self.assertEqual((result["new_count"], result["shared_count"]), (1, 1))
 
+    def test_compare_preserves_both_names_for_same_serial_without_mutation(self):
+        current = TextureCatalog([{
+            "game": "Original spelling", "game_serial": "SLUS-12345",
+            "path": "texture.png", "sha256": "same-hash", "tags": ["current"],
+        }])
+        other = TextureCatalog([{
+            "game": "Alternate\nspelling", "game_serial": "SLUS-12345",
+            "path": "copy.png", "sha256": "same-hash", "tags": ["selected"],
+        }])
+        before = copy.deepcopy((current.textures, other.textures))
+        result = current.compare(other)
+        self.assertEqual((result["new_count"], result["shared_count"],
+                          result["different_count"]), (0, 1, 1))
+        self.assertEqual(result["differences"], [{
+            "game": "Alternate\nspelling", "file_name": "copy.png",
+            "fields": ["game name", "tags"],
+            "current_game": "Original spelling", "incoming_game": "Alternate\nspelling",
+            "game_serial": "SLUS-12345",
+        }])
+        self.assertEqual((current.textures, other.textures), before)
+        self.assertFalse(current.is_dirty)
+        self.assertFalse(other.is_dirty)
+        self.assertEqual(current.compare(current)["different_count"], 0)
+
     def test_add_uses_digest_for_per_game_duplicate_detection(self):
         catalog = TextureCatalog()
         _, added_first = catalog.add({"game": "Game", "path": "a.png", "sha256": "abc"})
@@ -731,7 +755,8 @@ class MergePreviewTests(unittest.TestCase):
         self.window.refresh.assert_not_called()
         preview = messages.askokcancel.call_args.args[1]
         for text in ("selected database: 1", "Matching textures: 1",
-                     "metadata differences: 1", "conflicts", "discarded", "Source files"):
+                     "metadata differences: 1", "conflicts", "discarded", "Source files",
+                     "cancel and use Compare database", "both game names", "same file"):
             self.assertIn(text, preview)
 
     def test_confirm_merges_once_and_clears_stale_details(self):
