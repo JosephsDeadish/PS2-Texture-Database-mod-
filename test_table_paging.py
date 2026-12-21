@@ -1,5 +1,6 @@
 import unittest
-from unittest.mock import Mock
+from copy import deepcopy
+from unittest.mock import Mock, patch
 
 import app
 from app import TextureCatalog, TextureDatabaseApp
@@ -15,6 +16,31 @@ class TablePagingShortcutTests(unittest.TestCase):
         self.assertEqual(window._next_page_shortcut(None), "break")
         window.previous_page.assert_called_once_with()
         window.next_page.assert_called_once_with()
+
+
+class ClearFiltersTests(unittest.TestCase):
+    def test_clear_suppresses_search_trace_and_refreshes_once_with_final_values(self):
+        window = object.__new__(TextureDatabaseApp)
+        window._suppress_search_refresh = False
+        window.current_page = 4
+        window.game_filter = Mock()
+        window.folder_filter = Mock()
+        window.dimension_filter = Mock()
+        window.search_var = Mock()
+        window.search_var.set.side_effect = lambda _value: window._search_changed()
+        window.refresh = Mock()
+
+        window.clear_filters()
+
+        window.game_filter.set.assert_called_once_with("All games")
+        window.folder_filter.set.assert_called_once_with("All folders")
+        window.dimension_filter.set.assert_called_once_with(app.DIMENSION_FILTERS[0])
+        window.search_var.set.assert_called_once_with("")
+        self.assertEqual(window.current_page, 1)
+        window.refresh.assert_called_once_with()
+        self.assertFalse(window._suppress_search_refresh)
+        window._search_changed()
+        self.assertEqual(window.refresh.call_count, 2)
 
 
 @unittest.skipIf(app.tk is None, "Tkinter is unavailable")
@@ -93,6 +119,93 @@ class TablePagingShortcutTkTests(unittest.TestCase):
             self.send_key(self.window.table, key)
             self.assertEqual(self.window.current_page, 1)
             self.assertEqual(self.window.page_status.get(), "Page 1 of 1 · Showing 0 of 0")
+
+
+@unittest.skipIf(app.tk is None, "Tkinter is unavailable")
+class ClearFiltersTkTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            self.root = app.tk.Tk()
+        except app.tk.TclError as error:
+            self.skipTest(f"Tk display is unavailable: {error}")
+        self.addCleanup(self.root.destroy)
+        self.window = TextureDatabaseApp(self.root)
+        self.window.catalog = TextureCatalog([
+            {"game": "Game A", "path": f"{name}_match.png", "folder": "UI",
+             "width": 64, "height": 64}
+            for name in ("z", "y", "a")
+        ] + [{"game": "Game B", "path": "x_other.png", "width": 128, "height": 64}],
+            ["Empty"])
+        self.window.page_size = 2
+        self.window.page_size_picker.set("2")
+        self.window.sort_column = "file"
+        self.window.sort_descending = True
+        self.window.refresh()
+        self.window.game_filter.set("Game A")
+        self.window.folder_filter.set("UI")
+        self.window.dimension_filter.set("Square")
+        self.window.search_var.set("match")
+        self.root.update()
+
+    def test_button_clears_all_filters_in_one_refresh_and_resets_page(self):
+        window = self.window
+        window.next_page()
+        selected = window.table.get_children()[0]
+        window.table.selection_set(selected)
+        self.root.update()
+        self.assertEqual(window._detail_id, selected)
+        original_textures = deepcopy(window.catalog.textures)
+        original_folders = window.catalog.folders[:]
+        original_dirty = window.catalog.is_dirty
+        observed = []
+        refresh = window.refresh
+
+        def capture_refresh():
+            observed.append((window.search_var.get(), window.game_filter.get(),
+                             window.folder_filter.get(), window.dimension_filter.get(),
+                             window.current_page))
+            refresh()
+
+        with patch.object(window, "refresh", side_effect=capture_refresh):
+            window.clear_filters_button.invoke()
+            self.root.update()
+
+        self.assertEqual(observed, [("", "All games", "All folders", "All dimensions", 1)])
+        self.assertEqual(window.page_status.get(), "Page 1 of 2 · Showing 2 of 4")
+        self.assertEqual(window.table.selection(), ())
+        self.assertIsNone(window._detail_id)
+        self.assertEqual(window.catalog.textures, original_textures)
+        self.assertEqual(window.catalog.folders, original_folders)
+        self.assertEqual(window.catalog.is_dirty, original_dirty)
+        self.assertEqual((window.sort_column, window.sort_descending, window.page_size), ("file", True, 2))
+        self.assertEqual([window.table.item(row, "values")[1] for row in window.table.get_children()],
+                         ["z_match.png", "y_match.png"])
+
+    def test_selection_and_unsaved_details_survive_when_still_on_first_page(self):
+        window = self.window
+        selected = window.table.get_children()[0]
+        window.table.selection_set(selected)
+        self.root.update()
+        window.detail_vars["description"].set("unsaved edit")
+        window.clear_filters_button.invoke()
+        self.root.update()
+        self.assertEqual(window.table.selection(), (selected,))
+        self.assertEqual(window._detail_id, selected)
+        self.assertEqual(window.detail_vars["description"].get(), "unsaved edit")
+
+    def test_empty_and_already_clear_filters_refresh_once(self):
+        window = self.window
+        window.catalog = TextureCatalog()
+        window.refresh()
+        with patch.object(window, "refresh", wraps=window.refresh) as refresh:
+            window.clear_filters_button.invoke()
+            window.clear_filters_button.invoke()
+            self.root.update()
+        self.assertEqual(refresh.call_count, 2)
+        self.assertEqual(window.page_status.get(), "Page 1 of 1 · Showing 0 of 0")
+        self.assertEqual((window.search_var.get(), window.game_filter.get(),
+                          window.folder_filter.get(), window.dimension_filter.get()),
+                         ("", "All games", "All folders", "All dimensions"))
 
 
 if __name__ == "__main__":

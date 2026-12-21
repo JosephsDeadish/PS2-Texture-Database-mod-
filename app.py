@@ -1005,6 +1005,7 @@ class TextureDatabaseApp:
         self._comparison_texts: set[Any] = set()
         self.page_size = 100
         self.current_page = 1
+        self._suppress_search_refresh = False
         self._build_ui()
         self.sort_column = "game"
         self.sort_descending = False
@@ -1073,7 +1074,14 @@ class TextureDatabaseApp:
         search.pack(side="left", fill="x", expand=True, padx=(8, 0))
         self._attach_tooltip(search, "Search game names, filenames, hashes, tags, and descriptions.")
         self._bind_copy_menu(search, editable=True)
-        self.search_var.trace_add("write", lambda *_: self.reset_page())
+        self.search_var.trace_add("write", self._search_changed)
+        self.clear_filters_button = ttk.Button(
+            searchbar, text="Clear filters", command=self.clear_filters
+        )
+        self.clear_filters_button.pack(side="left", padx=(8, 0))
+        self._attach_tooltip(
+            self.clear_filters_button, "Clear the search and all Game, Folder, and Dimensions filters."
+        )
 
         filters = ttk.Frame(self.root, padding=(10, 0, 10, 4))
         filters.pack(fill="x")
@@ -1561,6 +1569,21 @@ class TextureDatabaseApp:
     def reset_page(self) -> None:
         self.current_page = 1
         self.refresh()
+
+    def _search_changed(self, *_args: str) -> None:
+        if not self._suppress_search_refresh:
+            self.reset_page()
+
+    def clear_filters(self) -> None:
+        self._suppress_search_refresh = True
+        try:
+            self.game_filter.set("All games")
+            self.folder_filter.set("All folders")
+            self.dimension_filter.set(DIMENSION_FILTERS[0])
+            self.search_var.set("")
+        finally:
+            self._suppress_search_refresh = False
+        self.reset_page()
 
     def change_page_size(self, _event: Any = None) -> None:
         try:
