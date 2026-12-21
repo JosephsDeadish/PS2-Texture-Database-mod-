@@ -122,9 +122,10 @@ while the workflow run is available.
   so save those edits first. This affects the whole selected game group,
   regardless of other filters. Save the database to keep the changes.
 - The dimensions selector filters square, landscape, portrait, or unknown-size
-  textures and combines with the text, game, and folder filters. **Clear filters**
-  clears the search and all three filters at once, returning to the first page
-  without changing the catalog, sort order, or page size.
+  textures. **Missing serial only** shows records whose stored game serial is
+  empty, without guessing or assigning a serial. Both combine with the text,
+  game, and folder filters. **Clear filters** clears the search and all filters,
+  returning to the first page without changing the catalog, sort order, or page size.
 - Click a table heading to sort by game, filename, dimensions, alpha, source
   availability, or folder; click it again to reverse the order. Unknown values
   stay at the end, and sorting only changes the displayed order.

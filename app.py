@@ -828,6 +828,7 @@ class TextureCatalog:
         game: str = "All games",
         folder: str = "All folders",
         dimensions: str = "All dimensions",
+        missing_serial_only: bool = False,
     ) -> list[dict[str, Any]]:
         words = query.casefold().split()
         groups, labels = self._game_groups()
@@ -868,6 +869,7 @@ class TextureCatalog:
         return [
             entry for entry in self.textures
             if (game == "All games" or _game_identity(entry) in selected)
+            and (not missing_serial_only or not entry["game_serial"])
             and (folder == "All folders" or
                  (not entry["folder"] if folder == UNFILED_LABEL else entry["folder"] == folder))
             and dimension_matches(entry)
@@ -1148,12 +1150,21 @@ class TextureDatabaseApp:
         self._attach_tooltip(search, "Search game names, filenames, hashes, tags, and descriptions.")
         self._bind_copy_menu(search, editable=True)
         self.search_var.trace_add("write", self._search_changed)
+        self.missing_serial_only = tk.BooleanVar(value=False)
+        self.missing_serial_button = ttk.Checkbutton(
+            searchbar, text="Missing serial only", variable=self.missing_serial_only,
+            command=self.reset_page,
+        )
+        self.missing_serial_button.pack(side="left", padx=(8, 0))
+        self._attach_tooltip(
+            self.missing_serial_button, "Show only records without a game serial."
+        )
         self.clear_filters_button = ttk.Button(
             searchbar, text="Clear filters", command=self.clear_filters
         )
         self.clear_filters_button.pack(side="left", padx=(8, 0))
         self._attach_tooltip(
-            self.clear_filters_button, "Clear the search and all Game, Folder, and Dimensions filters."
+            self.clear_filters_button, "Clear the search and all filters."
         )
 
         filters = ttk.Frame(self.root, padding=(10, 0, 10, 4))
@@ -1590,6 +1601,7 @@ class TextureDatabaseApp:
                 self.game_filter.get(),
                 self.folder_filter.get(),
                 self.dimension_filter.get(),
+                missing_serial_only=self.missing_serial_only.get(),
             ),
             self.sort_column,
             self.sort_descending,
@@ -1653,6 +1665,7 @@ class TextureDatabaseApp:
             self.game_filter.set("All games")
             self.folder_filter.set("All folders")
             self.dimension_filter.set(DIMENSION_FILTERS[0])
+            self.missing_serial_only.set(False)
             self.search_var.set("")
         finally:
             self._suppress_search_refresh = False

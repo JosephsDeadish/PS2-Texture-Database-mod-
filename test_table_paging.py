@@ -26,6 +26,7 @@ class ClearFiltersTests(unittest.TestCase):
         window.game_filter = Mock()
         window.folder_filter = Mock()
         window.dimension_filter = Mock()
+        window.missing_serial_only = Mock()
         window.search_var = Mock()
         window.search_var.set.side_effect = lambda _value: window._search_changed()
         window.refresh = Mock()
@@ -35,6 +36,7 @@ class ClearFiltersTests(unittest.TestCase):
         window.game_filter.set.assert_called_once_with("All games")
         window.folder_filter.set.assert_called_once_with("All folders")
         window.dimension_filter.set.assert_called_once_with(app.DIMENSION_FILTERS[0])
+        window.missing_serial_only.set.assert_called_once_with(False)
         window.search_var.set.assert_called_once_with("")
         self.assertEqual(window.current_page, 1)
         window.refresh.assert_called_once_with()
@@ -144,6 +146,7 @@ class ClearFiltersTkTests(unittest.TestCase):
         self.window.game_filter.set("Game A")
         self.window.folder_filter.set("UI")
         self.window.dimension_filter.set("Square")
+        self.window.missing_serial_button.invoke()
         self.window.search_var.set("match")
         self.root.update()
 
@@ -163,14 +166,14 @@ class ClearFiltersTkTests(unittest.TestCase):
         def capture_refresh():
             observed.append((window.search_var.get(), window.game_filter.get(),
                              window.folder_filter.get(), window.dimension_filter.get(),
-                             window.current_page))
+                             window.missing_serial_only.get(), window.current_page))
             refresh()
 
         with patch.object(window, "refresh", side_effect=capture_refresh):
             window.clear_filters_button.invoke()
             self.root.update()
 
-        self.assertEqual(observed, [("", "All games", "All folders", "All dimensions", 1)])
+        self.assertEqual(observed, [("", "All games", "All folders", "All dimensions", False, 1)])
         self.assertEqual(window.page_status.get(), "Page 1 of 2 · Showing 2 of 4")
         self.assertEqual(window.table.selection(), ())
         self.assertIsNone(window._detail_id)
