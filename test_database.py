@@ -507,18 +507,21 @@ class SQLiteCatalogTests(unittest.TestCase):
     def test_merge_can_combine_tags_without_replacing_existing_order(self):
         destination = Path(self.temporary.name) / "merge-destination.sqlite"
         source = Path(self.temporary.name) / "merge-source.sqlite"
-        current = self.record(id="current", tags=["Tree", "World"])
-        incoming = self.record(id="incoming", tags=["tree", "Nature"])
+        current = self.record(id="current", tags=["Tree", "World"], folder="World")
+        incoming = self.record(
+            id="incoming", tags=["tree", "Nature"], folder="World/Trees"
+        )
         with SQLiteCatalog(destination) as target, SQLiteCatalog(source) as other:
             target.import_records([current])
             other.import_records([incoming])
             target.merge_from(other, {
                 "incoming": {
                     "action": "update", "target_id": "current",
-                    "fields": {"tags": "combine"},
+                    "fields": {"tags": "combine", "folder": "combine"},
                 },
             })
             self.assertEqual(target.get_texture("current")["tags"], ["Tree", "World", "Nature"])
+            self.assertEqual(target.get_texture("current")["folder"], "World/Trees")
 
     def test_visual_asset_metadata_conflicts_require_explicit_resolution(self):
         destination = Path(self.temporary.name) / "merge-destination.sqlite"

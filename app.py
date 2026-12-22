@@ -3062,7 +3062,8 @@ class TextureDatabaseApp:
         )
         chooser.pack(side="left", padx=6)
         choice_labels = {
-            "current": "Keep existing", "incoming": "Accept incoming", "combine": "Combine tags"
+            "current": "Keep existing", "incoming": "Accept incoming",
+            "combine": "Combine compatible",
         }
 
         def apply_choice(all_same_field: bool = False) -> None:
@@ -3070,9 +3071,10 @@ class TextureDatabaseApp:
             if not selected:
                 return
             value = choice.get()
-            if value == "combine" and rows[selected[0]][2] != "tags":
+            if value == "combine" and rows[selected[0]][2] not in ("tags", "folder"):
                 messagebox.showinfo(
-                    "Tags only", "Combining is available only for the tags field.", parent=window
+                    "Cannot combine", "Combine is available only for tags or compatible "
+                    "parent/child folder categories.", parent=window
                 )
                 return
             targets = selected
@@ -3080,7 +3082,7 @@ class TextureDatabaseApp:
                 field = rows[selected[0]][2]
                 targets = tuple(iid for iid, row in rows.items() if row[2] == field)
             for iid in targets:
-                if value == "combine" and rows[iid][2] != "tags":
+                if value == "combine" and rows[iid][2] not in ("tags", "folder"):
                     continue
                 source_id = rows[iid][0]
                 if source_id in skipped_ids:

@@ -1663,11 +1663,12 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             "details_truncated": False, "ambiguous_count": 0,
             "differences": [{
                 "incoming_id": "incoming", "current_id": "current",
-                "file_name": "tree.png", "fields": ["description", "tags"],
-                "field_keys": ["description", "tags"],
+                "file_name": "tree.png", "fields": ["description", "tags", "folder"],
+                "field_keys": ["description", "tags", "folder"],
                 "field_values": {
                     "description": {"current": "Existing note", "selected": "Incoming note"},
                     "tags": {"current": ["Tree"], "selected": ["Nature"]},
+                    "folder": {"current": "World", "selected": "World/Trees"},
                 },
             }],
         }
@@ -1688,7 +1689,11 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             chooser = next(widget for widget in widgets if isinstance(widget, app.ttk.Combobox))
             buttons = {widget.cget("text"): widget for widget in widgets
                        if isinstance(widget, app.ttk.Button)}
-            for iid, decision in (("conflict-0-0", "incoming"), ("conflict-0-1", "combine")):
+            for iid, decision in (
+                ("conflict-0-0", "incoming"),
+                ("conflict-0-1", "combine"),
+                ("conflict-0-2", "combine"),
+            ):
                 tree.selection_set(iid)
                 chooser.set(decision)
                 buttons["Apply to selected"].invoke()
@@ -1700,7 +1705,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.assertEqual(decisions["incoming"]["target_id"], "current")
         self.assertEqual(
             decisions["incoming"]["fields"],
-            {"description": "incoming", "tags": "combine"},
+            {"description": "incoming", "tags": "combine", "folder": "combine"},
         )
 
     def test_open_edit_save_reopen_preserves_unrelated_sqlite_metadata(self):

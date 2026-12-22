@@ -1439,10 +1439,10 @@ class SQLiteCatalog:
             raise ValueError("Merge choices contain unsupported fields.")
         if any(
             value not in ("current", "incoming")
-            and not (field == "tags" and value == "combine")
+            and not (field in ("tags", "folder") and value == "combine")
             for field, value in fields.items()
         ):
-            raise ValueError("Field choices must be current, incoming, or combine tags.")
+            raise ValueError("Field choices must be current, incoming, or combine compatible values.")
         previous = _clean_record(current)
         current_asset_metadata = self.visual_asset_metadata(current["id"])
         incoming_asset_metadata = _portable(incoming.get("visual_asset_metadata", {}))
@@ -1474,6 +1474,19 @@ class SQLiteCatalog:
                         merged_tags.append(tag)
                         known_tags.add(tag.casefold())
                 updated[field] = merged_tags
+            elif selected == "combine" and field == "folder":
+                current_folder = previous["folder"]
+                incoming_folder = incoming["folder"]
+                if not current_folder:
+                    updated[field] = incoming_folder
+                elif not incoming_folder:
+                    updated[field] = current_folder
+                elif incoming_folder.casefold().startswith(current_folder.casefold() + "/"):
+                    updated[field] = incoming_folder
+                elif current_folder.casefold().startswith(incoming_folder.casefold() + "/"):
+                    updated[field] = current_folder
+                else:
+                    raise ValueError("Only parent/child folder categories can be combined.")
             elif selected not in ("current", "combine"):
                 raise ValueError(f"Unsupported field choice for {field}.")
         updated = _clean_record(updated)
