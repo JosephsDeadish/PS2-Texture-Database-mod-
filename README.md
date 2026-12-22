@@ -37,6 +37,11 @@ distributions. The macOS build targets the architecture of GitHub's macOS
 runner. These CI artifacts are temporary (kept for 90 days), so download them
 while the workflow run is available.
 
+The upper-right dark-mode button remembers your choice between launches. The
+appearance preference is stored separately from catalogs in `appearance.json`
+in the application's per-user configuration directory (listed below). If it
+cannot be saved, the appearance still changes for the current session.
+
 ## Use
 
 - **Scan folder** recursively finds common image formats and PS2 `.tm2` / `.tex`

@@ -383,6 +383,43 @@ def _save_title_mapping(titles: dict[str, str]) -> None:
                 pass
 
 
+def _appearance_config_path() -> Path:
+    return _title_mapping_config_path().with_name("appearance.json")
+
+
+def _read_dark_mode() -> bool:
+    try:
+        with _appearance_config_path().open(encoding="utf-8") as stream:
+            data = json.load(stream)
+        if (isinstance(data, dict) and type(data.get("version")) is int
+                and data["version"] == 1 and type(data.get("dark_mode")) is bool):
+            return data["dark_mode"]
+    except (OSError, UnicodeError, ValueError, RecursionError, RuntimeError):
+        pass
+    return False
+
+
+def _save_dark_mode(dark: bool) -> None:
+    path = _appearance_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=".appearance-", delete=False
+        ) as stream:
+            temporary = Path(stream.name)
+            json.dump({"version": 1, "dark_mode": dark}, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def _combine_metadata(
     current: dict[str, Any], incoming: dict[str, Any], combine_descriptions: bool = True
 ) -> None:
@@ -1130,7 +1167,7 @@ class TextureDatabaseApp:
 
     def _build_ui(self) -> None:
         self.root.option_add("*Font", "TkDefaultFont 10")
-        self.dark_mode = tk.BooleanVar(value=False)
+        self.dark_mode = tk.BooleanVar(value=_read_dark_mode())
         self.style = ttk.Style(self.root)
         self._tooltip_windows = set()
         self.copy_menu = tk.Menu(self.root, tearoff=False)
@@ -1569,6 +1606,14 @@ class TextureDatabaseApp:
     def toggle_theme(self) -> None:
         self.dark_mode.set(not self.dark_mode.get())
         self._apply_theme()
+        try:
+            _save_dark_mode(self.dark_mode.get())
+        except OSError as error:
+            messagebox.showwarning(
+                "Could not save appearance",
+                f"The appearance changed for this session, but could not be saved:\n{error}",
+                parent=self.root,
+            )
 
     def _update_theme_button(self) -> None:
         if hasattr(self, "theme_button"):
