@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import json
 import os
+import posixpath
 import re
 import sqlite3
 import tempfile
@@ -14,7 +15,7 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 MANIFEST_VERSION = 1
 HASH_FIELDS = (
     "file_sha256",
@@ -29,14 +30,25 @@ SEARCH_FIELDS = (
 )
 TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 WINDOWS_PATH_RE = re.compile(r"(?<![\w])(?:[A-Za-z]:[\\/]|\\\\)[^,\r\n;—–]*")
+FILE_URI_RE = re.compile(r"(?i)\bfile://[^\s,;—–]*")
 POSIX_PATH_RE = re.compile(
     r"(?<![/\w:])/(?:/)?[^/\s][^/\r\n,;—–]*(?:/[^/\s][^/\r\n,;—–]*)*"
     r"(?!/)(?=$|[\s,;—–])"
+)
+RELATIVE_PATH_RE = re.compile(
+    r"(?<![\w:/\\])(?:\.\.?[\\/])?(?:[\w.-]+[\\/])+[\w.-]+\.[A-Za-z0-9]{1,10}"
+    r"(?=$|[\s,;)\]—–])"
 )
 
 
 def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _path_key(value: str) -> str:
+    if not value:
+        return ""
+    return posixpath.normpath(value.replace("\\", "/")).casefold()
 
 
 def _redact_path(match: re.Match[str]) -> str:
@@ -47,8 +59,10 @@ def _redact_path(match: re.Match[str]) -> str:
 
 def _portable(value: Any) -> Any:
     if isinstance(value, str):
+        value = FILE_URI_RE.sub(_redact_path, value)
         value = WINDOWS_PATH_RE.sub(_redact_path, value)
-        return POSIX_PATH_RE.sub(_redact_path, value)
+        value = POSIX_PATH_RE.sub(_redact_path, value)
+        return RELATIVE_PATH_RE.sub(_redact_path, value)
     if isinstance(value, list):
         return [_portable(item) for item in value]
     if isinstance(value, dict):
@@ -175,6 +189,7 @@ class SQLiteCatalog:
         self.filename = str(filename)
         self.connection = sqlite3.connect(self.filename)
         self.connection.row_factory = sqlite3.Row
+        self.connection.create_function("catalog_path_key", 1, _path_key, deterministic=True)
         self.connection.execute("PRAGMA foreign_keys = ON")
         self.connection.execute("PRAGMA busy_timeout = 5000")
         if self.filename != ":memory:":
@@ -229,6 +244,9 @@ class SQLiteCatalog:
         version = self.connection.execute("PRAGMA user_version").fetchone()[0]
         if version > SCHEMA_VERSION:
             raise ValueError(f"Unsupported SQLite catalog schema version: {version}")
+        if version == 1:
+            self._migrate_v1_to_v2()
+            version = 2
         if version == SCHEMA_VERSION:
             self._validate_schema()
             self.fts5_available = self._enable_fts and self._has_fts()
@@ -257,6 +275,7 @@ class SQLiteCatalog:
                     pcsx2_filename TEXT NOT NULL,
                     pcsx2_identifier TEXT NOT NULL,
                     local_path TEXT NOT NULL DEFAULT '',
+                    local_path_key TEXT NOT NULL DEFAULT '',
                     file_sha256 TEXT NOT NULL DEFAULT '',
                     decoded_pixel_hash TEXT NOT NULL DEFAULT '',
                     rgb_hash TEXT NOT NULL DEFAULT '',
@@ -283,6 +302,7 @@ class SQLiteCatalog:
                 CREATE INDEX textures_pixel_hash_idx ON textures(decoded_pixel_hash);
                 CREATE INDEX textures_identifier_idx ON textures(pcsx2_identifier);
                 CREATE INDEX textures_path_idx ON textures(local_path);
+                CREATE INDEX textures_path_key_idx ON textures(local_path_key);
                 CREATE INDEX textures_dimensions_idx ON textures(width, height);
                 CREATE INDEX textures_format_idx ON textures(image_format);
                 CREATE TABLE texture_hashes (
@@ -333,7 +353,7 @@ class SQLiteCatalog:
                         CHECK(moderation_status IN ('unreviewed', 'accepted', 'rejected')),
                     UNIQUE(texture_id, revision)
                 );
-                PRAGMA user_version = 1;
+                PRAGMA user_version = 2;
             """
         try:
             self.connection.executescript("BEGIN IMMEDIATE;\n" + schema + "\nCOMMIT;")
@@ -342,12 +362,30 @@ class SQLiteCatalog:
             raise
         self.fts5_available = self._create_fts() if self._enable_fts else False
 
-    def _validate_schema(self) -> None:
+    def _migrate_v1_to_v2(self) -> None:
+        try:
+            self._validate_schema(schema_version=1)
+            with self.transaction() as connection:
+                connection.execute(
+                    "ALTER TABLE textures ADD COLUMN local_path_key TEXT NOT NULL DEFAULT ''"
+                )
+                connection.execute(
+                    "UPDATE textures SET local_path_key=catalog_path_key(local_path)"
+                )
+                connection.execute(
+                    "CREATE INDEX textures_path_key_idx ON textures(local_path_key)"
+                )
+                connection.execute("PRAGMA user_version = 2")
+        except sqlite3.Error as error:
+            raise ValueError("Could not migrate SQLite catalog schema version 1 to 2.") from error
+
+    def _validate_schema(self, schema_version: int = SCHEMA_VERSION) -> None:
         expected = {
             "games": {"id", "title", "disc_serial", "executable_crc", "region", "revision"},
             "game_titles": {"game_id", "title", "normalized_title"},
             "textures": {
                 "id", "game_id", "pcsx2_filename", "pcsx2_identifier", "local_path",
+                "local_path_key",
                 "file_sha256", "decoded_pixel_hash", "rgb_hash", "alpha_hash",
                 "perceptual_hash", "width", "height", "image_format", "alpha",
                 "transparency_json", "palette_json", "mipmap_count", "description",
@@ -366,6 +404,8 @@ class SQLiteCatalog:
                 "payload_json", "moderation_status",
             },
         }
+        if schema_version == 1:
+            expected["textures"].discard("local_path_key")
         for table, columns in expected.items():
             rows = self.connection.execute(f"PRAGMA table_info({table})").fetchall()
             actual = {row["name"] for row in rows}
@@ -466,7 +506,8 @@ class SQLiteCatalog:
         if record["folder"]:
             connection.execute("INSERT OR IGNORE INTO folders(name) VALUES (?)", (record["folder"],))
         values = (
-            record["id"], game_id, record["file_name"], record["pcsx2_identifier"], record["path"],
+            record["id"], game_id, record["file_name"], record["pcsx2_identifier"],
+            record["path"], _path_key(record["path"]),
             *(record[field] for field in HASH_FIELDS), record["width"], record["height"],
             record["image_format"], None if record["alpha"] is None else int(record["alpha"]),
             _json(record["transparency"]) if record["transparency"] is not None else None,
@@ -477,7 +518,7 @@ class SQLiteCatalog:
         )
         connection.execute(
             """INSERT INTO textures(
-                id, game_id, pcsx2_filename, pcsx2_identifier, local_path, file_sha256,
+                id, game_id, pcsx2_filename, pcsx2_identifier, local_path, local_path_key, file_sha256,
                 decoded_pixel_hash, rgb_hash, alpha_hash, perceptual_hash, width, height,
                 image_format, alpha, transparency_json, palette_json, mipmap_count,
                 description, tags_json, source_kind, folder, alpha_behavior, alpha_notes,
@@ -708,6 +749,7 @@ class SQLiteCatalog:
     @staticmethod
     def _row_to_record(row: sqlite3.Row) -> dict[str, Any]:
         result = dict(row)
+        result.pop("local_path_key", None)
         for field in ("tags_json", "transparency_json", "palette_json", "metadata_json"):
             target = field.removesuffix("_json")
             value = result.pop(field)
@@ -749,6 +791,14 @@ class SQLiteCatalog:
         return left["game"].casefold() == right["game"].casefold()
 
     @staticmethod
+    def _possible_game_identity(left: dict[str, Any], right: dict[str, Any]) -> bool:
+        if left["game_serial"] and right["game_serial"]:
+            return left["game_serial"] == right["game_serial"]
+        if left["game_serial"] or right["game_serial"]:
+            return True
+        return left["game"].casefold() == right["game"].casefold()
+
+    @staticmethod
     def _same_release(left: dict[str, Any], right: dict[str, Any]) -> bool:
         return all(
             (left[field] or "").casefold() == (right[field] or "").casefold()
@@ -761,8 +811,8 @@ class SQLiteCatalog:
             return left["file_sha256"].casefold() == right["file_sha256"].casefold()
         if left["file_sha256"] or right["file_sha256"]:
             return False
-        left_path = os.path.normcase(os.path.normpath(left["path"])).casefold()
-        right_path = os.path.normcase(os.path.normpath(right["path"])).casefold()
+        left_path = _path_key(left["path"])
+        right_path = _path_key(right["path"])
         return bool(left_path) and left_path == right_path
 
     def _matching_records(self, record: dict[str, Any]) -> Iterator[dict[str, Any]]:
@@ -779,14 +829,14 @@ class SQLiteCatalog:
                 """SELECT t.*, g.title AS game, g.disc_serial AS game_serial,
                           g.executable_crc, g.region, g.revision
                    FROM textures t JOIN games g ON g.id=t.game_id
-                   WHERE t.local_path=? ORDER BY t.id""",
-                (record["path"],),
+                   WHERE t.local_path_key=? AND t.file_sha256='' ORDER BY t.id""",
+                (_path_key(record["path"]),),
             )
         else:
             return
         for row in rows:
             candidate = self._row_to_record(row)
-            if self._same_game_identity(candidate, record) and self._same_texture_key(
+            if self._possible_game_identity(candidate, record) and self._same_texture_key(
                 candidate, record
             ):
                 yield candidate
@@ -822,23 +872,42 @@ class SQLiteCatalog:
         differences: list[dict[str, Any]] = []
         ambiguous: list[dict[str, Any]] = []
         new_count = shared_count = different_count = ambiguous_count = 0
+        nested_details_truncated = False
+        release_detail_limit = min(detail_limit, 20)
 
         for incoming in other._export_rows():
             exact: dict[str, Any] | None = None
             exact_count = 0
             candidate_count = 0
+            identity_ambiguous_count = 0
             current_releases: list[dict[str, str]] = []
             for candidate in self._matching_records(incoming):
                 candidate_count += 1
+                if not self._same_game_identity(candidate, incoming):
+                    identity_ambiguous_count += 1
+                    if len(current_releases) < release_detail_limit:
+                        current_releases.append({
+                            "game": candidate["game"],
+                            "game_serial": candidate["game_serial"],
+                            **{field: candidate[field] for field in (
+                                "executable_crc", "region", "revision"
+                            )},
+                        })
+                    continue
                 if self._same_release(candidate, incoming):
                     exact_count += 1
                     if exact is None:
                         exact = candidate
-                elif len(current_releases) < detail_limit:
+                if len(current_releases) < release_detail_limit:
                     current_releases.append({
-                        field: candidate[field]
-                        for field in ("executable_crc", "region", "revision")
+                        "game": candidate["game"],
+                        "game_serial": candidate["game_serial"],
+                        **{field: candidate[field] for field in (
+                            "executable_crc", "region", "revision"
+                        )},
                     })
+                else:
+                    nested_details_truncated = True
             if not candidate_count:
                 new_count += 1
                 if len(new_textures) < detail_limit:
@@ -847,16 +916,24 @@ class SQLiteCatalog:
                         "file_name": incoming["file_name"],
                     })
                 continue
-            if exact_count != 1:
+            if identity_ambiguous_count or exact_count != 1:
                 ambiguous_count += 1
                 if len(ambiguous) < detail_limit:
+                    if len(current_releases) < candidate_count:
+                        nested_details_truncated = True
                     ambiguous.append({
                         "game": incoming["game"],
                         "file_name": incoming["file_name"],
                         "game_serial": incoming["game_serial"],
                         "current_releases": current_releases,
                         "matching_record_count": candidate_count,
+                        "current_releases_truncated": candidate_count > len(current_releases),
                         "exact_release_match_count": exact_count,
+                        "reason": (
+                            "missing_serial" if identity_ambiguous_count
+                            else "release_mismatch" if exact_count == 0
+                            else "multiple_exact_matches"
+                        ),
                         "incoming_release": {
                             field: incoming[field]
                             for field in ("executable_crc", "region", "revision")
@@ -867,8 +944,17 @@ class SQLiteCatalog:
             assert exact is not None
             current = exact
             shared_count += 1
-            changed = [(field, label) for field, label in fields
-                       if current[field] != incoming[field]]
+            changed = []
+            for field, label in fields:
+                left, right = current[field], incoming[field]
+                if field == "tags":
+                    different = sorted(tag.casefold() for tag in left) != sorted(
+                        tag.casefold() for tag in right
+                    )
+                else:
+                    different = left != right
+                if different:
+                    changed.append((field, label))
             if changed:
                 different_count += 1
                 if len(differences) < detail_limit:
@@ -895,13 +981,14 @@ class SQLiteCatalog:
             "shared_count": shared_count,
             "different_count": different_count,
             "ambiguous_count": ambiguous_count,
-            "new_textures": new_textures,
-            "differences": differences,
-            "ambiguous": ambiguous,
+            "new_textures": _portable(new_textures),
+            "differences": _portable(differences),
+            "ambiguous": _portable(ambiguous),
             "details_truncated": (
                 new_count > len(new_textures)
                 or different_count > len(differences)
                 or ambiguous_count > len(ambiguous)
+                or nested_details_truncated
             ),
         }
 

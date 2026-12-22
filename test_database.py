@@ -73,6 +73,25 @@ class SQLiteCatalogTests(unittest.TestCase):
             self.assertEqual(catalog.table_count("texture_hashes"), 5)
             self.assertEqual(catalog.table_count("visual_assets"), 1)
 
+    def test_schema_v1_migrates_and_builds_path_keys(self):
+        record = self.record(
+            id="migration", file_sha256="", path=r"C:\Games\Textures\Tree.PNG",
+        )
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([record])
+            catalog.connection.execute("DROP INDEX textures_path_key_idx")
+            catalog.connection.execute("ALTER TABLE textures DROP COLUMN local_path_key")
+            catalog.connection.execute("PRAGMA user_version = 1")
+        with SQLiteCatalog(self.path) as migrated:
+            self.assertEqual(
+                migrated.connection.execute("PRAGMA user_version").fetchone()[0],
+                SCHEMA_VERSION,
+            )
+            path_key = migrated.connection.execute(
+                "SELECT local_path_key FROM textures WHERE id='migration'"
+            ).fetchone()[0]
+            self.assertEqual(path_key, "c:/games/textures/tree.png")
+
     def test_distinct_replacement_identifiers_are_never_deduplicated_by_hash(self):
         first = self.record()
         second = self.record(
@@ -126,7 +145,13 @@ class SQLiteCatalogTests(unittest.TestCase):
         incoming_path = Path(self.temporary.name) / "incoming.sqlite"
         baseline = self.record()
         changed = self.record(
-            id="changed", description="Updated description", tags=["tree", "updated"],
+            id="changed",
+            description=(
+                "Updated from /home/player/private.png — keep this note; "
+                "relative private/file.png; relative Windows private\\file.png; "
+                "file URI file:///home/player/private.png"
+            ),
+            tags=["green", "tree"],
         )
         addition = self.record(
             id="addition", file_name="new.png", pcsx2_identifier="new-target",
@@ -148,8 +173,15 @@ class SQLiteCatalogTests(unittest.TestCase):
             self.assertEqual(comparison["ambiguous_count"], 1)
             self.assertFalse(comparison["details_truncated"])
             self.assertEqual(comparison["new_textures"][0]["file_name"], "new.png")
-            self.assertEqual(comparison["differences"][0]["fields"], ["description", "tags"])
+            self.assertEqual(comparison["differences"][0]["fields"], ["description"])
+            self.assertEqual(
+                comparison["differences"][0]["field_values"]["description"]["selected"],
+                "Updated from [local path omitted] — keep this note; "
+                "relative [local path omitted]; relative Windows [local path omitted]; "
+                "file URI [local path omitted]",
+            )
             self.assertEqual(comparison["ambiguous"][0]["file_name"], "pal.png")
+            self.assertEqual(comparison["ambiguous"][0]["reason"], "release_mismatch")
             self.assertEqual(comparison["ambiguous"][0]["incoming_release"]["region"], "PAL")
             self.assertEqual(current.table_count("textures"), before_count)
 
@@ -166,15 +198,46 @@ class SQLiteCatalogTests(unittest.TestCase):
         baseline_path = Path(self.temporary.name) / "baseline.sqlite"
         incoming_path = Path(self.temporary.name) / "incoming.sqlite"
         entry = self.record(
-            file_sha256="", path=str(Path(self.temporary.name) / "local" / "texture.png"),
+            file_sha256="", path=r"C:\Game\Textures\Tree.PNG",
         )
         with SQLiteCatalog(baseline_path) as current, SQLiteCatalog(incoming_path) as other:
             current.import_records([entry])
-            other.import_records([dict(entry, id="incoming", description="Different note")])
+            other.import_records([dict(
+                entry, id="incoming", path="c:/game/textures/tree.png",
+                description="Different note",
+            )])
             comparison = current.compare(other)
             self.assertEqual(comparison["shared_count"], 1)
             self.assertEqual(comparison["different_count"], 1)
             self.assertEqual(comparison["new_count"], 0)
+
+    def test_compare_marks_missing_serial_as_ambiguous(self):
+        baseline_path = Path(self.temporary.name) / "baseline.sqlite"
+        incoming_path = Path(self.temporary.name) / "incoming.sqlite"
+        baseline = self.record()
+        incoming = self.record(id="incoming", game="Different Title", game_serial="")
+        with SQLiteCatalog(baseline_path) as current, SQLiteCatalog(incoming_path) as other:
+            current.import_records([baseline])
+            other.import_records([incoming])
+            comparison = current.compare(other)
+            self.assertEqual(comparison["new_count"], 0)
+            self.assertEqual(comparison["ambiguous_count"], 1)
+            self.assertEqual(comparison["ambiguous"][0]["reason"], "missing_serial")
+
+    def test_compare_distinguishes_duplicate_exact_matches(self):
+        baseline_path = Path(self.temporary.name) / "baseline.sqlite"
+        incoming_path = Path(self.temporary.name) / "incoming.sqlite"
+        with SQLiteCatalog(baseline_path) as current, SQLiteCatalog(incoming_path) as other:
+            current.import_records([
+                self.record(id="current-a"),
+                self.record(id="current-b"),
+            ])
+            other.import_records([self.record(id="incoming")])
+            comparison = current.compare(other)
+            self.assertEqual(comparison["ambiguous_count"], 1)
+            self.assertEqual(
+                comparison["ambiguous"][0]["reason"], "multiple_exact_matches"
+            )
 
     def test_compare_rejects_bad_other_catalog_and_detail_limit(self):
         with SQLiteCatalog(self.path) as catalog:
@@ -352,6 +415,9 @@ class SQLiteCatalogTests(unittest.TestCase):
             r"Network: \\server\Users\Jane Doe\secret.png; note remains",
             "Unix: /home/jane doe/secret.png — note remains",
             "Source: (/home/jane doe/secret.png) — note remains",
+            "File URI: file:///home/jane/secret.png — note remains",
+            "Relative: private/secret.png; note remains",
+            r"Relative Windows: private\secret.png; note remains",
         )
         for index, note in enumerate(examples):
             with self.subTest(note=note):

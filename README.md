@@ -46,7 +46,7 @@ cannot be saved, the appearance still changes for the current session.
 
 The independent `database.py` module introduces a versioned SQLite catalog
 foundation without changing the existing desktop app's `TextureCatalog` backend
-or its JSON/CSV/TXT behavior. It creates schema version 1 with transactional
+or its JSON/CSV/TXT behavior. It creates schema version 2 with transactional
 imports, SQLite WAL journaling, indexed game/hash/identifier lookups, paginated
 search, FTS5 when available, and a normalized token-index fallback. Existing
 JSON catalog objects/lists and CSV/TXT catalogs can be migrated explicitly with
@@ -59,6 +59,9 @@ when hashes are missing), reports field differences and additions, and separates
 release-ambiguous matches by serial/title, executable CRC, region, and revision.
 Returned detail arrays are capped while their counts remain complete, so a large
 comparison does not need to retain either catalog or every difference in memory.
+Opening a schema-v1 SQLite catalog migrates it transactionally to schema version
+2 and builds an indexed, platform-independent local-path key for hashless
+matching.
 
 Texture rows retain their own stable IDs and PCSX2 identifiers; equal file or
 decoded-pixel hashes do not deduplicate replacement targets. Game serial,
@@ -74,9 +77,9 @@ still loads catalogs in memory, JSON import still materializes its input, and
 SQLite merge, scan caching, image-derived hashes, and GUI-to-SQLite wiring
 remain separate work. The indexed token fallback matches complete normalized
 words, whereas FTS5 also supports token-prefix search. A local synthetic 10,000
-record run on Linux, Python 3.12.3, SQLite 3.45.1 measured 2.711 s to import,
-13.558 ms for one search returning 50 rows, about 2.17 MB peak Python-traced
-allocation, and 26,624,000 SQLite page bytes. These measurements are a small
+record run on Linux, Python 3.12.3, SQLite 3.45.1 measured 4.015 s to import,
+18.734 ms for one search returning 50 rows, about 2.17 MB peak Python-traced
+allocation, and 26,836,992 SQLite page bytes. These measurements are a small
 single-run baseline, not a million-record or production performance claim.
 Run `python benchmark_sqlite.py --records 10000` to repeat it.
 
