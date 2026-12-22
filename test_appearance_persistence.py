@@ -54,13 +54,18 @@ class AppearancePersistenceTests(unittest.TestCase):
         window.dark_mode = Mock()
         window.dark_mode.get.side_effect = (False, True)
         window._apply_theme = Mock()
-        with patch("app._save_dark_mode", side_effect=OSError("denied")) as save, \
-                patch("app.messagebox") as messages:
-            window.toggle_theme()
-        window.dark_mode.set.assert_called_once_with(True)
-        window._apply_theme.assert_called_once()
-        save.assert_called_once_with(True)
-        self.assertIn("this session", messages.showwarning.call_args.args[1])
+        for error in (OSError("denied"), RuntimeError("no home")):
+            with self.subTest(error=error):
+                window.dark_mode.reset_mock()
+                window.dark_mode.get.side_effect = (False, True)
+                window._apply_theme.reset_mock()
+                with patch("app._save_dark_mode", side_effect=error) as save, \
+                        patch("app.messagebox") as messages:
+                    window.toggle_theme()
+                window.dark_mode.set.assert_called_once_with(True)
+                window._apply_theme.assert_called_once()
+                save.assert_called_once_with(True)
+                self.assertIn("this session", messages.showwarning.call_args.args[1])
 
     def test_real_ui_restores_theme_across_instances(self):
         if app.tk is None:

@@ -1608,7 +1608,7 @@ class TextureDatabaseApp:
         self._apply_theme()
         try:
             _save_dark_mode(self.dark_mode.get())
-        except OSError as error:
+        except (OSError, RuntimeError) as error:
             messagebox.showwarning(
                 "Could not save appearance",
                 f"The appearance changed for this session, but could not be saved:\n{error}",
