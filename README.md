@@ -42,6 +42,38 @@ appearance preference is stored separately from catalogs in `appearance.json`
 in the application's per-user configuration directory (listed below). If it
 cannot be saved, the appearance still changes for the current session.
 
+## SQLite core foundation
+
+The independent `database.py` module introduces a versioned SQLite catalog
+foundation without changing the existing desktop app's `TextureCatalog` backend
+or its JSON/CSV/TXT behavior. It creates schema version 1 with transactional
+imports, SQLite WAL journaling, indexed game/hash/identifier lookups, paginated
+search, FTS5 when available, and a normalized token-index fallback. Existing
+JSON catalog objects/lists and CSV/TXT catalogs can be migrated explicitly with
+`SQLiteCatalog.import_legacy(...)` or `import_legacy_catalog(...)`; failed
+imports roll back. `export_legacy(...)` writes the existing JSON/CSV/TXT
+formats, and SQLite's online backup API is exposed as `backup_to(...)`.
+
+Texture rows retain their own stable IDs and PCSX2 identifiers; equal file or
+decoded-pixel hashes do not deduplicate replacement targets. Game serial,
+executable CRC, region, and revision contribute to release identity. Per-hash
+relationships, linked visual assets, variants, palette/transparency/mipmap
+metadata, contributors, moderation status, and revision history are represented
+in the schema. `export_manifest(...)` writes a versioned, path-redacted JSON
+contribution manifest, including relationships; it can be imported with
+`import_manifest(...)`. No network service is used.
+
+This is a storage foundation, not a completed application migration: the GUI
+still loads catalogs in memory, JSON import still materializes its input, and
+merge/compare, scan caching, image-derived hashes, and GUI-to-SQLite wiring
+remain separate work. The indexed token fallback matches complete normalized
+words, whereas FTS5 also supports token-prefix search. A local synthetic 10,000
+record run on Linux, Python 3.12.3, SQLite 3.45.1 measured 2.711 s to import,
+13.558 ms for one search returning 50 rows, about 2.17 MB peak Python-traced
+allocation, and 26,624,000 SQLite page bytes. These measurements are a small
+single-run baseline, not a million-record or production performance claim.
+Run `python benchmark_sqlite.py --records 10000` to repeat it.
+
 ## Use
 
 - **Scan folder** runs in the background with an activity indicator and a count

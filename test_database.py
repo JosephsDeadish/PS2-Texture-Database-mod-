@@ -1,0 +1,393 @@
+import csv
+import json
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from database import SCHEMA_VERSION, SQLiteCatalog
+
+
+class SQLiteCatalogTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.path = Path(self.temporary.name) / "catalog.sqlite"
+
+    def record(self, **overrides):
+        result = {
+            "id": "texture-a",
+            "game": "Example Game",
+            "game_serial": "SLUS-12345",
+            "executable_crc": "AB12CD34",
+            "region": "NTSC-U",
+            "revision": "1.01",
+            "path": str(Path(self.temporary.name) / "local" / "texture.png"),
+            "file_name": "000000000000ABCD.png",
+            "pcsx2_identifier": "000000000000ABCD",
+            "file_sha256": "a" * 64,
+            "decoded_pixel_hash": "b" * 64,
+            "rgb_hash": "c" * 64,
+            "alpha_hash": "d" * 64,
+            "perceptual_hash": "e" * 16,
+            "width": 256,
+            "height": 128,
+            "image_format": "png",
+            "alpha": True,
+            "transparency": {"mode": "rgba"},
+            "palette": {"entries": 16},
+            "mipmap_count": 4,
+            "description": "A test tree texture",
+            "tags": ["tree", "green"],
+            "folder": "World/Trees",
+            "metadata": {"source": "scanner"},
+            "alpha_notes": (
+                r"Source: C:\Users\player\texture.png and /home/player/texture.png "
+                r"or \\server\share\secret.png"
+            ),
+        }
+        result.update(overrides)
+        return result
+
+    def test_schema_version_and_identity_fields_round_trip(self):
+        record = self.record()
+        with SQLiteCatalog(self.path) as catalog:
+            self.assertEqual(catalog.connection.execute("PRAGMA user_version").fetchone()[0],
+                             SCHEMA_VERSION)
+            self.assertEqual(catalog.import_records([record], ["Empty"]), 1)
+            stored = catalog.search(limit=10)[0]
+            for field in (
+                "game_serial", "executable_crc", "region", "revision", "pcsx2_identifier",
+                "file_sha256", "decoded_pixel_hash", "rgb_hash", "alpha_hash",
+                "perceptual_hash", "width", "height", "image_format", "alpha",
+                "transparency", "palette", "mipmap_count", "tags",
+            ):
+                source_key = "sha256" if field == "file_sha256" else field
+                expected = record.get(source_key)
+                if field == "file_sha256":
+                    expected = record["file_sha256"]
+                self.assertEqual(stored[field], expected)
+            self.assertEqual(stored["path"], record["path"])
+            self.assertEqual(catalog.folders(), ["Empty", "World/Trees"])
+            self.assertEqual(catalog.table_count("texture_hashes"), 5)
+            self.assertEqual(catalog.table_count("visual_assets"), 1)
+
+    def test_distinct_replacement_identifiers_are_never_deduplicated_by_hash(self):
+        first = self.record()
+        second = self.record(
+            id="texture-b", file_name="replacement.png",
+            pcsx2_identifier="different-replacement-target",
+        )
+        with SQLiteCatalog(self.path) as catalog:
+            self.assertEqual(catalog.import_records([first, second]), 2)
+            self.assertEqual(catalog.table_count("textures"), 2)
+            self.assertEqual(catalog.table_count("visual_assets"), 1)
+            self.assertEqual(catalog.connection.execute(
+                "SELECT COUNT(*) FROM visual_asset_textures"
+            ).fetchone()[0], 2)
+            self.assertEqual(catalog.connection.execute(
+                "SELECT COUNT(*) FROM texture_relationships"
+            ).fetchone()[0], 0)
+
+    def test_game_releases_and_variant_relationships_are_separate(self):
+        original = self.record()
+        variant = self.record(
+            id="variant", file_name="variant.png", pcsx2_identifier="replacement-variant",
+            variant_of="texture-a", region="PAL",
+        )
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([original, variant])
+            self.assertEqual(catalog.table_count("games"), 2)
+            relationship = catalog.connection.execute(
+                "SELECT source_texture_id, target_texture_id, relation_type "
+                "FROM texture_relationships"
+            ).fetchone()
+            self.assertEqual(tuple(relationship), ("variant", "texture-a", "variant_of"))
+
+    def test_search_uses_fts_and_indexed_fallback(self):
+        records = [
+            self.record(id=f"texture-{index}", file_name=f"item{index}.png")
+            for index in range(3)
+        ]
+        for enable_fts in (True, False):
+            with self.subTest(enable_fts=enable_fts), SQLiteCatalog(
+                self.path if enable_fts else Path(self.temporary.name) / "fallback.sqlite",
+                enable_fts=enable_fts,
+            ) as catalog:
+                catalog.import_records(records)
+                self.assertEqual(len(catalog.search("tree texture", limit=2)), 2)
+                self.assertEqual(catalog.search("doesnotexist"), [])
+                self.assertEqual(len(catalog.search(limit=1)), 1)
+                self.assertEqual(len(catalog.search(limit=2, offset=1)), 2)
+
+    def test_import_legacy_json_csv_and_tsv(self):
+        for suffix in (".json", ".csv", ".txt"):
+            legacy = Path(self.temporary.name) / f"legacy{suffix}"
+            if suffix == ".json":
+                legacy_record = self.record(
+                    id=f"id-{suffix}", sha256="f" * 64, file_name="source.png",
+                )
+                legacy.write_text(json.dumps({
+                    "schema_version": 1, "folders": ["Empty"],
+                    "textures": [legacy_record],
+                }), encoding="utf-8")
+            else:
+                with legacy.open("w", newline="", encoding="utf-8") as stream:
+                    writer = csv.DictWriter(
+                        stream,
+                        fieldnames=(
+                            "record_type", "id", "game", "game_serial", "path", "file_name",
+                            "sha256", "tags", "alpha", "folder",
+                        ),
+                        dialect=csv.excel_tab if suffix == ".txt" else csv.excel,
+                    )
+                    writer.writeheader()
+                    writer.writerow({"record_type": "folder", "folder": "Empty"})
+                    writer.writerow({
+                        "record_type": "texture", "id": f"id-{suffix}", "game": "Example",
+                        "game_serial": "SLUS-12345", "path": "/local/source.png",
+                        "file_name": "source.png", "sha256": "f" * 64, "tags": "one; two",
+                        "alpha": "false", "folder": "World",
+                    })
+            target = Path(self.temporary.name) / f"target{suffix}.sqlite"
+            with SQLiteCatalog(target) as catalog:
+                self.assertEqual(catalog.import_legacy(legacy), 1)
+                item = catalog.search(limit=1)[0]
+                self.assertEqual(
+                    item["path"],
+                    legacy_record["path"] if suffix == ".json" else "/local/source.png",
+                )
+                self.assertEqual(item["tags"], ["one", "two"] if suffix == ".csv" or suffix == ".txt"
+                                 else ["tree", "green"])
+                self.assertIn("Empty", catalog.folders())
+
+    def test_legacy_export_round_trips_json_csv_and_tsv(self):
+        source = self.record(
+            alpha_notes="Observed in game", tags=["tree", "one;two", "comma,tag"],
+            related=[{"id": "target", "relation": "variant_of"}],
+        )
+        target_record = self.record(
+            id="target", file_name="replacement.png", pcsx2_identifier="replacement-target",
+        )
+        for suffix in (".json", ".csv", ".txt"):
+            with self.subTest(suffix=suffix):
+                origin = Path(self.temporary.name) / f"origin{suffix}.sqlite"
+                exported = Path(self.temporary.name) / f"exported{suffix}"
+                target = Path(self.temporary.name) / f"roundtrip{suffix}.sqlite"
+                with SQLiteCatalog(origin) as catalog:
+                    catalog.import_records([source, target_record], ["Empty"])
+                    self.assertEqual(catalog.export_legacy(exported), 2)
+                with SQLiteCatalog(target) as migrated:
+                    self.assertEqual(migrated.import_legacy(exported), 2)
+                    result = migrated.search(limit=1)[0]
+                    self.assertEqual(result["id"], source["id"])
+                    self.assertEqual(result["description"], source["description"])
+                    self.assertEqual(result["tags"], ["tree", "one;two", "comma,tag"])
+                    self.assertEqual(result["file_sha256"], source["file_sha256"])
+                    self.assertEqual(result["decoded_pixel_hash"], source["decoded_pixel_hash"])
+                    self.assertEqual(result["executable_crc"], source["executable_crc"])
+                    self.assertEqual(result["region"], source["region"])
+                    self.assertEqual(result["transparency"], source["transparency"])
+                    self.assertEqual(result["metadata"], source["metadata"])
+                    self.assertEqual(migrated.table_count("texture_relationships"), 1)
+                    self.assertIn("Empty", migrated.folders())
+
+    def test_export_failure_preserves_existing_destination(self):
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([self.record()])
+            destination = Path(self.temporary.name) / "existing.json"
+            destination.write_text("original", encoding="utf-8")
+            with patch("database.json.dump", side_effect=TypeError("serialization failed")):
+                with self.assertRaisesRegex(TypeError, "serialization failed"):
+                    catalog.export_legacy(destination)
+            self.assertEqual(destination.read_text(encoding="utf-8"), "original")
+
+    def test_import_failure_rolls_back_records_folders_and_relationships(self):
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([self.record()])
+            with self.assertRaises(ValueError):
+                catalog.import_records([
+                    self.record(id="new", folder="Transient"),
+                    self.record(id="new", folder="Transient"),
+                ])
+            self.assertEqual(catalog.table_count("textures"), 1)
+            self.assertNotIn("Transient", catalog.folders())
+            with self.assertRaises(sqlite3.IntegrityError):
+                catalog.import_records([
+                    self.record(id="variant", variant_of="missing-target")
+                ])
+            self.assertEqual(catalog.table_count("textures"), 1)
+
+    def test_malformed_records_and_unknown_schema_rejected(self):
+        with SQLiteCatalog(self.path) as catalog:
+            for invalid in (
+                self.record(id="bad-alpha", alpha="sometimes"),
+                self.record(id="bad-serial", game_serial="unknown"),
+                self.record(id="bad-hash", file_sha256="not-a-hash"),
+                self.record(id="short-sha", file_sha256="a" * 32),
+                self.record(id="bad-crc", executable_crc="not-crc"),
+            ):
+                with self.subTest(invalid=invalid["id"]), self.assertRaises(ValueError):
+                    catalog.import_records([invalid])
+            self.assertEqual(catalog.table_count("textures"), 0)
+
+        newer = Path(self.temporary.name) / "newer.sqlite"
+        connection = sqlite3.connect(newer)
+        connection.execute("PRAGMA user_version = 999")
+        connection.close()
+        with self.assertRaisesRegex(ValueError, "Unsupported SQLite catalog schema version"):
+            SQLiteCatalog(newer)
+
+        malformed = Path(self.temporary.name) / "malformed.sqlite"
+        connection = sqlite3.connect(malformed)
+        connection.execute("PRAGMA user_version = 1")
+        connection.close()
+        with self.assertRaisesRegex(ValueError, "schema is missing required columns"):
+            SQLiteCatalog(malformed)
+
+    def test_manifest_is_versioned_and_does_not_export_local_path(self):
+        record = self.record(
+            file_name=r"C:\Users\player\texture.png",
+            related=[{"id": "zz-target", "relation": "variant_of"}],
+            alpha_notes="Observed in game",
+            metadata={"note": r"Source: \\server\Users\Jane Doe\secret.png; curated note remains"},
+        )
+        target_record = self.record(
+            id="zz-target", file_name="replacement.png",
+            pcsx2_identifier="replacement-target",
+        )
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([record, target_record], ["Empty"])
+            manifest_path = Path(self.temporary.name) / "share.json"
+            self.assertEqual(catalog.export_manifest(manifest_path), 2)
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(manifest["manifest_version"], 1)
+            self.assertEqual(manifest["folders"], ["Empty", "World/Trees"])
+            exported = manifest["textures"][0]
+            self.assertNotIn("path", exported)
+            self.assertNotIn("local_path", exported)
+            self.assertNotIn(record["path"], manifest_path.read_text(encoding="utf-8"))
+            self.assertNotIn(r"C:\Users\player\texture.png", manifest_path.read_text(encoding="utf-8"))
+            self.assertNotIn(r"\\server\Users\Jane Doe\secret.png", manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(exported["alpha_notes"], "Observed in game")
+            self.assertEqual(
+                exported["metadata"],
+                {"note": "Source: [local path omitted]; curated note remains"},
+            )
+            self.assertEqual(exported["file_name"], "texture.png")
+            imported = Path(self.temporary.name) / "contributed.json"
+            imported.write_text(json.dumps(manifest), encoding="utf-8")
+            other = Path(self.temporary.name) / "contributed.sqlite"
+            with SQLiteCatalog(other) as target:
+                self.assertEqual(target.import_manifest(imported), 2)
+                self.assertEqual(target.search()[0]["path"], "")
+                self.assertEqual(target.table_count("texture_relationships"), 1)
+
+    def test_manifest_redacts_absolute_paths_with_spaces(self):
+        examples = (
+            r"Windows: C:\Users\Jane Doe\secret.png, note remains",
+            r"Network: \\server\Users\Jane Doe\secret.png; note remains",
+            "Unix: /home/jane doe/secret.png — note remains",
+            "Source: (/home/jane doe/secret.png) — note remains",
+        )
+        for index, note in enumerate(examples):
+            with self.subTest(note=note):
+                path = Path(self.temporary.name) / f"private-{index}.sqlite"
+                output = Path(self.temporary.name) / f"private-{index}.json"
+                record = self.record(
+                    id=f"private-{index}",
+                    alpha_notes=note,
+                    description=(
+                        "See https://example.com/path for details; alpha / ignored; "
+                        "the /literal/ delimiters remain"
+                    ),
+                    metadata={"private": note},
+                )
+                with SQLiteCatalog(path) as catalog:
+                    catalog.import_records([record])
+                    catalog.export_manifest(output)
+                serialized = output.read_text(encoding="utf-8")
+                self.assertNotIn("Jane", serialized)
+                self.assertNotIn("/home/jane", serialized)
+                self.assertNotIn(r"\\server", serialized)
+                self.assertIn("note remains", serialized)
+                if note.startswith("Source:"):
+                    self.assertIn("([local path omitted]) — note remains", serialized)
+                self.assertIn("https://example.com/path for details", serialized)
+                self.assertIn("alpha / ignored", serialized)
+                self.assertIn("the /literal/ delimiters remain", serialized)
+
+    def test_import_rejects_absolute_database_folder_paths(self):
+        with SQLiteCatalog(self.path) as catalog:
+            with self.assertRaisesRegex(ValueError, "must be relative"):
+                catalog.import_records([self.record(folder="/home/user/private")])
+            with self.assertRaisesRegex(ValueError, "must be relative"):
+                catalog.import_records([self.record(folder=r"C:\Users\user\private")])
+            with self.assertRaisesRegex(ValueError, "must be relative"):
+                catalog.import_records([], folders=["/home/user/private"])
+            with self.assertRaisesRegex(ValueError, "must not contain parent"):
+                catalog.import_records([], folders=["World/../private"])
+            self.assertEqual(catalog.table_count("textures"), 0)
+            self.assertEqual(catalog.folders(), [])
+
+    def test_failed_manifest_version_is_rejected(self):
+        manifest = Path(self.temporary.name) / "bad-manifest.json"
+        manifest.write_text('{"manifest_version": 9, "textures": []}', encoding="utf-8")
+        with SQLiteCatalog(self.path) as catalog, self.assertRaises(ValueError):
+            catalog.import_manifest(manifest)
+
+    def test_database_backup_is_supported_by_sqlite_online_backup_api(self):
+        backup = Path(self.temporary.name) / "backup.sqlite"
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([self.record()])
+            catalog.backup_to(backup)
+            with self.assertRaises(ValueError):
+                catalog.backup_to(self.path)
+        with SQLiteCatalog(backup) as copy:
+            self.assertEqual(copy.table_count("textures"), 1)
+            self.assertEqual(copy.search()[0]["file_name"], "000000000000ABCD.png")
+
+    def test_revision_history_tracks_contributor_and_moderation_cursor(self):
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([self.record()])
+            catalog.register_contributor("community-user", "Texture Curator")
+            first = catalog.record_revision(
+                "texture-a", {"description": "First contribution"},
+                "community-user", "accepted",
+            )
+            second = catalog.record_revision(
+                "texture-a", {"tags": ["review"]}, moderation_status="unreviewed",
+            )
+            self.assertEqual((first, second), (1, 2))
+            history = catalog.revision_history("texture-a")
+            self.assertEqual(history[0]["contributor_id"], "community-user")
+            self.assertEqual(history[0]["moderation_status"], "accepted")
+            self.assertEqual(history[0]["payload"], {"description": "First contribution"})
+            self.assertEqual(catalog.revisions_since(history[0]["id"], limit=1)[0]["revision"], 2)
+            with self.assertRaises(ValueError):
+                catalog.record_revision("texture-a", {}, moderation_status="pending")
+
+    def test_ten_thousand_rows_remain_paginated_and_searchable(self):
+        with SQLiteCatalog(self.path) as catalog:
+            records = (
+                self.record(
+                    id=f"large-{index:05d}",
+                    game=f"Game {index % 100}",
+                    game_serial=f"SLUS-{index % 100000:05d}",
+                    file_name=f"texture-{index:05d}.png",
+                    pcsx2_identifier=f"target-{index:05d}",
+                    file_sha256=f"{index:064x}",
+                    decoded_pixel_hash="f" * 64,
+                    description="synthetic catalog entry",
+                )
+                for index in range(10_000)
+            )
+            self.assertEqual(catalog.import_records(records), 10_000)
+            self.assertEqual(catalog.table_count("textures"), 10_000)
+            self.assertEqual(len(catalog.search("synthetic catalog", limit=25)), 25)
+            self.assertEqual(len(catalog.search("synthetic catalog", limit=25, offset=9990)), 10)
+
+
+if __name__ == "__main__":
+    unittest.main()
