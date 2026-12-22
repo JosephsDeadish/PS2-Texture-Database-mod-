@@ -16,6 +16,7 @@ import sys
 import tempfile
 import threading
 import uuid
+import webbrowser
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterable, Iterator
@@ -1391,6 +1392,12 @@ class TextureDatabaseApp:
         edit_menu.add_command(label="Undo supported catalog change", command=self.undo_catalog_change)
         edit_menu.add_command(label="Redo", command=self.redo_catalog_change)
         menu.add_cascade(label="Edit", menu=edit_menu)
+        help_menu = tk.Menu(menu, tearoff=False)
+        help_menu.add_command(
+            label="Support the Creator — DeadOnTheInside",
+            command=self.support_creator,
+        )
+        menu.add_cascade(label="Help", menu=help_menu)
         self.root.config(menu=menu)
 
         toolbar = ttk.Frame(self.root, padding=(10, 10, 10, 4))
@@ -1423,6 +1430,14 @@ class TextureDatabaseApp:
         )
         self.theme_button = ttk.Button(toolbar, command=self.toggle_theme)
         self.theme_button.pack(side="right", padx=(0, 8))
+        support_button = ttk.Button(
+            toolbar, text="Support", command=self.support_creator,
+        )
+        support_button.pack(side="right", padx=(0, 8))
+        self._attach_tooltip(
+            support_button,
+            "Optional support for DeadOnTheInside; opens Patreon only when clicked.",
+        )
         ttk.Button(toolbar, text="Save", command=self.save_database).pack(side="right")
         self._update_theme_button()
         self._attach_tooltip(self.theme_button, "Switch between light and dark appearance.")
@@ -1856,6 +1871,10 @@ class TextureDatabaseApp:
         ttk.Button(
             entity_actions, text="Link selected texture", command=self._encyclopedia_link_selected_texture
         ).pack(side="left")
+        ttk.Button(
+            entity_actions, text="Export entity contribution…",
+            command=self.export_selected_entity,
+        ).pack(side="left", padx=5)
         self._attach_tooltip(
             entity_actions,
             "Create or save entity metadata, or associate the main window's selected texture.",
@@ -2124,6 +2143,71 @@ class TextureDatabaseApp:
         self._encyclopedia_update_related_choices()
         self._encyclopedia_context.set("All uses")
         self._encyclopedia_load_collection(reset=True)
+
+    def export_selected_entity(self) -> None:
+        database = self._active_sqlite_catalog()
+        entity_id = getattr(self, "_encyclopedia_entity_id", None)
+        parent = getattr(self, "_encyclopedia_window", None) or self.root
+        if database is None or entity_id is None:
+            messagebox.showinfo(
+                "Select an entity",
+                "Choose a saved encyclopedia entity before exporting.",
+                parent=parent,
+            )
+            return
+        entity = database.get_entity(entity_id, include_relationships=False)
+        if entity is None:
+            messagebox.showerror(
+                "Entity unavailable", "The selected entity no longer exists.",
+                parent=self.root,
+            )
+            return
+        include_nested = messagebox.askyesno(
+            "Include nested entities?",
+            "Include nested entities and their directly associated texture metadata?",
+            parent=parent,
+        )
+        include_related = messagebox.askyesno(
+            "Include related entities?",
+            "Include all related entities and their directly associated texture metadata?",
+            parent=parent,
+        )
+        filename = filedialog.asksaveasfilename(
+            title="Export entity contribution",
+            initialfile=f"{entity['name']}.ps2tdb.json",
+            defaultextension=".ps2tdb.json",
+            filetypes=(("Portable contribution manifest", "*.ps2tdb.json"),
+                       ("All files", "*.*")),
+            parent=parent,
+        )
+        if not filename:
+            return
+        try:
+            database.export_manifest(
+                filename,
+                entity_ids=(entity_id,),
+                include_nested_entities=include_nested,
+                include_related_entities=include_related,
+            )
+        except (OSError, ValueError, sqlite3.Error) as error:
+            messagebox.showerror(
+                "Could not export entity contribution", str(error),
+                parent=parent,
+            )
+            return
+        messagebox.showinfo(
+            "Entity contribution exported",
+            "Exported metadata only; local paths and image files are not included.",
+            parent=parent,
+        )
+
+    @staticmethod
+    def support_creator() -> None:
+        webbrowser.open(
+            "https://www.patreon.com/cw/DeadOnTheInside",
+            new=2,
+            autoraise=True,
+        )
 
     def _encyclopedia_load_related(self) -> None:
         database = self._active_sqlite_catalog()
@@ -3990,11 +4074,27 @@ class TextureDatabaseApp:
         source = Path(filename).expanduser().resolve()
         if not source.is_file():
             raise FileNotFoundError(source)
+        digest = hashlib.sha256()
+        for candidate in (source, Path(str(source) + "-wal")):
+            if candidate.is_file():
+                with candidate.open("rb") as stream:
+                    for block in iter(lambda: stream.read(1024 * 1024), b""):
+                        digest.update(block)
+        stable_identity = str(uuid.uuid5(
+            uuid.UUID("da987004-99ab-56a3-88bc-35d98d22dd55"), digest.hexdigest()
+        ))
         with tempfile.TemporaryDirectory(prefix="ps2tdb-import-") as temporary:
             staged_path = Path(temporary) / "incoming.ps2tdb"
             if source.name.casefold().endswith((".ps2tdb.json", ".manifest.json")):
                 database = SQLiteCatalog(staged_path)
                 try:
+                    with source.open(encoding="utf-8") as stream:
+                        manifest = json.load(stream)
+                    source_identity = (
+                        manifest.get("source_catalog_id")
+                        if isinstance(manifest, dict) else None
+                    )
+                    database._set_catalog_identity(source_identity or stable_identity)
                     database.import_manifest(source)
                     yield database
                 finally:
@@ -4060,10 +4160,13 @@ class TextureDatabaseApp:
                 finally:
                     readonly.close()
                 database = SQLiteCatalog(staged_path)
+                if version < SCHEMA_VERSION:
+                    database._set_catalog_identity(stable_identity)
             else:
                 database = SQLiteCatalog(staged_path)
                 try:
                     database.import_legacy(source)
+                    database._set_catalog_identity(stable_identity)
                 except BaseException:
                     database.close()
                     raise
@@ -4092,6 +4195,10 @@ class TextureDatabaseApp:
                         "texture_roles", "entity_types",
                     ):
                         connection.execute(f"DROP TABLE {table}")
+                if starting_version < 6:
+                    connection.execute("DROP TABLE entity_identity_mappings")
+                if starting_version < 7:
+                    connection.execute("DROP TABLE catalog_metadata")
                 if starting_version < 2:
                     connection.execute("DROP INDEX textures_path_key_idx")
                 if starting_version < 3:
@@ -4477,16 +4584,6 @@ class TextureDatabaseApp:
                 finally:
                     if preview.winfo_exists():
                         preview.destroy()
-                if self._encyclopedia_review_is_incomplete(comparison):
-                    messagebox.showwarning(
-                        "Encyclopedia review is incomplete",
-                        "This comparison exceeds a backend detail or candidate limit and this "
-                        "version cannot page through every encyclopedia record or choice. No "
-                        "merge was performed. The existing catalog and selected source remain "
-                        "unchanged.",
-                        parent=self.root,
-                    )
-                    return
                 if getattr(self, "_scan_active", False):
                     messagebox.showinfo(
                         "Scan in progress", "Wait for the folder scan before merging.",
@@ -4505,9 +4602,20 @@ class TextureDatabaseApp:
                 choices = self._resolve_sqlite_merge_conflicts(comparison)
                 if choices is None:
                     return
-                entity_choices = self._resolve_sqlite_entity_conflicts(comparison)
-                if entity_choices is None:
-                    return
+                entity_choices: dict[str, dict[str, Any]] = {}
+                detail_offset = 0
+                while True:
+                    entity_page = current.compare(
+                        imported, detail_limit=50, detail_offset=detail_offset
+                    )
+                    encyclopedia = entity_page.get("encyclopedia") or {}
+                    page_choices = self._resolve_sqlite_entity_conflicts(entity_page)
+                    if page_choices is None:
+                        return
+                    entity_choices.update(page_choices)
+                    if not encyclopedia.get("has_more_conflicts"):
+                        break
+                    detail_offset += 50
                 merge_counts, backup = self._merge_sqlite_import(
                     imported, choices, entity_choices
                 )
@@ -4782,30 +4890,10 @@ class TextureDatabaseApp:
         if result.get("details_truncated"):
             yield "  Entity comparison details are capped; totals include omitted entities."
 
-    @staticmethod
-    def _encyclopedia_review_is_incomplete(comparison: dict[str, Any]) -> bool:
-        encyclopedia = comparison.get("encyclopedia") or {}
-        if encyclopedia.get("details_truncated"):
-            return True
-        return any(
-            entry.get("candidate_count", len(entry.get("candidate_ids") or []))
-            > len(entry.get("candidate_ids") or [])
-            for entry in encyclopedia.get("ambiguous", [])
-        )
-
     def _resolve_sqlite_entity_conflicts(
         self, comparison: dict[str, Any]
     ) -> dict[str, dict[str, Any]] | None:
         encyclopedia = comparison.get("encyclopedia") or {}
-        if self._encyclopedia_review_is_incomplete(comparison):
-            messagebox.showwarning(
-                "Encyclopedia review is incomplete",
-                "This comparison exceeds a backend detail or candidate limit and this "
-                "version cannot page through every choice. Cancel the merge and leave both "
-                "catalogs unchanged.",
-                parent=self.root,
-            )
-            return None
         differences = list(encyclopedia.get("differences", []))
         ambiguous = list(encyclopedia.get("ambiguous", []))
         conflicts = [
@@ -4826,18 +4914,16 @@ class TextureDatabaseApp:
         ttk.Label(
             frame,
             text=(
-                "Review every listed entity. Accepting incoming fields onto a matched entity is "
-                "not supported. Keep existing explicitly skips incoming field changes and maps "
-                "incoming links to the selected entity; Keep both imports the incoming fields as "
-                "a separate entity only when its ID is available. If neither choice is acceptable, "
-                "cancel. New, unambiguous entities are imported automatically. No source data is changed."
+                "Choose a resolution for each conflict. Field choices can keep existing values, "
+                "accept incoming values, or combine compatible description/metadata. Ambiguous "
+                "records can be skipped. New, unambiguous entities are imported automatically."
             ),
             wraplength=1020,
             justify="left",
         ).pack(fill="x", pady=(0, 8))
 
         columns = ("entity", "match", "decision")
-        tree = ttk.Treeview(frame, columns=columns, show="headings", selectmode="browse")
+        tree = ttk.Treeview(frame, columns=columns, show="headings", selectmode="extended")
         for column, heading, width in (
             ("entity", "Incoming entity", 280),
             ("match", "Existing match", 300),
@@ -4857,6 +4943,20 @@ class TextureDatabaseApp:
         details.pack(side="left", fill="both", expand=True)
         details_scroll.pack(side="right", fill="y")
         details.configure(state="disabled")
+        field_frame = ttk.Frame(frame)
+        field_frame.pack(fill="x", pady=(6, 0))
+        field_name = tk.StringVar()
+        field_choice = tk.StringVar(value="current")
+        field_picker = ttk.Combobox(
+            field_frame, textvariable=field_name, state="readonly", width=28,
+        )
+        field_picker.pack(side="left")
+        field_value_picker = ttk.Combobox(
+            field_frame, textvariable=field_choice, state="readonly", width=14,
+            values=("current", "incoming", "combine"),
+        )
+        field_value_picker.pack(side="left", padx=5)
+        field_resolutions: dict[str, dict[str, str]] = {}
 
         by_row: dict[str, tuple[dict[str, Any], str]] = {}
         decision_by_id: dict[str, dict[str, Any]] = {}
@@ -4920,6 +5020,11 @@ class TextureDatabaseApp:
                 ] = {
                     "action": "keep", "target_id": candidate_id,
                 }
+            options["Skip incoming entity and its links"] = {"action": "skip"}
+            if kind == "difference" and candidate_ids:
+                options["Apply selected field resolutions"] = {
+                    "action": "update", "target_id": candidate_ids[0], "fields": {},
+                }
             incoming_id_is_free = (
                 database is None
                 or database.get_entity(incoming_id, include_relationships=False) is None
@@ -4970,7 +5075,7 @@ class TextureDatabaseApp:
                         f"· incoming={json.dumps(incoming_value, ensure_ascii=False)}"
                     )
                 lines.append(
-                    "This match uses the same entity ID; adding it separately is unsafe."
+                    "This match uses the same entity ID; add separately is unsafe."
                 )
             else:
                 candidates = entry.get("candidate_ids") or []
@@ -4989,6 +5094,16 @@ class TextureDatabaseApp:
             details.delete("1.0", "end")
             details.insert("1.0", "\n".join(lines))
             details.configure(state="disabled")
+            fields = (
+                ("entity_type_id", "name", "description", "confirmation_status",
+                 "metadata_json")
+                if kind == "difference" else ()
+            )
+            field_picker.configure(values=fields)
+            if fields and field_name.get() not in fields:
+                field_name.set(fields[0])
+            if not fields:
+                field_name.set("")
             chooser.configure(values=tuple(options_by_row[item_id]))
             existing_decision = decision_by_id.get(str(entry.get("incoming_id") or ""))
             selected_label = next(
@@ -5006,6 +5121,44 @@ class TextureDatabaseApp:
                 render_details(selected[0])
 
         tree.bind("<<TreeviewSelect>>", selection_changed)
+
+        def remember_field_resolution(all_selected: bool = False) -> None:
+            selected = tree.selection()
+            name, resolution = field_name.get(), field_choice.get()
+            if not selected or not name:
+                return
+            if resolution == "combine" and name not in ("description", "metadata_json"):
+                messagebox.showinfo(
+                    "Cannot combine",
+                    "Only descriptions and non-conflicting metadata keys can be combined.",
+                    parent=window,
+                )
+                return
+            targets = selected if all_selected else selected[:1]
+            compatible = [
+                (item_id, by_row[item_id])
+                for item_id in targets
+                if by_row[item_id][1] == "difference"
+            ]
+            if len(compatible) != len(targets):
+                messagebox.showinfo(
+                    "Incompatible selection",
+                    "Select only conflicting entities to apply a field resolution.",
+                    parent=window,
+                )
+                return
+            for item_id, (entry, _kind) in compatible:
+                incoming_id = str(entry.get("incoming_id") or "")
+                field_resolutions.setdefault(incoming_id, {})[name] = resolution
+                decision_by_id.pop(incoming_id, None)
+
+        ttk.Button(
+            field_frame, text="Set field resolution", command=remember_field_resolution,
+        ).pack(side="left", padx=5)
+        ttk.Button(
+            field_frame, text="Set for selected entities",
+            command=lambda: remember_field_resolution(all_selected=True),
+        ).pack(side="left")
 
         page_size = 50
         current_page = 0
@@ -5071,8 +5224,18 @@ class TextureDatabaseApp:
             value = options_by_row[item_id].get(visible_choice)
             if value is None:
                 return
+            value = value.copy()
             entry, _kind = by_row[item_id]
             incoming_id = str(entry.get("incoming_id") or "")
+            if value.get("action") == "update":
+                value["fields"] = field_resolutions.get(incoming_id, {}).copy()
+                if not value["fields"]:
+                    messagebox.showinfo(
+                        "Field choices required",
+                        "Set at least one field resolution before accepting this entity.",
+                        parent=window,
+                    )
+                    return
             decision_by_id[incoming_id] = value.copy()
             values = list(tree.item(item_id, "values"))
             values[2] = visible_choice

@@ -21,6 +21,15 @@ from app import (
 
 
 class ReadableReportTests(unittest.TestCase):
+    def test_support_creator_opens_patron_link_only_when_action_is_invoked(self):
+        with patch("app.webbrowser.open") as open_browser:
+            open_browser.assert_not_called()
+            app.TextureDatabaseApp.support_creator()
+        open_browser.assert_called_once_with(
+            "https://www.patreon.com/cw/DeadOnTheInside",
+            new=2,
+            autoraise=True,
+        )
     def test_groups_by_serial_and_folder_preserving_metadata(self):
         catalog = TextureCatalog([
             {
@@ -1648,6 +1657,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             ).fetchone()[0],
             2,
         )
+
         self.assertEqual(
             self.window.sqlite_catalog.get_texture("gui-texture-a")["description"],
             "Incoming description",
@@ -1693,6 +1703,32 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         ):
             self.window.merge_database()
         self.assertEqual(self.window.sqlite_catalog.table_count("textures"), 2)
+
+    def test_selected_entity_export_uses_portable_metadata_manifest(self):
+        database = self.window.sqlite_catalog
+        database.import_records([
+            self.record(path="/private/texture.png", related=[]),
+        ])
+        entity_id = database.create_entity("Export target", "Character")
+        database.associate_texture("gui-texture-a", entity_id)
+        self.window._encyclopedia_entity_id = entity_id
+        destination = Path(self.temporary.name) / "selected.ps2tdb.json"
+
+        with (
+            patch.object(app.messagebox, "askyesno", side_effect=(False, False)),
+            patch.object(app.filedialog, "asksaveasfilename", return_value=str(destination)),
+            patch.object(app.messagebox, "showinfo") as showinfo,
+        ):
+            self.window.export_selected_entity()
+
+        manifest_text = destination.read_text(encoding="utf-8")
+        manifest = json.loads(manifest_text)
+        self.assertEqual(
+            [texture["id"] for texture in manifest["textures"]],
+            ["gui-texture-a"],
+        )
+        self.assertNotIn("/private/texture.png", manifest_text)
+        showinfo.assert_called_once()
 
     def test_merge_legacy_catalog_and_manifest_without_mutating_sources(self):
         legacy = Path(self.temporary.name) / "legacy.json"
@@ -1890,7 +1926,8 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
                         "texture_categories", "texture_entity_associations",
                         "entity_relationships", "entity_games", "entity_aliases",
                         "entities", "categories", "entity_relation_types",
-                        "texture_roles", "entity_types",
+                        "texture_roles", "entity_types", "entity_identity_mappings",
+                        "catalog_metadata",
                     ):
                         connection.execute(f"DROP TABLE {table}")
                     if version == 1:
@@ -2063,13 +2100,19 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             )
             widgets = all_widgets(window)
             tree = next(widget for widget in widgets if isinstance(widget, app.ttk.Treeview))
-            chooser = next(widget for widget in widgets if isinstance(widget, app.ttk.Combobox))
+            chooser = next(
+                widget for widget in widgets
+                if isinstance(widget, app.ttk.Combobox) and widget.cget("width") == 56
+            )
             buttons = {widget.cget("text"): widget for widget in widgets
                        if isinstance(widget, app.ttk.Button)}
 
-            first_options = chooser.cget("values")
-            self.assertEqual(len(first_options), 1)
-            chooser.set(first_options[0])
+            keep_choice = next(
+                value for value in chooser.cget("values")
+                if value.startswith("Keep existing:")
+                and "current-same-id" in value
+            )
+            chooser.set(keep_choice)
             buttons["Apply choice to selected entity"].invoke()
 
             tree.selection_set("entity-1")
@@ -2158,14 +2201,17 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             )
             widgets = all_widgets(window)
             tree = next(widget for widget in widgets if isinstance(widget, app.ttk.Treeview))
-            chooser = next(widget for widget in widgets if isinstance(widget, app.ttk.Combobox))
+            chooser = next(
+                widget for widget in widgets
+                if isinstance(widget, app.ttk.Combobox) and widget.cget("width") == 56
+            )
             buttons = {widget.cget("text"): widget for widget in widgets
                        if isinstance(widget, app.ttk.Button)}
             self.assertIn(
-                "Accepting incoming fields onto a matched entity is not supported",
+                "combine compatible description/metadata",
                 next(widget.cget("text") for widget in widgets
                      if isinstance(widget, app.ttk.Label)
-                     and "Accepting incoming fields" in widget.cget("text")),
+                     and "Field choices can" in widget.cget("text")),
             )
             add_choice = "Keep both: add incoming separately (preserves incoming fields)"
             chooser.set(add_choice)
@@ -2190,19 +2236,45 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.root.after(50, navigate_dialog)
         self.assertIsNone(self.window._resolve_sqlite_entity_conflicts(comparison))
 
-    def test_truncated_encyclopedia_review_blocks_resolution(self):
-        comparisons = (
-            {"encyclopedia": {"details_truncated": True}},
-            {"encyclopedia": {"ambiguous": [{
-                "candidate_count": 21,
-                "candidate_ids": [f"candidate-{index}" for index in range(20)],
-            }]}},
-        )
+    def test_ambiguous_candidate_limit_can_be_safely_skipped(self):
+        comparison = {"encyclopedia": {"ambiguous": [{
+            "incoming_id": "incoming-ambiguous",
+            "name": "Unresolved character",
+            "candidate_count": 21,
+            "candidate_ids": [f"candidate-{index}" for index in range(20)],
+        }]}}
+
+        def all_widgets(widget):
+            found = [widget]
+            for child in widget.winfo_children():
+                found.extend(all_widgets(child))
+            return found
+
+        def skip_record():
+            window = next(
+                child for child in self.root.winfo_children()
+                if isinstance(child, app.tk.Toplevel)
+                and child.title() == "Resolve encyclopedia entities"
+            )
+            widgets = all_widgets(window)
+            chooser = next(
+                widget for widget in widgets
+                if isinstance(widget, app.ttk.Combobox) and widget.cget("width") == 56
+            )
+            chooser.set("Skip incoming entity and its links")
+            buttons = {widget.cget("text"): widget for widget in widgets
+                       if isinstance(widget, app.ttk.Button)}
+            buttons["Apply choice to selected entity"].invoke()
+            buttons["Continue merge"].invoke()
+
+        self.root.after(50, skip_record)
         with patch.object(app.messagebox, "showwarning") as warning:
-            for comparison in comparisons:
-                self.assertIsNone(self.window._resolve_sqlite_entity_conflicts(comparison))
-        self.assertEqual(warning.call_count, 2)
-        self.assertIn("cannot page through every", warning.call_args.args[1])
+            choices = self.window._resolve_sqlite_entity_conflicts(comparison)
+        warning.assert_not_called()
+        self.assertEqual(
+            choices,
+            {"incoming-ambiguous": {"action": "skip"}},
+        )
 
     def test_comparison_preview_includes_encyclopedia_counts_and_field_values(self):
         comparison = {

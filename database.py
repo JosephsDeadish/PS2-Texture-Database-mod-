@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 MANIFEST_VERSION = 1
 HASH_FIELDS = (
     "file_sha256",
@@ -315,6 +315,9 @@ class SQLiteCatalog:
         if version == 5:
             self._migrate_v5_to_v6()
             version = 6
+        if version == 6:
+            self._migrate_v6_to_v7()
+            version = 7
         if version == SCHEMA_VERSION:
             self._validate_schema()
             self.fts5_available = self._enable_fts and self._has_fts()
@@ -433,6 +436,8 @@ class SQLiteCatalog:
             self.connection.rollback()
             raise
         self._migrate_v4_to_v5()
+        self._migrate_v5_to_v6()
+        self._migrate_v6_to_v7()
         self.fts5_available = self._create_fts() if self._enable_fts else False
 
     def _migrate_v1_to_v2(self) -> None:
@@ -509,6 +514,44 @@ class SQLiteCatalog:
                 connection.execute("PRAGMA user_version = 6")
         except sqlite3.Error as error:
             raise ValueError("Could not migrate SQLite catalog schema version 5 to 6.") from error
+
+    def _migrate_v6_to_v7(self) -> None:
+        try:
+            self._validate_schema(schema_version=6)
+            with self.transaction() as connection:
+                connection.execute(
+                    """CREATE TABLE catalog_metadata(
+                           key TEXT PRIMARY KEY,
+                           value TEXT NOT NULL
+                       )"""
+                )
+                connection.execute(
+                    "INSERT INTO catalog_metadata(key,value) VALUES ('catalog_uuid',?)",
+                    (str(uuid.uuid4()),),
+                )
+                connection.execute("PRAGMA user_version = 7")
+        except sqlite3.Error as error:
+            raise ValueError("Could not migrate SQLite catalog schema version 6 to 7.") from error
+
+    def _set_catalog_identity(self, identity: str) -> None:
+        if not isinstance(identity, str) or not re.fullmatch(
+            r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-"
+            r"[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}", identity
+        ):
+            raise ValueError("Invalid source catalog identity.")
+        self.connection.execute(
+            """INSERT INTO catalog_metadata(key,value) VALUES ('catalog_uuid',?)
+               ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+            (str(uuid.UUID(identity)),),
+        )
+
+    def _catalog_identity(self) -> str:
+        row = self.connection.execute(
+            "SELECT value FROM catalog_metadata WHERE key='catalog_uuid'"
+        ).fetchone()
+        if row is None:
+            raise ValueError("Catalog identity metadata is missing.")
+        return row["value"]
 
     @staticmethod
     def _create_entity_schema(connection: sqlite3.Connection) -> None:
@@ -731,6 +774,8 @@ class SQLiteCatalog:
             expected["entity_identity_mappings"] = {
                 "source_entity_id", "target_entity_id", "source_type_id", "mapped_at",
             }
+        if schema_version >= 7:
+            expected["catalog_metadata"] = {"key", "value"}
         if schema_version == 1:
             expected["textures"].discard("local_path_key")
         if schema_version < 4:
@@ -3580,6 +3625,7 @@ class SQLiteCatalog:
             table: other.connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
             for table in tables
         }
+        mapping_source = other._catalog_identity() + ":"
         for entity in other.connection.execute("SELECT * FROM entities ORDER BY id"):
             source_type = other.connection.execute(
                 "SELECT * FROM entity_types WHERE id=?", (entity["entity_type_id"],)
@@ -3599,7 +3645,7 @@ class SQLiteCatalog:
                    FROM entity_identity_mappings m
                    JOIN entities e ON e.id=m.target_entity_id
                    WHERE m.source_entity_id=?""",
-                (entity["id"],),
+                (mapping_source + entity["id"],),
             ).fetchone()
             if saved_mapping is not None:
                 if (saved_mapping["source_type_id"] != entity["entity_type_id"]
@@ -3962,6 +4008,7 @@ class SQLiteCatalog:
                 del pending[row["id"]]
 
         entity_map: dict[str, str] = {}
+        mapping_source = other._catalog_identity() + ":"
         for row in other.connection.execute("SELECT * FROM entities ORDER BY id"):
             type_id = vocabulary_maps["entity_types"][row["entity_type_id"]]
             candidate_count, candidates = self._entity_merge_candidates(row, type_id=type_id)
@@ -3971,7 +4018,7 @@ class SQLiteCatalog:
                    FROM entity_identity_mappings m
                    JOIN entities e ON e.id=m.target_entity_id
                    WHERE m.source_entity_id=?""",
-                (row["id"],),
+                (mapping_source + row["id"],),
             ).fetchone()
             if choice is None and saved_mapping is not None:
                 if (saved_mapping["source_type_id"] != row["entity_type_id"]
@@ -4015,7 +4062,7 @@ class SQLiteCatalog:
                            target_entity_id=excluded.target_entity_id,
                            source_type_id=excluded.source_type_id,
                            mapped_at=CURRENT_TIMESTAMP""",
-                    (row["id"], row["id"], row["entity_type_id"]),
+                    (mapping_source + row["id"], row["id"], row["entity_type_id"]),
                 )
             elif action == "skip":
                 continue
@@ -4046,7 +4093,7 @@ class SQLiteCatalog:
                            target_entity_id=excluded.target_entity_id,
                            source_type_id=excluded.source_type_id,
                            mapped_at=CURRENT_TIMESTAMP""",
-                    (row["id"], target, row["entity_type_id"]),
+                    (mapping_source + row["id"], target, row["entity_type_id"]),
                 )
             elif action == "update":
                 target = choice.get("target_id")
@@ -4063,6 +4110,12 @@ class SQLiteCatalog:
                            "metadata_json"}
                 if set(fields) - allowed:
                     raise ValueError(f"Unsupported encyclopedia fields: {row['id']}.")
+                if any(
+                    resolution not in ("current", "incoming", "combine")
+                    or (resolution == "combine" and field not in ("description", "metadata_json"))
+                    for field, resolution in fields.items()
+                ):
+                    raise ValueError(f"Invalid encyclopedia field resolution: {row['id']}.")
                 existing = connection.execute(
                     "SELECT * FROM entities WHERE id=?", (target,)
                 ).fetchone()
@@ -4141,7 +4194,7 @@ class SQLiteCatalog:
                            target_entity_id=excluded.target_entity_id,
                            source_type_id=excluded.source_type_id,
                            mapped_at=CURRENT_TIMESTAMP""",
-                    (row["id"], target, row["entity_type_id"]),
+                    (mapping_source + row["id"], target, row["entity_type_id"]),
                 )
             else:
                 raise ValueError(f"Unsupported encyclopedia entity action: {row['id']}.")
@@ -4282,7 +4335,9 @@ class SQLiteCatalog:
                                    values)
 
         for row in other.connection.execute("SELECT * FROM entity_revisions ORDER BY revision,id"):
-            entity_id = entity_map[row["entity_id"]]
+            entity_id = entity_map.get(row["entity_id"])
+            if entity_id is None:
+                continue
             values = (contributor(row["contributor_id"]), row["created_at"],
                       portable_json(row["payload_json"]), row["confirmation_status"])
             if connection.execute(
@@ -4769,16 +4824,20 @@ class SQLiteCatalog:
         game_identities: Iterable[tuple[str, str]] | None = None,
         texture_ids: Iterable[str] | None = None,
         folders: Iterable[str] | None = None,
+        entity_ids: Iterable[str] | None = None,
+        include_nested_entities: bool = False,
+        include_related_entities: bool = False,
     ) -> int:
-        """Export selected textures, associated entities, and their hierarchy ancestors."""
+        """Export selected metadata and directly associated encyclopedia context."""
         destination = Path(filename).expanduser().resolve()
         self._require_separate_export_destination(destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
         game_identities = tuple(dict.fromkeys(game_identities or ()))
         texture_ids = tuple(dict.fromkeys(str(item) for item in (texture_ids or ())))
         folders = tuple(dict.fromkeys(str(item).strip("/\\") for item in (folders or ())))
-        if not (game_identities or texture_ids or folders):
-            raise ValueError("Choose at least one game, texture, or folder to export.")
+        entity_ids = tuple(dict.fromkeys(str(item) for item in (entity_ids or ())))
+        if not (game_identities or texture_ids or folders or entity_ids):
+            raise ValueError("Choose at least one game, texture, folder, or entity to export.")
 
         with tempfile.TemporaryDirectory(prefix="ps2tdb-subset-") as directory:
             temporary = Path(directory) / "subset.sqlite"
@@ -4787,6 +4846,57 @@ class SQLiteCatalog:
                 with subset.transaction() as connection:
                     conditions: list[str] = []
                     parameters: list[Any] = []
+                    connection.execute(
+                        "CREATE TEMP TABLE subset_entities(id TEXT PRIMARY KEY)"
+                    )
+                    if entity_ids:
+                        connection.executemany(
+                            "INSERT OR IGNORE INTO subset_entities(id) VALUES (?)",
+                            ((entity_id,) for entity_id in entity_ids),
+                        )
+                        unknown = connection.execute(
+                            """SELECT id FROM subset_entities s
+                               WHERE NOT EXISTS(SELECT 1 FROM entities e WHERE e.id=s.id)
+                               LIMIT 1"""
+                        ).fetchone()
+                        if unknown:
+                            raise ValueError(f"Unknown entity selected for export: {unknown['id']}.")
+                        if include_nested_entities:
+                            connection.execute(
+                                """WITH RECURSIVE nested(id) AS (
+                                       SELECT id FROM subset_entities
+                                       UNION
+                                       SELECT r.source_entity_id
+                                       FROM entity_relationships r JOIN nested n
+                                         ON r.target_entity_id=n.id
+                                       JOIN entity_relation_types rt
+                                         ON rt.name=r.relation_type
+                                       WHERE rt.hierarchical=1
+                                   )
+                                   INSERT OR IGNORE INTO subset_entities
+                                   SELECT id FROM nested"""
+                            )
+                        if include_related_entities:
+                            connection.execute(
+                                """WITH RECURSIVE related(id) AS (
+                                       SELECT id FROM subset_entities
+                                       UNION
+                                       SELECT CASE WHEN r.source_entity_id=related.id
+                                                   THEN r.target_entity_id
+                                                   ELSE r.source_entity_id END
+                                       FROM entity_relationships r JOIN related
+                                         ON r.source_entity_id=related.id
+                                         OR r.target_entity_id=related.id
+                                   )
+                                   INSERT OR IGNORE INTO subset_entities
+                                   SELECT id FROM related"""
+                            )
+                        conditions.append(
+                            """t.id IN (
+                                   SELECT texture_id FROM texture_entity_associations
+                                   WHERE entity_id IN (SELECT id FROM subset_entities)
+                               )"""
+                        )
                     if game_identities:
                         choices = []
                         for kind, value in game_identities:
@@ -4839,6 +4949,8 @@ class SQLiteCatalog:
                     )
                     connection.execute(
                         """WITH RECURSIVE linked(id) AS (
+                               SELECT id FROM subset_entities
+                               UNION
                                SELECT entity_id FROM texture_entity_associations
                                UNION
                                SELECT r.target_entity_id
@@ -5090,6 +5202,9 @@ class SQLiteCatalog:
         game_identities: Iterable[tuple[str, str]] | None = None,
         texture_ids: Iterable[str] | None = None,
         folders: Iterable[str] | None = None,
+        entity_ids: Iterable[str] | None = None,
+        include_nested_entities: bool = False,
+        include_related_entities: bool = False,
     ) -> int:
         destination = Path(filename)
         self._require_separate_export_destination(destination)
@@ -5097,7 +5212,8 @@ class SQLiteCatalog:
         game_identities = tuple(game_identities or ())
         texture_ids = tuple(texture_ids or ())
         folders = tuple(folders or ())
-        if game_identities or texture_ids or folders:
+        entity_ids = tuple(entity_ids or ())
+        if game_identities or texture_ids or folders or entity_ids:
             temporary_database = destination.with_name(
                 f".{destination.name}.{uuid.uuid4().hex}.ps2tdb"
             )
@@ -5107,6 +5223,9 @@ class SQLiteCatalog:
                     game_identities=game_identities or None,
                     texture_ids=texture_ids or None,
                     folders=folders or None,
+                    entity_ids=entity_ids or None,
+                    include_nested_entities=include_nested_entities,
+                    include_related_entities=include_related_entities,
                 )
                 with SQLiteCatalog(temporary_database) as subset:
                     subset.export_manifest(destination)
@@ -5123,7 +5242,9 @@ class SQLiteCatalog:
                 prefix=".manifest-", delete=False,
             ) as stream:
                 temporary = Path(stream.name)
-                stream.write('{"manifest_version": 1, "folders": [')
+                stream.write('{"manifest_version": 1, "source_catalog_id": ')
+                json.dump(self._catalog_identity(), stream)
+                stream.write(', "folders": [')
                 for index, row in enumerate(self.connection.execute(
                     "SELECT name FROM folders ORDER BY name COLLATE NOCASE"
                 )):

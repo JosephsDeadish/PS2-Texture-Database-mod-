@@ -321,19 +321,7 @@ class CommunityEncyclopediaMergeTests(unittest.TestCase):
             "SELECT COUNT(*) FROM entity_revisions"
         ).fetchone()[0]
         destination_after_first_merge = self.logical_snapshot(self.current)
-        second_counts = self.current.merge_from(
-            self.incoming,
-            entity_choices={
-                identities["incoming_keep"]: {
-                    "action": "keep",
-                    "target_id": self.current_entity,
-                },
-                identities["incoming_alternate_identity"]: {
-                    "action": "keep",
-                    "target_id": identities["incoming_alternate_identity"],
-                },
-            },
-        )
+        second_counts = self.current.merge_from(self.incoming)
         self.assertEqual(second_counts["added"], 0)
         self.assertEqual(second_counts["unresolved"], 0)
         self.assertEqual(
@@ -358,6 +346,106 @@ class CommunityEncyclopediaMergeTests(unittest.TestCase):
              for texture_id in source_paths},
             source_paths,
         )
+
+    def test_entity_identity_mappings_are_scoped_to_the_source_catalog(self):
+        target = self.current
+        first_source = self.incoming
+        target_entity = target.create_entity("Shared identity", "Other")
+        source_entity = first_source.create_entity(
+            "Shared identity", "Other", description="First source interpretation"
+        )
+        target.merge_from(first_source, entity_choices={
+            source_entity: {"action": "keep", "target_id": target_entity},
+        })
+        saved = target.connection.execute(
+            "SELECT source_entity_id,target_entity_id FROM entity_identity_mappings"
+        ).fetchone()
+        self.assertEqual(
+            saved["source_entity_id"],
+            f"{first_source._catalog_identity()}:{source_entity}",
+        )
+
+        unrelated_source = SQLiteCatalog(":memory:")
+        self.addCleanup(unrelated_source.close)
+        unrelated_source_id = source_entity
+        entity_type_id = unrelated_source.connection.execute(
+            "SELECT id FROM entity_types WHERE name='Other'"
+        ).fetchone()["id"]
+        unrelated_source.connection.execute(
+            """INSERT INTO entities(
+                   id,entity_type_id,name,description,confirmation_status,metadata_json
+               ) VALUES(?,?,?,'Unrelated source data','unverified','{}')""",
+            (unrelated_source_id, entity_type_id, "Shared identity"),
+        )
+        unrelated_source._refresh_entity_search(
+            unrelated_source.connection, unrelated_source_id
+        )
+        with self.assertRaisesRegex(ValueError, "Unresolved encyclopedia entity"):
+            target.merge_from(unrelated_source)
+
+    def test_entity_comparison_supports_bounded_offset_pages(self):
+        for index in range(55):
+            entity_id = self.current.create_entity(f"Entity {index}", "Other")
+            source_type = self.incoming.connection.execute(
+                "SELECT id FROM entity_types WHERE name='Other'"
+            ).fetchone()["id"]
+            self.incoming.connection.execute(
+                """INSERT INTO entities(
+                       id,entity_type_id,name,description,confirmation_status,metadata_json
+                   ) VALUES(?,?,?,'Incoming description','unverified','{}')""",
+                (entity_id, source_type, f"Entity {index}"),
+            )
+            self.incoming._refresh_entity_search(self.incoming.connection, entity_id)
+
+        first = self.current.compare(self.incoming, detail_limit=10, detail_offset=0)
+        second = self.current.compare(self.incoming, detail_limit=10, detail_offset=10)
+        self.assertEqual(first["encyclopedia"]["different_count"], 55)
+        self.assertEqual(len(first["encyclopedia"]["differences"]), 10)
+        self.assertTrue(first["encyclopedia"]["has_more_conflicts"])
+        self.assertEqual(len(second["encyclopedia"]["differences"]), 10)
+        first_ids = {
+            entry["incoming_id"] for entry in first["encyclopedia"]["differences"]
+        }
+        second_ids = {
+            entry["incoming_id"] for entry in second["encyclopedia"]["differences"]
+        }
+        self.assertFalse(first_ids & second_ids)
+
+    def test_entity_conflict_accepts_selected_fields_and_combines_compatible_metadata(self):
+        target_id = self.current.create_entity(
+            "Field resolution", "Other", description="Existing description",
+            metadata={"local": "kept"},
+        )
+        entity_type_id = self.incoming.connection.execute(
+            "SELECT id FROM entity_types WHERE name='Other'"
+        ).fetchone()["id"]
+        self.incoming.connection.execute(
+            """INSERT INTO entities(
+                   id,entity_type_id,name,description,confirmation_status,metadata_json
+               ) VALUES(?,?,?,'Incoming description','suggested','{\"remote\":\"added\"}')""",
+            (target_id, entity_type_id, "Field resolution"),
+        )
+        self.incoming._refresh_entity_search(self.incoming.connection, target_id)
+
+        self.current.merge_from(self.incoming, entity_choices={
+            target_id: {
+                "action": "update",
+                "target_id": target_id,
+                "fields": {
+                    "description": "incoming",
+                    "metadata_json": "combine",
+                },
+            },
+        })
+
+        entity = self.current.get_entity(target_id, include_relationships=False)
+        self.assertEqual(entity["description"], "Incoming description")
+        self.assertEqual(entity["metadata"], {"local": "kept", "remote": "added"})
+        revision = self.current.connection.execute(
+            "SELECT payload_json FROM entity_revisions WHERE entity_id=?",
+            (target_id,),
+        ).fetchone()
+        self.assertIsNotNone(revision)
 
     def test_unresolved_entity_conflict_rolls_back_prior_texture_and_vocabulary_changes(self):
         self.current.import_records([
@@ -415,7 +503,24 @@ class EncyclopediaMergeDialogTests(unittest.TestCase):
         window.root = root
         comparison = {
             "encyclopedia": {
-                "differences": [],
+                "differences": [
+                    {
+                        "incoming_id": "incoming-update",
+                        "current_id": "existing-update",
+                        "name": "Field review",
+                        "entity_type_id": "type-place",
+                        "current": ("type-place", "Field review", "Existing", "confirmed", "{}"),
+                        "incoming": ("type-place", "Field review", "Incoming", "suggested", "{}"),
+                    },
+                    {
+                        "incoming_id": "incoming-update-2",
+                        "current_id": "existing-update-2",
+                        "name": "Second field review",
+                        "entity_type_id": "type-place",
+                        "current": ("type-place", "Second field review", "Existing", "confirmed", "{}"),
+                        "incoming": ("type-place", "Second field review", "Incoming", "suggested", "{}"),
+                    },
+                ],
                 "ambiguous": [
                     {
                         "incoming_id": "incoming-keep",
@@ -454,7 +559,8 @@ class EncyclopediaMergeDialogTests(unittest.TestCase):
                     widget for widget in descendants(dialog) if isinstance(widget, ttk.Treeview)
                 )
                 chooser = next(
-                    widget for widget in descendants(dialog) if isinstance(widget, ttk.Combobox)
+                    widget for widget in descendants(dialog)
+                    if isinstance(widget, ttk.Combobox) and widget.cget("width") == 56
                 )
                 buttons = {
                     widget.cget("text"): widget
@@ -462,8 +568,8 @@ class EncyclopediaMergeDialogTests(unittest.TestCase):
                 }
 
                 for item_id, expected in (
-                    ("entity-0", ("existing-keep", None)),
-                    ("entity-1", (None, "Keep both: add incoming separately")),
+                    ("entity-2", ("existing-keep", None)),
+                    ("entity-3", (None, "Keep both: add incoming separately")),
                 ):
                     tree.selection_set(item_id)
                     root.update()
@@ -488,6 +594,23 @@ class EncyclopediaMergeDialogTests(unittest.TestCase):
                         )
                     chooser.set(expected_choice)
                     buttons["Apply choice to selected entity"].invoke()
+                tree.selection_set("entity-0", "entity-1")
+                root.update()
+                fields = [
+                    widget for widget in descendants(dialog)
+                    if isinstance(widget, ttk.Combobox)
+                ]
+                field_picker = next(widget for widget in fields if widget.cget("width") == 28)
+                field_choice = next(widget for widget in fields if widget.cget("width") == 14)
+                field_picker.set("description")
+                field_choice.set("incoming")
+                buttons["Set for selected entities"].invoke()
+                update_choice = "Apply selected field resolutions"
+                for item_id in ("entity-0", "entity-1"):
+                    tree.selection_set(item_id)
+                    root.update()
+                    chooser.set(update_choice)
+                    buttons["Apply choice to selected entity"].invoke()
                 buttons["Continue merge"].invoke()
             except BaseException as error:
                 callback_errors.append(error)
@@ -501,6 +624,14 @@ class EncyclopediaMergeDialogTests(unittest.TestCase):
         self.assertEqual(result, {
             "incoming-keep": {"action": "keep", "target_id": "existing-keep"},
             "incoming-add": {"action": "add"},
+            "incoming-update": {
+                "action": "update", "target_id": "existing-update",
+                "fields": {"description": "incoming"},
+            },
+            "incoming-update-2": {
+                "action": "update", "target_id": "existing-update-2",
+                "fields": {"description": "incoming"},
+            },
         })
 
 
@@ -665,7 +796,7 @@ class EncyclopediaMergeGuiEndToEndTests(unittest.TestCase):
                     )
                     chooser = next(
                         widget for widget in descendants(resolution)
-                        if isinstance(widget, ttk.Combobox)
+                        if isinstance(widget, ttk.Combobox) and widget.cget("width") == 56
                     )
                     buttons = {
                         widget.cget("text"): widget
@@ -734,9 +865,9 @@ class EncyclopediaMergeGuiEndToEndTests(unittest.TestCase):
             window._merge_sqlite_database()
 
         self.assertEqual(callback_errors, [])
-        self.assertEqual(dialog_steps, ["comparison", "resolution"])
         showerror.assert_not_called()
         showwarning.assert_not_called()
+        self.assertEqual(dialog_steps, ["comparison", "resolution"])
         showinfo.assert_called_once()
         self.assertTrue(window.save_database())
         current.close()

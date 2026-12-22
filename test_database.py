@@ -25,8 +25,9 @@ class SQLiteCatalogTests(unittest.TestCase):
             "texture_categories", "texture_entity_associations", "entity_relationships",
             "entity_games", "entity_aliases", "entities", "categories",
             "entity_relation_types", "texture_roles", "entity_types",
+            "entity_identity_mappings", "catalog_metadata",
         ):
-            catalog.connection.execute(f"DROP TABLE {table}")
+            catalog.connection.execute(f"DROP TABLE IF EXISTS {table}")
         catalog.connection.execute("PRAGMA foreign_keys=ON")
 
     def record(self, **overrides):
@@ -64,6 +65,48 @@ class SQLiteCatalogTests(unittest.TestCase):
         }
         result.update(overrides)
         return result
+
+    def test_schema_v6_migration_assigns_catalog_identity(self):
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([self.record()])
+            catalog.connection.execute("DROP TABLE catalog_metadata")
+            catalog.connection.execute("PRAGMA user_version = 6")
+        with SQLiteCatalog(self.path) as migrated:
+            self.assertEqual(
+                migrated.connection.execute("PRAGMA user_version").fetchone()[0],
+                SCHEMA_VERSION,
+            )
+            identity = migrated._catalog_identity()
+            self.assertEqual(len(identity), 36)
+            self.assertTrue(migrated.get_texture("texture-a"))
+
+    def test_entity_manifest_export_is_scoped_and_metadata_only(self):
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([
+                self.record(id="selected-texture", path="/private/selected.png"),
+                self.record(id="unrelated-texture", path="/private/unrelated.png"),
+            ])
+            selected = catalog.create_entity("Selected entity", "Character")
+            unrelated = catalog.create_entity("Unrelated entity", "Character")
+            catalog.associate_texture("selected-texture", selected)
+            catalog.associate_texture("unrelated-texture", unrelated)
+            destination = Path(self.temporary.name) / "entity.ps2tdb.json"
+
+            count = catalog.export_manifest(destination, entity_ids=(selected,))
+
+            manifest = json.loads(destination.read_text(encoding="utf-8"))
+            self.assertEqual(count, 1)
+            self.assertEqual(
+                [record["id"] for record in manifest["textures"]],
+                ["selected-texture"],
+            )
+            self.assertEqual(
+                [entity["id"] for entity in manifest["entities"]],
+                [selected],
+            )
+            self.assertNotIn("/private/selected.png", destination.read_text(encoding="utf-8"))
+            self.assertNotIn("/private/unrelated.png", destination.read_text(encoding="utf-8"))
+            self.assertEqual(manifest["source_catalog_id"], catalog._catalog_identity())
 
     def test_schema_version_and_identity_fields_round_trip(self):
         record = self.record(pcsx2_identifier="different-replacement-target")
