@@ -48,7 +48,7 @@ CSV_FIELDS = (
     "file_size", "sha256", "pcsx2_identifier", "executable_crc", "region", "revision",
     "file_sha256", "decoded_pixel_hash", "rgb_hash", "alpha_hash", "perceptual_hash",
     "image_format", "transparency", "palette", "mipmap_count", "metadata", "variant_of",
-    "related",
+    "related", "pcsx2_identifier_explicit",
 )
 ALPHA_BEHAVIOR_OPTIONS = (
     "Unknown / not tested",
@@ -254,6 +254,12 @@ def _clean_entry(raw: dict[str, Any]) -> dict[str, Any]:
             raw.get("pcsx2_identifier") or raw.get("texture_identifier")
             or Path(file_name).stem
         ).strip(),
+        "pcsx2_identifier_explicit": (
+            str(raw.get("pcsx2_identifier_explicit")).strip().casefold()
+            not in ("", "0", "false", "no", "none")
+            if "pcsx2_identifier_explicit" in raw
+            else bool(raw.get("pcsx2_identifier") or raw.get("texture_identifier"))
+        ),
         "executable_crc": str(raw.get("executable_crc") or "").strip().upper(),
         "region": str(raw.get("region") or "").strip(),
         "revision": str(raw.get("revision") or "").strip(),
@@ -292,6 +298,12 @@ def _as_bool_or_none(value: Any) -> bool | None:
 
 def _entry_key(entry: dict[str, Any]) -> tuple[str, str, str]:
     game = entry["game_serial"] or entry["game"].casefold()
+    if entry.get("pcsx2_identifier_explicit"):
+        replacement = "\0".join((
+            entry["pcsx2_identifier"].casefold(),
+            entry["file_name"].casefold(),
+        ))
+        return game, "pcsx2", replacement
     digest = entry["sha256"]
     if digest:
         return game, "sha256", digest
@@ -1264,6 +1276,9 @@ class TextureDatabaseApp:
         file_menu.add_command(label="Remember current title mapping…", command=self.remember_title_mapping)
         file_menu.add_command(label="Forget saved title mapping…", command=self.forget_title_mapping)
         file_menu.add_command(label="Compare database…", command=self.compare_database)
+        file_menu.add_command(
+            label="Export portable contribution…", command=self.export_contribution
+        )
         file_menu.add_command(label="Export selected game database…", command=self.export_game_database)
         file_menu.add_command(label="Assign serial to selected game…", command=self.assign_game_serial)
         file_menu.add_command(label="Rename selected serial game…", command=self.rename_serial_group)
@@ -2438,6 +2453,50 @@ class TextureDatabaseApp:
             merged = TextureCatalog.load(destination)
         return merged, counts
 
+    @staticmethod
+    def _load_catalog_contribution(filename: str | Path) -> "TextureCatalog":
+        path = Path(filename)
+        if not path.name.casefold().endswith((".ps2tdb.json", ".manifest.json")):
+            return TextureCatalog.load(str(path))
+        with tempfile.TemporaryDirectory(prefix="ps2tdb-contribution-") as temporary:
+            database_path = Path(temporary) / "contribution.ps2tdb"
+            with SQLiteCatalog(database_path) as database:
+                database.import_manifest(path)
+                return TextureCatalog(database._export_rows(), database.folders())
+
+    def export_contribution(self) -> None:
+        if not self._confirm_detail_draft():
+            return
+        filename = filedialog.asksaveasfilename(
+            title="Export portable metadata contribution",
+            defaultextension=".ps2tdb.json",
+            filetypes=(("Portable PS2TDB contribution", "*.ps2tdb.json"),
+                       ("JSON contribution", "*.json")),
+        )
+        if not filename:
+            return
+        try:
+            if self._protected_destination(filename):
+                messagebox.showerror(
+                    "Could not export contribution",
+                    "Choose a destination that is not the open database or a cataloged texture.",
+                    parent=self.root,
+                )
+                return
+            with tempfile.TemporaryDirectory(prefix="ps2tdb-export-") as temporary:
+                database_path = Path(temporary) / "catalog.ps2tdb"
+                with SQLiteCatalog(database_path) as database:
+                    database.import_records(self.catalog.textures, self.catalog.folders)
+                    exported = database.export_manifest(filename)
+        except (OSError, ValueError, sqlite3.Error) as error:
+            messagebox.showerror("Could not export contribution", str(error), parent=self.root)
+            return
+        messagebox.showinfo(
+            "Contribution exported",
+            f"Exported {exported} metadata records without local texture paths to:\n{filename}",
+            parent=self.root,
+        )
+
     def confirm_replace_catalog(self) -> bool:
         if not self._confirm_detail_draft():
             return False
@@ -2477,13 +2536,13 @@ class TextureDatabaseApp:
             return
         filename = filedialog.askopenfilename(
             title="Choose a database to merge",
-            filetypes=(("Database files", "*.ps2tdb *.sqlite *.db *.json *.csv *.txt"),
+            filetypes=(("Database files", "*.ps2tdb *.sqlite *.db *.json *.csv *.txt *.ps2tdb.json"),
                        ("All files", "*.*")),
         )
         if not filename:
             return
         try:
-            imported = TextureCatalog.load(filename)
+            imported = self._load_catalog_contribution(filename)
         except (OSError, ValueError, sqlite3.Error, json.JSONDecodeError, csv.Error) as error:
             messagebox.showerror("Could not import database", str(error))
             return
@@ -2528,7 +2587,8 @@ class TextureDatabaseApp:
         before = self._catalog_snapshot()
         merge_counts: dict[str, int] | None = None
         try:
-            if self.database_path and self.database_path.suffix.lower() in (
+            database_path = getattr(self, "database_path", None)
+            if database_path and database_path.suffix.lower() in (
                 ".ps2tdb", ".sqlite", ".db"
             ):
                 self.catalog, merge_counts = self._merge_sqlite_import(imported)
@@ -2555,13 +2615,13 @@ class TextureDatabaseApp:
     def compare_database(self) -> None:
         filename = filedialog.askopenfilename(
             title="Choose a database to compare",
-            filetypes=(("Database files", "*.ps2tdb *.sqlite *.db *.json *.csv *.txt"),
+            filetypes=(("Database files", "*.ps2tdb *.sqlite *.db *.json *.csv *.txt *.ps2tdb.json"),
                        ("All files", "*.*")),
         )
         if not filename:
             return
         try:
-            other = TextureCatalog.load(filename)
+            other = self._load_catalog_contribution(filename)
         except (OSError, ValueError, sqlite3.Error, json.JSONDecodeError, csv.Error) as error:
             messagebox.showerror("Could not compare database", str(error))
             return
@@ -2768,8 +2828,8 @@ class TextureDatabaseApp:
             title=f"Export {game} database",
             initialfile=f"{game}.json",
             defaultextension=".json",
-            filetypes=(("SQLite database", "*.ps2tdb"), ("JSON database", "*.json"),
-                       ("CSV database", "*.csv"), ("Tab-separated text database", "*.txt")),
+            filetypes=(("JSON database", "*.json"), ("CSV database", "*.csv"),
+                       ("Tab-separated text database", "*.txt")),
         )
         if not filename:
             return

@@ -71,6 +71,10 @@ ambiguities are reported rather than silently combined.
 ID-less legacy records receive deterministic IDs based on their game release,
 replacement target, and content hash or local path; exact repeated imports are
 idempotent while explicit-ID collisions still fail safely.
+Use **File → Export portable contribution** to create a `.ps2tdb.json` manifest
+with metadata only and no local texture paths. Such manifests can be selected
+for GUI compare or merge. SQLite `.ps2tdb` files are full local catalogs and
+may contain local paths; they are not the portable sharing format.
 
 Texture rows retain their own stable IDs and PCSX2 identifiers; equal file or
 decoded-pixel hashes do not deduplicate replacement targets. Game serial,
@@ -82,11 +86,13 @@ contribution manifest, including relationships; it can be imported with
 `import_manifest(...)`. No network service is used.
 
 The GUI's current editing and filtering implementation still uses an in-memory
-working catalog loaded from SQLite; complete SQL-backed filtering, pagination
-across the entire catalog, and background query/merge workflows remain
-outstanding. JSON import still materializes its input, as do several legacy
-export and comparison paths. Scan caching and image-derived hashes also remain
-future work. The indexed token fallback matches complete normalized
+working catalog loaded from SQLite; complete SQL-backed filtering and pagination
+across the entire catalog remain outstanding. SQLite-backed GUI merges use
+transactional decisions, preserve unresolved conflicts, and back up the
+existing catalog before replacement, but per-field conflict choices are not yet
+exposed in the GUI. JSON import still materializes its input, as do several
+legacy export and comparison paths. Scan caching and image-derived hashes also
+remain future work. The indexed token fallback matches complete normalized
 words, whereas FTS5 also supports token-prefix search. A local synthetic 10,000
 record run on Linux, Python 3.12.3, SQLite 3.45.1 measured 3.085 s to import,
 12.125 ms for one search returning 50 rows, about 1.06 MB peak Python-traced

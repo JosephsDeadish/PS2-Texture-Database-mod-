@@ -244,6 +244,39 @@ class TextureCatalogTests(unittest.TestCase):
             with app.SQLiteCatalog(destination) as database:
                 self.assertEqual(database.table_count("textures"), 2)
 
+    def test_portable_contribution_export_omits_local_paths_and_can_be_reimported(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "share.ps2tdb.json"
+            catalog = TextureCatalog([{
+                "id": "portable-id",
+                "game": "Game",
+                "game_serial": "SLUS-12345",
+                "path": str(Path(temporary) / "private" / "texture.png"),
+                "file_name": "texture.png",
+                "pcsx2_identifier": "preserved-target",
+                "description": "Portable description",
+                "tags": ["tree"],
+                "metadata": {"source": "scanner"},
+            }])
+            window = app.TextureDatabaseApp.__new__(app.TextureDatabaseApp)
+            window.catalog = catalog
+            window.database_path = None
+            window._confirm_detail_draft = Mock(return_value=True)
+            window.root = Mock()
+            dialogs = SimpleNamespace(asksaveasfilename=Mock(return_value=str(output)))
+            messages = SimpleNamespace(showinfo=Mock(), showerror=Mock())
+            with patch.object(app, "filedialog", dialogs), patch.object(app, "messagebox", messages):
+                window.export_contribution()
+
+            content = output.read_text(encoding="utf-8")
+            self.assertNotIn(str(Path(temporary) / "private"), content)
+            imported = app.TextureDatabaseApp._load_catalog_contribution(output)
+            self.assertEqual(imported.textures[0]["path"], "")
+            self.assertEqual(imported.textures[0]["pcsx2_identifier"], "preserved-target")
+            self.assertEqual(imported.textures[0]["metadata"], {"source": "scanner"})
+            messages.showerror.assert_not_called()
+            messages.showinfo.assert_called_once()
+
     def test_sqlite_catalog_save_and_load_round_trip(self):
         catalog = TextureCatalog([{
             "id": "sqlite-roundtrip",
@@ -499,6 +532,20 @@ class TextureCatalogTests(unittest.TestCase):
         _, added_duplicate = catalog.add({"game": "Game", "path": "renamed.png", "sha256": "abc"})
         _, added_other_game = catalog.add({"game": "Other", "path": "a.png", "sha256": "abc"})
         self.assertEqual((added_first, added_duplicate, added_other_game), (True, False, True))
+
+    def test_explicit_replacement_identifiers_are_not_deduplicated_by_matching_hash(self):
+        catalog = TextureCatalog()
+        _, added_first = catalog.add({
+            "game": "Game", "path": "a.png", "sha256": "abc",
+            "pcsx2_identifier": "replacement-a",
+        })
+        _, added_second = catalog.add({
+            "game": "Game", "path": "b.png", "sha256": "abc",
+            "pcsx2_identifier": "replacement-b",
+        })
+        self.assertTrue(added_first)
+        self.assertTrue(added_second)
+        self.assertEqual(len(catalog.textures), 2)
 
     def test_remove_updates_index_and_allows_adding_same_content_again(self):
         catalog = TextureCatalog([{
