@@ -1723,10 +1723,11 @@ class SQLiteCatalog:
             term.casefold() for term in TOKEN_RE.findall(str(query))
         ))
         clauses: list[str] = []
-        parameters: list[Any] = []
+        term_clauses: list[str] = []
+        term_parameters: list[Any] = []
         for term in terms:
             pattern = f"%{term}%"
-            clauses.append(
+            term_clauses.append(
                 """t.id IN (
                        SELECT texture_id FROM search_terms WHERE term LIKE ?
                        UNION
@@ -1738,7 +1739,7 @@ class SQLiteCatalog:
                        WHERE r.name LIKE ? OR a.usage_context LIKE ?
                    )"""
             )
-            parameters.extend((term + "%", pattern, pattern, pattern))
+            term_parameters.extend((term + "%", pattern, pattern, pattern))
 
         exact = str(query).strip()
         exact_clause = ""
@@ -1751,8 +1752,18 @@ class SQLiteCatalog:
                 OR EXISTS(SELECT 1 FROM texture_hashes h
                           WHERE h.texture_id=t.id AND h.value=? COLLATE NOCASE)
             )"""
-            clauses.append(exact_clause)
-            parameters.extend((exact, exact, exact, exact, exact))
+            exact_parameters = (exact, exact, exact, exact, exact)
+            if term_clauses:
+                clauses.append(
+                    "(" + " AND ".join(term_clauses) + " OR " + exact_clause + ")"
+                )
+                parameters = [*term_parameters, *exact_parameters]
+            else:
+                clauses.append(exact_clause)
+                parameters = list(exact_parameters)
+        else:
+            clauses.extend(term_clauses)
+            parameters = list(term_parameters)
 
         if game_identity is not None:
             game_clause, game_parameters = self._game_identity_where(game_identity)

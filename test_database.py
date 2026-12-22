@@ -631,7 +631,7 @@ class SQLiteCatalogTests(unittest.TestCase):
         second_record = self.record(
             id="other-roof", game="Different Example",
             game_serial="SLES-54321", region="PAL", revision="2.00",
-            file_name="other-roof.png", pcsx2_identifier="other-roof-target",
+            file_name="other-stone.png", pcsx2_identifier="other-stone-target",
             decoded_pixel_hash="f" * 64, file_sha256="2" * 64,
             description="Portable metadata for a windmill", path="",
         )
@@ -700,8 +700,14 @@ class SQLiteCatalogTests(unittest.TestCase):
                 "Spyro", result_type="Entities"
             )["Entities"]["items"]
             self.assertEqual(
-                {row["id"] for row in identical_entity_names}, {spyro, other_spyro}
+                {row["id"] for row in identical_entity_names if row["name"] == "Spyro"},
+                {spyro, other_spyro},
             )
+            spyro_game_serials = {
+                row["games"][0]["disc_serial"]
+                for row in identical_entity_names if row["name"] == "Spyro"
+            }
+            self.assertEqual(spyro_game_serials, {"SLUS-12345", "SLES-54321"})
             self.assertEqual(
                 catalog.universal_search("windmill")["Textures"]["items"][0]["id"],
                 "other-roof",
