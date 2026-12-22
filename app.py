@@ -1330,7 +1330,6 @@ class TextureDatabaseApp:
         database = getattr(self, "sqlite_catalog", None)
         if database is not None:
             database.close()
-        self._stop_thumbnail_workers()
         temporary = getattr(self, "_sqlite_working_directory", None)
         if temporary is not None:
             temporary.cleanup()
@@ -1448,10 +1447,12 @@ class TextureDatabaseApp:
         self._thumbnail_poll_after = self.root.after(60, self._poll_thumbnail_results)
 
     def _stop_thumbnail_workers(self) -> None:
-        if self._thumbnail_stop.is_set():
+        stop = getattr(self, "_thumbnail_stop", None)
+        if stop is None or stop.is_set():
             return
-        self._thumbnail_stop.set()
-        for thread in self._thumbnail_threads:
+        stop.set()
+        threads = getattr(self, "_thumbnail_threads", [])
+        for thread in threads:
             try:
                 self._thumbnail_tasks.put_nowait(None)
             except queue.Full:
@@ -1460,15 +1461,15 @@ class TextureDatabaseApp:
                     self._thumbnail_tasks.put_nowait(None)
                 except queue.Empty:
                     pass
-        if self._thumbnail_poll_after is not None:
+        if getattr(self, "_thumbnail_poll_after", None) is not None:
             try:
                 self.root.after_cancel(self._thumbnail_poll_after)
             except (AttributeError, tk.TclError):
                 pass
             self._thumbnail_poll_after = None
-        for thread in self._thumbnail_threads:
+        for thread in threads:
             thread.join(timeout=0.1)
-        self._thumbnail_threads.clear()
+        threads.clear()
 
     def _cancel_thumbnail_requests(self, context: str) -> None:
         self._thumbnail_generations[context] += 1
@@ -3434,7 +3435,7 @@ class TextureDatabaseApp:
         )
         self.style.configure("Treeview.Heading", background=background, foreground=foreground)
         self.style.map("Treeview", background=[("selected", selected)], foreground=[("selected", foreground)])
-        for (context, texture_id), card in self._gallery_cards.items():
+        for (context, texture_id), card in getattr(self, "_gallery_cards", {}).items():
             self._draw_gallery_checkerboard(card)
             self._style_gallery_card(
                 card,
@@ -3467,7 +3468,10 @@ class TextureDatabaseApp:
         database = self._active_sqlite_catalog()
         if database is not None:
             self._refreshing_table = True
-            view_page_size = MAX_GALLERY_ITEMS if self.view_mode == "gallery" else self.page_size
+            view_page_size = (
+                MAX_GALLERY_ITEMS if getattr(self, "view_mode", "table") == "gallery"
+                else self.page_size
+            )
             if self._detail_draft_dirty() and self._detail_id:
                 options = dict(database.game_choices())
                 page_rows, _ = database.query_page(
@@ -3550,7 +3554,7 @@ class TextureDatabaseApp:
                 self.table.selection_add(*retained)
             elif selected:
                 self.clear_details()
-            if self.view_mode == "gallery":
+            if getattr(self, "view_mode", "table") == "gallery":
                 self.table.grid_remove()
                 self.main_gallery_frame.grid()
                 self._gallery_selection = set(retained)
@@ -3560,7 +3564,7 @@ class TextureDatabaseApp:
                     "main", self.main_gallery_contents, page_results,
                     self._gallery_selection,
                 )
-            else:
+            elif hasattr(self, "main_gallery_frame"):
                 self.main_gallery_frame.grid_remove()
                 self.table.grid()
                 self._cancel_thumbnail_requests("main")
@@ -3610,7 +3614,10 @@ class TextureDatabaseApp:
                 ),
                 self.sort_column, self.sort_descending,
             )
-            legacy_page_size = MAX_GALLERY_ITEMS if self.view_mode == "gallery" else self.page_size
+            legacy_page_size = (
+                MAX_GALLERY_ITEMS if getattr(self, "view_mode", "table") == "gallery"
+                else self.page_size
+            )
             page_rows, _ = paginate_textures(results_before_render, self.current_page, legacy_page_size)
             if self._detail_id not in {entry["id"] for entry in page_rows}:
                 if not self._confirm_detail_draft():
@@ -3641,7 +3648,10 @@ class TextureDatabaseApp:
             self.sort_column,
             self.sort_descending,
         )
-        legacy_page_size = MAX_GALLERY_ITEMS if self.view_mode == "gallery" else self.page_size
+        legacy_page_size = (
+            MAX_GALLERY_ITEMS if getattr(self, "view_mode", "table") == "gallery"
+            else self.page_size
+        )
         total_pages = max(1, (len(results) + legacy_page_size - 1) // legacy_page_size)
         self.current_page = min(self.current_page, total_pages)
         page_results, _ = paginate_textures(results, self.current_page, legacy_page_size)
@@ -3657,7 +3667,7 @@ class TextureDatabaseApp:
             self.table.selection_set(selected)
         elif selected:
             self.clear_details()
-        if self.view_mode == "gallery":
+        if getattr(self, "view_mode", "table") == "gallery":
             self.table.grid_remove()
             self.main_gallery_frame.grid()
             self._gallery_selection = set(self._selected_texture_ids)
@@ -3667,7 +3677,7 @@ class TextureDatabaseApp:
                 "main", self.main_gallery_contents, page_results,
                 self._gallery_selection,
             )
-        else:
+        elif hasattr(self, "main_gallery_frame"):
             self.main_gallery_frame.grid_remove()
             self.table.grid()
             self._cancel_thumbnail_requests("main")
@@ -3829,7 +3839,7 @@ class TextureDatabaseApp:
         return "break"
 
     def _current_main_selection(self) -> list[str]:
-        if self.view_mode == "gallery":
+        if getattr(self, "view_mode", "table") == "gallery":
             selected = [
                 texture_id for texture_id in self._gallery_visible_ids
                 if texture_id in self._gallery_selection
@@ -3842,13 +3852,13 @@ class TextureDatabaseApp:
         return list(self.table.selection())
 
     def _current_main_visible_ids(self) -> list[str]:
-        if self.view_mode == "gallery":
-            return list(self._gallery_visible_ids)
+        if getattr(self, "view_mode", "table") == "gallery":
+            return list(getattr(self, "_gallery_visible_ids", []))
         return list(self.table.get_children())
 
     def _set_current_main_selection(self, texture_ids: Iterable[str]) -> None:
         selected = set(texture_ids)
-        if self.view_mode == "gallery":
+        if getattr(self, "view_mode", "table") == "gallery":
             self._gallery_selection = selected.intersection(self._gallery_visible_ids)
             for texture_id in self._gallery_visible_ids:
                 card = self._gallery_cards.get(("main", texture_id))
