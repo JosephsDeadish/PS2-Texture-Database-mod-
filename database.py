@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 MANIFEST_VERSION = 1
 HASH_FIELDS = (
     "file_sha256",
@@ -360,6 +360,9 @@ class SQLiteCatalog:
         if version == 7:
             self._migrate_v7_to_v8()
             version = 8
+        if version == 8:
+            self._migrate_v8_to_v9()
+            version = 9
         if version == SCHEMA_VERSION:
             self._validate_schema()
             self.fts5_available = self._enable_fts and self._has_fts()
@@ -481,6 +484,7 @@ class SQLiteCatalog:
         self._migrate_v5_to_v6()
         self._migrate_v6_to_v7()
         self._migrate_v7_to_v8()
+        self._migrate_v8_to_v9()
         self.fts5_available = self._create_fts() if self._enable_fts else False
 
     def _migrate_v1_to_v2(self) -> None:
@@ -582,7 +586,7 @@ class SQLiteCatalog:
             self.connection.executescript(
                 "BEGIN IMMEDIATE;\n"
                 + """
-                    CREATE TABLE texture_file_versions(
+                    CREATE TABLE IF NOT EXISTS texture_file_versions(
                         id TEXT PRIMARY KEY,
                         texture_id TEXT NOT NULL REFERENCES textures(id) ON DELETE CASCADE,
                         local_path TEXT NOT NULL,
@@ -606,13 +610,13 @@ class SQLiteCatalog:
                         available INTEGER NOT NULL DEFAULT 0 CHECK(available IN (0, 1)),
                         UNIQUE(texture_id, local_path_key, file_sha256)
                     );
-                    CREATE INDEX texture_file_versions_texture_idx
+                    CREATE INDEX IF NOT EXISTS texture_file_versions_texture_idx
                         ON texture_file_versions(texture_id, id);
-                    CREATE INDEX texture_file_versions_path_idx
+                    CREATE INDEX IF NOT EXISTS texture_file_versions_path_idx
                         ON texture_file_versions(local_path_key);
-                    CREATE INDEX texture_file_versions_hash_idx
+                    CREATE INDEX IF NOT EXISTS texture_file_versions_hash_idx
                         ON texture_file_versions(file_sha256);
-                    INSERT INTO texture_file_versions(
+                    INSERT OR IGNORE INTO texture_file_versions(
                         id,texture_id,local_path,local_path_key,file_sha256,
                         decoded_pixel_hash,rgb_hash,alpha_hash,perceptual_hash,
                         width,height,image_format,alpha,transparency_json,palette_json,
@@ -626,34 +630,34 @@ class SQLiteCatalog:
                                 WHEN 'dump' THEN 'original' ELSE 'unknown' END,
                            file_size,catalog_file_available(local_path)
                     FROM textures WHERE local_path<>'';
-                    CREATE TABLE scan_undo_added(
+                    CREATE TABLE IF NOT EXISTS scan_undo_added(
                         action_id TEXT NOT NULL, texture_id TEXT NOT NULL,
                         game_id TEXT NOT NULL, record_number INTEGER NOT NULL,
                         after_json TEXT, PRIMARY KEY(action_id,texture_id)
                     );
-                    CREATE TABLE scan_undo_paths(
+                    CREATE TABLE IF NOT EXISTS scan_undo_paths(
                         action_id TEXT NOT NULL, texture_id TEXT NOT NULL,
                         before_path TEXT NOT NULL, after_path TEXT NOT NULL,
                         PRIMARY KEY(action_id,texture_id)
                     );
-                    CREATE TABLE scan_undo_games(
+                    CREATE TABLE IF NOT EXISTS scan_undo_games(
                         action_id TEXT NOT NULL, game_id TEXT NOT NULL,
                         PRIMARY KEY(action_id,game_id)
                     );
-                    CREATE TABLE scan_undo_folders(
+                    CREATE TABLE IF NOT EXISTS scan_undo_folders(
                         action_id TEXT NOT NULL, name TEXT NOT NULL,
                         PRIMARY KEY(action_id,name)
                     );
-                    CREATE TABLE scan_undo_assets(
+                    CREATE TABLE IF NOT EXISTS scan_undo_assets(
                         action_id TEXT NOT NULL, asset_id TEXT NOT NULL,
                         PRIMARY KEY(action_id,asset_id)
                     );
-                    CREATE TABLE scan_undo_relationships(
+                    CREATE TABLE IF NOT EXISTS scan_undo_relationships(
                         action_id TEXT NOT NULL, source_id TEXT NOT NULL,
                         target_id TEXT NOT NULL, relation_type TEXT NOT NULL,
                         PRIMARY KEY(action_id,source_id,target_id,relation_type)
                     );
-                    CREATE TABLE scan_undo_versions(
+                    CREATE TABLE IF NOT EXISTS scan_undo_versions(
                         action_id TEXT NOT NULL, texture_id TEXT NOT NULL,
                         version_id TEXT NOT NULL,
                         PRIMARY KEY(action_id,version_id)
@@ -665,6 +669,25 @@ class SQLiteCatalog:
         except sqlite3.Error as error:
             self.connection.rollback()
             raise ValueError("Could not migrate SQLite catalog schema version 7 to 8.") from error
+
+    def _migrate_v8_to_v9(self) -> None:
+        try:
+            self._validate_schema(schema_version=8)
+            self.connection.executescript(
+                """BEGIN IMMEDIATE;
+                   CREATE TABLE IF NOT EXISTS scan_undo_version_states(
+                       action_id TEXT NOT NULL, texture_id TEXT NOT NULL,
+                       version_id TEXT NOT NULL,
+                       before_available INTEGER NOT NULL CHECK(before_available IN (0, 1)),
+                       after_available INTEGER NOT NULL CHECK(after_available IN (0, 1)),
+                       PRIMARY KEY(action_id,version_id)
+                   );
+                   PRAGMA user_version=9;
+                   COMMIT;"""
+            )
+        except sqlite3.Error as error:
+            self.connection.rollback()
+            raise ValueError("Could not migrate SQLite catalog schema version 8 to 9.") from error
 
     def _set_catalog_identity(self, identity: str) -> None:
         if not isinstance(identity, str) or not re.fullmatch(
@@ -932,6 +955,11 @@ class SQLiteCatalog:
                 },
                 "scan_undo_versions": {"action_id", "texture_id", "version_id"},
             })
+        if schema_version >= 9:
+            expected["scan_undo_version_states"] = {
+                "action_id", "texture_id", "version_id",
+                "before_available", "after_available",
+            }
         if schema_version == 1:
             expected["textures"].discard("local_path_key")
         if schema_version < 4:
@@ -1141,6 +1169,7 @@ class SQLiteCatalog:
         cancel_check: Any = None,
         progress_callback: Any = None,
         review_callback: Any = None,
+        before_commit_callback: Any = None,
     ) -> ScanImportResult:
         """Recognize or add local scan entries using serial and explicit replacement identity.
 
@@ -1274,6 +1303,15 @@ class SQLiteCatalog:
                        PRIMARY KEY(action_id,version_id)
                    )"""
             )
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS scan_undo_version_states(
+                       action_id TEXT NOT NULL, texture_id TEXT NOT NULL,
+                       version_id TEXT NOT NULL,
+                       before_available INTEGER NOT NULL,
+                       after_available INTEGER NOT NULL,
+                       PRIMARY KEY(action_id,version_id)
+                   )"""
+            )
             cancelled()
             for number, raw in enumerate(records, start=1):
                 cancelled()
@@ -1379,27 +1417,6 @@ class SQLiteCatalog:
                         "disagree about release metadata.",
                     )
                     continue
-                if staged_row["content_count"] > 1:
-                    decide(
-                        number, "conflict",
-                        "Repeated scan entries identify the same replacement target but "
-                        "contain different or incomplete image-hash evidence.",
-                    )
-                    continue
-                if staged_row["handled"]:
-                    decide(
-                        number, "skipped",
-                        "Duplicate scan entry for a replacement target already processed.",
-                    )
-                    continue
-                connection.execute(
-                    """UPDATE scan_import_groups SET handled=1 WHERE action_id=?
-                       AND serial_key=? AND target_identifier=? AND target_filename=?""",
-                    (
-                        token, staged_row["serial_key"], staged_row["target_identifier"],
-                        staged_row["target_filename"],
-                    ),
-                )
                 record = json.loads(staged_row["record_json"])
 
                 candidate_count = 0
@@ -1639,6 +1656,7 @@ class SQLiteCatalog:
                    FROM scan_import_relationships WHERE action_id=?""",
                 (token,),
             ):
+                cancelled()
                 if relation["source_id"] == relation["target_id"]:
                     connection.execute(
                         """INSERT OR IGNORE INTO scan_missing_relationships(
@@ -1710,14 +1728,21 @@ class SQLiteCatalog:
             connection.execute(
                 "DELETE FROM scan_missing_relationships WHERE action_id=?", (token,)
             )
+            cancelled()
             has_undo = bool(
                 connection.execute(
                     "SELECT 1 FROM scan_undo_added WHERE action_id=? "
                     "UNION ALL SELECT 1 FROM scan_undo_paths WHERE action_id=? "
-                    "UNION ALL SELECT 1 FROM scan_undo_versions WHERE action_id=? LIMIT 1",
-                    (token, token, token),
+                    "UNION ALL SELECT 1 FROM scan_undo_versions WHERE action_id=? "
+                    "UNION ALL SELECT 1 FROM scan_undo_version_states "
+                    "WHERE action_id=? LIMIT 1",
+                    (token, token, token, token),
                 ).fetchone()
             )
+            cancelled()
+            if before_commit_callback is not None:
+                before_commit_callback()
+            cancelled()
 
         result.decisions = [item[3] for item in decision_heap]
         result.decisions.sort(
@@ -1740,17 +1765,22 @@ class SQLiteCatalog:
         version_count = self.connection.execute(
             "SELECT COUNT(*) FROM scan_undo_versions WHERE action_id=?", (token,)
         ).fetchone()[0]
-        if not added_count and not path_count and not version_count:
+        version_state_count = self.connection.execute(
+            "SELECT COUNT(*) FROM scan_undo_version_states WHERE action_id=?", (token,)
+        ).fetchone()[0]
+        if not added_count and not path_count and not version_count and not version_state_count:
             raise ValueError("The scan undo action has no remaining changes.")
         changed_target_count = self.connection.execute(
             """SELECT COUNT(DISTINCT texture_id) FROM (
                    SELECT texture_id FROM scan_undo_paths WHERE action_id=?
                    UNION ALL
                    SELECT texture_id FROM scan_undo_versions WHERE action_id=?
+                   UNION ALL
+                   SELECT texture_id FROM scan_undo_version_states WHERE action_id=?
                ) WHERE texture_id NOT IN (
                    SELECT texture_id FROM scan_undo_added WHERE action_id=?
                )""",
-            (token, token, token),
+            (token, token, token, token),
         ).fetchone()[0]
         with self.transaction() as connection:
             added_cursor = connection.execute(
@@ -1795,6 +1825,20 @@ class SQLiteCatalog:
                         raise ValueError(
                             "A repaired local path changed after scanning; undo was cancelled."
                         )
+
+            for row in connection.execute(
+                """SELECT version_id,before_available,after_available
+                   FROM scan_undo_version_states WHERE action_id=?""",
+                (token,),
+            ):
+                current = connection.execute(
+                    "SELECT available FROM texture_file_versions WHERE id=?",
+                    (row["version_id"],),
+                ).fetchone()
+                if current is None or current["available"] != row["after_available"]:
+                    raise ValueError(
+                        "A local file version changed after scanning; undo was cancelled."
+                    )
 
             created_games = connection.execute(
                 "SELECT game_id FROM scan_undo_games WHERE action_id=?", (token,)
@@ -1877,10 +1921,19 @@ class SQLiteCatalog:
                 "(SELECT version_id FROM scan_undo_versions WHERE action_id=?)",
                 (token,),
             )
+            connection.execute(
+                """UPDATE texture_file_versions SET available=(
+                       SELECT before_available FROM scan_undo_version_states s
+                       WHERE s.action_id=? AND s.version_id=texture_file_versions.id
+                   ) WHERE id IN (
+                       SELECT version_id FROM scan_undo_version_states WHERE action_id=?
+                   )""",
+                (token, token),
+            )
             for table in (
                 "scan_undo_added", "scan_undo_paths", "scan_undo_games",
                 "scan_undo_folders", "scan_undo_relationships", "scan_undo_assets",
-                "scan_undo_versions",
+                "scan_undo_versions", "scan_undo_version_states",
             ):
                 connection.execute(f"DELETE FROM {table} WHERE action_id=?", (token,))
         return added_count + changed_target_count
@@ -1892,7 +1945,7 @@ class SQLiteCatalog:
             for table in (
                 "scan_undo_added", "scan_undo_paths", "scan_undo_games",
                 "scan_undo_folders", "scan_undo_relationships", "scan_undo_assets",
-                "scan_undo_versions",
+                "scan_undo_versions", "scan_undo_version_states",
             ):
                 deleted += connection.execute(
                     f"DELETE FROM {table} WHERE action_id=?", (token,)
@@ -1977,6 +2030,31 @@ class SQLiteCatalog:
             else "original" if source_kind == "dump"
             else "unknown"
         )
+        current_available = int(self._file_available(path))
+        existing_versions = connection.execute(
+            """SELECT id,available FROM texture_file_versions
+               WHERE texture_id=? AND local_path_key=?""",
+            (texture_id, path_key),
+        ).fetchall()
+        for existing in existing_versions:
+            is_same_content = existing["id"] == version_id
+            available = int(current_available and is_same_content)
+            if existing["available"] == available:
+                continue
+            if action_id:
+                connection.execute(
+                    """INSERT OR IGNORE INTO scan_undo_version_states(
+                           action_id,texture_id,version_id,before_available,after_available
+                       ) VALUES(?,?,?,?,?)""",
+                    (
+                        action_id, texture_id, existing["id"],
+                        existing["available"], available,
+                    ),
+                )
+            connection.execute(
+                "UPDATE texture_file_versions SET available=? WHERE id=?",
+                (available, existing["id"]),
+            )
         values = (
             version_id, texture_id, path, path_key,
             *(record[field] for field in HASH_FIELDS),
@@ -1985,7 +2063,7 @@ class SQLiteCatalog:
             _json(record["transparency"]) if record["transparency"] is not None else None,
             _json(record["palette"]) if record["palette"] is not None else None,
             record["mipmap_count"], source_kind, classification, record["file_size"],
-            self._file_available(path),
+            current_available,
         )
         cursor = connection.execute(
             """INSERT OR IGNORE INTO texture_file_versions(
@@ -2020,23 +2098,26 @@ class SQLiteCatalog:
         versions = []
         for row in rows:
             version = dict(row)
-            version["available"] = bool(self._file_available(version["local_path"]))
+            version["available"] = bool(
+                version["available"] and self._file_available(version["local_path"])
+            )
             version["is_preferred"] = (
                 bool(version["local_path_key"])
                 and version["local_path_key"] == texture["local_path_key"]
+                and version["available"]
             )
             versions.append(version)
         return versions
 
     def set_preferred_file_version(self, texture_id: str, version_id: str) -> None:
         version = self.connection.execute(
-            """SELECT local_path FROM texture_file_versions
+            """SELECT local_path,available FROM texture_file_versions
                WHERE id=? AND texture_id=?""",
             (version_id, texture_id),
         ).fetchone()
         if version is None:
             raise ValueError("The selected local file version does not belong to this texture.")
-        if not self._file_available(version["local_path"]):
+        if not version["available"] or not self._file_available(version["local_path"]):
             raise ValueError("The selected local file version is not available.")
         with self.transaction() as connection:
             connection.execute(

@@ -80,6 +80,42 @@ class SQLiteCatalogTests(unittest.TestCase):
             self.assertEqual(len(identity), 36)
             self.assertTrue(migrated.get_texture("texture-a"))
 
+    def test_schema_v7_migration_preserves_local_file_associations(self):
+        source = Path(self.temporary.name) / "legacy-local.png"
+        source.write_bytes(b"local original texture")
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([
+                self.record(path=str(source), source_kind="dump"),
+            ])
+            for table in (
+                "texture_file_versions", "scan_undo_added", "scan_undo_paths",
+                "scan_undo_games", "scan_undo_folders", "scan_undo_assets",
+                "scan_undo_relationships", "scan_undo_versions",
+                "scan_undo_version_states",
+            ):
+                catalog.connection.execute(f"DROP TABLE {table}")
+            catalog.connection.execute("PRAGMA user_version=7")
+        with SQLiteCatalog(self.path) as migrated:
+            versions = migrated.file_versions("texture-a")
+            self.assertEqual(len(versions), 1)
+            self.assertEqual(versions[0]["local_path"], str(source))
+            self.assertTrue(versions[0]["available"])
+            self.assertTrue(versions[0]["is_preferred"])
+            self.assertEqual(versions[0]["classification"], "original")
+
+    def test_local_file_versions_are_not_exported_with_community_metadata(self):
+        source = Path(self.temporary.name) / "private-version.png"
+        source.write_bytes(b"texture data")
+        destination = Path(self.temporary.name) / "metadata-only.ps2tdb.json"
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([self.record(path=str(source))])
+            catalog.export_manifest(destination)
+
+        payload = destination.read_text(encoding="utf-8")
+        self.assertNotIn(str(source), payload)
+        self.assertNotIn("texture_file_versions", payload)
+        self.assertNotIn("texture data", payload)
+
     def test_entity_manifest_export_is_scoped_and_metadata_only(self):
         with SQLiteCatalog(self.path) as catalog:
             catalog.import_records([

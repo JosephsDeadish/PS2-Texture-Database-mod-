@@ -109,6 +109,276 @@ class ScanGuiIntegrationTests(unittest.TestCase):
             for filename in review_files:
                 window._remove_scan_review_database(filename)
 
+    def test_integration_runs_in_worker_and_review_is_searchable_and_paginated(self):
+        try:
+            window_root = app.tk.Tk()
+        except app.tk.TclError as error:
+            self.skipTest(f"Tk display is unavailable: {error}")
+        window_root.withdraw()
+        window = app.TextureDatabaseApp(window_root)
+        self.addCleanup(window_root.destroy)
+        self.addCleanup(window._stop_thumbnail_workers)
+        self.addCleanup(window._sqlite_working_directory.cleanup)
+        self.addCleanup(window.sqlite_catalog.close)
+
+        spool = tempfile.TemporaryFile(mode="w+t", encoding="utf-8")
+        for index in range(60):
+            spool.write(app.json.dumps({
+                "id": f"review-{index:04d}",
+                "game": "Example",
+                "game_serial": "SLUS-12345",
+                "file_name": f"record-{index:04d}.png",
+                "pcsx2_identifier": "not-the-filename-stem",
+                "pcsx2_identifier_explicit": False,
+                "path": f"/local/review/record-{index:04d}.png",
+                "related": [],
+            }) + "\n")
+        spool.seek(0)
+        window._scan_results.put((spool, 0, None))
+        window._scan_active = True
+        window._scan_phase = "scanning"
+        window._scan_cancel_event = threading.Event()
+
+        def all_widgets(widget):
+            for child in widget.winfo_children():
+                yield child
+                yield from all_widgets(child)
+
+        with patch.object(app.messagebox, "showinfo"):
+            integration_threads = []
+            original_integrate = app.SQLiteCatalog.integrate_scanned_records
+
+            def measure_worker(*args, **kwargs):
+                integration_threads.append(threading.current_thread().name)
+                time.sleep(0.12)
+                return original_integrate(*args, **kwargs)
+
+            timer_ticks = []
+
+            def tick():
+                timer_ticks.append(time.monotonic())
+                if window._scan_active:
+                    window_root.after(2, tick)
+
+            window_root.after(2, tick)
+            with patch.object(
+                app.SQLiteCatalog, "integrate_scanned_records", measure_worker
+            ):
+                window._poll_scan_result()
+                deadline = time.monotonic() + 10
+                while window._scan_active and time.monotonic() < deadline:
+                    window_root.update()
+                    time.sleep(0.01)
+            self.assertFalse(window._scan_active, "background integration did not finish")
+            self.assertEqual(integration_threads, ["texture-scan-integration"])
+            self.assertGreater(len(timer_ticks), 5, "Tk callbacks stalled during integration")
+            review_dialog = next(
+                child for child in window_root.winfo_children()
+                if isinstance(child, app.tk.Toplevel)
+                and child.title() == "Scan recognition review"
+            )
+            window_root.update()
+            table = next(
+                widget for widget in all_widgets(review_dialog)
+                if isinstance(widget, app.ttk.Treeview)
+            )
+            self.assertEqual(len(table.get_children()), 50)
+            next_button = next(
+                widget for widget in all_widgets(review_dialog)
+                if isinstance(widget, app.ttk.Button) and widget.cget("text") == "Next →"
+            )
+            next_button.invoke()
+            self.assertEqual(len(table.get_children()), 10)
+            search = next(
+                widget for widget in all_widgets(review_dialog)
+                if isinstance(widget, app.ttk.Entry)
+            )
+            search.insert(0, "record-0059")
+            window_root.update()
+            self.assertEqual(len(table.get_children()), 1)
+            self.assertEqual(
+                window.sqlite_catalog.table_count("textures"), 0,
+                "uncertain invalid identities must not create catalog records",
+            )
+            self.assertIn("ambiguous", window.status.get().casefold())
+            review_dialog.destroy()
+            if window._scan_review_filename:
+                window._remove_scan_review_database(window._scan_review_filename)
+
+    def test_ambiguous_match_can_be_explicitly_linked_from_review(self):
+        try:
+            window_root = app.tk.Tk()
+        except app.tk.TclError as error:
+            self.skipTest(f"Tk display is unavailable: {error}")
+        window_root.withdraw()
+        window = app.TextureDatabaseApp(window_root)
+        self.addCleanup(window_root.destroy)
+        self.addCleanup(window._stop_thumbnail_workers)
+        self.addCleanup(window._sqlite_working_directory.cleanup)
+        self.addCleanup(window.sqlite_catalog.close)
+        database = window.sqlite_catalog
+        database.import_records([
+            {
+                "id": f"release-{revision}",
+                "game": "Example",
+                "game_serial": "SLUS-12345",
+                "executable_crc": "AB12CD34",
+                "region": "NTSC-U",
+                "revision": revision,
+                "file_name": "target.png",
+                "pcsx2_identifier": "target",
+                "pcsx2_identifier_explicit": True,
+                "path": "",
+                "description": f"Existing documentation {revision}",
+                "tags": ["confirmed"],
+            }
+            for revision in ("1.00", "2.00")
+        ])
+        with tempfile.TemporaryDirectory() as temporary:
+            local_path = Path(temporary) / "target.png"
+            local_path.write_bytes(b"scanned replacement")
+            spool = tempfile.TemporaryFile(mode="w+t", encoding="utf-8")
+            spool.write(app.json.dumps({
+                "id": "ambiguous-file",
+                "game": "Example",
+                "game_serial": "SLUS-12345",
+                "file_name": "target.png",
+                "pcsx2_identifier": "target",
+                "pcsx2_identifier_explicit": True,
+                "path": str(local_path),
+                "file_sha256": "f" * 64,
+                "revision": "",
+                "related": [],
+            }) + "\n")
+            spool.seek(0)
+            window._scan_results.put((spool, 0, None))
+            window._scan_active = True
+            window._scan_phase = "scanning"
+            window._scan_cancel_event = threading.Event()
+
+            def all_widgets(widget):
+                for child in widget.winfo_children():
+                    yield child
+                    yield from all_widgets(child)
+
+            with patch.object(app.messagebox, "showinfo"):
+                window._poll_scan_result()
+                deadline = time.monotonic() + 10
+                while window._scan_active and time.monotonic() < deadline:
+                    window_root.update()
+                    time.sleep(0.01)
+                self.assertFalse(window._scan_active)
+                review_dialog = next(
+                    child for child in window_root.winfo_children()
+                    if isinstance(child, app.tk.Toplevel)
+                    and child.title() == "Scan recognition review"
+                )
+                window_root.update()
+                table = next(
+                    widget for widget in all_widgets(review_dialog)
+                    if isinstance(widget, app.ttk.Treeview)
+                )
+                self.assertEqual(len(table.get_children()), 1)
+                candidate_picker = next(
+                    widget for widget in all_widgets(review_dialog)
+                    if isinstance(widget, app.ttk.Combobox)
+                )
+                self.assertEqual(len(candidate_picker.cget("values")), 2)
+                attach = next(
+                    widget for widget in all_widgets(review_dialog)
+                    if isinstance(widget, app.ttk.Button)
+                    and widget.cget("text") == "Attach selected file(s) to target"
+                )
+                attach.invoke()
+                window_root.update()
+                self.assertEqual(len(database.file_versions("release-1.00")), 1)
+                self.assertEqual(len(database.file_versions("release-2.00")), 0)
+                self.assertEqual(
+                    database.get_texture("release-1.00")["description"],
+                    "Existing documentation 1.00",
+                )
+                self.assertEqual(
+                    database.get_texture("release-1.00")["file_sha256"], "",
+                )
+                review_dialog.destroy()
+                if window._scan_review_filename:
+                    window._remove_scan_review_database(window._scan_review_filename)
+
+    def test_local_file_version_dialog_selects_a_preferred_preview(self):
+        try:
+            window_root = app.tk.Tk()
+        except app.tk.TclError as error:
+            self.skipTest(f"Tk display is unavailable: {error}")
+        window_root.withdraw()
+        window = app.TextureDatabaseApp(window_root)
+        self.addCleanup(window_root.destroy)
+        self.addCleanup(window._stop_thumbnail_workers)
+        self.addCleanup(window._sqlite_working_directory.cleanup)
+        self.addCleanup(window.sqlite_catalog.close)
+        database = window.sqlite_catalog
+        with tempfile.TemporaryDirectory() as temporary:
+            original = Path(temporary) / "original.png"
+            replacement = Path(temporary) / "replacement.png"
+            original.write_bytes(b"original")
+            replacement.write_bytes(b"replacement")
+            database.import_records([{
+                "id": "preview-target",
+                "game": "Example",
+                "game_serial": "SLUS-12345",
+                "file_name": "target.png",
+                "pcsx2_identifier": "target",
+                "pcsx2_identifier_explicit": True,
+                "path": str(original),
+                "file_sha256": "a" * 64,
+                "source_kind": "dump",
+                "description": "Documentation stays unchanged",
+            }])
+            database.attach_file_versions([("preview-target", {
+                "id": "scanned-version",
+                "game": "Example",
+                "game_serial": "SLUS-12345",
+                "file_name": "target.png",
+                "pcsx2_identifier": "target",
+                "pcsx2_identifier_explicit": True,
+                "path": str(replacement),
+                "file_sha256": "b" * 64,
+                "source_kind": "replacement",
+                "width": 512,
+                "height": 256,
+                "image_format": "png",
+            })])
+            window._detail_id = "preview-target"
+            window.show_local_file_versions()
+            window_root.update()
+            dialog = next(
+                child for child in window_root.winfo_children()
+                if isinstance(child, app.tk.Toplevel)
+                and child.title() == "Local texture versions"
+            )
+            table = next(
+                widget for widget in dialog.winfo_children()
+                if isinstance(widget, app.ttk.Frame)
+            ).winfo_children()[0]
+            version = next(
+                item for item in database.file_versions("preview-target")
+                if item["local_path"] == str(replacement)
+            )
+            table.selection_set(version["id"])
+            button = next(
+                widget for widget in dialog.winfo_children()[0].winfo_children()
+                if isinstance(widget, app.ttk.Button)
+                and widget.cget("text") == "Use selected as preview"
+            )
+            button.invoke()
+            self.assertEqual(database.get_texture("preview-target")["path"], str(replacement))
+            self.assertEqual(
+                database.get_texture("preview-target")["file_sha256"], "a" * 64
+            )
+            self.assertEqual(
+                database.get_texture("preview-target")["description"],
+                "Documentation stays unchanged",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

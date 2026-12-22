@@ -8768,8 +8768,8 @@ class TextureDatabaseApp:
                     cancel_check=self._scan_cancel_event,
                     progress_callback=progress,
                     review_callback=save_review,
+                    before_commit_callback=review_connection.commit,
                 )
-            review_connection.commit()
             review_connection.close()
             review_connection = None
             self._scan_integration_results.put((result, skipped, None, review_filename))
@@ -8862,10 +8862,6 @@ class TextureDatabaseApp:
                 messagebox.showerror(
                     "Could not add scan results", str(error), parent=self.root
                 )
-                return
-            if self._scan_cancel_event.is_set():
-                self._remove_scan_review_database(review_filename or "")
-                self.status.set("Scan canceled. SQLite changes were rolled back.")
                 return
             self._complete_scan_integration(result, skipped, review_filename)
             return
@@ -8962,7 +8958,7 @@ class TextureDatabaseApp:
         )
 
     def _show_scan_review_dialog(self, filename: str) -> None:
-        connection = sqlite3.connect(f"file:{filename}?mode=rw", uri=True)
+        connection = sqlite3.connect(filename)
         connection.row_factory = sqlite3.Row
         self._scan_review_filename = filename
         dialog = tk.Toplevel(self.root)

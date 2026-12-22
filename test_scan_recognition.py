@@ -1,5 +1,7 @@
 import unittest
 from pathlib import Path
+import tempfile
+import threading
 
 from database import ScanCancelled, SQLiteCatalog
 
@@ -93,6 +95,182 @@ class SQLiteScanRecognitionTests(unittest.TestCase):
         self.assertEqual(len(self.catalog.file_versions("known-texture")), 2)
         self.catalog.undo_scanned_import(result.undo_token)
         self.assertEqual(len(self.catalog.file_versions("known-texture")), 1)
+
+    def test_multiple_local_versions_are_idempotent_and_keep_target_identity(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            original_path = root / "original.png"
+            replacement_path = root / "replacement.png"
+            relocated_path = root / "relocated.png"
+            other_game_path = root / "other-game.png"
+            for path, content in (
+                (original_path, b"original"),
+                (replacement_path, b"replacement"),
+                (other_game_path, b"same-hash-replacement"),
+            ):
+                path.write_bytes(content)
+            original = self.record(
+                path=str(original_path), source_kind="dump",
+                file_sha256="1" * 64, description="Pinned target documentation",
+            )
+            self.catalog.import_records([original])
+            scan = self.record(
+                id="scan-replacement", path=str(replacement_path),
+                source_kind="replacement", file_sha256="2" * 64,
+                decoded_pixel_hash="3" * 64, width=512, height=256,
+            )
+
+            first = self.catalog.integrate_scanned_records([scan])
+            second = self.catalog.integrate_scanned_records([
+                dict(scan, id="later-scan-id", description="scanner text")
+            ])
+
+            self.assertEqual(first.recognized, 1)
+            self.assertEqual(first.versions_added, 1)
+            self.assertEqual(second.versions_added, 0)
+            self.assertEqual(
+                self.catalog.connection.execute(
+                    "SELECT COUNT(*) FROM texture_file_versions"
+                ).fetchone()[0],
+                2,
+            )
+            record = self.catalog.get_texture("known-texture")
+            self.assertEqual(record["description"], "Pinned target documentation")
+            self.assertEqual(record["file_sha256"], "1" * 64)
+            versions = self.catalog.file_versions("known-texture")
+            by_path = {Path(item["local_path"]).name: item for item in versions}
+            self.assertEqual(by_path["original.png"]["classification"], "original")
+            self.assertEqual(by_path["replacement.png"]["classification"], "replacement")
+            self.assertEqual(by_path["replacement.png"]["width"], 512)
+            self.assertTrue(by_path["original.png"]["is_preferred"])
+
+            replacement_path.rename(relocated_path)
+            relocated_scan = dict(scan, id="relocated-scan", path=str(relocated_path))
+            self.catalog.integrate_scanned_records([relocated_scan])
+            versions = self.catalog.file_versions("known-texture")
+            self.assertEqual(len(versions), 3)
+            self.assertFalse(
+                next(item for item in versions
+                     if item["local_path"] == str(replacement_path))["available"]
+            )
+            self.assertTrue(
+                next(item for item in versions
+                     if item["local_path"] == str(relocated_path))["available"]
+            )
+
+            other_game = self.record(
+                id="same-hash-other-game",
+                game_serial="SLUS-54321",
+                game="Another Game",
+                path=str(other_game_path),
+                file_sha256="2" * 64,
+                pcsx2_identifier="different-target",
+                file_name="different-target.png",
+            )
+            self.catalog.import_records([other_game])
+            self.assertEqual(len(self.catalog.file_versions("same-hash-other-game")), 1)
+            self.assertEqual(len(self.catalog.file_versions("known-texture")), 3)
+
+            preferred = next(
+                item for item in versions if item["local_path"] == str(relocated_path)
+            )
+            self.catalog.set_preferred_file_version("known-texture", preferred["id"])
+            self.assertEqual(
+                self.catalog.get_texture("known-texture")["path"], str(relocated_path)
+            )
+            self.assertEqual(
+                self.catalog.get_texture("known-texture")["file_sha256"], "1" * 64
+            )
+            self.assertTrue(
+                next(item for item in self.catalog.file_versions("known-texture")
+                     if item["id"] == preferred["id"])["is_preferred"]
+            )
+
+    def test_worker_connection_scan_undo_is_visible_to_primary_connection(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            filename = Path(temporary) / "catalog.sqlite"
+            with SQLiteCatalog(filename) as primary:
+                incoming = self.record(
+                    id="worker-scan", path=str(Path(__file__).resolve()),
+                    file_name="other.png", pcsx2_identifier="other-target",
+                )
+                with SQLiteCatalog(filename) as worker:
+                    result = worker.integrate_scanned_records([incoming])
+                self.assertEqual(primary.table_count("textures"), 1)
+                self.assertTrue(result.undo_token)
+                self.assertEqual(primary.undo_scanned_import(result.undo_token), 1)
+                self.assertEqual(primary.table_count("textures"), 0)
+
+    def test_replaced_content_marks_old_version_unavailable_and_undo_restores_it(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "same-path.png"
+            path.write_bytes(b"before")
+            self.catalog.import_records([
+                self.record(path=str(path), file_sha256="1" * 64),
+            ])
+            path.write_bytes(b"after")
+            result = self.catalog.integrate_scanned_records([
+                self.record(
+                    id="replacement-content", path=str(path),
+                    file_sha256="2" * 64,
+                )
+            ])
+
+            versions = self.catalog.file_versions("known-texture")
+            self.assertEqual(len(versions), 2)
+            self.assertFalse(
+                next(item for item in versions if item["file_sha256"] == "1" * 64)[
+                    "available"
+                ]
+            )
+            self.assertFalse(
+                next(item for item in versions if item["file_sha256"] == "1" * 64)[
+                    "is_preferred"
+                ]
+            )
+            self.assertTrue(
+                next(item for item in versions if item["file_sha256"] == "2" * 64)[
+                    "available"
+                ]
+            )
+            self.assertEqual(self.catalog.undo_scanned_import(result.undo_token), 1)
+            versions = self.catalog.file_versions("known-texture")
+            self.assertEqual(len(versions), 1)
+            self.assertTrue(versions[0]["available"])
+
+    def test_review_callback_failure_rolls_back_scan_and_local_versions(self):
+        incoming = self.record(
+            id="callback-failure", path=str(Path(__file__).resolve()),
+        )
+
+        def fail_review(*_args):
+            raise RuntimeError("injected review store failure")
+
+        with self.assertRaisesRegex(RuntimeError, "injected review"):
+            self.catalog.integrate_scanned_records(
+                [incoming], review_callback=fail_review,
+            )
+        self.assertEqual(self.catalog.table_count("textures"), 0)
+        self.assertEqual(
+            self.catalog.connection.execute(
+                "SELECT COUNT(*) FROM texture_file_versions"
+            ).fetchone()[0],
+            0,
+        )
+
+    def test_cancellation_after_last_decision_still_rolls_back_before_commit(self):
+        cancellation = threading.Event()
+
+        def cancel_after_decision(_decision, _record, _evidence):
+            cancellation.set()
+
+        with self.assertRaises(ScanCancelled):
+            self.catalog.integrate_scanned_records(
+                [self.record(id="late-cancel")],
+                cancel_check=cancellation,
+                review_callback=cancel_after_decision,
+            )
+        self.assertEqual(self.catalog.table_count("textures"), 0)
 
     def test_no_hash_only_recognition_and_distinct_targets_survive_same_hash(self):
         self.catalog.import_records([self.record()])
@@ -318,6 +496,36 @@ class SQLiteScanRecognitionTests(unittest.TestCase):
 
         self.assertEqual(self.catalog.table_count("textures"), 0)
 
+    def test_cancellation_after_integration_progress_rolls_back_all_records(self):
+        cancellation = threading.Event()
+        records = (
+            self.record(
+                id=f"background-cancel-{index}",
+                file_name=f"cancel-{index}.png",
+                pcsx2_identifier=f"cancel-{index}",
+                path="",
+            )
+            for index in range(250)
+        )
+
+        def cancel_after_progress(result):
+            if result.total_scanned >= 100:
+                cancellation.set()
+
+        with self.assertRaises(ScanCancelled):
+            self.catalog.integrate_scanned_records(
+                records,
+                cancel_check=cancellation,
+                progress_callback=cancel_after_progress,
+            )
+        self.assertEqual(self.catalog.table_count("textures"), 0)
+        self.assertEqual(
+            self.catalog.connection.execute(
+                "SELECT COUNT(*) FROM scan_undo_added"
+            ).fetchone()[0],
+            0,
+        )
+
     def test_scan_duplicate_target_with_release_disagreement_is_rejected(self):
         first = self.record(id="scan-a", revision="1.01")
         second = self.record(id="scan-b", revision="2.00")
@@ -328,7 +536,7 @@ class SQLiteScanRecognitionTests(unittest.TestCase):
         self.assertEqual(result.imported, 0)
         self.assertEqual(self.catalog.table_count("textures"), 0)
 
-    def test_scan_duplicate_target_with_different_content_is_rejected(self):
+    def test_scan_duplicate_target_with_different_content_creates_local_versions(self):
         first = self.record(id="scan-a", path="/root-a/target.png")
         second = self.record(
             id="scan-b",
@@ -338,9 +546,14 @@ class SQLiteScanRecognitionTests(unittest.TestCase):
 
         result = self.catalog.integrate_scanned_records([first, second])
 
-        self.assertEqual(result.conflicts, 2)
-        self.assertEqual(result.imported, 0)
-        self.assertEqual(self.catalog.table_count("textures"), 0)
+        self.assertEqual((result.imported, result.recognized, result.conflicts), (1, 1, 0))
+        self.assertEqual(self.catalog.table_count("textures"), 1)
+        self.assertEqual(
+            self.catalog.connection.execute(
+                "SELECT COUNT(*) FROM texture_file_versions WHERE texture_id='scan-a'"
+            ).fetchone()[0],
+            2,
+        )
 
     def test_decision_details_are_bounded_but_counts_are_exact(self):
         records = [

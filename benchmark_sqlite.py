@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import tempfile
 import time
@@ -11,6 +12,7 @@ import tracemalloc
 from pathlib import Path
 
 from database import SQLiteCatalog
+from PIL import Image
 
 
 def synthetic_records(count: int):
@@ -58,7 +60,95 @@ def run(count: int = 10_000) -> dict[str, int | float]:
             }
 
 
+def _recognition_record(index: int, *, scanned: bool = False) -> dict[str, object]:
+    return {
+        "id": f"{'scan' if scanned else 'benchmark'}-{index:08d}",
+        "game": f"Benchmark Game {index:08d}",
+        "game_serial": f"SLUS-{index:05d}",
+        "executable_crc": "AB12CD34",
+        "region": "NTSC-U",
+        "revision": "1.00",
+        "file_name": f"texture_{index:08d}.png",
+        "pcsx2_identifier": f"target_{index:08d}",
+        "pcsx2_identifier_explicit": True,
+        "file_sha256": f"{index:064x}",
+        "path": "",
+        "width": 1,
+        "height": 1,
+        "image_format": "png",
+    }
+
+
+def run_recognition(count: int) -> dict[str, int | float | str]:
+    """Measure DB-only target recognition against an equivalent synthetic catalog."""
+    if count < 1:
+        raise ValueError("count must be positive")
+    with tempfile.TemporaryDirectory() as temporary:
+        with SQLiteCatalog(Path(temporary) / "recognition.sqlite") as catalog:
+            tracemalloc.start()
+            started = time.perf_counter()
+            imported = catalog.import_records(
+                (_recognition_record(index) for index in range(count))
+            )
+            import_seconds = time.perf_counter() - started
+            started = time.perf_counter()
+            result = catalog.integrate_scanned_records(
+                (_recognition_record(index, scanned=True) for index in range(count))
+            )
+            integration_seconds = time.perf_counter() - started
+            _current, peak = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+            return {
+                "measurement": "database-only synthetic recognition",
+                "catalog_records": imported,
+                "scan_records": count,
+                "catalog_import_seconds": round(import_seconds, 3),
+                "recognition_integration_seconds": round(integration_seconds, 3),
+                "matched_records": result.recognized,
+                "records_per_second": round(count / max(integration_seconds, 1e-9), 2),
+                "python_tracemalloc_peak_bytes": peak,
+            }
+
+
+def run_file_scan(count: int) -> dict[str, int | float | str]:
+    """Measure actual local image discovery, metadata extraction, and SHA-256 hashing."""
+    if count < 1:
+        raise ValueError("count must be positive")
+    from app import TextureCatalog
+
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        image_buffer = io.BytesIO()
+        Image.new("RGBA", (1, 1), (255, 0, 0, 255)).save(image_buffer, format="PNG")
+        image_bytes = image_buffer.getvalue()
+        for index in range(count):
+            (root / f"texture_{index:08d}.png").write_bytes(image_bytes)
+        tracemalloc.start()
+        started = time.perf_counter()
+        scanned = sum(
+            1 for _ in TextureCatalog.scan_entries(root, "SLUS-12345")
+        )
+        scan_seconds = time.perf_counter() - started
+        _current, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        return {
+            "measurement": "actual local files (discovery, image metadata, SHA-256)",
+            "files": scanned,
+            "scan_and_hash_seconds": round(scan_seconds, 3),
+            "files_per_second": round(scanned / max(scan_seconds, 1e-9), 2),
+            "python_tracemalloc_peak_bytes": peak,
+        }
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--records", type=int, default=10_000)
-    print(json.dumps(run(parser.parse_args().records), indent=2))
+    parser.add_argument("--recognition-records", type=int, default=0)
+    parser.add_argument("--scan-files", type=int, default=0)
+    arguments = parser.parse_args()
+    result: dict[str, object] = {"import_and_search": run(arguments.records)}
+    if arguments.recognition_records:
+        result["recognition"] = run_recognition(arguments.recognition_records)
+    if arguments.scan_files:
+        result["file_scan"] = run_file_scan(arguments.scan_files)
+    print(json.dumps(result, indent=2))
