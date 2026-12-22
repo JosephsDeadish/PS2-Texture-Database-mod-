@@ -2190,6 +2190,82 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.assertEqual(self.window.detail_vars["description"].get(), "Unsaved edit")
         self.assertEqual(database.get_texture("first")["description"], "Original description")
 
+    def test_scoped_encyclopedia_export_preserves_attribution_and_blocks_lossy_gui_merge(self):
+        source = self.window.sqlite_catalog
+        source.import_records([self.record(id="shared", related=[])])
+        source.register_contributor("entity-curator", "Entity Curator")
+        region = source.create_entity("Region", "Location", contributor_id="entity-curator")
+        house = source.create_entity(
+            "House", "Building", contributor_id="entity-curator",
+            game_identity=("serial", "SLUS-12345"),
+        )
+        source.create_entity("Unrelated", "Character")
+        source.add_entity_relationship(house, region, "located within")
+        source.assign_entity_category(house, "builtin:building.houses")
+        source.associate_texture(
+            "shared", house, role="Wall", usage_context="Interior",
+            contributor_id="entity-curator",
+        )
+        self.window.refresh()
+        self.window.table.selection_set("shared")
+        manifest = Path(self.temporary.name) / "entity.ps2tdb.json"
+        with (
+            patch.object(app.filedialog, "asksaveasfilename", return_value=str(manifest)),
+            patch.object(app.messagebox, "showinfo"),
+        ):
+            self.window.export_contribution()
+        self.assertNotIn(self.record()["path"], manifest.read_text(encoding="utf-8"))
+        with app.SQLiteCatalog(Path(self.temporary.name) / "recipient.ps2tdb") as recipient:
+            self.assertEqual(recipient.import_manifest(manifest), 1)
+            self.assertEqual(recipient.import_manifest(manifest), 0)
+            self.assertEqual(recipient.search_entities("Unrelated")[1], 0)
+            self.assertEqual(recipient.search_entities("House")[1], 1)
+            self.assertEqual(recipient.get_entity(house)["contributor_id"], "entity-curator")
+            self.assertEqual(recipient.get_entity(house)["categories"][0]["id"],
+                             "builtin:building.houses")
+            self.assertEqual(recipient.related_entities_page(house)[0][0]["entity_id"], region)
+            association = recipient.texture_entities("shared")[0]
+            self.assertEqual((association["role"], association["usage_context"]),
+                             ("Wall", "Interior"))
+            self.assertEqual(
+                recipient.connection.execute(
+                    "SELECT contributor_id FROM texture_entity_associations "
+                    "WHERE texture_id='shared'"
+                ).fetchone()["contributor_id"], "entity-curator"
+            )
+            self.assertEqual(recipient.get_texture("shared")["path"], "")
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            next(item for item in data["entities"] if item["id"] == house)["name"] = "Different house"
+            conflict = Path(self.temporary.name) / "conflict.ps2tdb.json"
+            conflict.write_text(json.dumps(data), encoding="utf-8")
+            with self.assertRaises((ValueError, sqlite3.IntegrityError)):
+                recipient.import_manifest(conflict)
+            self.assertEqual(recipient.get_entity(house)["name"], "House")
+
+        with app.SQLiteCatalog(Path(self.temporary.name) / "local-recipient.ps2tdb") as recipient:
+            local_path = str(Path(self.temporary.name) / "recipient-local.png")
+            recipient.import_records([self.record(id="shared", related=[], path=local_path)])
+            self.assertEqual(recipient.import_manifest(manifest), 0)
+            self.assertEqual(recipient.get_texture("shared")["path"], local_path)
+
+        before = source.connection.execute("SELECT COUNT(*) FROM entities").fetchone()[0]
+        preview = Mock()
+        preview.winfo_exists.return_value = False
+        with (
+            patch.object(app.filedialog, "askopenfilename", return_value=str(manifest)),
+            patch.object(self.window, "_show_database_comparison", return_value=preview),
+            patch.object(self.window.root, "wait_window"),
+            patch.object(self.window, "_resolve_sqlite_merge_conflicts", return_value={}),
+            patch.object(app.messagebox, "askyesno", return_value=True),
+            patch.object(app.messagebox, "showerror") as showerror,
+        ):
+            self.window.merge_database()
+        self.assertIn("cannot yet preserve", showerror.call_args.args[1])
+        self.assertEqual(
+            source.connection.execute("SELECT COUNT(*) FROM entities").fetchone()[0], before
+        )
+        self.addCleanup(self.window._last_merge_backup.unlink, missing_ok=True)
+
 
 if __name__ == "__main__":
     unittest.main()

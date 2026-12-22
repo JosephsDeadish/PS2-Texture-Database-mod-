@@ -3658,6 +3658,21 @@ class SQLiteCatalog:
             )
         if same_path:
             raise ValueError("Cannot merge a catalog into itself.")
+        if any(
+            other.connection.execute(f"SELECT 1 FROM {table} {where} LIMIT 1").fetchone()
+            for table, where in (
+                ("entities", ""),
+                ("texture_categories", ""),
+                ("entity_types", "WHERE is_custom=1"),
+                ("texture_roles", "WHERE is_custom=1"),
+                ("categories", "WHERE is_custom=1"),
+                ("entity_relation_types", "WHERE is_custom=1"),
+            )
+        ):
+            raise ValueError(
+                "This contribution contains encyclopedia metadata that database merging "
+                "cannot yet preserve. No changes were made; keep the original contribution."
+            )
         if choices is None:
             choices = {}
         if not isinstance(choices, dict):
@@ -4125,8 +4140,21 @@ class SQLiteCatalog:
                            (SELECT visual_asset_id FROM visual_asset_textures)"""
                     )
                     connection.execute(
+                        """WITH RECURSIVE linked(id) AS (
+                               SELECT entity_id FROM texture_entity_associations
+                               UNION
+                               SELECT CASE WHEN r.source_entity_id=linked.id
+                                           THEN r.target_entity_id ELSE r.source_entity_id END
+                               FROM entity_relationships r JOIN linked
+                                 ON r.source_entity_id=linked.id OR r.target_entity_id=linked.id
+                           )
+                           DELETE FROM entities WHERE id NOT IN (SELECT id FROM linked)"""
+                    )
+                    connection.execute(
                         """DELETE FROM games WHERE NOT EXISTS
-                           (SELECT 1 FROM textures WHERE textures.game_id=games.id)"""
+                           (SELECT 1 FROM textures WHERE textures.game_id=games.id)
+                           AND NOT EXISTS
+                           (SELECT 1 FROM entity_games WHERE entity_games.game_id=games.id)"""
                     )
                     connection.execute(
                         """DELETE FROM folders WHERE NOT EXISTS
@@ -4136,7 +4164,18 @@ class SQLiteCatalog:
                     connection.execute(
                         """DELETE FROM contributors WHERE NOT EXISTS
                            (SELECT 1 FROM record_revisions
-                            WHERE record_revisions.contributor_id=contributors.id)"""
+                            WHERE record_revisions.contributor_id=contributors.id)
+                           AND NOT EXISTS
+                           (SELECT 1 FROM entities WHERE entities.contributor_id=contributors.id)
+                           AND NOT EXISTS
+                           (SELECT 1 FROM entity_revisions
+                            WHERE entity_revisions.contributor_id=contributors.id)
+                           AND NOT EXISTS
+                           (SELECT 1 FROM texture_entity_associations
+                            WHERE texture_entity_associations.contributor_id=contributors.id)
+                           AND NOT EXISTS
+                           (SELECT 1 FROM texture_categories
+                            WHERE texture_categories.contributor_id=contributors.id)"""
                     )
                     if connection.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                         raise sqlite3.DatabaseError("Filtered export failed integrity check.")
