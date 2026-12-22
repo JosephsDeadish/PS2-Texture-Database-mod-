@@ -615,7 +615,8 @@ class TextureCatalog:
         return cls(textures, folders)
 
     def save(self, filename: str | Path) -> None:
-        path = Path(filename)
+        destination = Path(filename)
+        path = destination.resolve()
         path.parent.mkdir(parents=True, exist_ok=True)
         _, labels = self._game_groups()
         group_labels = {identity: label for label, identity in labels.items()}
@@ -627,29 +628,41 @@ class TextureCatalog:
                 entry["file_name"].casefold(), entry["path"].casefold(), entry["id"],
             ),
         )
-        if path.suffix.lower() == ".json":
-            data = {
-                "schema_version": 1,
-                "folders": self.folders,
-                "textures": textures,
-            }
-            with path.open("w", encoding="utf-8") as stream:
-                json.dump(data, stream, indent=2, ensure_ascii=False)
-                stream.write("\n")
-            self.mark_saved()
-            return
-
-        dialect = csv.excel_tab if path.suffix.lower() == ".txt" else csv.excel
-        with path.open("w", newline="", encoding="utf-8") as stream:
-            writer = csv.DictWriter(stream, fieldnames=CSV_FIELDS, dialect=dialect)
-            writer.writeheader()
-            for folder in self.folders:
-                writer.writerow({"record_type": "folder", "folder": folder})
-            for entry in textures:
-                row = dict(entry)
-                row["record_type"] = "texture"
-                row["tags"] = "; ".join(entry["tags"])
-                writer.writerow(row)
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", newline="", encoding="utf-8", dir=path.parent,
+                prefix=".catalog-", delete=False,
+            ) as stream:
+                temporary = Path(stream.name)
+                if destination.suffix.lower() == ".json":
+                    data = {
+                        "schema_version": 1,
+                        "folders": self.folders,
+                        "textures": textures,
+                    }
+                    json.dump(data, stream, indent=2, ensure_ascii=False)
+                    stream.write("\n")
+                else:
+                    dialect = csv.excel_tab if destination.suffix.lower() == ".txt" else csv.excel
+                    writer = csv.DictWriter(stream, fieldnames=CSV_FIELDS, dialect=dialect)
+                    writer.writeheader()
+                    for folder in self.folders:
+                        writer.writerow({"record_type": "folder", "folder": folder})
+                    for entry in textures:
+                        row = dict(entry)
+                        row["record_type"] = "texture"
+                        row["tags"] = "; ".join(entry["tags"])
+                        writer.writerow(row)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+        finally:
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
         self.mark_saved()
 
     def add_folder(self, name: str) -> bool:
@@ -1176,6 +1189,7 @@ class TextureDatabaseApp:
         file_menu.add_command(label="Open database…", command=self.open_database)
         file_menu.add_command(label="Save database", command=self.save_database)
         file_menu.add_command(label="Save database as…", command=self.save_as)
+        file_menu.add_command(label="Save backup copy…", command=self.save_backup)
         file_menu.add_separator()
         file_menu.add_command(label="Import and merge database…", command=self.merge_database)
         file_menu.add_command(label="Load serial/title mapping…", command=self.load_serial_title_mapping)
@@ -2054,6 +2068,13 @@ class TextureDatabaseApp:
         if self.database_path is None:
             return self.save_as()
         try:
+            if self._protected_destination(self.database_path, include_database=False):
+                messagebox.showerror(
+                    "Could not save database",
+                    "Choose a destination that is not a cataloged texture.",
+                    parent=self.root,
+                )
+                return False
             self.catalog.save(self.database_path)
         except OSError as error:
             messagebox.showerror("Could not save database", str(error))
@@ -2077,6 +2098,35 @@ class TextureDatabaseApp:
         self.database_path = previous_path
         self.refresh()
         return False
+
+    def _protected_destination(self, filename: str | Path, include_database: bool = True) -> bool:
+        paths = [entry.get("path") for entry in self.catalog.textures]
+        if include_database:
+            paths.append(getattr(self, "database_path", None))
+        return any(path and _same_report_path(filename, path) for path in paths)
+
+    def save_backup(self) -> None:
+        filename = filedialog.asksaveasfilename(
+            title="Save backup copy",
+            defaultextension=".json",
+            filetypes=(("JSON database", "*.json"), ("CSV database", "*.csv"),
+                       ("Tab-separated text database", "*.txt")),
+        )
+        if not filename:
+            return
+        try:
+            if self._protected_destination(filename):
+                messagebox.showerror(
+                    "Could not save backup",
+                    "Choose a destination that is not the open database or a cataloged texture.",
+                    parent=self.root,
+                )
+                return
+            TextureCatalog(self.catalog.textures, self.catalog.folders).save(filename)
+        except OSError as error:
+            messagebox.showerror("Could not save backup", str(error), parent=self.root)
+            return
+        messagebox.showinfo("Backup saved", f"Saved a backup copy to:\n{filename}", parent=self.root)
 
     def confirm_replace_catalog(self) -> bool:
         if not self.catalog.is_dirty:
@@ -2381,6 +2431,13 @@ class TextureDatabaseApp:
         if not filename:
             return
         try:
+            if self._protected_destination(filename):
+                messagebox.showerror(
+                    "Could not export game",
+                    "Choose a destination that is not the open database or a cataloged texture.",
+                    parent=self.root,
+                )
+                return
             catalog.save(filename)
         except OSError as error:
             messagebox.showerror("Could not export game", str(error))
@@ -2399,9 +2456,7 @@ class TextureDatabaseApp:
         if not filename:
             return
         try:
-            protected_paths = [getattr(self, "database_path", None)]
-            protected_paths.extend(entry.get("path") for entry in self.catalog.textures)
-            if any(path and _same_report_path(filename, path) for path in protected_paths):
+            if self._protected_destination(filename):
                 messagebox.showerror(
                     "Could not export report",
                     "Choose a destination that is not the open database or a cataloged texture.",

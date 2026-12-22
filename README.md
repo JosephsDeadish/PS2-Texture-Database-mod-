@@ -165,6 +165,12 @@ cannot be saved, the appearance still changes for the current session.
   existing folder or mark it unfiled.
 - Save a catalog as JSON (recommended), CSV, or tab-separated `.txt`. JSON and
   tabular files can be opened in an editor or spreadsheet and re-imported.
+  Database saves write a temporary file beside the destination and replace it
+  only after writing succeeds. **File → Save backup copy** saves a separate
+  snapshot without changing the open database or its unsaved status; first save
+  any pending texture detail edits. Backups and selected-game exports reject the
+  open database and cataloged texture paths, including identifiable aliases.
+  Database saves also reject cataloged texture paths.
   Entries are saved by game identity, folder, and filename, keeping spelling
   variants of the same serial together without changing the current view.
   Empty folders are preserved in each format. The separate readable
