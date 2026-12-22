@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from game_identity import (
-    classify_folder, extract_serial, extract_serials, known_title, normalize_serial,
+    classify_folder, conflicting_database_titles, extract_serial, extract_serials, known_title, normalize_serial,
     title_from_serial_folder,
 )
 
@@ -1360,7 +1360,8 @@ class TextureDatabaseApp:
         }
         self.reference_vars = {
             name: tk.StringVar()
-            for name in ("filename", "texture_stem", "sha256", "source_kind", "serial_candidates")
+            for name in ("filename", "texture_stem", "sha256", "source_kind", "serial_candidates",
+                         "title_conflicts")
         }
         self.detail_entries: dict[str, ttk.Entry] = {}
         reference = ttk.LabelFrame(right, text="Texture identifiers · right-click to copy", padding=8)
@@ -1372,6 +1373,7 @@ class TextureDatabaseApp:
             ("sha256", "File SHA-256"),
             ("source_kind", "Source kind"),
             ("serial_candidates", "Folder serial candidates"),
+            ("title_conflicts", "Bundled title conflicts"),
         )):
             ttk.Label(reference, text=label).grid(row=row, column=0, sticky="w", padx=(0, 6))
             variable = self.reference_vars[name]
@@ -1389,6 +1391,9 @@ class TextureDatabaseApp:
                 if name == "texture_stem" else
                 "Unverified serials found in parent folders only; this display does not modify the saved serial."
                 if name == "serial_candidates" else
+                "Unverified conflicting bundled titles for the saved serial. Display only; "
+                "review before changing the game name."
+                if name == "title_conflicts" else
                 f"Select and copy the {label.lower()}."
             )
             self._attach_tooltip(value, tooltip)
@@ -1834,6 +1839,13 @@ class TextureDatabaseApp:
         self.folder_picker.set(entry["folder"] or UNFILED_LABEL)
         self.detail_vars["alpha_behavior"].set(entry["alpha_behavior"])
         filename = entry["file_name"]
+        serial = entry.get("game_serial", "")
+        conflicts = conflicting_database_titles(serial)
+        conflict_label = (
+            "Unverified: " + " | ".join(conflicts) if conflicts else
+            "No conflicting titles found (or database unavailable)." if serial else
+            "No saved game serial."
+        )
         reference_vars = getattr(self, "reference_vars", {})
         for field, value in (
             ("filename", filename),
@@ -1844,6 +1856,7 @@ class TextureDatabaseApp:
                 "replacement": "Replacement",
             }.get(entry.get("source_kind", ""), "Unknown")),
             ("serial_candidates", _serial_candidates_label(entry.get("path", ""))),
+            ("title_conflicts", conflict_label),
         ):
             if field in reference_vars:
                 reference_vars[field].set(value)

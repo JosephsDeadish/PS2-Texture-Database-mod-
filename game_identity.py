@@ -75,8 +75,8 @@ def normalize_serial(value: str) -> str | None:
     return _format_serial(match) if match else None
 
 
-def _read_serial_database(path: Path) -> dict[str, str]:
-    """Read unambiguous supported serial/title pairs from the supplied database."""
+def _read_serial_database_candidates(path: Path) -> dict[str, tuple[str, ...]]:
+    """Read distinct titles for each supported serial from the supplied database."""
     titles: dict[str, dict[str, str]] = {}
     with path.open(encoding="utf-8-sig", newline="") as stream:
         reader = csv.DictReader(stream, delimiter=";")
@@ -87,8 +87,13 @@ def _read_serial_database(path: Path) -> dict[str, str]:
             title = (row.get("Name") or "").strip()
             if serial and title:
                 titles.setdefault(serial, {}).setdefault(title.casefold(), title)
-    return {serial: next(iter(names.values()))
-            for serial, names in titles.items() if len(names) == 1}
+    return {serial: tuple(names.values()) for serial, names in titles.items()}
+
+
+def _read_serial_database(path: Path) -> dict[str, str]:
+    """Read unambiguous supported serial/title pairs from the supplied database."""
+    return {serial: names[0] for serial, names in _read_serial_database_candidates(path).items()
+            if len(names) == 1}
 
 
 @lru_cache(maxsize=1)
@@ -98,6 +103,22 @@ def _database_titles() -> dict[str, str]:
         return _read_serial_database(path)
     except (OSError, UnicodeError, csv.Error, ValueError):
         return {}
+
+
+@lru_cache(maxsize=1)
+def _database_title_conflicts() -> dict[str, tuple[str, ...]]:
+    path = Path(__file__).resolve().parent / "assets" / "ps2-serials.csv"
+    try:
+        return {serial: names for serial, names in _read_serial_database_candidates(path).items()
+                if len(names) > 1}
+    except (OSError, UnicodeError, csv.Error, ValueError):
+        return {}
+
+
+def conflicting_database_titles(serial: str) -> tuple[str, ...]:
+    """Return unverified conflicting bundled titles for a standalone serial."""
+    normalized = normalize_serial(serial)
+    return _database_title_conflicts().get(normalized, ()) if normalized else ()
 
 
 def extract_serials(path: str | os.PathLike[str]) -> tuple[str, ...]:

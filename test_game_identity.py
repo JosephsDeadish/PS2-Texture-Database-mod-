@@ -101,6 +101,10 @@ class SerialTests(unittest.TestCase):
         self.assertEqual(known_title("papx_902.30"), "Arc the Lad - Seirei no Tasogare - Premiere Disc")
         self.assertEqual(known_title("SLES-50358"), "Devil May Cry")
         self.assertIsNone(known_title("SLES-53357"))
+        self.assertEqual(set(game_identity.conflicting_database_titles("sles_533.57")),
+                         {"21 Card Games", "Colosseum - Road to Freedom"})
+        self.assertEqual(game_identity.conflicting_database_titles("SLUS-20312"), ())
+        self.assertEqual(game_identity.conflicting_database_titles("invalid"), ())
 
     def test_read_serial_database_validates_and_rejects_conflicting_titles(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -113,11 +117,22 @@ class SerialTests(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(game_identity._read_serial_database(path), {"SLUS-12345": "Example"})
+            self.assertEqual(game_identity._read_serial_database_candidates(path), {
+                "SLUS-12345": ("Example",), "SLES-54321": ("First", "Second"),
+            })
             with patch.object(game_identity, "_database_titles", return_value={"SLUS-12345": "Example"}):
                 self.assertEqual(serial_for_title("  EXAMPLE "), "SLUS-12345")
             path.write_text("serial;title\nSLUS-12345;Example\n", encoding="utf-8")
             with self.assertRaises(ValueError):
                 game_identity._read_serial_database(path)
+
+    def test_conflict_review_handles_unavailable_database(self):
+        game_identity._database_title_conflicts.cache_clear()
+        try:
+            with patch.object(game_identity, "_read_serial_database_candidates", side_effect=OSError):
+                self.assertEqual(game_identity.conflicting_database_titles("SLES-53357"), ())
+        finally:
+            game_identity._database_title_conflicts.cache_clear()
 
     def test_missing_database_preserves_vetted_titles(self):
         game_identity._database_titles.cache_clear()

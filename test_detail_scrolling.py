@@ -145,6 +145,32 @@ class DetailScrollingTkTests(unittest.TestCase):
         self.assertNotIn("_scroll_detail_canvas", window.path_label.bind("<Button-2>"))
         self.assertTrue(window.path_label.bind("<Button-2>"))
 
+    def test_title_conflicts_are_copyable_without_changing_the_record(self):
+        window = self.window
+        window.catalog = app.TextureCatalog([
+            {"game": "Custom", "game_serial": "SLES-53357", "path": "texture.png"}
+        ])
+        window.refresh()
+        row = window.table.get_children()[0]
+        window.table.selection_set(row)
+        window.on_select()
+        self.root.update()
+        field = window.reference_vars["title_conflicts"].get()
+        self.assertIn("21 Card Games", field)
+        self.assertIn("Colosseum - Road to Freedom", field)
+        frame = window.detail_canvas.winfo_children()[0]
+        reference = next(child for child in frame.winfo_children()
+                         if isinstance(child, app.ttk.LabelFrame))
+        value = next(child for child in reference.winfo_children()
+                     if isinstance(child, app.ttk.Entry)
+                     and str(child.cget("textvariable")) == str(window.reference_vars["title_conflicts"]))
+        button = next(child for child in reference.grid_slaves(row=int(value.grid_info()["row"]), column=2)
+                      if isinstance(child, app.ttk.Button))
+        button.invoke()
+        self.assertEqual(self.root.clipboard_get(), field)
+        self.assertEqual(window.catalog.textures[0]["game"], "Custom")
+        self.assertFalse(window.catalog.is_dirty)
+
 
 if __name__ == "__main__":
     unittest.main()

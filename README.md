@@ -77,6 +77,9 @@ cannot be saved, the appearance still changes for the current session.
   with conflicting database titles are ignored unless covered by the vetted
   built-in list. If the file is unavailable, the built-in list still works.
   Existing catalog names and explicit user mappings take precedence.
+  Selecting a texture shows conflicting bundled titles, if any, for its saved
+  serial in **Bundled title conflicts**. These copyable, unverified candidates
+  are for review only; they do not assign a serial or change the game name.
 - **File → Load serial/title mapping** loads an optional UTF-8 CSV (a BOM is
   accepted), for example:
 

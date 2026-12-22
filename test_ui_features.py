@@ -19,7 +19,8 @@ class TextureReferenceFieldTests(unittest.TestCase):
         }
         self.window.reference_vars = {
             name: Mock()
-            for name in ("filename", "texture_stem", "sha256", "source_kind", "serial_candidates")
+            for name in ("filename", "texture_stem", "sha256", "source_kind", "serial_candidates",
+                         "title_conflicts")
         }
         self.window.folder_picker = Mock()
         self.window.alpha_notes_text = Mock()
@@ -88,11 +89,29 @@ class TextureReferenceFieldTests(unittest.TestCase):
         )
         self.assertEqual(entry["game_serial"], "SLUS-12345")
 
+    def test_conflicting_titles_are_display_only_and_use_saved_serial(self):
+        entry = {
+            "id": "assigned", "path": "/SLUS-20312/texture.png",
+            "file_name": "texture.png", "game": "Custom", "game_serial": "SLES-53357",
+            "source_kind": "dump", "description": "", "tags": [], "folder": "",
+            "alpha_behavior": "Unknown / not tested", "alpha_notes": "", "sha256": "",
+        }
+        self.window._selected_entry = Mock(return_value=entry)
+        with patch("app.conflicting_database_titles", return_value=("First", "Second")) as lookup:
+            self.window.on_select()
+        lookup.assert_called_once_with("SLES-53357")
+        self.window.reference_vars["title_conflicts"].set.assert_called_once_with(
+            "Unverified: First | Second"
+        )
+        self.assertEqual((entry["game"], entry["game_serial"]), ("Custom", "SLES-53357"))
+        self.window.catalog.mark_dirty.assert_not_called()
+
     def test_clear_details_resets_reference_identifiers(self):
         self.window.detail_vars = {"game": Mock(), "game_serial": Mock()}
         self.window.reference_vars = {
             name: Mock()
-            for name in ("filename", "texture_stem", "sha256", "source_kind", "serial_candidates")
+            for name in ("filename", "texture_stem", "sha256", "source_kind", "serial_candidates",
+                         "title_conflicts")
         }
 
         self.window.clear_details()
