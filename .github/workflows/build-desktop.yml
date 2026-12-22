@@ -33,13 +33,28 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Install Linux GUI test dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-tk xvfb xauth
+
       - name: Verify Tk is available to bundle
         run: python -c "import tkinter; print('Tk', tkinter.TkVersion)"
+
+      - name: Verify Linux GUI display
+        if: runner.os == 'Linux'
+        run: xvfb-run -a python -c "import tkinter; root = tkinter.Tk(); root.destroy()"
 
       - name: Install build tool
         run: python -m pip install --requirement requirements-build.txt
 
-      - name: Run tests
+      - name: Run Linux tests with virtual display
+        if: runner.os == 'Linux'
+        run: xvfb-run -a python -m unittest -v
+
+      - name: Run tests on native platforms
+        if: runner.os != 'Linux'
         run: python -m unittest -v
 
       - name: Build standalone Windows application

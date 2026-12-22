@@ -310,8 +310,14 @@ and searchable metadata remain available so it can be relinked.
 
 ## Tests
 
-Run the dependency-free tests with:
+Run the tests with Python's Tk support and a working display:
 
 ```sh
 python -m unittest -v
 ```
+
+On headless Linux, install the development/test packages `python3-tk`, `xvfb`,
+and `xauth`, then run `xvfb-run -a python -m unittest -v`. The desktop build
+workflow uses this virtual display for its Linux tests; a Tk display probe
+fails the job if GUI tests cannot run. These tools are not runtime requirements
+for packaged applications.
