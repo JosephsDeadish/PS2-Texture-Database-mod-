@@ -1097,6 +1097,19 @@ class SQLiteCatalog:
             )
         ]
 
+    def collection_choices(self) -> list[dict[str, Any]]:
+        return [
+            dict(row) for row in self.connection.execute(
+                """SELECT f.name AS folder,f.name AS label,COUNT(t.id) AS texture_count
+                   FROM folders f LEFT JOIN textures t ON t.folder=f.name
+                   GROUP BY f.name
+                   UNION ALL
+                   SELECT '','(Unfiled)',COUNT(*) FROM textures WHERE folder=''
+                   HAVING COUNT(*)>0
+                   ORDER BY label COLLATE NOCASE"""
+            )
+        ]
+
     def add_folder(self, name: str) -> bool:
         folder = _clean_folder(name)
         with self.transaction() as connection:
@@ -1608,15 +1621,18 @@ class SQLiteCatalog:
             term.casefold() for term in TOKEN_RE.findall(str(query))
         ))
         if terms:
-            placeholders = ",".join("?" for _ in terms)
-            clauses.append(
-                f"""e.id IN (
-                       SELECT entity_id FROM entity_search_terms
-                       WHERE term IN ({placeholders})
-                       GROUP BY entity_id HAVING COUNT(DISTINCT term)=?
-                   )"""
-            )
-            parameters.extend((*terms, len(terms)))
+            for term in terms:
+                clauses.append(
+                    """(EXISTS(
+                           SELECT 1 FROM entity_search_terms es
+                           WHERE es.entity_id=e.id AND es.term LIKE ?
+                       ) OR EXISTS(
+                           SELECT 1 FROM entity_categories ec
+                           JOIN categories c ON c.id=ec.category_id
+                           WHERE ec.entity_id=e.id AND c.name LIKE ?
+                       ))"""
+                )
+                parameters.extend((term + "%", f"%{term}%"))
         if entity_type:
             clauses.append("et.name=? COLLATE NOCASE")
             parameters.append(entity_type)
@@ -1709,6 +1725,7 @@ class SQLiteCatalog:
                         row["disc_serial"],
                         row["region"],
                         f"Rev {row['revision']}" if row["revision"] else "",
+                        f"CRC {row['executable_crc']}" if row["executable_crc"] else "",
                     ) if value
                 ),
             }
@@ -2994,10 +3011,12 @@ class SQLiteCatalog:
         *,
         query: str = "",
         game_identity: tuple[str, str] | None = None,
+        release_id: str | None = None,
         folder: str = "All folders",
         unfiled_label: str = "Unfiled",
         dimensions: str = "All dimensions",
         missing_serial_only: bool = False,
+        unclassified_only: bool = False,
         sort_column: str = "game",
         descending: bool = False,
         limit: int = 100,
@@ -3039,6 +3058,9 @@ class SQLiteCatalog:
             else:
                 raise ValueError("Invalid game identity.")
             params.append(value)
+        if release_id:
+            clauses.append("g.id=?")
+            params.append(release_id)
         if folder != "All folders":
             clauses.append("t.folder=?")
             params.append("" if folder == unfiled_label else folder)
@@ -3055,6 +3077,11 @@ class SQLiteCatalog:
             raise ValueError(f"Unknown dimension filter: {dimensions}")
         if missing_serial_only:
             clauses.append("g.disc_serial=''")
+        if unclassified_only:
+            clauses.extend((
+                "NOT EXISTS(SELECT 1 FROM texture_categories tc WHERE tc.texture_id=t.id)",
+                "NOT EXISTS(SELECT 1 FROM texture_entity_associations a WHERE a.texture_id=t.id)",
+            ))
         where = " WHERE " + " AND ".join(f"({clause})" for clause in clauses) if clauses else ""
         total = self.connection.execute(
             f"SELECT COUNT(*) {from_sql}{where}", params
@@ -3090,18 +3117,22 @@ class SQLiteCatalog:
         ]
         return record
 
-    def texture_file_order_offset(self, texture_id: str) -> int | None:
-        """Locate a texture in the unfiltered ascending filename order without loading rows."""
+    def texture_file_order_offset(
+        self, texture_id: str, release_id: str | None = None,
+    ) -> int | None:
+        """Locate a texture in ascending filename order without loading catalog rows."""
+        release_filter = " WHERE game_id=?" if release_id else ""
+        parameters = (release_id, texture_id) if release_id else (texture_id,)
         row = self.connection.execute(
-            """SELECT position FROM (
+            f"""SELECT position FROM (
                    SELECT id, ROW_NUMBER() OVER (
                        ORDER BY CASE WHEN pcsx2_filename IS NULL OR pcsx2_filename=''
                                      THEN 1 ELSE 0 END,
                                 pcsx2_filename COLLATE NOCASE ASC, id ASC
                    ) - 1 AS position
-                   FROM textures
+                   FROM textures{release_filter}
                ) WHERE id=?""",
-            (texture_id,),
+            parameters,
         ).fetchone()
         return int(row["position"]) if row else None
 
@@ -3959,7 +3990,7 @@ class SQLiteCatalog:
 
     def _record_by_id(self, texture_id: str) -> dict[str, Any] | None:
         row = self.connection.execute(
-            """SELECT t.*, g.title AS game, g.disc_serial AS game_serial,
+            """SELECT t.*,g.id AS game_id,g.title AS game,g.disc_serial AS game_serial,
                       g.executable_crc, g.region, g.revision
                FROM textures t JOIN games g ON g.id=t.game_id
                WHERE t.id=?""",

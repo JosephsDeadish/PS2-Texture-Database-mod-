@@ -3099,6 +3099,153 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.assertLessEqual(self.window._thumbnail_results.qsize(), THUMBNAIL_RESULT_QUEUE_SIZE)
         self.assertLessEqual(len(self.window._thumbnail_cache), MAX_THUMBNAIL_CACHE)
 
+    def test_universal_search_navigates_to_exact_game_release_and_entity(self):
+        database = self.window.sqlite_catalog
+        database.import_records([
+            self.record(
+                id="spyro-ntsc", game="Spyro Example", game_serial="SLUS-12345",
+                executable_crc="11111111", region="NTSC-U", revision="1.00",
+                file_name="spyro-ntsc.png", pcsx2_identifier="spyro-ntsc-target",
+                related=[],
+            ),
+            self.record(
+                id="spyro-pal", game="Spyro Example", game_serial="SLUS-12345",
+                executable_crc="22222222", region="PAL", revision="1.01",
+                file_name="spyro-pal.png", pcsx2_identifier="spyro-pal-target",
+                related=[],
+            ),
+        ])
+        character = database.create_entity(
+            "Spyro", "Character", aliases=("Purple Dragon",),
+            game_identity=("serial", "SLUS-12345"),
+        )
+        database.associate_texture(
+            "spyro-ntsc", character, role="Roof", usage_context="Exterior",
+        )
+        self.window.universal_search_var.set("Purple Dragon")
+        self.window.run_universal_search()
+        self.root.update()
+        entity_iid = f"Entities:{character}"
+        self.assertIn(entity_iid, self.window._universal_results.get_children())
+        self.window._universal_results.selection_set(entity_iid)
+        self.window.open_universal_result()
+        self.assertEqual(self.window._encyclopedia_entity_id, character)
+        self.assertEqual(
+            set(self.window._encyclopedia_collection.get_children()), {"spyro-ntsc"}
+        )
+
+        self.window.open_game_library()
+        self.root.update()
+        game_iid = next(
+            iid for iid, result in self.window._universal_result_rows.items()
+            if result["type"] == "Games" and result["record"]["region"] == "PAL"
+        )
+        self.window._universal_results.selection_set(game_iid)
+        self.window.open_universal_result()
+        self.assertIn("PAL", self.window.release_filter.get())
+        self.assertEqual(self.window.table.get_children(), ("spyro-pal",))
+
+    def test_workspace_collections_unclassified_and_community_routes_are_real(self):
+        database = self.window.sqlite_catalog
+        database.import_records([
+            self.record(id="classified", file_name="classified.png", related=[]),
+            self.record(id="unclassified", file_name="unclassified.png",
+                        folder="Loose", related=[]),
+        ])
+        entity = database.create_entity("World object", "Object")
+        database.associate_texture("classified", entity, role="Object atlas")
+        self.window.open_collections()
+        collection_iid = next(
+            iid for iid, result in self.window._universal_result_rows.items()
+            if result["record"]["folder"] == "Loose"
+        )
+        self.window._universal_results.selection_set(collection_iid)
+        self.window.open_universal_result()
+        self.assertEqual(self.window.folder_filter.get(), "Loose")
+        self.assertEqual(self.window.table.get_children(), ("unclassified",))
+
+        self.window.open_unclassified()
+        self.assertTrue(self.window._unclassified_only)
+        self.assertEqual(self.window.table.get_children(), ("unclassified",))
+        self.window.open_community_databases()
+        dialogs = [
+            widget for widget in self.root.winfo_children()
+            if isinstance(widget, app.tk.Toplevel)
+        ]
+        self.assertTrue(any("Community databases" in dialog.title() for dialog in dialogs))
+        for dialog in dialogs:
+            dialog.destroy()
+
+    def test_inspector_and_entity_preview_share_bounded_background_decoder(self):
+        path = Path(self.temporary.name) / "shared-preview.dds"
+        with Image.new("RGBA", (32, 16), (90, 40, 200, 0)) as source:
+            source.save(path, pixel_format="DXT5")
+        original_bytes = path.read_bytes()
+        database = self.window.sqlite_catalog
+        database.import_records([
+            self.record(
+                id="shared-preview", path=str(path), file_name=path.name,
+                pcsx2_identifier="shared-preview-target", related=[],
+            ),
+        ])
+        entity = database.create_entity("Preview entity", "Object")
+        database.associate_texture(
+            "shared-preview", entity, role="Object atlas", usage_context="Exterior",
+        )
+        category = database.add_category("Environment")
+        database.set_texture_category("shared-preview", category)
+        self.window.refresh()
+        self.root.update()
+        calls = []
+        decoder = app._decode_preview_bytes
+
+        def capture_decoder(*args, **kwargs):
+            calls.append(threading.current_thread().name)
+            return decoder(*args, **kwargs)
+
+        with patch("app._decode_preview_bytes", side_effect=capture_decoder):
+            self.window.table.selection_set("shared-preview")
+            self.window.on_select()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and self.window._thumbnail_pending["main-detail"]:
+                self.root.update()
+                time.sleep(0.01)
+            self.root.update()
+        self.assertTrue(calls)
+        self.assertTrue(all(name.startswith("texture-thumbnail-") for name in calls))
+        self.assertEqual(
+            (self.window._detail_preview_image.width(), self.window._detail_preview_image.height()),
+            (32, 16),
+        )
+        self.assertGreater(
+            len(self.window._detail_preview_canvas.find_withtag("checkerboard")), 0
+        )
+        self.assertIn("Environment", self.window._detail_classification.get())
+        self.assertIn("Preview entity", self.window._detail_classification.get())
+        self.assertIn("Object atlas", self.window._detail_classification.get())
+        self.assertIn("Exterior", self.window._detail_classification.get())
+        self.assertEqual(self.window.detail_vars["tags"].get(), "original")
+        self.window.open_encyclopedia()
+        self.window._encyclopedia_open_entity(entity)
+        self.window._encyclopedia_collection.selection_set("shared-preview")
+        self.window._encyclopedia_preview_selected()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and self.window._thumbnail_pending["entity-detail"]:
+            self.root.update()
+            time.sleep(0.01)
+        self.root.update()
+        self.assertEqual(
+            (
+                self.window._encyclopedia_preview_image.width(),
+                self.window._encyclopedia_preview_image.height(),
+            ),
+            (32, 16),
+        )
+        self.assertTrue(
+            self.window._encyclopedia_preview_image.transparency_get(0, 0)
+        )
+        self.assertEqual(path.read_bytes(), original_bytes)
+
 
 if __name__ == "__main__":
     unittest.main()

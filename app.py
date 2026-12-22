@@ -22,6 +22,7 @@ import webbrowser
 from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Iterable, Iterator
 
 from PIL import Image
@@ -223,6 +224,26 @@ def image_metadata(path: str | Path) -> dict[str, int | bool | None]:
         height, width = struct.unpack(">II", data[14:22])
         alpha = int.from_bytes(data[12:14], "big") >= 4
     return {"width": width, "height": height, "alpha": alpha}
+
+
+def _decode_preview_bytes(data: bytes, size: int) -> tuple[bytes, dict[str, Any]]:
+    with Image.open(
+        io.BytesIO(data),
+        formats=("PNG", "GIF", "DDS", "JPEG", "BMP", "TGA", "WEBP"),
+    ) as source:
+        width, height = source.size
+        if not width or not height or width * height > MAX_THUMBNAIL_PIXELS:
+            raise ValueError("Preview skipped (image dimensions are too large).")
+        source.thumbnail((size, size))
+        with source.convert("RGBA") as thumbnail:
+            metadata = {
+                "width": width,
+                "height": height,
+                "alpha": thumbnail.getextrema()[3][0] < 255,
+            }
+            output = io.BytesIO()
+            thumbnail.save(output, format="PNG")
+            return base64.b64encode(output.getvalue()), metadata
 
 
 def _clean_entry(raw: dict[str, Any]) -> dict[str, Any]:
@@ -1281,7 +1302,9 @@ class TextureDatabaseApp:
         self._gallery_selection: set[str] = set()
         self._gallery_last_selected_id: str | None = None
         self._gallery_cards: dict[tuple[str, str], dict[str, Any]] = {}
-        self._thumbnail_generations = {"main": 0, "entity": 0}
+        self._thumbnail_generations = {
+            "main": 0, "entity": 0, "main-detail": 0, "entity-detail": 0,
+        }
         self._thumbnail_tasks: queue.Queue[tuple[Any, ...] | None] = queue.Queue(
             maxsize=MAX_GALLERY_ITEMS * 2
         )
@@ -1292,12 +1315,17 @@ class TextureDatabaseApp:
         self._thumbnail_threads: list[threading.Thread] = []
         self._thumbnail_stop = threading.Event()
         self._thumbnail_poll_after: str | None = None
-        self._thumbnail_pending: dict[str, set[str]] = {"main": set(), "entity": set()}
+        self._thumbnail_pending: dict[str, set[str]] = {
+            "main": set(), "entity": set(), "main-detail": set(), "entity-detail": set(),
+        }
+        self._preview_messages: dict[str, str] = {}
         self._gallery_entries: dict[str, dict[str, dict[str, Any]]] = {
             "main": {}, "entity": {},
         }
         self._gallery_entity_view = False
         self._sqlite_game_filters: dict[str, tuple[str, str]] = {}
+        self._sqlite_release_filters: dict[str, str] = {}
+        self._unclassified_only = False
         self._source_signature: tuple[str, str] | None = None
         self._undo_history: list[tuple[str, tuple[Any, Any], tuple[Any, Any]]] = []
         self._saved_catalog_snapshot = self._catalog_snapshot()
@@ -1374,17 +1402,7 @@ class TextureDatabaseApp:
                     data = stream.read(MAX_THUMBNAIL_BYTES + 1)
                 if len(data) > MAX_THUMBNAIL_BYTES:
                     raise ValueError("Preview skipped (image exceeds 8 MiB).")
-                metadata = image_metadata(path)
-                with Image.open(io.BytesIO(data), formats=("PNG", "GIF", "DDS", "JPEG", "BMP", "TGA", "WEBP")) as source:
-                    width, height = source.size
-                    if not width or not height or width * height > MAX_THUMBNAIL_PIXELS:
-                        raise ValueError("Preview skipped (image dimensions are too large).")
-                    source.thumbnail((size, size))
-                    with source.convert("RGBA") as thumbnail:
-                        metadata["alpha"] = thumbnail.getextrema()[3][0] < 255
-                        output = io.BytesIO()
-                        thumbnail.save(output, format="PNG")
-                        encoded = base64.b64encode(output.getvalue())
+                encoded, metadata = _decode_preview_bytes(data, size)
                 if generation != self._thumbnail_generations.get(context):
                     continue
                 cache_key = (str(path.resolve()), stat.st_mtime_ns, size)
@@ -1419,6 +1437,52 @@ class TextureDatabaseApp:
             if generation != self._thumbnail_generations.get(context):
                 continue
             self._thumbnail_pending[context].discard(texture_id)
+            if context in ("main-detail", "entity-detail"):
+                expected_id = (
+                    getattr(self, "_detail_id", None)
+                    if context == "main-detail"
+                    else next(iter(self._encyclopedia_collection.selection()), None)
+                )
+                canvas = (
+                    getattr(self, "_detail_preview_canvas", None)
+                    if context == "main-detail"
+                    else getattr(self, "_encyclopedia_preview", None)
+                )
+                if texture_id != expected_id or canvas is None or not canvas.winfo_exists():
+                    continue
+                if error:
+                    self._set_preview_canvas_text(canvas, error)
+                    continue
+                image = self._thumbnail_cache.get(cache_key)
+                if image is None:
+                    if encoded is None:
+                        self._set_preview_canvas_text(
+                            canvas, "Preview could not be decoded."
+                        )
+                        continue
+                    try:
+                        image = tk.PhotoImage(data=encoded)
+                    except (OSError, tk.TclError):
+                        self._set_preview_canvas_text(
+                            canvas, "Preview could not be decoded."
+                        )
+                        continue
+                    self._thumbnail_cache[cache_key] = image
+                    while len(self._thumbnail_cache) > MAX_THUMBNAIL_CACHE:
+                        self._thumbnail_cache.popitem(last=False)
+                else:
+                    self._thumbnail_cache.move_to_end(cache_key)
+                canvas.delete("preview-content")
+                canvas.create_image(
+                    max(1, canvas.winfo_width()) // 2,
+                    max(1, canvas.winfo_height()) // 2,
+                    image=image, tags=("preview-content",),
+                )
+                if context == "main-detail":
+                    self._detail_preview_image = image
+                else:
+                    self._encyclopedia_preview_image = image
+                continue
             card = self._gallery_cards.get((context, texture_id))
             if card is None:
                 continue
@@ -1497,6 +1561,123 @@ class TextureDatabaseApp:
                 self._thumbnail_tasks.put_nowait(task)
             except queue.Full:
                 break
+
+    def _queue_local_preview(
+        self, context: str, texture_id: str, path: Path, size: int,
+    ) -> None:
+        if path.suffix.casefold() not in PREVIEW_EXTENSIONS:
+            self._set_preview_canvas_text(
+                self._preview_canvas_for_context(context),
+                f"Preview unavailable for {path.suffix or 'this file type'}.",
+            )
+            return
+        if not path.is_file():
+            self._set_preview_canvas_text(
+                self._preview_canvas_for_context(context), "Missing local image."
+            )
+            return
+        try:
+            stat = path.stat()
+            if stat.st_size > MAX_THUMBNAIL_BYTES:
+                raise ValueError("Preview skipped (image exceeds 8 MiB).")
+            cache_key = (str(path.resolve()), stat.st_mtime_ns, size)
+        except (OSError, ValueError) as error:
+            self._set_preview_canvas_text(
+                self._preview_canvas_for_context(context), str(error)
+            )
+            return
+        self._set_preview_canvas_text(
+            self._preview_canvas_for_context(context), "Loading local preview…"
+        )
+        self._thumbnail_pending[context].add(texture_id)
+        self._ensure_thumbnail_workers()
+        if cache_key in self._thumbnail_cache:
+            result = (context, self._thumbnail_generations[context], texture_id,
+                      cache_key, None, {}, "")
+            try:
+                self._thumbnail_results.put_nowait(result)
+                return
+            except queue.Full:
+                self._thumbnail_pending[context].discard(texture_id)
+                self._set_preview_canvas_text(
+                    self._preview_canvas_for_context(context),
+                    "Preview queue is full; select the texture again to retry.",
+                )
+                return
+        task = (context, self._thumbnail_generations[context], texture_id, str(path), size)
+        try:
+            self._thumbnail_tasks.put_nowait(task)
+        except queue.Full:
+            self._thumbnail_pending[context].discard(texture_id)
+            self._set_preview_canvas_text(
+                self._preview_canvas_for_context(context),
+                "Preview queue is full; select the texture again to retry.",
+            )
+
+    def _preview_canvas_for_context(self, context: str) -> Any:
+        return (
+            self._detail_preview_canvas
+            if context == "main-detail" else self._encyclopedia_preview
+        )
+
+    def _draw_preview_checkerboard(self, canvas: Any) -> None:
+        width, height = max(1, canvas.winfo_width()), max(1, canvas.winfo_height())
+        canvas.delete("checkerboard")
+        background, alternate = (
+            ("#32363c", "#41464e") if self.dark_mode.get()
+            else ("#f0f0f0", "#ffffff")
+        )
+        canvas.configure(background=background)
+        tile = 12
+        for y in range(0, height, tile):
+            for x in range(0, width, tile):
+                if (x // tile + y // tile) % 2:
+                    canvas.create_rectangle(
+                        x, y, x + tile, y + tile,
+                        fill=alternate, outline="", tags=("checkerboard",),
+                    )
+        canvas.tag_lower("checkerboard")
+
+    def _set_preview_canvas_text(self, canvas: Any, text: str) -> None:
+        context = (
+            "main-detail" if canvas is getattr(self, "_detail_preview_canvas", None)
+            else "entity-detail"
+        )
+        self._preview_messages[context] = text
+        self._draw_preview_checkerboard(canvas)
+        canvas.delete("preview-content")
+        canvas.create_text(
+            max(1, canvas.winfo_width()) // 2,
+            max(1, canvas.winfo_height()) // 2,
+            text=text, width=max(100, canvas.winfo_width() - 20),
+            tags=("preview-content",),
+        )
+
+    def _preview_canvas_resized(self, event: Any, context: str) -> None:
+        canvas = self._preview_canvas_for_context(context)
+        self._draw_preview_checkerboard(canvas)
+        canvas.delete("preview-content")
+        texture_id = (
+            getattr(self, "_detail_id", None)
+            if context == "main-detail"
+            else next(iter(self._encyclopedia_collection.selection()), None)
+        )
+        image = (
+            getattr(self, "_detail_preview_image", None)
+            if context == "main-detail"
+            else getattr(self, "_encyclopedia_preview_image", None)
+        )
+        if image is not None and texture_id:
+            canvas.create_image(
+                max(1, event.width) // 2, max(1, event.height) // 2,
+                image=image, tags=("preview-content",),
+            )
+        else:
+            canvas.create_text(
+                max(1, event.width) // 2, max(1, event.height) // 2,
+                text=self._preview_messages.get(context, ""),
+                width=max(100, event.width - 20), tags=("preview-content",),
+            )
 
     def _queue_gallery_thumbnail(self, context: str, texture_id: str, entry: dict[str, Any]) -> None:
         path = Path(str(entry.get("path") or ""))
@@ -2002,6 +2183,21 @@ class TextureDatabaseApp:
             self.encyclopedia_button,
             "Search game entities, organize categories, and browse linked textures.",
         )
+        browse_menu = tk.Menu(self.root, tearoff=False)
+        browse_menu.add_command(label="Game library", command=self.open_game_library)
+        browse_menu.add_command(label="Explore game", command=self.open_encyclopedia)
+        browse_menu.add_command(label="All textures", command=self._show_texture_workspace)
+        browse_menu.add_command(label="Collections", command=self.open_collections)
+        browse_menu.add_command(label="Unclassified textures", command=self.open_unclassified)
+        browse_menu.add_separator()
+        browse_menu.add_command(
+            label="Community databases", command=self.open_community_databases
+        )
+        browse_button = ttk.Menubutton(toolbar, text="Browse ▾", menu=browse_menu)
+        browse_button.pack(side="left", padx=(6, 0))
+        self._attach_tooltip(
+            browse_button, "Open the game library, texture collections, and community tools."
+        )
         self.gallery_button = ttk.Button(
             toolbar, text="Gallery view", command=self._toggle_gallery_view
         )
@@ -2037,6 +2233,30 @@ class TextureDatabaseApp:
         ttk.Button(toolbar, text="Save", command=self.save_database).pack(side="right")
         self._update_theme_button()
         self._attach_tooltip(self.theme_button, "Switch between light and dark appearance.")
+
+        catalog_searchbar = ttk.Frame(self.root, padding=(10, 4))
+        catalog_searchbar.pack(fill="x")
+        ttk.Label(
+            catalog_searchbar, text="Search catalog", font=("TkDefaultFont", 11, "bold")
+        ).pack(side="left")
+        self.universal_search_var = tk.StringVar()
+        universal_search = ttk.Entry(
+            catalog_searchbar, textvariable=self.universal_search_var,
+        )
+        universal_search.pack(side="left", fill="x", expand=True, padx=8)
+        universal_search.bind("<Return>", lambda _event: self.run_universal_search())
+        self._bind_copy_menu(universal_search, editable=True)
+        self._attach_tooltip(
+            universal_search,
+            "Search games, releases, entities, textures, tags, categories, roles, hashes, "
+            "and PCSX2 identifiers.",
+        )
+        ttk.Button(
+            catalog_searchbar, text="Search", command=self.run_universal_search,
+        ).pack(side="left")
+        ttk.Button(
+            catalog_searchbar, text="Clear", command=self.clear_universal_search,
+        ).pack(side="left", padx=(5, 0))
 
         scan_options = ttk.Frame(self.root, padding=(10, 0, 10, 4))
         scan_options.pack(fill="x")
@@ -2086,20 +2306,31 @@ class TextureDatabaseApp:
         filters = ttk.Frame(self.root, padding=(10, 0, 10, 4))
         filters.pack(fill="x")
         ttk.Label(filters, text="Game").pack(side="left")
-        self.game_filter = ttk.Combobox(filters, state="readonly", width=22)
+        self.game_filter = ttk.Combobox(filters, state="readonly", width=18)
         self.game_filter.pack(side="left", padx=(8, 0))
         self.game_filter.bind("<<ComboboxSelected>>", lambda _event: self.reset_page())
         self._attach_tooltip(self.game_filter, "Filter textures by game.")
         self._bind_copy_menu(self.game_filter)
+        ttk.Label(filters, text="Release").pack(side="left", padx=(10, 0))
+        self.release_filter = ttk.Combobox(
+            filters, state="readonly", width=19, values=["All releases"],
+        )
+        self.release_filter.set("All releases")
+        self.release_filter.pack(side="left", padx=(8, 0))
+        self.release_filter.bind("<<ComboboxSelected>>", lambda _event: self.reset_page())
+        self._attach_tooltip(
+            self.release_filter, "Filter to one exact regional release or revision."
+        )
+        self._bind_copy_menu(self.release_filter)
         ttk.Label(filters, text="Folder").pack(side="left", padx=(10, 0))
-        self.folder_filter = ttk.Combobox(filters, state="readonly", width=22)
+        self.folder_filter = ttk.Combobox(filters, state="readonly", width=18)
         self.folder_filter.pack(side="left", padx=(8, 0))
         self.folder_filter.bind("<<ComboboxSelected>>", lambda _event: self.reset_page())
         self._attach_tooltip(self.folder_filter, "Filter textures by database folder.")
         self._bind_copy_menu(self.folder_filter)
         ttk.Label(filters, text="Dimensions").pack(side="left", padx=(10, 0))
         self.dimension_filter = ttk.Combobox(
-            filters, state="readonly", width=14, values=DIMENSION_FILTERS
+            filters, state="readonly", width=11, values=DIMENSION_FILTERS
         )
         self.dimension_filter.set(DIMENSION_FILTERS[0])
         self.dimension_filter.pack(side="left", padx=(8, 0))
@@ -2248,6 +2479,31 @@ class TextureDatabaseApp:
         self._attach_tooltip(self.next_page_button, "Show the next page of textures.")
 
         ttk.Label(right, text="Texture details", font=("TkDefaultFont", 14, "bold")).pack(anchor="w", pady=(0, 8))
+        self._detail_preview_canvas = tk.Canvas(
+            right, height=150, highlightthickness=0, borderwidth=0,
+        )
+        self._detail_preview_canvas.pack(fill="x", pady=(0, 8))
+        self._detail_preview_canvas.bind(
+            "<Configure>",
+            lambda event: self._preview_canvas_resized(event, "main-detail"),
+        )
+        self._detail_preview_image = None
+        self._set_preview_canvas_text(
+            self._detail_preview_canvas, "Select a texture for a local preview."
+        )
+        classification = ttk.LabelFrame(right, text="Classification and usage", padding=6)
+        classification.pack(fill="x", pady=(0, 8))
+        self._detail_classification = tk.StringVar(value="No categories or entity associations.")
+        classification_label = ttk.Label(
+            classification, textvariable=self._detail_classification,
+            wraplength=340, justify="left",
+        )
+        classification_label.pack(anchor="w", fill="x")
+        self._bind_copy_menu(classification_label)
+        self._attach_tooltip(
+            classification_label,
+            "Saved categories, entity associations, texture roles, and usage contexts.",
+        )
         self.detail_vars = {
             name: tk.StringVar()
             for name in ("game", "game_serial", "description", "tags", "folder", "alpha_behavior")
@@ -2255,7 +2511,9 @@ class TextureDatabaseApp:
         self.reference_vars = {
             name: tk.StringVar()
             for name in ("filename", "texture_stem", "sha256", "source_kind", "serial_candidates",
-                         "title_conflicts")
+                         "title_conflicts", "pcsx2_identifier", "decoded_pixel_hash",
+                         "rgb_hash", "alpha_hash", "perceptual_hash", "image_format",
+                         "release_evidence")
         }
         self.detail_entries: dict[str, ttk.Entry] = {}
         self._advanced_details_visible = False
@@ -2273,6 +2531,13 @@ class TextureDatabaseApp:
             ("source_kind", "Source kind"),
             ("serial_candidates", "Folder serial candidates"),
             ("title_conflicts", "Bundled title conflicts"),
+            ("pcsx2_identifier", "PCSX2 replacement identifier"),
+            ("decoded_pixel_hash", "Decoded image hash"),
+            ("rgb_hash", "RGB hash"),
+            ("alpha_hash", "Alpha hash"),
+            ("perceptual_hash", "Perceptual hash"),
+            ("image_format", "Image format"),
+            ("release_evidence", "Release evidence"),
         )):
             ttk.Label(reference, text=label).grid(row=row, column=0, sticky="w", padx=(0, 6))
             variable = self.reference_vars[name]
@@ -2312,7 +2577,7 @@ class TextureDatabaseApp:
         self._attach_tooltip(relink, "Choose the current source file for this database record.")
         for name, label in (
             ("game", "Game"), ("game_serial", "Game serial (e.g. SLUS-12345)"),
-            ("description", "What is this texture?"),
+            ("description", "Display name / description"),
             ("tags", "Search tags (comma separated)"), ("folder", "Database subfolder"),
         ):
             ttk.Label(right, text=label).pack(anchor="w")
@@ -2360,6 +2625,114 @@ class TextureDatabaseApp:
         self.status_label.pack(side="bottom", fill="x", before=pane)
         self._bind_copy_menu(self.status_label)
         self._attach_tooltip(self.status_label, "Database status. Right-click to copy.")
+
+        self._universal_search_frame = ttk.Frame(self.root, padding=10)
+        self._universal_browse_title = tk.StringVar(value="Search results")
+        ttk.Label(
+            self._universal_search_frame, textvariable=self._universal_browse_title,
+            font=("TkDefaultFont", 14, "bold"),
+        ).pack(anchor="w", pady=(0, 8))
+        search_filters = ttk.Frame(self._universal_search_frame)
+        self._universal_search_filters_frame = search_filters
+        search_filters.pack(fill="x", pady=(0, 6))
+        ttk.Label(search_filters, text="Result type").pack(side="left")
+        self._universal_result_type = tk.StringVar(value="All results")
+        result_type_picker = ttk.Combobox(
+            search_filters, textvariable=self._universal_result_type,
+            values=("All results", "Games", "Entities", "Textures"),
+            state="readonly", width=14,
+        )
+        result_type_picker.pack(side="left", padx=(5, 12))
+        result_type_picker.bind(
+            "<<ComboboxSelected>>", lambda _event: self.run_universal_search()
+        )
+        self._attach_tooltip(result_type_picker, "Limit search results to one catalog record type.")
+        ttk.Label(search_filters, text="Game").pack(side="left")
+        self._universal_game_filter = tk.StringVar(value="All games")
+        self._universal_game_picker = ttk.Combobox(
+            search_filters, textvariable=self._universal_game_filter,
+            state="readonly", width=25,
+        )
+        self._universal_game_picker.pack(side="left", padx=(5, 12))
+        self._universal_game_picker.bind(
+            "<<ComboboxSelected>>", self._universal_game_changed
+        )
+        self._attach_tooltip(
+            self._universal_game_picker, "Limit results to a game's serial identity."
+        )
+        ttk.Label(search_filters, text="Release").pack(side="left")
+        self._universal_release_filter = tk.StringVar(value="All releases")
+        self._universal_release_picker = ttk.Combobox(
+            search_filters, textvariable=self._universal_release_filter,
+            state="readonly", width=26,
+        )
+        self._universal_release_picker.pack(side="left", padx=5)
+        self._universal_release_picker.bind(
+            "<<ComboboxSelected>>", lambda _event: self.run_universal_search()
+        )
+        self._attach_tooltip(
+            self._universal_release_picker,
+            "Limit results to one regional release and revision.",
+        )
+        self._universal_game_filter_ids: dict[str, tuple[str, str]] = {}
+        self._universal_release_filter_ids: dict[str, str] = {}
+
+        self._universal_results = ttk.Treeview(
+            self._universal_search_frame,
+            columns=("type", "result", "game", "release", "details"),
+            show="headings", selectmode="browse",
+        )
+        for column, heading, width in (
+            ("type", "Type", 95), ("result", "Result", 240), ("game", "Game", 190),
+            ("release", "Release", 150), ("details", "Details", 340),
+        ):
+            self._universal_results.heading(column, text=heading)
+            self._universal_results.column(column, width=width, minwidth=70)
+        results_scroll = ttk.Scrollbar(
+            self._universal_search_frame, orient="vertical",
+            command=self._universal_results.yview,
+        )
+        self._universal_results.configure(yscrollcommand=results_scroll.set)
+        results_scroll.pack(side="right", fill="y")
+        self._universal_results.pack(fill="both", expand=True)
+        self._universal_results.bind(
+            "<Double-1>", lambda _event: self.open_universal_result()
+        )
+        self._universal_results.bind(
+            "<<TreeviewSelect>>", lambda _event: self._update_universal_result_actions()
+        )
+        self._universal_results.bind(
+            "<Control-c>", self._copy_selected_universal_result
+        )
+        self._bind_copy_menu(self._universal_results)
+        self._attach_tooltip(
+            self._universal_results,
+            "Double-click a game, entity, or texture to open it. Right-click or Ctrl+C to copy.",
+        )
+        result_actions = ttk.Frame(self._universal_search_frame)
+        result_actions.pack(fill="x", pady=(6, 0))
+        self._universal_previous = ttk.Button(
+            result_actions, text="← Previous", command=lambda: self._page_universal_search(-1)
+        )
+        self._universal_previous.pack(side="left")
+        self._universal_page_status = tk.StringVar(value="Enter a search term.")
+        ttk.Label(
+            result_actions, textvariable=self._universal_page_status, anchor="center",
+        ).pack(side="left", fill="x", expand=True, padx=8)
+        ttk.Button(
+            result_actions, text="Open selected", command=self.open_universal_result,
+        ).pack(side="right")
+        self._universal_explore_button = ttk.Button(
+            result_actions, text="Explore game", command=self.explore_universal_game,
+        )
+        self._universal_explore_button.pack(side="right", padx=(0, 5))
+        self._universal_next = ttk.Button(
+            result_actions, text="Next →", command=lambda: self._page_universal_search(1)
+        )
+        self._universal_next.pack(side="right", padx=(0, 5))
+        self._universal_result_rows: dict[str, dict[str, Any]] = {}
+        self._universal_page = 0
+        self._universal_page_size = 25
         self._apply_theme()
 
     def _toggle_advanced_details(self) -> None:
@@ -2374,6 +2747,427 @@ class TextureDatabaseApp:
             text="Hide advanced identifiers ▾" if self._advanced_details_visible
             else "Show advanced identifiers ▸"
         )
+
+    def _refresh_universal_filter_choices(self, database: SQLiteCatalog) -> None:
+        game_choices = database.game_choices()
+        self._universal_game_filter_ids = {
+            label: identity for label, identity in game_choices
+        }
+        game_values = ["All games", *self._universal_game_filter_ids]
+        selected_game = self._universal_game_filter.get()
+        if selected_game not in game_values:
+            selected_game = "All games"
+        self._universal_game_picker["values"] = game_values
+        self._universal_game_filter.set(selected_game)
+        game_identity = self._universal_game_filter_ids.get(selected_game)
+        releases = database.game_release_choices(game_identity)
+        self._universal_release_filter_ids = {
+            release["label"]: release["id"] for release in releases
+        }
+        release_values = ["All releases", *self._universal_release_filter_ids]
+        selected_release = self._universal_release_filter.get()
+        if selected_release not in release_values:
+            selected_release = "All releases"
+        self._universal_release_picker["values"] = release_values
+        self._universal_release_filter.set(selected_release)
+
+    def _universal_game_changed(self, _event: Any = None) -> None:
+        self._universal_release_filter.set("All releases")
+        database = self._active_sqlite_catalog()
+        if database is not None:
+            self._refresh_universal_filter_choices(database)
+        self.run_universal_search()
+
+    def run_universal_search(self, *, reset: bool = True) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            messagebox.showinfo(
+                "Search catalog", "Open or create a SQLite catalog before searching all records.",
+                parent=self.root,
+            )
+            return
+        if not self._universal_search_frame.winfo_ismapped():
+            if not self._confirm_detail_draft():
+                return
+            self._show_universal_search_workspace()
+        self._universal_search_filters_frame.pack(
+            fill="x", pady=(0, 6), before=self._universal_results,
+        )
+        if reset:
+            self._universal_page = 0
+        self._refresh_universal_filter_choices(database)
+        game_identity = self._universal_game_filter_ids.get(
+            self._universal_game_filter.get()
+        )
+        release_id = self._universal_release_filter_ids.get(
+            self._universal_release_filter.get()
+        )
+        results = database.universal_search(
+            self.universal_search_var.get(),
+            result_type=self._universal_result_type.get(),
+            game_identity=game_identity,
+            release_id=release_id,
+            limit=self._universal_page_size,
+            offset=self._universal_page * self._universal_page_size,
+        )
+        self._universal_result_rows.clear()
+        self._universal_results.delete(*self._universal_results.get_children())
+        counts: list[str] = []
+        can_advance = False
+        total_shown = 0
+        for kind in ("Games", "Entities", "Textures"):
+            group = results.get(kind)
+            if group is None:
+                continue
+            rows = group["items"]
+            total = group["total"]
+            counts.append(f"{kind}: {total:,}")
+            total_shown += len(rows)
+            can_advance = can_advance or (
+                self._universal_page * self._universal_page_size + len(rows) < total
+            )
+            for row in rows:
+                iid = f"{kind}:{row['id']}"
+                self._universal_result_rows[iid] = {"type": kind, "record": row}
+                if kind == "Games":
+                    release = " · ".join(
+                        value for value in (
+                            row["disc_serial"], row["region"],
+                            f"Rev {row['revision']}" if row["revision"] else "",
+                        ) if value
+                    )
+                    details = (
+                        f"{row['texture_count']:,} textures"
+                        + (f" · CRC {row['executable_crc']}" if row["executable_crc"] else "")
+                    )
+                    game_name = row["title"]
+                elif kind == "Entities":
+                    game_name = "; ".join(dict.fromkeys(
+                        game["title"] for game in row["games"]
+                    )) or "Unassigned game"
+                    release = "; ".join(dict.fromkeys(
+                        " · ".join(value for value in (
+                            game["disc_serial"], game["region"],
+                            f"Rev {game['revision']}" if game["revision"] else "",
+                        ) if value)
+                        for game in row["games"]
+                    ))
+                    details = (
+                        f"{row['entity_type']} · {row['texture_count']:,} linked textures"
+                        + (f" · {row['description']}" if row["description"] else "")
+                    )
+                else:
+                    game_name = row["game"]
+                    release = " · ".join(value for value in (
+                        row["game_serial"], row["region"],
+                        f"Rev {row['revision']}" if row["revision"] else "",
+                    ) if value)
+                    associations = database.texture_entities(row["id"])
+                    roles = ", ".join(dict.fromkeys(
+                        f"{item['role']}"
+                        + (f" ({item['usage_context']})" if item["usage_context"] else "")
+                        for item in associations
+                    ))
+                    details = row["file_name"] + (f" · {roles}" if roles else "")
+                result_label = (
+                    row.get("description") or row["file_name"]
+                    if kind == "Textures" else row["name"] if kind == "Entities"
+                    else row["title"]
+                )
+                self._universal_results.insert(
+                    "", "end", iid=iid,
+                    values=(kind[:-1] if kind.endswith("s") else kind, result_label,
+                            game_name, release, details),
+                )
+        self._universal_browse_title.set(
+            f"Search results · {self.universal_search_var.get().strip() or 'all catalog records'}"
+        )
+        range_start = self._universal_page * self._universal_page_size + 1 if total_shown else 0
+        range_end = self._universal_page * self._universal_page_size + total_shown
+        self._universal_page_status.set(
+            f"{' · '.join(counts)} · Showing {range_start}–{range_end} in each category"
+            if counts else "No matching records."
+        )
+        self._universal_previous.configure(
+            state="normal" if self._universal_page else "disabled"
+        )
+        self._universal_next.configure(state="normal" if can_advance else "disabled")
+        self._update_universal_result_actions()
+
+    def _page_universal_search(self, delta: int) -> None:
+        self._universal_page = max(0, self._universal_page + delta)
+        self.run_universal_search(reset=False)
+
+    def clear_universal_search(self) -> None:
+        self.universal_search_var.set("")
+        self._universal_result_type.set("All results")
+        self._universal_game_filter.set("All games")
+        self._universal_release_filter.set("All releases")
+        self._universal_page = 0
+        self.run_universal_search()
+
+    def _selected_universal_result(self) -> dict[str, Any] | None:
+        selected = self._universal_results.selection()
+        return self._universal_result_rows.get(selected[0]) if selected else None
+
+    def _update_universal_result_actions(self) -> None:
+        selected = self._selected_universal_result()
+        self._universal_explore_button.configure(
+            state="normal" if selected and selected["type"] == "Games" else "disabled"
+        )
+
+    def _copy_selected_universal_result(self, _event: Any = None) -> str:
+        selected = self._universal_result_rows.get(
+            next(iter(self._universal_results.selection()), "")
+        )
+        if selected is None:
+            return "break"
+        record, kind = selected["record"], selected["type"]
+        value = (
+            record.get("disc_serial") or record.get("name") or record.get("file_name")
+            if kind == "Games" else record.get("name") or record.get("file_name")
+        )
+        self._copy_to_clipboard(str(value or ""))
+        return "break"
+
+    def open_universal_result(self) -> None:
+        selected = self._selected_universal_result()
+        if selected is None:
+            return
+        kind, record = selected["type"], selected["record"]
+        if kind == "Games":
+            self.open_game_texture_collection(record["id"])
+        elif kind == "Entities":
+            self.open_encyclopedia()
+            self._encyclopedia_open_entity(record["id"])
+        elif kind == "Textures":
+            self.open_texture_by_id(record["id"])
+        else:
+            self.open_collection(record["folder"], record["label"])
+
+    def explore_universal_game(self) -> None:
+        selected = self._selected_universal_result()
+        if selected and selected["type"] == "Games":
+            self.open_game_encyclopedia(selected["record"]["id"])
+
+    def open_game_library(self) -> None:
+        self.universal_search_var.set("")
+        self._universal_result_type.set("Games")
+        self._universal_game_filter.set("All games")
+        self._universal_release_filter.set("All releases")
+        self.run_universal_search()
+
+    def open_game_encyclopedia(self, release_id: str) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            return
+        release = database.connection.execute(
+            "SELECT id,title,disc_serial FROM games WHERE id=?", (release_id,)
+        ).fetchone()
+        if release is None:
+            return
+        identity = (
+            ("serial", release["disc_serial"]) if release["disc_serial"]
+            else ("name", release["title"])
+        )
+        self.open_encyclopedia()
+        game_label = next(
+            (label for label, value in self._encyclopedia_game_identities.items()
+             if value == identity),
+            "(No game association)",
+        )
+        self._encyclopedia_game_filter.set(game_label)
+        self._refresh_encyclopedia_release_choices()
+        release_label = next(
+            (label for label, value in self._encyclopedia_release_filter_ids.items()
+             if value == release_id),
+            "All releases",
+        )
+        self._encyclopedia_release_filter.set(release_label)
+        self._encyclopedia_search(reset=True)
+
+    def open_game_texture_collection(self, release_id: str) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None or not self._confirm_detail_draft():
+            return
+        release = database.connection.execute(
+            "SELECT id,title,disc_serial FROM games WHERE id=?", (release_id,)
+        ).fetchone()
+        if release is None:
+            return
+        identity = (
+            ("serial", release["disc_serial"]) if release["disc_serial"]
+            else ("name", release["title"])
+        )
+        game_label = next(
+            (label for label, value in database.game_choices() if value == identity),
+            "All games",
+        )
+        self._show_texture_workspace()
+        self._suppress_search_refresh = True
+        try:
+            self.search_var.set("")
+            self.game_filter.set(game_label)
+            self.release_filter.set("All releases")
+            self.folder_filter.set("All folders")
+            self.dimension_filter.set(DIMENSION_FILTERS[0])
+            self.missing_serial_only.set(False)
+            self._unclassified_only = False
+        finally:
+            self._suppress_search_refresh = False
+        self.current_page = 1
+        self.refresh()
+        release_label = next(
+            (label for label, value in self._sqlite_release_filters.items()
+             if value == release_id),
+            "All releases",
+        )
+        self.release_filter.set(release_label)
+        self.current_page = 1
+        self.refresh()
+
+    def open_texture_by_id(self, texture_id: str) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None or not self._confirm_detail_draft():
+            return
+        entry = database.get_texture(texture_id)
+        if entry is None:
+            return
+        identity = (
+            ("serial", entry["game_serial"]) if entry["game_serial"]
+            else ("name", entry["game"])
+        )
+        label = next(
+            (choice for choice, value in database.game_choices() if value == identity),
+            "All games",
+        )
+        self._show_texture_workspace()
+        self._suppress_search_refresh = True
+        try:
+            self.search_var.set("")
+            self.game_filter.set(label)
+            self.folder_filter.set("All folders")
+            self.dimension_filter.set(DIMENSION_FILTERS[0])
+            self.missing_serial_only.set(False)
+            self._unclassified_only = False
+            self.release_filter.set("All releases")
+        finally:
+            self._suppress_search_refresh = False
+        self.sort_column = "file"
+        self.sort_descending = False
+        self.current_page = 1
+        self.refresh()
+        release_label = next(
+            (choice for choice, value in self._sqlite_release_filters.items()
+             if value == entry.get("game_id")),
+            "All releases",
+        )
+        self.release_filter.set(release_label)
+        offset = database.texture_file_order_offset(texture_id, entry.get("game_id"))
+        page_size = MAX_GALLERY_ITEMS if self.view_mode == "gallery" else self.page_size
+        self.current_page = (offset // page_size + 1) if offset is not None else 1
+        self.refresh()
+        if self.table.exists(texture_id):
+            self._set_current_main_selection((texture_id,))
+            self.on_select()
+
+    def open_collections(self) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            return
+        if not self._universal_search_frame.winfo_ismapped():
+            if not self._confirm_detail_draft():
+                return
+            self._show_universal_search_workspace()
+        self._universal_search_filters_frame.pack_forget()
+        self._universal_browse_title.set("Collections · virtual texture folders")
+        self._universal_results.delete(*self._universal_results.get_children())
+        self._universal_result_rows.clear()
+        choices = database.collection_choices()
+        for index, collection in enumerate(choices):
+            iid = f"collection:{index}"
+            self._universal_result_rows[iid] = {
+                "type": "Collections", "record": collection,
+            }
+            self._universal_results.insert(
+                "", "end", iid=iid,
+                values=("Collection", collection["label"], "—", "—",
+                        f"{collection['texture_count']:,} textures"),
+            )
+        self._universal_page_status.set(f"{len(choices):,} collections and virtual folders")
+        self._universal_previous.configure(state="disabled")
+        self._universal_next.configure(state="disabled")
+        self._update_universal_result_actions()
+
+    def open_collection(self, folder: str, label: str | None = None) -> None:
+        if not self._confirm_detail_draft():
+            return
+        self._show_texture_workspace()
+        self._suppress_search_refresh = True
+        try:
+            self.search_var.set("")
+            self.game_filter.set("All games")
+            self.release_filter.set("All releases")
+            self.dimension_filter.set(DIMENSION_FILTERS[0])
+            self.missing_serial_only.set(False)
+        finally:
+            self._suppress_search_refresh = False
+        self._unclassified_only = False
+        self.folder_filter.set(
+            label or (UNFILED_LABEL if folder == "" else folder)
+        )
+        self.current_page = 1
+        self.refresh()
+
+    def open_unclassified(self) -> None:
+        if self._active_sqlite_catalog() is None:
+            return
+        if not self._confirm_detail_draft():
+            return
+        self._unclassified_only = True
+        self._suppress_search_refresh = True
+        try:
+            self.search_var.set("")
+            self.game_filter.set("All games")
+            self.release_filter.set("All releases")
+            self.folder_filter.set("All folders")
+            self.dimension_filter.set(DIMENSION_FILTERS[0])
+            self.missing_serial_only.set(False)
+        finally:
+            self._suppress_search_refresh = False
+        self._show_texture_workspace()
+        self.current_page = 1
+        self.refresh()
+
+    def open_community_databases(self) -> None:
+        window = tk.Toplevel(self.root)
+        window.title("Community databases")
+        window.transient(self.root)
+        window.minsize(460, 220)
+        body = ttk.Frame(window, padding=16)
+        body.pack(fill="both", expand=True)
+        ttk.Label(
+            body, text="Community catalog tools",
+            font=("TkDefaultFont", 14, "bold"),
+        ).pack(anchor="w", pady=(0, 8))
+        ttk.Label(
+            body,
+            text="Compare, import, and export portable metadata files locally. "
+                 "Source images and private paths are not shared by default.",
+            wraplength=420, justify="left",
+        ).pack(anchor="w", pady=(0, 12))
+        actions = ttk.Frame(body)
+        actions.pack(fill="x")
+        ttk.Button(
+            actions, text="Compare database…", command=self.compare_database,
+        ).pack(side="left")
+        ttk.Button(
+            actions, text="Import and merge…", command=self.merge_database,
+        ).pack(side="left", padx=6)
+        ttk.Button(
+            actions, text="Export portable contribution…", command=self.export_contribution,
+        ).pack(side="left")
+        ttk.Button(body, text="Close", command=window.destroy).pack(anchor="e", pady=(16, 0))
 
     def open_encyclopedia(self) -> None:
         database = self._active_sqlite_catalog()
@@ -2449,6 +3243,40 @@ class TextureDatabaseApp:
         self._attach_tooltip(
             category_filter, "Find entities in a category or any of its subcategories."
         )
+        entity_game_filters = ttk.Frame(window, padding=(8, 0, 8, 6))
+        entity_game_filters.pack(fill="x")
+        ttk.Label(entity_game_filters, text="Game").pack(side="left")
+        self._encyclopedia_game_filter = tk.StringVar(value="All games")
+        self._encyclopedia_game_filter_ids = {
+            label: identity for label, identity in self._encyclopedia_game_choices
+        }
+        self._encyclopedia_game_filter_picker = ttk.Combobox(
+            entity_game_filters, textvariable=self._encyclopedia_game_filter,
+            values=["All games", *self._encyclopedia_game_filter_ids],
+            state="readonly", width=28,
+        )
+        self._encyclopedia_game_filter_picker.pack(side="left", padx=(6, 12))
+        self._encyclopedia_game_filter_picker.bind(
+            "<<ComboboxSelected>>", self._encyclopedia_game_filter_changed
+        )
+        self._attach_tooltip(
+            self._encyclopedia_game_filter_picker, "Filter entities by game identity."
+        )
+        ttk.Label(entity_game_filters, text="Release").pack(side="left")
+        self._encyclopedia_release_filter = tk.StringVar(value="All releases")
+        self._encyclopedia_release_filter_ids: dict[str, str] = {}
+        self._encyclopedia_release_filter_picker = ttk.Combobox(
+            entity_game_filters, textvariable=self._encyclopedia_release_filter,
+            state="readonly", width=45,
+        )
+        self._encyclopedia_release_filter_picker.pack(side="left", padx=6)
+        self._encyclopedia_release_filter_picker.bind(
+            "<<ComboboxSelected>>", lambda _event: self._encyclopedia_search(reset=True)
+        )
+        self._attach_tooltip(
+            self._encyclopedia_release_filter_picker, "Filter entities by release."
+        )
+        self._refresh_encyclopedia_release_choices()
 
         panes = ttk.Panedwindow(window, orient="horizontal")
         panes.pack(fill="both", expand=True, padx=8, pady=(0, 8))
@@ -2743,11 +3571,18 @@ class TextureDatabaseApp:
         )
         preview_frame = ttk.LabelFrame(collection_pane, text="Preview", padding=5)
         collection_pane.add(preview_frame, weight=1)
-        self._encyclopedia_preview = ttk.Label(
-            preview_frame, text="Select a linked texture", anchor="center",
+        self._encyclopedia_preview = tk.Canvas(
+            preview_frame, height=180, highlightthickness=0, borderwidth=0,
         )
         self._encyclopedia_preview.pack(fill="both", expand=True)
+        self._encyclopedia_preview.bind(
+            "<Configure>",
+            lambda event: self._preview_canvas_resized(event, "entity-detail"),
+        )
         self._encyclopedia_preview_image = None
+        self._set_preview_canvas_text(
+            self._encyclopedia_preview, "Select a linked texture."
+        )
         self._encyclopedia_role = tk.StringVar(value="Unspecified")
         self._encyclopedia_usage = tk.StringVar()
         association_tools = ttk.Frame(collection_frame)
@@ -2774,16 +3609,30 @@ class TextureDatabaseApp:
             self._encyclopedia_update_related_choices()
 
     def _show_encyclopedia_workspace(self) -> None:
+        self._universal_search_frame.pack_forget()
         for widget in self._texture_workspace_widgets:
             widget.pack_forget()
-        self._encyclopedia_window.pack(fill="both", expand=True)
+        self._encyclopedia_window.pack(fill="both", expand=True, before=self.status_label)
 
     def _show_texture_workspace(self) -> None:
-        self._encyclopedia_window.pack_forget()
+        encyclopedia = getattr(self, "_encyclopedia_window", None)
+        if encyclopedia is not None:
+            encyclopedia.pack_forget()
+        self._universal_search_frame.pack_forget()
         searchbar, filters, pane = self._texture_workspace_widgets
         searchbar.pack(fill="x", before=self.status_label)
         filters.pack(fill="x", before=self.status_label)
         pane.pack(fill="both", expand=True, padx=10, pady=8)
+
+    def _show_universal_search_workspace(self) -> None:
+        encyclopedia = getattr(self, "_encyclopedia_window", None)
+        if encyclopedia is not None:
+            encyclopedia.pack_forget()
+        for widget in self._texture_workspace_widgets:
+            widget.pack_forget()
+        self._universal_search_frame.pack(
+            fill="both", expand=True, padx=10, pady=8, before=self.status_label,
+        )
 
     def _encyclopedia_toggle_edit(self) -> None:
         self._encyclopedia_editing = not self._encyclopedia_editing
@@ -2826,6 +3675,29 @@ class TextureDatabaseApp:
         if event.widget is getattr(self, "_encyclopedia_window", None):
             self._encyclopedia_window = None
 
+    def _refresh_encyclopedia_release_choices(self) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None or not hasattr(self, "_encyclopedia_release_filter_picker"):
+            return
+        identity = self._encyclopedia_game_filter_ids.get(
+            self._encyclopedia_game_filter.get()
+        )
+        releases = database.game_release_choices(identity)
+        self._encyclopedia_release_filter_ids = {
+            release["label"]: release["id"] for release in releases
+        }
+        values = ["All releases", *self._encyclopedia_release_filter_ids]
+        current = self._encyclopedia_release_filter.get()
+        self._encyclopedia_release_filter_picker["values"] = values
+        self._encyclopedia_release_filter.set(
+            current if current in values else "All releases"
+        )
+
+    def _encyclopedia_game_filter_changed(self, _event: Any = None) -> None:
+        self._encyclopedia_release_filter.set("All releases")
+        self._refresh_encyclopedia_release_choices()
+        self._encyclopedia_search(reset=True)
+
     def _encyclopedia_search(self, *, reset: bool = False, page_delta: int = 0) -> None:
         database = self._active_sqlite_catalog()
         if database is None:
@@ -2839,6 +3711,12 @@ class TextureDatabaseApp:
         selected_type = self._encyclopedia_type_var.get()
         rows, total = database.search_entities(
             self._encyclopedia_search_var.get(),
+            game_identity=self._encyclopedia_game_filter_ids.get(
+                self._encyclopedia_game_filter.get()
+            ),
+            release_id=self._encyclopedia_release_filter_ids.get(
+                self._encyclopedia_release_filter.get()
+            ),
             entity_type=None if selected_type == "All types" else selected_type,
             category_id=self._encyclopedia_category_filter_ids.get(
                 self._encyclopedia_category_filter.get()
@@ -3056,8 +3934,11 @@ class TextureDatabaseApp:
         for child in self._encyclopedia_gallery_contents.winfo_children():
             child.destroy()
         self._encyclopedia_collection_status.set("Save the entity before linking textures.")
-        self._encyclopedia_preview.configure(image="", text="Select a linked texture")
+        self._cancel_thumbnail_requests("entity-detail")
         self._encyclopedia_preview_image = None
+        self._set_preview_canvas_text(
+            self._encyclopedia_preview, "Select a linked texture."
+        )
 
     def _encyclopedia_selected_game_identity(self) -> tuple[str, str] | None:
         choice = self._encyclopedia_game.get()
@@ -3190,6 +4071,11 @@ class TextureDatabaseApp:
         entity_id = getattr(self, "_encyclopedia_entity_id", None)
         if database is None or entity_id is None:
             return
+        self._cancel_thumbnail_requests("entity-detail")
+        self._encyclopedia_preview_image = None
+        self._set_preview_canvas_text(
+            self._encyclopedia_preview, "Select a linked texture."
+        )
         if reset:
             self._encyclopedia_collection_offset = 0
         contexts = database.entity_texture_contexts(
@@ -3252,39 +4138,20 @@ class TextureDatabaseApp:
     def _encyclopedia_preview_selected(self, _event: Any = None) -> None:
         selection = self._encyclopedia_collection.selection()
         if not selection:
+            self._cancel_thumbnail_requests("entity-detail")
+            self._encyclopedia_preview_image = None
+            self._set_preview_canvas_text(
+                self._encyclopedia_preview, "Select a linked texture."
+            )
             return
         entry = self._encyclopedia_collection_rows.get(selection[0])
         if entry is None:
             return
-        path = Path(entry["path"])
-        if not path.is_file() or path.suffix.casefold() not in (".png", ".gif"):
-            self._encyclopedia_preview.configure(
-                image="", text="Preview unavailable (only local PNG/GIF files are previewed)."
-            )
-            self._encyclopedia_preview_image = None
-            return
-        if path.stat().st_size > 8 * 1024 * 1024:
-            self._encyclopedia_preview.configure(image="", text="Preview skipped (file exceeds 8 MiB).")
-            self._encyclopedia_preview_image = None
-            return
-        metadata = image_metadata(path)
-        width, height = metadata["width"], metadata["height"]
-        if not width or not height or width * height > 4_000_000:
-            self._encyclopedia_preview.configure(
-                image="", text="Preview skipped (image dimensions are unavailable or too large)."
-            )
-            self._encyclopedia_preview_image = None
-            return
-        try:
-            image = tk.PhotoImage(file=str(path))
-            factor = max(1, (width + 239) // 240, (height + 179) // 180)
-            if factor > 1:
-                image = image.subsample(factor, factor)
-            self._encyclopedia_preview_image = image
-            self._encyclopedia_preview.configure(image=image, text="")
-        except (OSError, tk.TclError):
-            self._encyclopedia_preview.configure(image="", text="This image could not be previewed.")
-            self._encyclopedia_preview_image = None
+        self._cancel_thumbnail_requests("entity-detail")
+        self._encyclopedia_preview_image = None
+        self._queue_local_preview(
+            "entity-detail", entry["id"], Path(entry["path"]), 240,
+        )
 
     def _encyclopedia_select_main_texture(self, _event: Any = None) -> None:
         selection = self._encyclopedia_collection.selection()
@@ -3308,9 +4175,11 @@ class TextureDatabaseApp:
             try:
                 self.search_var.set("")
                 self.game_filter.set("All games")
+                self.release_filter.set("All releases")
                 self.folder_filter.set("All folders")
                 self.dimension_filter.set(DIMENSION_FILTERS[0])
                 self.missing_serial_only.set(False)
+                self._unclassified_only = False
             finally:
                 self._suppress_search_refresh = False
             self.sort_column = "file"
@@ -3559,6 +4428,18 @@ class TextureDatabaseApp:
                     if hasattr(self, "_encyclopedia_collection") else set()
                 ),
             )
+        for context, attribute in (
+            ("main-detail", "_detail_preview_canvas"),
+            ("entity-detail", "_encyclopedia_preview"),
+        ):
+            canvas = getattr(self, attribute, None)
+            if canvas is not None and canvas.winfo_exists():
+                self._preview_canvas_resized(
+                    SimpleNamespace(
+                        width=canvas.winfo_width(), height=canvas.winfo_height(),
+                    ),
+                    context,
+                )
         for text in self._comparison_texts:
             self._theme_comparison_text(text, background, field, foreground, selected)
         for tooltip in list(getattr(self, "_tooltip_windows", set())):
@@ -3588,13 +4469,21 @@ class TextureDatabaseApp:
             )
             if self._detail_draft_dirty() and self._detail_id:
                 options = dict(database.game_choices())
+                release_id = next(
+                    (item["id"] for item in database.game_release_choices(
+                        options.get(self.game_filter.get())
+                    ) if item["label"] == self.release_filter.get()),
+                    None,
+                )
                 page_rows, _ = database.query_page(
                     query=self.search_var.get(),
                     game_identity=options.get(self.game_filter.get()),
+                    release_id=release_id,
                     folder=self.folder_filter.get(),
                     unfiled_label=UNFILED_LABEL,
                     dimensions=self.dimension_filter.get(),
                     missing_serial_only=self.missing_serial_only.get(),
+                    unclassified_only=self._unclassified_only,
                     sort_column=self.sort_column,
                     descending=self.sort_descending,
                     limit=view_page_size,
@@ -3614,6 +4503,18 @@ class TextureDatabaseApp:
             current_filter = self.game_filter.get() if hasattr(self, "game_filter") else "All games"
             self.game_filter["values"] = options
             self.game_filter.set(current_filter if current_filter in options else "All games")
+            releases = database.game_release_choices(
+                self._sqlite_game_filters.get(self.game_filter.get())
+            )
+            self._sqlite_release_filters = {
+                item["label"]: item["id"] for item in releases
+            }
+            release_options = ["All releases", *self._sqlite_release_filters]
+            current_release = self.release_filter.get()
+            self.release_filter["values"] = release_options
+            self.release_filter.set(
+                current_release if current_release in release_options else "All releases"
+            )
             folders = database.folders()
             folder_options = ["All folders", UNFILED_LABEL, *folders]
             current_folder = self.folder_filter.get() if hasattr(self, "folder_filter") else "All folders"
@@ -3625,10 +4526,12 @@ class TextureDatabaseApp:
             page_results, result_count = database.query_page(
                 query=self.search_var.get(),
                 game_identity=self._sqlite_game_filters.get(self.game_filter.get()),
+                release_id=self._sqlite_release_filters.get(self.release_filter.get()),
                 folder=self.folder_filter.get(),
                 unfiled_label=UNFILED_LABEL,
                 dimensions=self.dimension_filter.get(),
                 missing_serial_only=self.missing_serial_only.get(),
+                unclassified_only=self._unclassified_only,
                 sort_column=self.sort_column,
                 descending=self.sort_descending,
                 limit=view_page_size,
@@ -3641,10 +4544,12 @@ class TextureDatabaseApp:
                 page_results, result_count = database.query_page(
                     query=self.search_var.get(),
                     game_identity=self._sqlite_game_filters.get(self.game_filter.get()),
+                    release_id=self._sqlite_release_filters.get(self.release_filter.get()),
                     folder=self.folder_filter.get(),
                     unfiled_label=UNFILED_LABEL,
                     dimensions=self.dimension_filter.get(),
                     missing_serial_only=self.missing_serial_only.get(),
+                    unclassified_only=self._unclassified_only,
                     sort_column=self.sort_column,
                     descending=self.sort_descending,
                     limit=view_page_size,
@@ -3713,7 +4618,8 @@ class TextureDatabaseApp:
             )
             self._view_state = (
                 self.search_var.get(), self.game_filter.get(), self.folder_filter.get(),
-                self.dimension_filter.get(), self.missing_serial_only.get(),
+                self.release_filter.get(), self.dimension_filter.get(),
+                self.missing_serial_only.get(), self._unclassified_only,
                 self.current_page, self.page_size,
             )
             self._refreshing_table = False
@@ -3744,6 +4650,9 @@ class TextureDatabaseApp:
         current_filter = self.game_filter.get() if hasattr(self, "game_filter") else "All games"
         self.game_filter["values"] = options
         self.game_filter.set(current_filter if current_filter in options else "All games")
+        self._sqlite_release_filters = {}
+        self.release_filter["values"] = ["All releases"]
+        self.release_filter.set("All releases")
         folder_options = ["All folders", UNFILED_LABEL, *self.catalog.folders]
         current_folder = self.folder_filter.get() if hasattr(self, "folder_filter") else "All folders"
         self.folder_filter["values"] = folder_options
@@ -3823,7 +4732,8 @@ class TextureDatabaseApp:
         )
         self._view_state = (
             self.search_var.get(), self.game_filter.get(), self.folder_filter.get(),
-            self.dimension_filter.get(), self.missing_serial_only.get(),
+            self.release_filter.get(), self.dimension_filter.get(),
+            self.missing_serial_only.get(), self._unclassified_only,
             self.current_page, self.page_size,
         )
 
@@ -3865,13 +4775,15 @@ class TextureDatabaseApp:
             return
         self._suppress_search_refresh = True
         try:
-            (search, game, folder, dimensions, missing_serial,
+            (search, game, folder, release, dimensions, missing_serial, unclassified,
              self.current_page, self.page_size) = state
             self.search_var.set(search)
             self.game_filter.set(game)
             self.folder_filter.set(folder)
+            self.release_filter.set(release)
             self.dimension_filter.set(dimensions)
             self.missing_serial_only.set(missing_serial)
+            self._unclassified_only = unclassified
             self.page_size_picker.set(str(self.page_size))
         finally:
             self._suppress_search_refresh = False
@@ -3907,9 +4819,11 @@ class TextureDatabaseApp:
         self._suppress_search_refresh = True
         try:
             self.game_filter.set("All games")
+            self.release_filter.set("All releases")
             self.folder_filter.set("All folders")
             self.dimension_filter.set(DIMENSION_FILTERS[0])
             self.missing_serial_only.set(False)
+            self._unclassified_only = False
             self.search_var.set("")
         finally:
             self._suppress_search_refresh = False
@@ -4049,6 +4963,28 @@ class TextureDatabaseApp:
         self.detail_vars["folder"].set(entry["folder"])
         self.folder_picker.set(entry["folder"] or UNFILED_LABEL)
         self.detail_vars["alpha_behavior"].set(entry["alpha_behavior"])
+        database = self._active_sqlite_catalog()
+        if database is not None:
+            categories = [
+                row["name"] for row in database.connection.execute(
+                    """SELECT c.name FROM texture_categories tc
+                       JOIN categories c ON c.id=tc.category_id
+                       WHERE tc.texture_id=? ORDER BY c.name COLLATE NOCASE""",
+                    (entry["id"],),
+                )
+            ]
+            associations = database.texture_entities(entry["id"])
+            association_labels = [
+                f"{item['name']} ({item['entity_type']}) · {item['role']}"
+                + (f" · {item['usage_context']}" if item["usage_context"] else "")
+                for item in associations
+            ]
+            self._detail_classification.set(
+                f"Categories: {', '.join(categories) or 'none'}\n"
+                f"Entity uses: {'; '.join(association_labels) or 'none'}"
+            )
+        else:
+            self._detail_classification.set("Classification is available in SQLite catalogs.")
         filename = entry["file_name"]
         serial = entry.get("game_serial", "")
         conflicts = conflicting_database_titles(serial)
@@ -4068,12 +5004,28 @@ class TextureDatabaseApp:
             }.get(entry.get("source_kind", ""), "Unknown")),
             ("serial_candidates", _serial_candidates_label(entry.get("path", ""))),
             ("title_conflicts", conflict_label),
+            ("pcsx2_identifier", entry.get("pcsx2_identifier") or ""),
+            ("decoded_pixel_hash", entry.get("decoded_pixel_hash") or ""),
+            ("rgb_hash", entry.get("rgb_hash") or ""),
+            ("alpha_hash", entry.get("alpha_hash") or ""),
+            ("perceptual_hash", entry.get("perceptual_hash") or ""),
+            ("image_format", entry.get("image_format") or ""),
+            ("release_evidence", " · ".join(filter(None, (
+                entry.get("region", ""),
+                f"Revision {entry['revision']}" if entry.get("revision") else "",
+                f"CRC {entry['executable_crc']}" if entry.get("executable_crc") else "",
+            )))),
         ):
             if field in reference_vars:
                 reference_vars[field].set(value)
         self.alpha_notes_text.delete("1.0", "end")
         self.alpha_notes_text.insert("1.0", entry["alpha_notes"])
         self._detail_baseline = self._detail_values()
+        self._cancel_thumbnail_requests("main-detail")
+        self._detail_preview_image = None
+        self._queue_local_preview(
+            "main-detail", entry["id"], Path(entry["path"]), 240,
+        )
 
     def _matching_texture_count(self) -> int:
         database = self._active_sqlite_catalog()
@@ -4082,10 +5034,12 @@ class TextureDatabaseApp:
         _rows, count = database.query_page(
             query=self.search_var.get(),
             game_identity=self._sqlite_game_filters.get(self.game_filter.get()),
+            release_id=self._sqlite_release_filters.get(self.release_filter.get()),
             folder=self.folder_filter.get(),
             unfiled_label=UNFILED_LABEL,
             dimensions=self.dimension_filter.get(),
             missing_serial_only=self.missing_serial_only.get(),
+            unclassified_only=self._unclassified_only,
             sort_column=self.sort_column,
             descending=self.sort_descending,
             limit=1,
@@ -4327,6 +5281,14 @@ class TextureDatabaseApp:
     def clear_details(self) -> None:
         self._detail_id = None
         self._detail_baseline = None
+        self._cancel_thumbnail_requests("main-detail")
+        self._detail_preview_image = None
+        if hasattr(self, "_detail_preview_canvas"):
+            self._set_preview_canvas_text(
+                self._detail_preview_canvas, "Select a texture for a local preview."
+            )
+        if hasattr(self, "_detail_classification"):
+            self._detail_classification.set("No categories or entity associations.")
         for variable in self.detail_vars.values():
             variable.set("")
         for variable in getattr(self, "reference_vars", {}).values():

@@ -633,7 +633,7 @@ class SQLiteCatalogTests(unittest.TestCase):
             game_serial="SLES-54321", region="PAL", revision="2.00",
             file_name="other-stone.png", pcsx2_identifier="other-stone-target",
             decoded_pixel_hash="f" * 64, file_sha256="2" * 64,
-            description="Portable metadata for a windmill", path="",
+            description="Portable metadata for a windmill", folder="", path="",
         )
         with SQLiteCatalog(self.path) as catalog:
             catalog.import_records([first_record, second_record])
@@ -662,6 +662,7 @@ class SQLiteCatalogTests(unittest.TestCase):
             )
             category = catalog.add_category("Architecture")
             catalog.set_texture_category("spyro-roof", category)
+            catalog.assign_entity_category(house, category)
 
             self.assertEqual(catalog.universal_search("Purple Dragon")["Entities"]["total"], 1)
             self.assertEqual(catalog.universal_search("Tor's House")["Entities"]["items"][0]["id"],
@@ -671,6 +672,10 @@ class SQLiteCatalogTests(unittest.TestCase):
             self.assertEqual(catalog.universal_search("Roof")["Textures"]["items"][0]["id"],
                              "spyro-roof")
             self.assertEqual(catalog.universal_search("Architecture")["Textures"]["total"], 1)
+            self.assertIn(
+                house,
+                {row["id"] for row in catalog.universal_search("Architecture")["Entities"]["items"]},
+            )
             self.assertEqual(
                 catalog.universal_search("replacement-roof-001.png")["Textures"]["items"][0]["id"],
                 "spyro-roof",
@@ -715,6 +720,21 @@ class SQLiteCatalogTests(unittest.TestCase):
             releases = catalog.game_release_choices(("serial", "SLUS-12345"))
             self.assertEqual([release["id"] for release in releases], [spyro_game_id])
             self.assertIn("NTSC-U", releases[0]["label"])
+            release_rows, release_count = catalog.query_page(
+                release_id=spyro_game_id, limit=10
+            )
+            self.assertEqual(release_count, 1)
+            self.assertEqual(release_rows[0]["id"], "spyro-roof")
+            unclassified_rows, unclassified_count = catalog.query_page(
+                unclassified_only=True, limit=10
+            )
+            self.assertEqual(unclassified_count, 1)
+            self.assertEqual(unclassified_rows[0]["id"], "other-roof")
+            collections = catalog.collection_choices()
+            self.assertEqual(
+                {row["label"]: row["texture_count"] for row in collections},
+                {"World/Trees": 1, "(Unfiled)": 1},
+            )
 
     def test_query_page_filters_sorts_and_returns_only_requested_rows(self):
         records = [
@@ -1631,6 +1651,67 @@ class SQLiteCatalogTests(unittest.TestCase):
                 for table in before
             })
             self.assertNotEqual(source.get_texture("source-texture")["path"], "")
+
+    def test_merge_revision_history_uses_fixed_timestamps_and_is_idempotent(self):
+        source_path = Path(self.temporary.name) / "fixed-timestamps-source.sqlite"
+        with SQLiteCatalog(self.path) as target, SQLiteCatalog(source_path) as source:
+            source.register_contributor("time-author", "Timestamp Curator")
+            source.import_records([self.record(id="time-texture")])
+            source.record_revision(
+                "time-texture", {"note": "fixed texture revision"},
+                contributor_id="time-author",
+            )
+            source.connection.execute(
+                "UPDATE record_revisions SET created_at=? WHERE texture_id=?",
+                ("2024-01-02T03:04:05Z", "time-texture"),
+            )
+            entity_id = source.create_entity(
+                "Deterministic entity", "Object", contributor_id="time-author",
+            )
+            source.update_entity(entity_id, description="A later, fixed revision")
+            source.connection.execute(
+                "UPDATE entity_revisions SET created_at=? WHERE entity_id=? AND revision=1",
+                ("2024-01-01T03:04:05Z", entity_id),
+            )
+            source.connection.execute(
+                "UPDATE entity_revisions SET created_at=? WHERE entity_id=? AND revision=2",
+                ("2024-01-03T03:04:05Z", entity_id),
+            )
+            source.connection.commit()
+
+            target.merge_from(source)
+            target_entity = target.search_entities("Deterministic entity")[0][0]
+            texture_revisions = target.revision_history("time-texture")
+            entity_revisions = [
+                dict(row) for row in target.connection.execute(
+                    """SELECT created_at FROM entity_revisions WHERE entity_id=?
+                       ORDER BY revision""",
+                    (target_entity["id"],),
+                )
+            ]
+            self.assertEqual(
+                [item["created_at"] for item in texture_revisions],
+                ["2024-01-02T03:04:05Z"],
+            )
+            self.assertEqual(
+                [item["created_at"] for item in entity_revisions],
+                ["2024-01-01T03:04:05Z", "2024-01-03T03:04:05Z"],
+            )
+            counts_before = (
+                len(texture_revisions), len(entity_revisions),
+            )
+            target.merge_from(source)
+            entity_revisions_after = target.connection.execute(
+                "SELECT COUNT(*) FROM entity_revisions WHERE entity_id=?",
+                (target_entity["id"],),
+            ).fetchone()[0]
+            self.assertEqual(
+                (
+                    len(target.revision_history("time-texture")),
+                    entity_revisions_after,
+                ),
+                counts_before,
+            )
 
     def test_merge_remaps_identical_custom_vocabulary_and_all_references(self):
         source_path = Path(self.temporary.name) / "vocabulary-source.sqlite"
