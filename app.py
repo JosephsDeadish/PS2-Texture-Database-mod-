@@ -871,19 +871,18 @@ class TextureCatalog:
             for serial, names in titles.items() if len(names) == 1
         }
 
-    def scan(
-        self, root: str | Path, game: str, include_replacements: bool = False,
+    @staticmethod
+    def scan_entries(
+        root: str | Path, game: str, include_replacements: bool = False,
         title_suggestions: dict[str, str] | None = None,
-        dumps_only: bool = False,
-        progress_callback: Any | None = None,
-        cancel_event: Any | None = None,
-    ) -> tuple[int, int]:
+        dumps_only: bool = False, progress_callback: Any | None = None,
+        cancel_event: Any | None = None, skipped: list[int] | None = None,
+    ) -> Iterator[dict[str, Any]]:
         root_path = Path(root).expanduser().resolve()
         if not root_path.is_dir():
             raise ValueError(f"Folder does not exist: {root_path}")
-        catalog_titles = (self.serial_title_suggestions() if title_suggestions is None
-                          else dict(title_suggestions))
-        added = skipped = 0
+        catalog_titles = dict(title_suggestions or {})
+        skipped = skipped if skipped is not None else [0]
         processed = 0
         for path in root_path.rglob("*"):
             if cancel_event is not None and cancel_event.is_set():
@@ -897,17 +896,24 @@ class TextureCatalog:
                 source_kind = classify_folder(path.parent) or ""
                 if ((dumps_only and source_kind != "dump")
                         or (source_kind == "replacement" and not include_replacements)):
-                    skipped += 1
+                    skipped[0] += 1
                     continue
                 stat = path.stat()
                 metadata = image_metadata(path)
                 folder = path.parent.relative_to(root_path).as_posix()
+                path_serials = extract_serials(str(path.parent))
+                selected_serial = extract_serial(game)
                 serial = extract_serial(path.parent)
+                identity_conflict = len(path_serials) > 1 or bool(
+                    serial and selected_serial and serial != selected_serial
+                )
+                if not identity_conflict:
+                    serial = serial or selected_serial
                 texture_game = (
                     (_suggest_game_title(serial, path.parent, catalog_titles) or "Unassigned")
                     if game == AUTO_DETECT_GAME else game
                 )
-                entry, was_added = self.add({
+                entry = _clean_entry({
                     "game": texture_game,
                     "game_serial": serial or "",
                     "source_kind": source_kind,
@@ -920,11 +926,30 @@ class TextureCatalog:
                     "file_size": stat.st_size,
                     "sha256": _file_sha256(path),
                 })
-                added += int(was_added)
-                skipped += int(not was_added)
+                entry["scan_identity_conflict"] = identity_conflict
+                yield entry
             except OSError:
-                skipped += 1
-        return added, skipped
+                skipped[0] += 1
+
+    def scan(
+        self, root: str | Path, game: str, include_replacements: bool = False,
+        title_suggestions: dict[str, str] | None = None,
+        dumps_only: bool = False,
+        progress_callback: Any | None = None,
+        cancel_event: Any | None = None,
+    ) -> tuple[int, int]:
+        catalog_titles = (self.serial_title_suggestions() if title_suggestions is None
+                          else title_suggestions)
+        skipped = [0]
+        added = 0
+        for entry in self.scan_entries(
+            root, game, include_replacements, catalog_titles, dumps_only,
+            progress_callback, cancel_event, skipped,
+        ):
+            _, was_added = self.add(entry)
+            added += int(was_added)
+            skipped[0] += int(not was_added)
+        return added, skipped[0]
 
     def merge(self, other: "TextureCatalog") -> tuple[int, int]:
         self._reindex()
@@ -1344,7 +1369,7 @@ class TextureDatabaseApp:
         self._detail_baseline: tuple[str, ...] | None = None
         self._view_state: tuple[Any, ...] | None = None
         self._scan_active = False
-        self._scan_results: queue.Queue[tuple[TextureCatalog | None, int, Exception | None]] = queue.Queue()
+        self._scan_results: queue.Queue[tuple[Any, int, Exception | None]] = queue.Queue()
         self._scan_progress: queue.Queue[int] = queue.Queue()
         self._scan_cancel_event = threading.Event()
         self._comparison_texts: set[Any] = set()
@@ -8427,19 +8452,20 @@ class TextureDatabaseApp:
         serial = extract_serial(folder)
         suggested_game = _suggest_game_title(serial, folder, catalog_titles) or AUTO_DETECT_GAME
         game = simpledialog.askstring(
-            "Game name", "Enter a game name, or use auto-detect for folders containing multiple games:",
+            "Game name", "Enter a game name or serial, or use auto-detect for folders containing multiple games:",
             initialvalue=suggested_game, parent=self.root,
         )
         if not game or not game.strip():
             return
         self._scan_title_suggestions = self._title_suggestions()
+        self._scan_use_sqlite = self._active_sqlite_catalog() is not None
         self._scan_include_replacements = (
             self.include_replacements.get() if hasattr(self, "include_replacements") else False
         )
         self._scan_dumps_only = self.dumps_only.get() if hasattr(self, "dumps_only") else False
         self._scan_active = True
         self._scan_cancel_event = threading.Event()
-        self._scan_progress = queue.Queue()
+        self._scan_progress = queue.Queue(maxsize=1)
         self.scan_button.configure(state="disabled")
         if hasattr(self, "cancel_scan_button"):
             self.cancel_scan_button.configure(state="normal")
@@ -8473,16 +8499,40 @@ class TextureDatabaseApp:
         self.status.set("Canceling scan… The current file operation will finish first.")
 
     def _scan_folder_worker(self, folder: str, game: str) -> None:
+        def progress(processed: int) -> None:
+            try:
+                self._scan_progress.put_nowait(processed)
+            except queue.Full:
+                pass
+
+        spool = None
         try:
+            if getattr(self, "_scan_use_sqlite", False):
+                spool = tempfile.TemporaryFile(mode="w+t", encoding="utf-8")
+                skipped = [0]
+                for entry in TextureCatalog.scan_entries(
+                    folder, game,
+                    include_replacements=getattr(self, "_scan_include_replacements", False),
+                    title_suggestions=getattr(self, "_scan_title_suggestions", {}),
+                    dumps_only=getattr(self, "_scan_dumps_only", False),
+                    progress_callback=progress,
+                    cancel_event=self._scan_cancel_event, skipped=skipped,
+                ):
+                    spool.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                spool.seek(0)
+                self._scan_results.put((spool, skipped[0], None))
+                return
             scanned = TextureCatalog()
             _, skipped = scanned.scan(
                 folder, game, include_replacements=getattr(self, "_scan_include_replacements", False),
                 title_suggestions=getattr(self, "_scan_title_suggestions", {}),
                 dumps_only=getattr(self, "_scan_dumps_only", False),
-                progress_callback=self._scan_progress.put,
+                progress_callback=progress,
                 cancel_event=self._scan_cancel_event,
             )
         except Exception as error:
+            if spool is not None:
+                spool.close()
             self._scan_results.put((None, 0, error))
             return
         self._scan_results.put((scanned, skipped, None))
@@ -8508,6 +8558,8 @@ class TextureDatabaseApp:
         self.scan_button.configure(state="normal")
         self._scan_active = False
         if self._scan_cancel_event.is_set():
+            if scanned is not None and not isinstance(scanned, TextureCatalog):
+                scanned.close()
             self.status.set("Scan canceled. No scan results were added to the database.")
             return
         if error is not None:
@@ -8515,6 +8567,8 @@ class TextureDatabaseApp:
             messagebox.showerror("Could not scan folder", str(error), parent=self.root)
             return
         if not self._confirm_detail_draft():
+            if scanned is not None and not isinstance(scanned, TextureCatalog):
+                scanned.close()
             self.status.set("Scan results discarded; texture detail edits were left unchanged.")
             return
         assert scanned is not None

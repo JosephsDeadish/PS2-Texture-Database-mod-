@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+from dataclasses import dataclass, field
 import hashlib
 import json
 import posixpath
@@ -42,6 +43,29 @@ RELATIVE_PATH_RE = re.compile(
     r"(?<![\w:/\\])(?:\.\.?[\\/])?(?:[\w.-]+[\\/])+[\w.-]+\.[A-Za-z0-9]{1,10}"
     r"(?=$|[\s,;)\]—–])"
 )
+
+
+@dataclass(frozen=True)
+class ScanDecision:
+    record_number: int
+    action: str
+    reason: str
+    texture_id: str | None = None
+
+
+@dataclass
+class ScanImportResult:
+    imported: int = 0
+    recognized: int = 0
+    skipped: int = 0
+    ambiguous: int = 0
+    conflicts: int = 0
+    decisions: list[ScanDecision] = field(default_factory=list)
+    undo_token: str | None = None
+
+
+class ScanCancelled(InterruptedError):
+    """Raised when a local scan import is cancelled and rolled back."""
 
 
 def _json(value: Any) -> str:
