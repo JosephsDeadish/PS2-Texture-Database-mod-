@@ -3180,6 +3180,52 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.assertIn("PAL", self.window.release_filter.get())
         self.assertEqual(self.window.table.get_children(), ("spyro-pal",))
 
+    def test_collection_selector_searches_and_pages_beyond_500(self):
+        database = self.window.sqlite_catalog
+        database.import_records([
+            self.record(id="collection-texture", file_name="collection.png", related=[]),
+        ])
+        connection = database.connection
+        entity_type = connection.execute("SELECT id FROM entity_types LIMIT 1").fetchone()[0]
+        role = connection.execute("SELECT id FROM texture_roles LIMIT 1").fetchone()[0]
+        connection.executemany(
+            "INSERT INTO entities(id,entity_type_id,name) VALUES(?,?,?)",
+            ((f"entity-{i}", entity_type, f"Object {i:03d}") for i in range(525)),
+        )
+        connection.executemany(
+            """INSERT INTO texture_entity_associations(id,texture_id,entity_id,role_id)
+               VALUES(?,?,?,?)""",
+            ((f"association-{i}", "collection-texture", f"entity-{i}", role)
+             for i in range(525)),
+        )
+        connection.commit()
+
+        with patch.object(database, "search_collections", wraps=database.search_collections) as search:
+            self.window.open_collections()
+            self.assertEqual(len(self.window._universal_result_rows), 25)
+            self.assertEqual(search.call_args.kwargs, {"limit": 25, "offset": 0})
+            self.window._page_universal_search(1)
+            self.assertEqual(search.call_args.kwargs, {"limit": 25, "offset": 25})
+            self.assertEqual(len(self.window._universal_result_rows), 25)
+            self.window._collection_search_var.set("OBJECT 524")
+            self.window._search_collections()
+            self.assertEqual(self.window._universal_page, 0)
+            self.assertEqual(search.call_args.kwargs, {"limit": 25, "offset": 0})
+            self.assertIn("1 of 1", self.window._universal_page_status.get())
+            iid = next(iter(self.window._universal_result_rows))
+            self.window._universal_results.selection_set(iid)
+            self.window.open_universal_result()
+            self.assertEqual(self.window._virtual_collection_filter, ("entity", "entity-524"))
+            self.assertEqual(self.window.table.get_children(), ("collection-texture",))
+
+        self.window.open_collections()
+        self.window._collection_search_var.set("no such collection")
+        self.window._search_collections()
+        self.assertEqual(self.window._universal_results.get_children(), ())
+        self.assertIn("0 of 0", self.window._universal_page_status.get())
+        self.window.run_universal_search()
+        self.assertFalse(self.window._browsing_collections)
+
     def test_workspace_collections_unclassified_and_community_routes_are_real(self):
         database = self.window.sqlite_catalog
         database.import_records([

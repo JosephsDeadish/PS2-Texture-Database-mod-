@@ -2723,6 +2723,19 @@ class TextureDatabaseApp:
             self._universal_release_picker,
             "Limit results to one regional release and revision.",
         )
+        self._collection_search_frame = ttk.Frame(self._universal_search_frame)
+        ttk.Label(self._collection_search_frame, text="Search collections").pack(side="left")
+        self._collection_search_var = tk.StringVar()
+        collection_search_entry = ttk.Entry(
+            self._collection_search_frame, textvariable=self._collection_search_var, width=35,
+        )
+        collection_search_entry.pack(side="left", padx=5)
+        collection_search_entry.bind(
+            "<Return>", lambda _event: self._search_collections()
+        )
+        ttk.Button(
+            self._collection_search_frame, text="Search", command=self._search_collections,
+        ).pack(side="left")
         self._universal_game_filter_ids: dict[str, tuple[str, str]] = {}
         self._universal_release_filter_ids: dict[str, str] = {}
 
@@ -2782,6 +2795,7 @@ class TextureDatabaseApp:
         self._universal_result_rows: dict[str, dict[str, Any]] = {}
         self._universal_page = 0
         self._universal_page_size = 25
+        self._browsing_collections = False
         self._apply_theme()
 
     def _toggle_advanced_details(self) -> None:
@@ -2839,6 +2853,8 @@ class TextureDatabaseApp:
             if not self._confirm_detail_draft():
                 return
             self._show_universal_search_workspace()
+        self._browsing_collections = False
+        self._collection_search_frame.pack_forget()
         self._universal_search_filters_frame.pack(
             fill="x", pady=(0, 6), before=self._universal_results,
         )
@@ -2945,7 +2961,10 @@ class TextureDatabaseApp:
 
     def _page_universal_search(self, delta: int) -> None:
         self._universal_page = max(0, self._universal_page + delta)
-        self.run_universal_search(reset=False)
+        if self._browsing_collections:
+            self._search_collections(reset=False)
+        else:
+            self.run_universal_search(reset=False)
 
     def clear_universal_search(self) -> None:
         self.universal_search_var.set("")
@@ -2972,6 +2991,9 @@ class TextureDatabaseApp:
         if selected is None:
             return "break"
         record, kind = selected["record"], selected["type"]
+        if kind == "Collections":
+            self._copy_to_clipboard(str(record["collection"]["label"]))
+            return "break"
         value = (
             record.get("disc_serial") or record.get("name") or record.get("file_name")
             if kind == "Games" else record.get("name") or record.get("file_name")
@@ -3141,10 +3163,34 @@ class TextureDatabaseApp:
                 return
             self._show_universal_search_workspace()
         self._universal_search_filters_frame.pack_forget()
+        self._collection_search_frame.pack(
+            fill="x", pady=(0, 6), before=self._universal_results,
+        )
+        self._browsing_collections = True
+        self._collection_search_var.set("")
+        self._search_collections()
+
+    def _search_collections(self, *, reset: bool = True) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            return
+        if reset:
+            self._universal_page = 0
+        choices, total = database.search_collections(
+            self._collection_search_var.get(),
+            limit=self._universal_page_size,
+            offset=self._universal_page * self._universal_page_size,
+        )
+        if not choices and total and self._universal_page:
+            self._universal_page = (total - 1) // self._universal_page_size
+            choices, total = database.search_collections(
+                self._collection_search_var.get(),
+                limit=self._universal_page_size,
+                offset=self._universal_page * self._universal_page_size,
+            )
         self._universal_browse_title.set("Collections · virtual texture folders")
         self._universal_results.delete(*self._universal_results.get_children())
         self._universal_result_rows.clear()
-        choices = database.collection_choices()
         for index, collection in enumerate(choices):
             iid = f"collection:{index}"
             self._universal_result_rows[iid] = {
@@ -3155,11 +3201,15 @@ class TextureDatabaseApp:
                 values=(collection["kind"].title(), collection["label"], "—", "—",
                         f"{collection['texture_count']:,} textures"),
             )
-        self._universal_page_status.set(
-            f"{len(choices):,} folders and metadata-based virtual collections"
+        start = self._universal_page * self._universal_page_size + 1 if choices else 0
+        end = self._universal_page * self._universal_page_size + len(choices) if choices else 0
+        self._universal_page_status.set(f"Showing {start:,}–{end:,} of {total:,} collections")
+        self._universal_previous.configure(
+            state="normal" if self._universal_page else "disabled"
         )
-        self._universal_previous.configure(state="disabled")
-        self._universal_next.configure(state="disabled")
+        self._universal_next.configure(
+            state="normal" if end < total else "disabled"
+        )
         self._update_universal_result_actions()
 
     def open_collection(self, folder: str, label: str | None = None) -> None:
@@ -5358,6 +5408,8 @@ class TextureDatabaseApp:
             database.discard_undo_capture(action[2]["token"])
         elif action[0] == "sqlite documentation":
             database.discard_documentation_undo_capture(action[2]["token"])
+        elif action[0] == "recognition scan":
+            database.discard_scanned_import_undo(action[2]["token"])
 
     def _push_sqlite_documentation_delta(self, token: str) -> bool:
         database = self._active_sqlite_catalog()
@@ -6118,6 +6170,18 @@ class TextureDatabaseApp:
                 messagebox.showinfo("Undo", "There is no catalog change to undo.", parent=self.root)
                 return
             _action, texture_id, before, after = history.pop()
+            if _action == "recognition scan":
+                try:
+                    database.undo_scanned_import(before["token"])
+                    database.discard_scanned_import_undo(before["token"])
+                except (ValueError, sqlite3.Error) as error:
+                    history.append((_action, texture_id, before, after))
+                    messagebox.showerror("Could not undo scan", str(error), parent=self.root)
+                    return
+                self._sqlite_dirty = True
+                self.clear_details()
+                self.refresh()
+                return
             if _action == "sqlite delta":
                 token = before["token"]
                 try:
@@ -8573,6 +8637,69 @@ class TextureDatabaseApp:
             return
         assert scanned is not None
         database = self._active_sqlite_catalog()
+        if database is not None and not isinstance(scanned, TextureCatalog):
+            try:
+                result = database.integrate_scanned_records(
+                    (json.loads(line) for line in scanned),
+                    cancel_check=self._scan_cancel_event,
+                )
+            except InterruptedError:
+                scanned.close()
+                self.status.set("Scan canceled. No scan results were added to the database.")
+                return
+            except (OSError, ValueError, sqlite3.Error) as error:
+                scanned.close()
+                self.status.set(f"Could not add scan results: {error}")
+                messagebox.showerror("Could not add scan results", str(error), parent=self.root)
+                return
+            if result.undo_token:
+                self._sqlite_undo_history.append((
+                    "recognition scan", "", {"token": result.undo_token}, {},
+                ))
+                for action in self._sqlite_redo_history:
+                    self._discard_sqlite_history_action(database, action)
+                self._sqlite_redo_history.clear()
+                while len(self._sqlite_undo_history) > 50:
+                    self._discard_sqlite_history_action(database, self._sqlite_undo_history.pop(0))
+                self._sqlite_dirty = True
+            review = [
+                decision for decision in result.decisions
+                if decision.action in ("ambiguous", "conflict", "skipped")
+            ][:25]
+            names: dict[int, str] = {}
+            try:
+                if review:
+                    scanned.seek(0)
+                    wanted = {decision.record_number for decision in review}
+                    for number, line in enumerate(scanned, start=1):
+                        if number in wanted:
+                            names[number] = str(json.loads(line).get("path", ""))
+                            if len(names) == len(wanted):
+                                break
+            except (OSError, ValueError):
+                pass
+            finally:
+                scanned.close()
+            self.refresh()
+            details = ""
+            if review:
+                details = "\n\nReview (select the catalog texture and use Relink File):\n" + "\n".join(
+                    f"{names.get(item.record_number, 'File ' + str(item.record_number))}: {item.reason}"
+                    for item in review
+                )
+                if result.ambiguous + result.conflicts + result.skipped > len(review):
+                    details += "\nAdditional review details are not shown."
+            messagebox.showinfo(
+                "Scan complete",
+                f"Recognized {result.recognized}; added {result.imported}; "
+                f"ambiguous {result.ambiguous}; conflicting {result.conflicts}; "
+                f"skipped {result.skipped + skipped}.\n\n"
+                "Recognition uses the game serial and exact replacement identity; "
+                "existing available files and catalog metadata are retained."
+                f"{details}",
+                parent=self.root,
+            )
+            return
         if database is not None:
             existing_folders = {
                 row["name"] for row in database.connection.execute("SELECT name FROM folders")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 from dataclasses import dataclass, field
+import heapq
 import hashlib
 import json
 import posixpath
@@ -60,8 +61,20 @@ class ScanImportResult:
     skipped: int = 0
     ambiguous: int = 0
     conflicts: int = 0
+    total_scanned: int = 0
     decisions: list[ScanDecision] = field(default_factory=list)
+    decisions_omitted: int = 0
     undo_token: str | None = None
+
+
+SCAN_DECISION_LIMIT = 500
+SCAN_DECISION_PRIORITY = {
+    "conflict": 3,
+    "ambiguous": 3,
+    "skipped": 2,
+    "recognized": 1,
+    "imported": 1,
+}
 
 
 class ScanCancelled(InterruptedError):
@@ -955,6 +968,790 @@ class SQLiteCatalog:
         return count
 
     @staticmethod
+    def _scan_cancelled(cancel_check: Any) -> bool:
+        if cancel_check is None:
+            return False
+        if callable(cancel_check):
+            return bool(cancel_check())
+        is_set = getattr(cancel_check, "is_set", None)
+        if not callable(is_set):
+            raise TypeError("cancel_check must be a predicate or an event with is_set().")
+        return bool(is_set())
+
+    @staticmethod
+    def _scan_release_status(
+        scanned: dict[str, Any], catalog_game: sqlite3.Row | dict[str, Any]
+    ) -> str:
+        incomplete = False
+        for field in ("executable_crc", "region", "revision"):
+            incoming = scanned[field]
+            existing = catalog_game[field]
+            if incoming and existing and incoming.casefold() != existing.casefold():
+                return "conflict"
+            if bool(incoming) != bool(existing):
+                incomplete = True
+        return "incomplete" if incomplete else "match"
+
+    def _scan_game_title_conflicts(
+        self, record: dict[str, Any], game: sqlite3.Row | dict[str, Any]
+    ) -> bool:
+        title = record["game"].strip()
+        if not title or title.casefold() == "unassigned":
+            return False
+        if re.sub(r"[\s_.-]", "", title).upper() == re.sub(
+            r"[\s_.-]", "", game["disc_serial"]
+        ).upper():
+            return False
+        try:
+            from game_identity import known_title
+
+            bundled_title = known_title(game["disc_serial"])
+        except (ImportError, OSError, UnicodeError, ValueError):
+            bundled_title = None
+        if bundled_title and title.casefold() == bundled_title.casefold():
+            return False
+        return self.connection.execute(
+            "SELECT 1 FROM game_titles WHERE game_id=? AND normalized_title=?",
+            (game["id"], title.casefold()),
+        ).fetchone() is None
+
+    def integrate_scanned_records(
+        self,
+        records: Iterable[dict[str, Any]],
+        *,
+        cancel_check: Any = None,
+    ) -> ScanImportResult:
+        """Recognize or add local scan entries using serial and explicit replacement identity.
+
+        Incoming rows are staged in SQLite, so one-shot iterables such as JSONL readers are
+        supported without building a second in-memory copy. Existing texture metadata and
+        hashes are never merged from scan rows; a recognized row may only repair a missing
+        or unavailable local path.
+        """
+        result = ScanImportResult()
+        token = uuid.uuid4().hex
+        retained_decisions: dict[int, ScanDecision] = {}
+        decision_heap: list[tuple[int, int, int, ScanDecision]] = []
+
+        def decide(number: int, action: str, reason: str, texture_id: str | None = None) -> None:
+            decision = ScanDecision(number, action, reason, texture_id)
+            result.total_scanned += 1
+            heap_item = (
+                SCAN_DECISION_PRIORITY[action], -number, number, decision,
+            )
+            if len(decision_heap) < SCAN_DECISION_LIMIT:
+                heapq.heappush(decision_heap, heap_item)
+                retained_decisions[number] = decision
+            else:
+                if heap_item[:2] > decision_heap[0][:2]:
+                    removed = heapq.heapreplace(decision_heap, heap_item)
+                    retained_decisions.pop(removed[2], None)
+                    retained_decisions[number] = decision
+                result.decisions_omitted += 1
+            if action == "imported":
+                result.imported += 1
+            elif action == "recognized":
+                result.recognized += 1
+            elif action == "ambiguous":
+                result.ambiguous += 1
+            elif action == "conflict":
+                result.conflicts += 1
+            else:
+                result.skipped += 1
+
+        def cancelled() -> None:
+            if self._scan_cancelled(cancel_check):
+                raise ScanCancelled("Scan integration cancelled; no changes were committed.")
+
+        with self.transaction() as connection:
+            connection.execute(
+                """CREATE TEMP TABLE IF NOT EXISTS scan_import_input(
+                       action_id TEXT NOT NULL, record_number INTEGER NOT NULL,
+                       record_json TEXT, serial_key TEXT NOT NULL DEFAULT '',
+                       target_identifier TEXT NOT NULL DEFAULT '',
+                       target_filename TEXT NOT NULL DEFAULT '',
+                       release_key TEXT NOT NULL DEFAULT '',
+                       content_key TEXT NOT NULL DEFAULT '',
+                       PRIMARY KEY(action_id,record_number)
+                   )"""
+            )
+            connection.execute(
+                """CREATE TEMP TABLE IF NOT EXISTS scan_import_groups(
+                       action_id TEXT NOT NULL, serial_key TEXT NOT NULL,
+                       target_identifier TEXT NOT NULL, target_filename TEXT NOT NULL,
+                       record_count INTEGER NOT NULL, release_count INTEGER NOT NULL,
+                       content_count INTEGER NOT NULL,
+                       handled INTEGER NOT NULL DEFAULT 0,
+                       PRIMARY KEY(action_id,serial_key,target_identifier,target_filename)
+                   )"""
+            )
+            connection.execute(
+                """CREATE TEMP TABLE IF NOT EXISTS scan_import_relationships(
+                       action_id TEXT NOT NULL, source_id TEXT NOT NULL,
+                       target_id TEXT NOT NULL, relation_type TEXT NOT NULL,
+                       PRIMARY KEY(action_id,source_id,target_id,relation_type)
+                   )"""
+            )
+            connection.execute(
+                """CREATE TEMP TABLE IF NOT EXISTS scan_missing_relationships(
+                       action_id TEXT NOT NULL, source_id TEXT NOT NULL,
+                       PRIMARY KEY(action_id,source_id)
+                   )"""
+            )
+            connection.execute(
+                """CREATE TEMP TABLE IF NOT EXISTS scan_undo_paths(
+                       action_id TEXT NOT NULL, texture_id TEXT NOT NULL,
+                       before_path TEXT NOT NULL, after_path TEXT NOT NULL,
+                       PRIMARY KEY(action_id,texture_id)
+                   )"""
+            )
+            connection.execute(
+                """CREATE TEMP TABLE IF NOT EXISTS scan_undo_added(
+                       action_id TEXT NOT NULL, texture_id TEXT NOT NULL,
+                           game_id TEXT NOT NULL, record_number INTEGER NOT NULL,
+                           after_json TEXT,
+                       PRIMARY KEY(action_id,texture_id)
+                   )"""
+            )
+            connection.execute(
+                """CREATE TEMP TABLE IF NOT EXISTS scan_undo_games(
+                       action_id TEXT NOT NULL, game_id TEXT NOT NULL,
+                       PRIMARY KEY(action_id,game_id)
+                   )"""
+            )
+            connection.execute(
+                """CREATE TEMP TABLE IF NOT EXISTS scan_undo_folders(
+                       action_id TEXT NOT NULL, name TEXT NOT NULL,
+                       PRIMARY KEY(action_id,name)
+                   )"""
+            )
+            connection.execute(
+                """CREATE TEMP TABLE IF NOT EXISTS scan_undo_assets(
+                       action_id TEXT NOT NULL, asset_id TEXT NOT NULL,
+                       PRIMARY KEY(action_id,asset_id)
+                   )"""
+            )
+            connection.execute(
+                """CREATE TEMP TABLE IF NOT EXISTS scan_undo_relationships(
+                       action_id TEXT NOT NULL, source_id TEXT NOT NULL,
+                       target_id TEXT NOT NULL, relation_type TEXT NOT NULL,
+                       PRIMARY KEY(action_id,source_id,target_id,relation_type)
+                   )"""
+            )
+            cancelled()
+            for number, raw in enumerate(records, start=1):
+                cancelled()
+                if not isinstance(raw, dict):
+                    decide(number, "skipped", "Scan entry is not a record object.")
+                    continue
+                try:
+                    identity_conflict = _optional_bool(raw.get("scan_identity_conflict")) is True
+                except ValueError:
+                    identity_conflict = True
+                if identity_conflict:
+                    decide(
+                        number, "conflict",
+                        "The scan entry has conflicting folder or selected-game serial evidence.",
+                    )
+                    continue
+                try:
+                    record = _clean_record(raw)
+                    if not record["game_serial"]:
+                        raise ValueError("A game serial is required for automatic recognition.")
+                    if not record["pcsx2_identifier"]:
+                        raise ValueError(
+                            "A PCSX2 replacement identifier is required."
+                        )
+                    if (
+                        not record["pcsx2_identifier_explicit"]
+                        and record["pcsx2_identifier"].casefold()
+                        != Path(record["file_name"]).stem.casefold()
+                    ):
+                        raise ValueError(
+                            "An inferred PCSX2 identifier must match the scanned filename stem."
+                        )
+                    if not isinstance(record["related"], (list, tuple)):
+                        raise ValueError("related must be a list of texture relationships.")
+                    if record["variant_of"] and not isinstance(record["variant_of"], str):
+                        raise ValueError("variant_of must be a texture identifier.")
+                    for related in record["related"]:
+                        if (
+                            not isinstance(related, dict)
+                            or not related.get("id")
+                            or not related.get("relation")
+                        ):
+                            raise ValueError("Each related texture requires id and relation.")
+                    record_json = _json(record)
+                except (KeyError, TypeError, ValueError, OverflowError) as error:
+                    decide(number, "skipped", f"Scan entry is incomplete or invalid: {error}")
+                    continue
+
+                serial_key = record["game_serial"]
+                target_identifier = record["pcsx2_identifier"].casefold()
+                target_filename = record["file_name"].casefold()
+                release_key = _json([
+                    record["executable_crc"].casefold(),
+                    record["region"].casefold(),
+                    record["revision"].casefold(),
+                ])
+                content_key = (
+                    _json([record[field] for field in HASH_FIELDS])
+                    if any(record[field] for field in HASH_FIELDS)
+                    else f"path:{_path_key(record['path'])}"
+                )
+                connection.execute(
+                    """INSERT INTO scan_import_input(
+                           action_id,record_number,record_json,serial_key,
+                           target_identifier,target_filename,release_key,content_key
+                       ) VALUES(?,?,?,?,?,?,?,?)""",
+                    (
+                        token, number, record_json, serial_key,
+                        target_identifier, target_filename, release_key, content_key,
+                    ),
+                )
+
+            connection.execute(
+                """INSERT INTO scan_import_groups(
+                       action_id,serial_key,target_identifier,target_filename,
+                       record_count,release_count,content_count
+                   )
+                   SELECT action_id,serial_key,target_identifier,target_filename,
+                          COUNT(*),COUNT(DISTINCT release_key),COUNT(DISTINCT content_key)
+                   FROM scan_import_input WHERE action_id=?
+                   GROUP BY action_id,serial_key,target_identifier,target_filename""",
+                (token,),
+            )
+            staged = connection.execute(
+                """SELECT i.*,g.record_count,g.release_count,g.content_count,g.handled
+                   FROM scan_import_input i
+                   JOIN scan_import_groups g USING(
+                       action_id,serial_key,target_identifier,target_filename
+                   )
+                   WHERE i.action_id=? ORDER BY i.record_number""",
+                (token,),
+            )
+            for staged_row in staged:
+                cancelled()
+                number = staged_row["record_number"]
+                if staged_row["release_count"] > 1:
+                    decide(
+                        number, "conflict",
+                        "Repeated scan entries identify the same replacement target but "
+                        "disagree about release metadata.",
+                    )
+                    continue
+                if staged_row["content_count"] > 1:
+                    decide(
+                        number, "conflict",
+                        "Repeated scan entries identify the same replacement target but "
+                        "contain different or incomplete image-hash evidence.",
+                    )
+                    continue
+                if staged_row["handled"]:
+                    decide(
+                        number, "skipped",
+                        "Duplicate scan entry for a replacement target already processed.",
+                    )
+                    continue
+                connection.execute(
+                    """UPDATE scan_import_groups SET handled=1 WHERE action_id=?
+                       AND serial_key=? AND target_identifier=? AND target_filename=?""",
+                    (
+                        token, staged_row["serial_key"], staged_row["target_identifier"],
+                        staged_row["target_filename"],
+                    ),
+                )
+                record = json.loads(staged_row["record_json"])
+
+                candidate_count = 0
+                matching_count = 0
+                uncertain_count = 0
+                matching_candidate = None
+                for candidate in connection.execute(
+                    """SELECT t.id,t.game_id,t.pcsx2_identifier_explicit,t.local_path,
+                              g.title,g.disc_serial,g.executable_crc,g.region,g.revision
+                       FROM textures t JOIN games g ON g.id=t.game_id
+                       WHERE g.disc_serial=?
+                         AND t.pcsx2_identifier=? COLLATE NOCASE
+                         AND t.pcsx2_filename=? COLLATE NOCASE
+                       ORDER BY t.id""",
+                    (
+                        staged_row["serial_key"], record["pcsx2_identifier"],
+                        record["file_name"],
+                    ),
+                ):
+                    candidate_count += 1
+                    status = self._scan_release_status(record, candidate)
+                    if status == "match":
+                        matching_count += 1
+                        matching_candidate = candidate
+                    elif status == "incomplete":
+                        uncertain_count += 1
+                if candidate_count:
+                    if not matching_count and uncertain_count:
+                        decide(
+                            number, "ambiguous",
+                            "The replacement target matches, but the scan lacks release "
+                            "evidence needed to identify the catalog revision.",
+                        )
+                        continue
+                    if not matching_count:
+                        decide(
+                            number, "conflict",
+                            "The serial and replacement target match, but release metadata "
+                            "conflicts with the catalog.",
+                        )
+                        continue
+                    if matching_count != 1 or uncertain_count:
+                        decide(
+                            number, "ambiguous",
+                            "More than one catalog release could contain this replacement "
+                            "target with the supplied release evidence.",
+                        )
+                        continue
+                    match = matching_candidate
+                    game = connection.execute(
+                        "SELECT id,title,disc_serial,executable_crc,region,revision "
+                        "FROM games WHERE id=?",
+                        (match["game_id"],),
+                    ).fetchone()
+                    if self._scan_game_title_conflicts(record, game):
+                        decide(
+                            number, "conflict",
+                            "The game title conflicts with the catalog title for this serial.",
+                            match["id"],
+                        )
+                        continue
+                    new_path = record["path"]
+                    old_path = match["local_path"]
+                    if (
+                        new_path and new_path != old_path
+                        and not self._file_available(old_path)
+                    ):
+                        connection.execute(
+                            """INSERT INTO scan_undo_paths(
+                                   action_id,texture_id,before_path,after_path
+                               ) VALUES(?,?,?,?)""",
+                            (token, match["id"], old_path, new_path),
+                        )
+                        connection.execute(
+                            "UPDATE textures SET local_path=?,local_path_key=? WHERE id=?",
+                            (new_path, _path_key(new_path), match["id"]),
+                        )
+                    reason = (
+                        "Recognized by normalized game serial and exact explicit PCSX2 "
+                        "replacement identity; existing metadata and hashes were preserved."
+                    )
+                    if new_path and new_path != old_path and self._file_available(old_path):
+                        reason += " The existing local file path is valid and was retained."
+                    elif new_path and new_path != old_path and not old_path:
+                        reason += " The missing local path was linked to the scanned file."
+                    elif new_path and new_path != old_path:
+                        reason += " The unavailable local path was repaired."
+                    else:
+                        reason += " The existing local path was unchanged."
+                    decide(number, "recognized", reason, match["id"])
+                    continue
+
+                game_id = self._game_id(record)
+                exact_game = connection.execute(
+                    """SELECT id,title,disc_serial,executable_crc,region,revision
+                       FROM games WHERE id=? AND disc_serial=?""",
+                    (game_id, staged_row["serial_key"]),
+                ).fetchone()
+                if exact_game is None:
+                    possible_release = next(
+                        (
+                            game for game in connection.execute(
+                                """SELECT id,title,disc_serial,executable_crc,region,revision
+                                   FROM games WHERE disc_serial=?""",
+                                (staged_row["serial_key"],),
+                            )
+                            if self._scan_release_status(record, game) != "conflict"
+                        ),
+                        None,
+                    )
+                    if possible_release is not None:
+                        decide(
+                            number, "ambiguous",
+                            "The serial has an existing release that cannot be distinguished "
+                            "from this scan entry; no new texture was added.",
+                        )
+                        continue
+                existing_id = self._record_by_id(record["id"])
+                if existing_id is not None:
+                    decide(
+                        number, "conflict",
+                        "The scan record ID already belongs to a different catalog texture.",
+                        record["id"],
+                    )
+                    continue
+                existing_game = exact_game
+                if existing_game is not None:
+                    if self._scan_game_title_conflicts(record, existing_game):
+                        decide(
+                            number, "conflict",
+                            "The game title conflicts with the existing release for this serial.",
+                        )
+                        continue
+                    if (
+                        record["game"].casefold() == "unassigned"
+                        or re.sub(r"[\s_.-]", "", record["game"]).upper()
+                        == re.sub(r"[\s_.-]", "", existing_game["disc_serial"]).upper()
+                    ):
+                        record["game"] = existing_game["title"]
+                    else:
+                        try:
+                            from game_identity import known_title
+
+                            bundled_title = known_title(existing_game["disc_serial"])
+                        except (ImportError, OSError, UnicodeError, ValueError):
+                            bundled_title = None
+                        if bundled_title and record["game"].casefold() == bundled_title.casefold():
+                            record["game"] = existing_game["title"]
+                conflicting_game_id = connection.execute(
+                    """SELECT id,disc_serial,executable_crc,region,revision
+                       FROM games WHERE id=?""",
+                    (game_id,),
+                ).fetchone()
+                if conflicting_game_id is not None and (
+                    conflicting_game_id["disc_serial"] != record["game_serial"]
+                    or self._scan_release_status(record, conflicting_game_id) != "match"
+                ):
+                    decide(
+                        number, "conflict",
+                        "The generated release identity collides with different catalog "
+                        "release metadata.",
+                    )
+                    continue
+                if record["folder"] and not connection.execute(
+                    "SELECT 1 FROM folders WHERE name=?", (record["folder"],)
+                ).fetchone():
+                    connection.execute(
+                        """INSERT OR IGNORE INTO scan_undo_folders(action_id,name)
+                           VALUES(?,?)""",
+                        (token, record["folder"]),
+                    )
+                if record["decoded_pixel_hash"] and not connection.execute(
+                    "SELECT 1 FROM visual_assets WHERE decoded_pixel_hash=?",
+                    (record["decoded_pixel_hash"],),
+                ).fetchone():
+                    connection.execute(
+                        """INSERT OR IGNORE INTO scan_undo_assets(action_id,asset_id)
+                           VALUES(?,?)""",
+                        (token, f"pixel:{record['decoded_pixel_hash']}"),
+                    )
+                if connection.execute(
+                    "SELECT 1 FROM games WHERE id=?", (game_id,)
+                ).fetchone() is None:
+                    connection.execute(
+                        "INSERT OR IGNORE INTO scan_undo_games(action_id,game_id) VALUES(?,?)",
+                        (token, game_id),
+                    )
+                self._insert_record(connection, record)
+                connection.execute(
+                    """INSERT INTO scan_undo_added(
+                           action_id,texture_id,game_id,record_number
+                       ) VALUES(?,?,?,?)""",
+                    (token, record["id"], game_id, number),
+                )
+                if record["variant_of"]:
+                    connection.execute(
+                        """INSERT OR IGNORE INTO scan_import_relationships(
+                               action_id,source_id,target_id,relation_type
+                           ) VALUES(?,?,?,'variant_of')""",
+                        (token, record["id"], record["variant_of"]),
+                    )
+                for related in record["related"]:
+                    connection.execute(
+                        """INSERT OR IGNORE INTO scan_import_relationships(
+                               action_id,source_id,target_id,relation_type
+                           ) VALUES(?,?,?,?)""",
+                        (
+                            token, record["id"], str(related["id"]),
+                            str(related["relation"]),
+                        ),
+                    )
+                decide(
+                    number, "imported",
+                    "Added as a new texture under the matching serial and release identity.",
+                    record["id"],
+                )
+
+            for relation in connection.execute(
+                """SELECT source_id,target_id,relation_type
+                   FROM scan_import_relationships WHERE action_id=?""",
+                (token,),
+            ):
+                if relation["source_id"] == relation["target_id"]:
+                    connection.execute(
+                        """INSERT OR IGNORE INTO scan_missing_relationships(
+                               action_id,source_id
+                           ) VALUES(?,?)""",
+                        (token, relation["source_id"]),
+                    )
+                    continue
+                endpoints = connection.execute(
+                    "SELECT COUNT(*) FROM textures WHERE id IN (?,?)",
+                    (relation["source_id"], relation["target_id"]),
+                ).fetchone()[0]
+                if endpoints != (1 if relation["source_id"] == relation["target_id"] else 2):
+                    connection.execute(
+                        """INSERT OR IGNORE INTO scan_missing_relationships(
+                               action_id,source_id
+                           ) VALUES(?,?)""",
+                        (token, relation["source_id"]),
+                    )
+                    continue
+                connection.execute(
+                    """INSERT OR IGNORE INTO texture_relationships(
+                           source_texture_id,target_texture_id,relation_type
+                       ) VALUES(?,?,?)""",
+                    (
+                        relation["source_id"], relation["target_id"],
+                        relation["relation_type"],
+                    ),
+                )
+
+            connection.execute(
+                """INSERT OR IGNORE INTO scan_undo_relationships(
+                       action_id,source_id,target_id,relation_type
+                   )
+                   SELECT ?,r.source_texture_id,r.target_texture_id,r.relation_type
+                   FROM texture_relationships r
+                   WHERE r.source_texture_id IN (
+                       SELECT texture_id FROM scan_undo_added WHERE action_id=?
+                   )""",
+                (token, token),
+            )
+            for row in connection.execute(
+                "SELECT texture_id,record_number FROM scan_undo_added WHERE action_id=?",
+                (token,),
+            ):
+                current = self.get_texture(row["texture_id"])
+                connection.execute(
+                    """UPDATE scan_undo_added SET after_json=?
+                       WHERE action_id=? AND texture_id=?""",
+                    (_json(current), token, row["texture_id"]),
+                )
+                if connection.execute(
+                    """SELECT 1 FROM scan_missing_relationships
+                       WHERE action_id=? AND source_id=?""",
+                    (token, row["texture_id"]),
+                ).fetchone():
+                    decision = retained_decisions.get(row["record_number"])
+                    if decision is not None:
+                        decision.reason += (
+                            " Relationships to missing or self-referential texture IDs "
+                            "were not created."
+                        )
+
+            connection.execute("DELETE FROM scan_import_input WHERE action_id=?", (token,))
+            connection.execute("DELETE FROM scan_import_groups WHERE action_id=?", (token,))
+            connection.execute(
+                "DELETE FROM scan_import_relationships WHERE action_id=?", (token,)
+            )
+            connection.execute(
+                "DELETE FROM scan_missing_relationships WHERE action_id=?", (token,)
+            )
+            has_undo = bool(
+                connection.execute(
+                    "SELECT 1 FROM scan_undo_added WHERE action_id=? "
+                    "UNION ALL SELECT 1 FROM scan_undo_paths WHERE action_id=? LIMIT 1",
+                    (token, token),
+                ).fetchone()
+            )
+
+        result.decisions = [item[3] for item in decision_heap]
+        result.decisions.sort(
+            key=lambda decision: (
+                -SCAN_DECISION_PRIORITY[decision.action], decision.record_number,
+            )
+        )
+        if has_undo:
+            result.undo_token = token
+        return result
+
+    def undo_scanned_import(self, token: str) -> int:
+        """Undo one scan action only when its imported rows and relinks have not diverged."""
+        added_count = self.connection.execute(
+            "SELECT COUNT(*) FROM scan_undo_added WHERE action_id=?", (token,)
+        ).fetchone()[0]
+        path_count = self.connection.execute(
+            "SELECT COUNT(*) FROM scan_undo_paths WHERE action_id=?", (token,)
+        ).fetchone()[0]
+        if not added_count and not path_count:
+            raise ValueError("The scan undo action has no remaining changes.")
+        with self.transaction() as connection:
+            added_cursor = connection.execute(
+                """SELECT texture_id,after_json FROM scan_undo_added
+                   WHERE action_id=? ORDER BY texture_id""",
+                (token,),
+            )
+            while rows := added_cursor.fetchmany(100):
+                for row in rows:
+                    current = self.get_texture(row["texture_id"])
+                    if current is None or _json(current) != row["after_json"]:
+                        raise ValueError(
+                            "An imported texture changed after scanning; undo was cancelled."
+                        )
+                    for table in (
+                        "texture_categories", "texture_entity_associations",
+                        "record_revisions",
+                    ):
+                        if connection.execute(
+                            f"SELECT 1 FROM {table} WHERE texture_id=? LIMIT 1",
+                            (row["texture_id"],),
+                        ).fetchone():
+                            raise ValueError(
+                                "An imported texture has later documentation; undo was cancelled."
+                            )
+                    if self._scan_relationships_diverged(token, row["texture_id"]):
+                        raise ValueError(
+                            "Relationships changed after scanning; undo was cancelled."
+                        )
+
+            path_cursor = connection.execute(
+                """SELECT texture_id,after_path FROM scan_undo_paths
+                   WHERE action_id=? ORDER BY texture_id""",
+                (token,),
+            )
+            while rows := path_cursor.fetchmany(100):
+                for row in rows:
+                    current = connection.execute(
+                        "SELECT local_path FROM textures WHERE id=?", (row["texture_id"],)
+                    ).fetchone()
+                    if current is None or current["local_path"] != row["after_path"]:
+                        raise ValueError(
+                            "A repaired local path changed after scanning; undo was cancelled."
+                        )
+
+            created_games = connection.execute(
+                "SELECT game_id FROM scan_undo_games WHERE action_id=?", (token,)
+            )
+            for game in created_games:
+                if connection.execute(
+                    """SELECT 1 FROM entity_games WHERE game_id=? LIMIT 1""",
+                    (game["game_id"],),
+                ).fetchone():
+                    raise ValueError(
+                        "A newly imported game's documentation changed; undo was cancelled."
+                    )
+
+            connection.execute(
+                """UPDATE textures SET
+                       local_path=(SELECT before_path FROM scan_undo_paths p
+                                   WHERE p.action_id=? AND p.texture_id=textures.id),
+                       local_path_key=catalog_path_key(
+                           (SELECT before_path FROM scan_undo_paths p
+                            WHERE p.action_id=? AND p.texture_id=textures.id)
+                       )
+                   WHERE id IN (SELECT texture_id FROM scan_undo_paths WHERE action_id=?)""",
+                (token, token, token),
+            )
+            if added_count:
+                connection.execute(
+                    """DELETE FROM texture_relationships
+                       WHERE source_texture_id IN (
+                           SELECT texture_id FROM scan_undo_added WHERE action_id=?
+                       ) OR target_texture_id IN (
+                           SELECT texture_id FROM scan_undo_added WHERE action_id=?
+                       )""",
+                    (token, token),
+                )
+                if self.fts5_available:
+                    connection.execute(
+                        """DELETE FROM texture_search WHERE texture_id IN (
+                               SELECT texture_id FROM scan_undo_added WHERE action_id=?
+                           )""",
+                        (token,),
+                    )
+                connection.execute(
+                    "DELETE FROM textures WHERE id IN "
+                    "(SELECT texture_id FROM scan_undo_added WHERE action_id=?)",
+                    (token,),
+                )
+            for game in connection.execute(
+                "SELECT game_id FROM scan_undo_games WHERE action_id=?", (token,)
+            ):
+                connection.execute(
+                    """DELETE FROM games WHERE id=?
+                       AND NOT EXISTS(SELECT 1 FROM textures WHERE game_id=games.id)
+                       AND NOT EXISTS(SELECT 1 FROM entity_games WHERE game_id=games.id)""",
+                    (game["game_id"],),
+                )
+            connection.execute(
+                """DELETE FROM visual_assets
+                   WHERE id IN (
+                       SELECT asset_id FROM scan_undo_assets WHERE action_id=?
+                   )
+                   AND metadata_json='{}'
+                   AND NOT EXISTS(
+                       SELECT 1 FROM visual_asset_textures
+                       WHERE visual_asset_id=visual_assets.id
+                   )""",
+                (token,),
+            )
+            connection.execute(
+                """DELETE FROM folders
+                   WHERE name IN (
+                       SELECT name FROM scan_undo_folders WHERE action_id=?
+                   )
+                   AND NOT EXISTS(
+                       SELECT 1 FROM textures WHERE textures.folder=folders.name
+                   )""",
+                (token,),
+            )
+            for table in (
+                "scan_undo_added", "scan_undo_paths", "scan_undo_games",
+                "scan_undo_folders", "scan_undo_relationships", "scan_undo_assets",
+            ):
+                connection.execute(f"DELETE FROM {table} WHERE action_id=?", (token,))
+        return added_count + path_count
+
+    def discard_scanned_import_undo(self, token: str) -> int:
+        """Forget one scan undo action after its history entry is evicted or cleared."""
+        deleted = 0
+        with self.transaction() as connection:
+            for table in (
+                "scan_undo_added", "scan_undo_paths", "scan_undo_games",
+                "scan_undo_folders", "scan_undo_relationships", "scan_undo_assets",
+            ):
+                deleted += connection.execute(
+                    f"DELETE FROM {table} WHERE action_id=?", (token,)
+                ).rowcount
+        return deleted
+
+    def _scan_relationships_diverged(self, token: str, texture_id: str) -> bool:
+        current_not_saved = self.connection.execute(
+            """SELECT 1 FROM (
+                   SELECT source_texture_id,target_texture_id,relation_type
+                   FROM texture_relationships
+                   WHERE source_texture_id=? OR target_texture_id=?
+                   EXCEPT
+                   SELECT source_id,target_id,relation_type
+                   FROM scan_undo_relationships
+                   WHERE action_id=? AND (source_id=? OR target_id=?)
+               ) LIMIT 1""",
+            (texture_id, texture_id, token, texture_id, texture_id),
+        ).fetchone()
+        if current_not_saved:
+            return True
+        saved_not_current = self.connection.execute(
+            """SELECT 1 FROM (
+                   SELECT source_id,target_id,relation_type
+                   FROM scan_undo_relationships
+                   WHERE action_id=? AND (source_id=? OR target_id=?)
+                   EXCEPT
+                   SELECT source_texture_id,target_texture_id,relation_type
+                   FROM texture_relationships
+                   WHERE source_texture_id=? OR target_texture_id=?
+               ) LIMIT 1""",
+            (token, texture_id, texture_id, texture_id, texture_id),
+        ).fetchone()
+        return saved_not_current is not None
+
+    @staticmethod
     def _import_fingerprint(record: dict[str, Any]) -> str:
         relationship_fields = {"related", "variant_of"}
         return _json({
@@ -1186,6 +1983,57 @@ class SQLiteCatalog:
             )
         )
         return choices
+
+    def search_collections(
+        self, query: str = "", *, limit: int = 25, offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Search collection labels while returning only one bounded page."""
+        collections = """
+            SELECT 0 AS kind_order,'folder' AS kind,f.name AS value,
+                   f.name AS folder,f.name AS label,COUNT(t.id) AS texture_count
+            FROM folders f LEFT JOIN textures t ON t.folder=f.name GROUP BY f.name
+            UNION ALL
+            SELECT 0,'folder','','','(Unfiled)',COUNT(*)
+            FROM textures WHERE folder='' HAVING COUNT(*)>0
+            UNION ALL
+            SELECT 1,'category',c.id,'',
+                   CASE WHEN p.name IS NULL THEN c.name ELSE p.name||' / '||c.name END,
+                   COUNT(DISTINCT tc.texture_id)
+            FROM categories c LEFT JOIN categories p ON p.id=c.parent_id
+            JOIN texture_categories tc ON tc.category_id=c.id GROUP BY c.id
+            UNION ALL
+            SELECT 2,'entity',e.id,'',e.name,COUNT(DISTINCT a.texture_id)
+            FROM entities e JOIN texture_entity_associations a ON a.entity_id=e.id
+            GROUP BY e.id
+            UNION ALL
+            SELECT 3,'role',r.id,'',r.name,COUNT(DISTINCT a.texture_id)
+            FROM texture_roles r JOIN texture_entity_associations a ON a.role_id=r.id
+            GROUP BY r.id
+            UNION ALL
+            SELECT 4,'usage',a.usage_context,'',a.usage_context,COUNT(DISTINCT a.texture_id)
+            FROM texture_entity_associations a WHERE a.usage_context!=''
+            GROUP BY a.usage_context COLLATE NOCASE
+            UNION ALL
+            SELECT 5,'tag',j.value,'',j.value,COUNT(DISTINCT t.id)
+            FROM textures t,json_each(t.tags_json) j
+            WHERE j.type='text' AND j.value!='' GROUP BY j.value COLLATE NOCASE
+        """
+        filtered = f"WITH choices AS ({collections}) SELECT * FROM choices WHERE instr(lower(label),lower(?))>0"
+        term = query.strip()
+        total = self.connection.execute(
+            f"SELECT COUNT(*) FROM ({filtered})", (term,)
+        ).fetchone()[0]
+        rows = self.connection.execute(
+            f"""{filtered}
+                ORDER BY kind_order,CASE WHEN kind='tag' THEN -texture_count ELSE 0 END,
+                         label COLLATE NOCASE,value COLLATE BINARY
+                LIMIT ? OFFSET ?""",
+            (term, max(1, min(int(limit), 500)), max(0, int(offset))),
+        )
+        return [
+            {key: row[key] for key in ("kind", "value", "folder", "label", "texture_count")}
+            for row in rows
+        ], total
 
     def documentation_presets(self) -> dict[str, dict[str, Any]]:
         row = self.connection.execute(
