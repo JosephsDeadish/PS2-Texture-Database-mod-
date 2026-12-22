@@ -501,6 +501,32 @@ class CatalogIdentityTests(unittest.TestCase):
             self.assertEqual(entries["ambiguous.png"]["game"], "Unassigned")
             self.assertEqual(entries["ambiguous.png"]["game_serial"], "")
 
+    def test_scan_and_round_trip_additional_serial_prefixes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for folder, name in (("sccs_400.01", "game.png"),
+                                 ("PAPX-90230", "demo.png"),
+                                 ("SCCS-40001/PAPX-90230", "ambiguous.png")):
+                path = root / folder / "dump" / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(name.encode())
+            catalog = TextureCatalog()
+            self.assertEqual(catalog.scan(root, AUTO_DETECT_GAME, dumps_only=True), (3, 0))
+            entries = {row["file_name"]: row for row in catalog.textures}
+            self.assertEqual((entries["game.png"]["game_serial"], entries["game.png"]["game"]),
+                             ("SCCS-40001", "Ape Escape 2"))
+            self.assertEqual((entries["demo.png"]["game_serial"], entries["demo.png"]["game"]),
+                             ("PAPX-90230", "Arc the Lad - Seirei no Tasogare - Premiere Disc"))
+            self.assertEqual((entries["ambiguous.png"]["game_serial"], entries["ambiguous.png"]["game"]),
+                             ("", "Unassigned"))
+            path = root / "catalog.json"
+            catalog.save(path)
+            loaded = TextureCatalog.load(path)
+            self.assertEqual(
+                {row["id"]: row for row in loaded.textures},
+                {row["id"]: row for row in catalog.textures},
+            )
+
     def test_dumps_only_scan_filters_by_deepest_classification_and_counts_skips(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

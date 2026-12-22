@@ -26,6 +26,8 @@ class SerialTests(unittest.TestCase):
             ("SCPS-15001", "SCPS-15001"),
             ("slpm-650-01", "SLPM-65001"),
             ("SCAJ-20001", "SCAJ-20001"),
+            ("sccs_400.01", "SCCS-40001"),
+            ("papx 902 30", "PAPX-90230"),
         ):
             with self.subTest(raw=raw):
                 self.assertEqual(normalize_serial(raw), expected)
@@ -57,6 +59,10 @@ class SerialTests(unittest.TestCase):
                 self.assertEqual(extract_serial(path), expected)
         self.assertIsNone(extract_serial("myslus-20312.iso"))
         self.assertIsNone(extract_serial("SLUS-20312extra.iso"))
+        self.assertEqual(extract_serial(r"C:\Games\sccs_400.01\dump"), "SCCS-40001")
+        self.assertEqual(extract_serial("/games/papx_902.30/dump"), "PAPX-90230")
+        self.assertIsNone(extract_serial("/SCCS-40001/PAPX-90230/dump"))
+        self.assertIsNone(extract_serial("xPAPX-90230"))
 
     def test_distinct_serials_are_ambiguous_for_identity(self):
         path = "/SLUS-20312/other (SLES-53702)/image.png"
@@ -91,6 +97,8 @@ class SerialTests(unittest.TestCase):
 
     def test_supplied_database_and_conflicts(self):
         self.assertEqual(known_title("slus_212.58"), ".hack//G.U. Vol.1 - Rebirth")
+        self.assertEqual(known_title("sccs_400.01"), "Ape Escape 2")
+        self.assertEqual(known_title("papx_902.30"), "Arc the Lad - Seirei no Tasogare - Premiere Disc")
         self.assertEqual(known_title("SLES-50358"), "Devil May Cry")
         self.assertIsNone(known_title("SLES-53357"))
 

@@ -15,8 +15,8 @@ from pathlib import Path
 # Known PlayStation product-code prefixes used on PS2 releases and discs.
 _PREFIXES = (
     "SLUS", "SLES", "SLPS", "SLPM", "SLKA", "SLAJ",
-    "SCUS", "SCES", "SCPS", "SCAJ", "SCKA",
-    "SLED", "SLUD", "SCED", "PCPX", "PBPX",
+    "SCUS", "SCES", "SCPS", "SCAJ", "SCKA", "SCCS",
+    "SLED", "SLUD", "SCED", "PCPX", "PBPX", "PAPX",
 )
 _SERIAL_BODY = (
     r"(?P<prefix>" + "|".join(_PREFIXES)

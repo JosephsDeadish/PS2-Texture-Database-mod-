@@ -44,7 +44,8 @@ while the workflow run is available.
   records the file path, size, hash, and available width, height, and alpha
   metadata. Unknown format metadata is left as `Unknown`.
 - Scans recognize serials such as `SLUS_203.12` and `SLES-12345` in game
-  folders and normalize them to `SLUS-20312` and `SLES-12345`. A single
+  folders and normalize them to `SLUS-20312` and `SLES-12345`. Additional
+  recognized prefixes include `SCCS` and `PAPX` (including demo discs). A single
   unambiguous human title already in the catalog is suggested first, including
   for **Add texture file**. Case-only variants agree; different spellings are
   ambiguous, and generic unassigned or serial-only names are ignored. Otherwise,
