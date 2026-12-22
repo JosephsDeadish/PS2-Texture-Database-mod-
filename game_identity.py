@@ -5,8 +5,11 @@ catalog number, not proof that a game exists or is a PS2 game: some prefixes
 are also used by other PlayStation systems.
 """
 
+import csv
 import os
 import re
+from functools import lru_cache
+from pathlib import Path
 
 
 # Known PlayStation product-code prefixes used on PS2 releases and discs.
@@ -70,6 +73,31 @@ def normalize_serial(value: str) -> str | None:
     """Normalize a standalone plausible serial, or return None for invalid input."""
     match = _SERIAL.fullmatch(value.strip())
     return _format_serial(match) if match else None
+
+
+def _read_serial_database(path: Path) -> dict[str, str]:
+    """Read unambiguous supported serial/title pairs from the supplied database."""
+    titles: dict[str, dict[str, str]] = {}
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        reader = csv.DictReader(stream, delimiter=";")
+        if not reader.fieldnames or not {"GameID", "Name"}.issubset(reader.fieldnames):
+            raise ValueError("Serial database must contain GameID and Name columns.")
+        for row in reader:
+            serial = normalize_serial(row.get("GameID") or "")
+            title = (row.get("Name") or "").strip()
+            if serial and title:
+                titles.setdefault(serial, {}).setdefault(title.casefold(), title)
+    return {serial: next(iter(names.values()))
+            for serial, names in titles.items() if len(names) == 1}
+
+
+@lru_cache(maxsize=1)
+def _database_titles() -> dict[str, str]:
+    path = Path(__file__).resolve().parent / "assets" / "ps2-serials.csv"
+    try:
+        return _read_serial_database(path)
+    except (OSError, UnicodeError, csv.Error, ValueError):
+        return {}
 
 
 def extract_serials(path: str | os.PathLike[str]) -> tuple[str, ...]:
@@ -141,16 +169,17 @@ def title_from_serial_folder(path: str | os.PathLike[str]) -> str | None:
 
 
 def known_title(serial: str) -> str | None:
-    """Return a vetted title for a standalone serial, or None when unknown."""
+    """Return a title suggestion for a standalone serial, or None when unknown."""
     normalized = normalize_serial(serial)
-    return _KNOWN_TITLES.get(normalized) if normalized else None
+    return (_KNOWN_TITLES.get(normalized) or _database_titles().get(normalized)) if normalized else None
 
 
 def serial_for_title(name: str) -> str | None:
     """Return a serial for an exact, case-insensitive, unambiguous known title."""
     title = name.strip().casefold()
+    titles = {**_database_titles(), **_KNOWN_TITLES}
     matches = [
-        serial for serial, known in _KNOWN_TITLES.items()
+        serial for serial, known in titles.items()
         if known.casefold() == title
     ]
     return matches[0] if len(matches) == 1 else None

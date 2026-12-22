@@ -1,5 +1,6 @@
 import unittest
-from pathlib import PureWindowsPath
+import tempfile
+from pathlib import Path, PureWindowsPath
 from unittest.mock import patch
 
 import game_identity
@@ -80,13 +81,44 @@ class SerialTests(unittest.TestCase):
         self.assertIsNone(known_title("unknown"))
 
     def test_reverse_lookup_requires_an_exact_unambiguous_known_title(self):
-        self.assertEqual(serial_for_title("  god of war  "), "SCUS-97399")
+        self.assertIsNone(serial_for_title("  god of war  "))
         self.assertIsNone(serial_for_title("Metal Gear Solid 2: Sons of Liberty"))
         self.assertIsNone(serial_for_title("God of"))
         self.assertIsNone(serial_for_title("God of War!"))
         self.assertIsNone(serial_for_title("Unknown"))
         with patch.dict(game_identity._KNOWN_TITLES, {"SCES-00000": "God of War"}):
             self.assertIsNone(serial_for_title("God of War"))
+
+    def test_supplied_database_and_conflicts(self):
+        self.assertEqual(known_title("slus_212.58"), ".hack//G.U. Vol.1 - Rebirth")
+        self.assertEqual(known_title("SLES-50358"), "Devil May Cry")
+        self.assertIsNone(known_title("SLES-53357"))
+
+    def test_read_serial_database_validates_and_rejects_conflicting_titles(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "database.csv"
+            path.write_text(
+                "\ufeffGameID;Name;Notes\n"
+                "slus_123.45;Example;one\nSLUS-12345;example;two\n"
+                "SLES-54321;First;\nSLES-54321;Second;\n"
+                "invalid;Ignored;\nSLUS-33333;  ;\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(game_identity._read_serial_database(path), {"SLUS-12345": "Example"})
+            with patch.object(game_identity, "_database_titles", return_value={"SLUS-12345": "Example"}):
+                self.assertEqual(serial_for_title("  EXAMPLE "), "SLUS-12345")
+            path.write_text("serial;title\nSLUS-12345;Example\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                game_identity._read_serial_database(path)
+
+    def test_missing_database_preserves_vetted_titles(self):
+        game_identity._database_titles.cache_clear()
+        try:
+            with patch.object(game_identity, "_read_serial_database", side_effect=OSError):
+                self.assertIsNone(known_title("SLUS-21258"))
+                self.assertEqual(known_title("SCUS-97328"), "Gran Turismo 4")
+        finally:
+            game_identity._database_titles.cache_clear()
 
 
 class FolderTests(unittest.TestCase):

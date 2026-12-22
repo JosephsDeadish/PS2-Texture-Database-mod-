@@ -484,6 +484,23 @@ class CatalogIdentityTests(unittest.TestCase):
                 sum(row["source_kind"] == "replacement" for row in catalog.textures), 1
             )
 
+    def test_scan_uses_bundled_database_without_guessing_conflicts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for serial, name in (("SLUS-21258", "known.png"),
+                                 ("SLES-53357", "conflict.png"),
+                                 ("SLUS-21258/SLES-53357", "ambiguous.png")):
+                path = root / serial / "dump" / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(name.encode())
+            catalog = TextureCatalog()
+            self.assertEqual(catalog.scan(root, AUTO_DETECT_GAME), (3, 0))
+            entries = {row["file_name"]: row for row in catalog.textures}
+            self.assertEqual(entries["known.png"]["game"], ".hack//G.U. Vol.1 - Rebirth")
+            self.assertEqual(entries["conflict.png"]["game"], "SLES-53357")
+            self.assertEqual(entries["ambiguous.png"]["game"], "Unassigned")
+            self.assertEqual(entries["ambiguous.png"]["game_serial"], "")
+
     def test_dumps_only_scan_filters_by_deepest_classification_and_counts_skips(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
