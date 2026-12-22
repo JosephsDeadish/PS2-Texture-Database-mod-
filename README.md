@@ -93,12 +93,17 @@ existing catalog before replacement, but per-field conflict choices are not yet
 exposed in the GUI. JSON import still materializes its input, as do several
 legacy export and comparison paths. Scan caching and image-derived hashes also
 remain future work. The indexed token fallback matches complete normalized
-words, whereas FTS5 also supports token-prefix search. A local synthetic 10,000
-record run on Linux, Python 3.12.3, SQLite 3.45.1 measured 3.085 s to import,
-12.125 ms for one search returning 50 rows, about 1.06 MB peak Python-traced
-allocation, and 27,316,224 SQLite page bytes. These measurements are a small
-single-run baseline, not a million-record or production performance claim.
-Run `python benchmark_sqlite.py --records 10000` to repeat it.
+words, whereas FTS5 also supports token-prefix search. Three consecutive
+synthetic 10,000-record runs on Linux (Python 3.12.3, SQLite 3.45.1) measured a
+median 4.881 s (worst 4.898 s) to import and a median 16.082 ms (worst 16.416
+ms) for one search returning 50 rows. Peak Python-traced allocation was
+1,063,845 bytes on each run; database page size had a median of 27,316,224
+bytes. Compared with the previously recorded single-run baseline (3.085 s
+import, 12.125 ms search), these runs are slower; the older single-run result
+has no repeated measurements, so the cause of the difference is undetermined
+and should not be attributed to an application change. These are small-catalog
+measurements, not a million-record or production performance claim. Run
+`python benchmark_sqlite.py --records 10000` to repeat the benchmark.
 
 ## Use
 
