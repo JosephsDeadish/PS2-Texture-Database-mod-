@@ -2858,9 +2858,9 @@ class TextureDatabaseApp:
                 f"{self.database_path.name}.pre-merge-{uuid.uuid4().hex[:12]}.bak"
             )
         current.backup_to(backup)
+        self._last_merge_backup = backup
         counts = current.merge_from(imported, choices)
         self._sqlite_dirty = True
-        self._last_merge_backup = backup
         return counts, backup
 
     @staticmethod
@@ -3082,6 +3082,14 @@ class TextureDatabaseApp:
             for iid in targets:
                 if value == "combine" and rows[iid][2] != "tags":
                     continue
+                source_id = rows[iid][0]
+                if source_id in skipped_ids:
+                    skipped_ids.discard(source_id)
+                    for sibling, (sibling_source, _target, _field) in rows.items():
+                        if sibling_source == source_id:
+                            sibling_values = list(tree.item(sibling, "values"))
+                            sibling_values[4] = choice_labels[resolution_by_row[sibling]]
+                            tree.item(sibling, values=sibling_values)
                 resolution_by_row[iid] = value
                 values = list(tree.item(iid, "values"))
                 values[4] = choice_labels[value]
@@ -3229,6 +3237,7 @@ class TextureDatabaseApp:
         messagebox.showinfo("Merge complete", summary, parent=self.root)
 
     def _merge_sqlite_database(self) -> None:
+        self._last_merge_backup = None
         if not self._confirm_detail_draft():
             return
         filename = filedialog.askopenfilename(
@@ -3272,7 +3281,9 @@ class TextureDatabaseApp:
                     return
                 merge_counts, backup = self._merge_sqlite_import(imported, choices)
         except (OSError, ValueError, sqlite3.Error, json.JSONDecodeError, csv.Error, TypeError) as error:
-            messagebox.showerror("Could not merge database", str(error), parent=self.root)
+            backup = getattr(self, "_last_merge_backup", None)
+            detail = f"{error}\n\nRecoverable backup retained at:\n{backup}" if backup else str(error)
+            messagebox.showerror("Could not merge database", detail, parent=self.root)
             return
 
         self.table.selection_remove(*self.table.selection())

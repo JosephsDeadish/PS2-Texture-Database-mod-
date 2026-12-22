@@ -1503,6 +1503,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             patch.object(TextureCatalog, "save", side_effect=AssertionError("catalog rebuild used")),
         ):
             self.window.merge_database()
+        self.addCleanup(self.window._last_merge_backup.unlink, missing_ok=True)
         self.assertEqual(self.window.sqlite_catalog.table_count("textures"), 2)
         identifiers = {
             row["pcsx2_identifier"] for row in self.window.sqlite_catalog.connection.execute(
@@ -1616,6 +1617,21 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         merge.assert_not_called()
         self.assertEqual(self.window.sqlite_catalog.table_count("textures"), before)
 
+    def test_import_rejects_malformed_sqlite_without_modifying_source(self):
+        source = Path(self.temporary.name) / "malformed.ps2tdb"
+        connection = sqlite3.connect(source)
+        connection.execute("CREATE TABLE games (not_a_catalog INTEGER)")
+        connection.execute("CREATE TABLE textures (not_a_catalog INTEGER)")
+        connection.execute("CREATE TABLE folders (not_a_catalog INTEGER)")
+        connection.execute("PRAGMA user_version=4")
+        connection.commit()
+        connection.close()
+        before = source.read_bytes()
+        with self.assertRaises(ValueError):
+            with app.TextureDatabaseApp._staged_sqlite_catalog(source):
+                self.fail("malformed SQLite source was unexpectedly accepted")
+        self.assertEqual(source.read_bytes(), before)
+
     def test_sqlite_merge_rolls_back_after_injected_insert_failure(self):
         source = Path(self.temporary.name) / "rollback-source.ps2tdb"
         with app.SQLiteCatalog(source) as incoming:
@@ -1638,6 +1654,9 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         ):
             self.window._merge_sqlite_import(incoming)
         self.assertEqual(database.table_count("textures"), before)
+        backup = getattr(self.window, "_last_merge_backup", None)
+        if backup is not None:
+            backup.unlink(missing_ok=True)
 
     def test_conflict_dialog_applies_per_field_and_combine_tags(self):
         result = {

@@ -547,6 +547,16 @@ class SQLiteCatalogTests(unittest.TestCase):
                     "action": "update", "target_id": "current",
                     "fields": {
                         "description": "incoming",
+                        "visual_asset_metadata": "current",
+                    },
+                },
+            }, contributor_id="merge-actor")
+            self.assertEqual(target.visual_asset_metadata("current"), {"existing": "kept"})
+            target.merge_from(other, {
+                "incoming": {
+                    "action": "update", "target_id": "current",
+                    "fields": {
+                        "description": "incoming",
                         "visual_asset_metadata": "incoming",
                     },
                 },
@@ -554,6 +564,33 @@ class SQLiteCatalogTests(unittest.TestCase):
             self.assertEqual(target.visual_asset_metadata("current"), {"incoming": "preserved"})
             latest = target.revision_history("current")[0]
             self.assertEqual(latest["contributor_id"], "merge-actor")
+
+    def test_new_replacement_does_not_overwrite_shared_asset_metadata(self):
+        destination = Path(self.temporary.name) / "merge-destination.sqlite"
+        source = Path(self.temporary.name) / "merge-source.sqlite"
+        first = self.record(id="first", pcsx2_identifier="replacement-a")
+        second = self.record(
+            id="second", file_name="other.png", pcsx2_identifier="replacement-b",
+            decoded_pixel_hash="b" * 64,
+        )
+        with SQLiteCatalog(destination) as target, SQLiteCatalog(source) as incoming:
+            target.import_records([first])
+            incoming.import_records([second])
+            with target.transaction() as connection:
+                connection.execute(
+                    "UPDATE visual_assets SET metadata_json='{\"existing\":\"kept\"}'"
+                )
+            with incoming.transaction() as connection:
+                connection.execute(
+                    "UPDATE visual_assets SET metadata_json='{\"incoming\":\"not selected\"}'"
+                )
+            result = target.merge_from(incoming)
+            self.assertEqual(result["added"], 1)
+            self.assertEqual(result["unresolved"], 1)
+            self.assertEqual(
+                target.visual_asset_metadata("first"), {"existing": "kept"}
+            )
+            self.assertEqual(target.table_count("textures"), 2)
 
     def test_merge_surfaces_and_updates_metadata_only_conflicts(self):
         destination = Path(self.temporary.name) / "merge-destination.sqlite"

@@ -1446,6 +1446,16 @@ class SQLiteCatalog:
         previous = _clean_record(current)
         current_asset_metadata = self.visual_asset_metadata(current["id"])
         incoming_asset_metadata = _portable(incoming.get("visual_asset_metadata", {}))
+        existing_updated_asset = None
+        if incoming.get("decoded_pixel_hash"):
+            existing_updated_asset = connection.execute(
+                "SELECT metadata_json FROM visual_assets WHERE decoded_pixel_hash=?",
+                (incoming["decoded_pixel_hash"],),
+            ).fetchone()
+        existing_updated_asset_metadata = (
+            json.loads(existing_updated_asset["metadata_json"])
+            if existing_updated_asset is not None else {}
+        )
         update_asset_metadata = (
             fields.get("visual_asset_metadata") == "incoming"
             and current_asset_metadata != incoming_asset_metadata
@@ -1469,6 +1479,16 @@ class SQLiteCatalog:
         updated = _clean_record(updated)
         if updated == previous and not update_asset_metadata:
             return False
+        asset_metadata_choice = fields.get("visual_asset_metadata")
+        if asset_metadata_choice == "incoming":
+            resulting_asset_metadata = incoming_asset_metadata
+        elif asset_metadata_choice == "current":
+            resulting_asset_metadata = current_asset_metadata
+        else:
+            resulting_asset_metadata = (
+                existing_updated_asset_metadata
+                if existing_updated_asset_metadata else current_asset_metadata
+            )
 
         if "visual_asset_metadata" in fields:
             old_payload = _json({
@@ -1477,9 +1497,7 @@ class SQLiteCatalog:
             })
             new_payload = _json({
                 "texture": updated,
-                "visual_asset_metadata": (
-                    incoming_asset_metadata if update_asset_metadata else current_asset_metadata
-                ),
+                "visual_asset_metadata": resulting_asset_metadata,
             })
         else:
             old_payload, new_payload = _json(previous), _json(updated)
@@ -1550,10 +1568,10 @@ class SQLiteCatalog:
                 "INSERT INTO visual_asset_textures(visual_asset_id, texture_id) VALUES (?, ?)",
                 (asset_id, updated["id"]),
             )
-            if update_asset_metadata:
+            if resulting_asset_metadata:
                 connection.execute(
                     "UPDATE visual_assets SET metadata_json=? WHERE id=?",
-                    (_json(incoming_asset_metadata), asset_id),
+                    (_json(resulting_asset_metadata), asset_id),
                 )
 
         search_record = dict(updated)
@@ -1908,15 +1926,16 @@ class SQLiteCatalog:
                         and decision.get("action") == "update"
                         and decision.get("fields", {}).get("visual_asset_metadata") == "incoming"
                     )
-                    selected_addition = (
-                        isinstance(decision, dict) and decision.get("action") == "add"
-                    )
                     imported_new_asset = (
-                        decision is None and mapping["target_id"] == asset["texture_id"]
+                        (
+                            decision is None and mapping["target_id"] == asset["texture_id"]
+                        ) or (
+                            isinstance(decision, dict) and decision.get("action") == "add"
+                        )
                     )
                     if asset_metadata == target_asset["metadata_json"]:
                         continue
-                    if selected_asset_metadata or selected_addition:
+                    if selected_asset_metadata:
                         connection.execute(
                             "UPDATE visual_assets SET metadata_json=? WHERE id=?",
                             (asset_metadata, target_asset["id"]),
