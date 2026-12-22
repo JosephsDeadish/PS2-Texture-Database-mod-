@@ -1457,6 +1457,21 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             "SELECT name FROM folders WHERE name='New Folder'"
         ).fetchone())
 
+    def test_merge_is_blocked_in_sqlite_mode_instead_of_rebuilding_catalog(self):
+        self.window.sqlite_catalog.import_records([self.record(related=[])])
+        with (
+            patch.object(app.messagebox, "showinfo") as showinfo,
+            patch.object(app.filedialog, "askopenfilename") as choose_file,
+        ):
+            self.window.merge_database()
+        choose_file.assert_not_called()
+        showinfo.assert_called_once()
+        self.assertEqual(self.window.sqlite_catalog.table_count("textures"), 1)
+        self.assertEqual(
+            self.window.sqlite_catalog.get_texture("gui-texture-a")["description"],
+            "Original description",
+        )
+
     def test_open_edit_save_reopen_preserves_unrelated_sqlite_metadata(self):
         source = Path(self.temporary.name) / "source.ps2tdb"
         second = self.record(

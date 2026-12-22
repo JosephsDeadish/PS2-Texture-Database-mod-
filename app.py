@@ -2953,6 +2953,14 @@ class TextureDatabaseApp:
                 parent=self.root,
             )
             return
+        if self._active_sqlite_catalog() is not None:
+            messagebox.showinfo(
+                "Merge unavailable",
+                "Database merging is not yet connected to the SQLite working catalog. "
+                "No catalog data was changed.",
+                parent=self.root,
+            )
+            return
         if not self._confirm_detail_draft():
             return
         filename = filedialog.askopenfilename(
