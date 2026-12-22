@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import csv
+import copy
 import hashlib
 import json
 import os
@@ -1171,6 +1172,7 @@ class TextureDatabaseApp:
             except tk.TclError:
                 pass
         self.catalog = TextureCatalog()
+        self._undo_history: list[tuple[str, tuple[Any, Any], tuple[Any, Any]]] = []
         self._user_title_mapping: dict[str, str] = _read_saved_title_mapping()
         self.database_path: Path | None = None
         self._detail_id: str | None = None
@@ -1215,6 +1217,9 @@ class TextureDatabaseApp:
         file_menu.add_separator()
         file_menu.add_command(label="Exit", command=self.close)
         menu.add_cascade(label="File", menu=file_menu)
+        edit_menu = tk.Menu(menu, tearoff=False)
+        edit_menu.add_command(label="Undo catalog change", command=self.undo_catalog_change)
+        menu.add_cascade(label="Edit", menu=edit_menu)
         self.root.config(menu=menu)
 
         toolbar = ttk.Frame(self.root, padding=(10, 10, 10, 4))
@@ -2023,6 +2028,48 @@ class TextureDatabaseApp:
         self.path_label.configure(text="Select a texture to edit its details.")
         self.file_status.configure(text="")
 
+    def _catalog_snapshot(self) -> tuple[list[dict[str, Any]], list[str]]:
+        return copy.deepcopy(self.catalog.textures), self.catalog.folders.copy()
+
+    def _record_undo(self, action: str, before: tuple[Any, Any]) -> None:
+        after = self._catalog_snapshot()
+        if before == after:
+            return
+        history = getattr(self, "_undo_history", [])
+        if history and history[-1][2] != before:
+            history.clear()
+        history.append((action, before, after))
+        del history[:-5]
+        self._undo_history = history
+
+    def undo_catalog_change(self) -> None:
+        if getattr(self, "_scan_active", False):
+            messagebox.showinfo("Scan in progress", "Wait for the scan to finish before undoing.",
+                                parent=self.root)
+            return
+        if not self._confirm_detail_draft():
+            return
+        history = getattr(self, "_undo_history", [])
+        if not history:
+            messagebox.showinfo("Undo", "There is no catalog change to undo.", parent=self.root)
+            return
+        if self._catalog_snapshot() != history[-1][2]:
+            history.clear()
+            messagebox.showinfo(
+                "Undo unavailable",
+                "The catalog changed after the last undoable action. Undo history was cleared "
+                "to avoid losing those later changes.",
+                parent=self.root,
+            )
+            return
+        _, before, _ = history.pop()
+        self.catalog.textures, self.catalog.folders = before
+        self.catalog._reindex()
+        self.catalog.mark_dirty()
+        self.table.selection_remove(*self.table.selection())
+        self.clear_details()
+        self.refresh()
+
     def assign_selected_folder(self, _event: Any = None) -> None:
         entry = self._selected_entry()
         if not entry:
@@ -2053,6 +2100,7 @@ class TextureDatabaseApp:
         if serial_text and not serial:
             messagebox.showerror("Invalid game serial", "Enter a serial such as SLUS-12345, or leave it blank.")
             return False
+        before = self._catalog_snapshot()
         previous = entry.copy()
         previous_folders = self.catalog.folders.copy()
         entry["game"] = self.detail_vars["game"].get().strip() or "Unassigned"
@@ -2081,6 +2129,7 @@ class TextureDatabaseApp:
             self.catalog._reindex()
         if duplicate or entry != previous or self.catalog.folders != previous_folders:
             self.catalog.mark_dirty()
+        self._record_undo("texture details", before)
         self._detail_id = None
         self._detail_baseline = None
         self.refresh()
@@ -2103,7 +2152,9 @@ class TextureDatabaseApp:
             parent=self.root,
         ):
             return
+        before = self._catalog_snapshot()
         self.catalog.remove(entry["id"])
+        self._record_undo("remove texture", before)
         self.clear_details()
         self.refresh()
 
@@ -2207,6 +2258,7 @@ class TextureDatabaseApp:
             messagebox.showerror("Could not open database", str(error))
             return
         self.catalog = catalog
+        self._undo_history = []
         self.database_path = Path(filename)
         self._detail_id = None
         self.refresh()
@@ -2365,7 +2417,9 @@ class TextureDatabaseApp:
                 parent=self.root,
             )
             return
+        before = self._catalog_snapshot()
         added, merged = self.catalog.merge(imported)
+        self._record_undo("merge database", before)
         self.table.selection_remove(*self.table.selection())
         self.clear_details()
         self.folder_picker.set("")
@@ -2552,11 +2606,13 @@ class TextureDatabaseApp:
             parent=self.root,
         ):
             return
+        before = self._catalog_snapshot()
         try:
             self.catalog.assign_game_serial(game, normalized)
         except ValueError as error:
             messagebox.showerror("Could not assign serial", str(error), parent=self.root)
             return
+        self._record_undo("assign game serial", before)
         _, labels = self.catalog._game_groups()
         target = next(label for label, identity in labels.items() if identity == ("serial", normalized))
         self.table.selection_remove(*self.table.selection())

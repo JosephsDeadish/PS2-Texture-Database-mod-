@@ -1,3 +1,4 @@
+import copy
 import tempfile
 import unittest
 from pathlib import Path
@@ -115,6 +116,107 @@ class DetailScrollingTkTests(unittest.TestCase):
         self.root.geometry("1000x400")
         self.window = TextureDatabaseApp(self.root)
         self.root.update()
+
+    def test_undo_detail_edit_and_remove_preserves_source(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "texture.png"
+            path.write_bytes(b"texture")
+            window = self.window
+            window.catalog = app.TextureCatalog([{
+                "game": "Game", "path": str(path), "description": "Original",
+                "tags": ["old"], "folder": "Existing",
+            }])
+            original = copy.deepcopy(window.catalog.textures)
+            window.refresh()
+            row = window.table.get_children()[0]
+            window.table.selection_set(row)
+            self.root.update()
+            window.detail_vars["description"].set("Changed")
+            window.detail_vars["tags"].set("new")
+            window.detail_vars["folder"].set("New folder")
+            self.assertTrue(window.save_details())
+            self.root.update()
+            with patch.object(app.messagebox, "askyesno", return_value=True):
+                window.remove_texture()
+            self.assertEqual(window.catalog.textures, [])
+            window.undo_catalog_change()
+            self.assertEqual(window.catalog.textures[0]["description"], "Changed")
+            window.undo_catalog_change()
+            self.assertEqual(window.catalog.textures, original)
+            self.assertEqual(window.catalog.folders, ["Existing"])
+            self.assertTrue(window.catalog.is_dirty)
+            self.assertTrue(path.exists())
+
+    def test_undo_refuses_to_discard_later_untracked_changes(self):
+        window = self.window
+        window.catalog = app.TextureCatalog([{"game": "Game", "path": "texture.png"}])
+        window.refresh()
+        window.table.selection_set(window.table.get_children()[0])
+        self.root.update()
+        window.detail_vars["description"].set("First")
+        window.save_details()
+        window.catalog.add({"game": "Game", "path": "later.png"})
+        with patch.object(app.messagebox, "showinfo") as info:
+            window.undo_catalog_change()
+        info.assert_called_once()
+        self.assertEqual(len(window.catalog.textures), 2)
+        self.assertEqual(window.catalog.textures[0]["description"], "First")
+        self.assertEqual(window._undo_history, [])
+
+    def test_undo_respects_pending_detail_cancel(self):
+        window = self.window
+        window.catalog = app.TextureCatalog([{"game": "Game", "path": "texture.png"}])
+        window.refresh()
+        window.table.selection_set(window.table.get_children()[0])
+        self.root.update()
+        window.detail_vars["description"].set("Saved")
+        window.save_details()
+        window.detail_vars["description"].set("Draft")
+        with patch.object(app.messagebox, "askyesnocancel", return_value=None):
+            window.undo_catalog_change()
+        self.assertEqual(window.detail_vars["description"].get(), "Draft")
+        self.assertEqual(window.catalog.textures[0]["description"], "Saved")
+        self.assertEqual(len(window._undo_history), 1)
+
+    def test_undo_serial_assignment_restores_deduplicated_records(self):
+        window = self.window
+        window.catalog = app.TextureCatalog([
+            {"game": "Game", "path": "one.png", "sha256": "same", "tags": ["first"]},
+            {"game": "Other", "game_serial": "SLUS-12345", "path": "two.png",
+             "sha256": "same", "tags": ["second"]},
+        ])
+        original = copy.deepcopy(window.catalog.textures)
+        window.refresh()
+        window.game_filter.set("Game")
+        with (patch.object(app.simpledialog, "askstring", return_value="SLUS-12345"),
+              patch.object(app.messagebox, "askyesno", return_value=True)):
+            window.assign_game_serial()
+        self.assertEqual(len(window.catalog.textures), 1)
+        window.undo_catalog_change()
+        self.assertEqual(window.catalog.textures, original)
+        self.assertEqual(len(window.catalog._index), 2)
+
+    def test_undo_merge_restores_original_records_and_folders(self):
+        window = self.window
+        window.catalog = app.TextureCatalog([
+            {"game": "Game", "path": "one.png", "sha256": "same", "tags": ["old"]}
+        ], ["Existing"])
+        original = copy.deepcopy(window.catalog.textures)
+        imported = app.TextureCatalog([
+            {"game": "Game", "path": "copy.png", "sha256": "same", "tags": ["new"]},
+            {"game": "Game", "path": "new.png", "sha256": "different", "folder": "New"},
+        ])
+        window.refresh()
+        with (patch.object(app.filedialog, "askopenfilename", return_value="import.json"),
+              patch.object(app.TextureCatalog, "load", return_value=imported),
+              patch.object(app.messagebox, "askyesnocancel", return_value=True),
+              patch.object(app.messagebox, "showinfo")):
+            window.merge_database()
+        self.assertEqual(len(window.catalog.textures), 2)
+        window.undo_catalog_change()
+        self.assertEqual(window.catalog.textures, original)
+        self.assertEqual(window.catalog.folders, ["Existing"])
+        self.assertTrue(window.catalog.is_dirty)
 
     def test_details_scroll_without_intercepting_table_notes_or_right_click(self):
         window = self.window
