@@ -203,6 +203,44 @@ class SQLiteCatalogTests(unittest.TestCase):
                 self.assertEqual(len(catalog.search(limit=1)), 1)
                 self.assertEqual(len(catalog.search(limit=2, offset=1)), 2)
 
+    def test_query_page_filters_sorts_and_returns_only_requested_rows(self):
+        records = [
+            self.record(
+                id="row-a", file_name="a.png", description="stone wall",
+                game="Example Game", game_serial="SLUS-12345", width=64, height=64,
+                folder="World",
+            ),
+            self.record(
+                id="row-b", file_name="b.png", description="stone floor",
+                game="Other Game", game_serial="SLUS-54321", width=128, height=64,
+                folder="Interiors",
+            ),
+            self.record(
+                id="row-c", file_name="c.png", description="metal wall",
+                game="Example Game", game_serial="SLUS-12345", width=None, height=None,
+                folder="",
+            ),
+        ]
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records(records)
+            page, count = catalog.query_page(
+                query="stone", dimensions="Landscape", sort_column="file",
+                limit=1, offset=0,
+            )
+            self.assertEqual(count, 1)
+            self.assertEqual([row["id"] for row in page], ["row-b"])
+            page, count = catalog.query_page(
+                game_identity=("serial", "SLUS-12345"),
+                folder="World",
+                sort_column="file",
+                limit=1,
+            )
+            self.assertEqual(count, 1)
+            self.assertEqual([row["id"] for row in page], ["row-a"])
+            page, count = catalog.query_page(dimensions="Unknown", limit=1)
+            self.assertEqual(count, 1)
+            self.assertEqual([row["id"] for row in page], ["row-c"])
+
     def test_compare_reports_additions_differences_and_ambiguous_releases(self):
         baseline_path = Path(self.temporary.name) / "baseline.sqlite"
         incoming_path = Path(self.temporary.name) / "incoming.sqlite"

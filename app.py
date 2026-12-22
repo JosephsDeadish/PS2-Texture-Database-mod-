@@ -1223,6 +1223,16 @@ def _same_report_path(destination: str | Path, source: str | Path) -> bool:
 
 
 class TextureDatabaseApp:
+    @property
+    def catalog(self) -> TextureCatalog:
+        return self._catalog
+
+    @catalog.setter
+    def catalog(self, value: TextureCatalog) -> None:
+        self._catalog = value
+        if hasattr(self, "sqlite_catalog"):
+            self._sqlite_compat_override = True
+
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("PS2 Texture Database")
@@ -1235,7 +1245,19 @@ class TextureDatabaseApp:
                 self.root.iconphoto(True, self._app_icon)
             except tk.TclError:
                 pass
-        self.catalog = TextureCatalog()
+        self._catalog = TextureCatalog()
+        self._sqlite_compat_override = False
+        self._sqlite_working_directory = tempfile.TemporaryDirectory(
+            prefix="ps2tdb-working-"
+        )
+        self.sqlite_catalog = SQLiteCatalog(
+            Path(self._sqlite_working_directory.name) / "working.ps2tdb"
+        )
+        self._sqlite_compat_override = False
+        self._sqlite_dirty = False
+        self._sqlite_undo_history: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = []
+        self._sqlite_game_filters: dict[str, tuple[str, str]] = {}
+        self._source_signature: tuple[str, str] | None = None
         self._undo_history: list[tuple[str, tuple[Any, Any], tuple[Any, Any]]] = []
         self._saved_catalog_snapshot = self._catalog_snapshot()
         self._user_title_mapping: dict[str, str] = _read_saved_title_mapping()
@@ -1255,8 +1277,72 @@ class TextureDatabaseApp:
         self.sort_column = "game"
         self.sort_descending = False
         self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.root.bind("<Destroy>", self._cleanup_working_database_on_destroy, add="+")
         self._saved_catalog_snapshot = self._catalog_snapshot()
         self.refresh()
+
+    def _active_sqlite_catalog(self) -> SQLiteCatalog | None:
+        if getattr(self, "_sqlite_compat_override", False):
+            return None
+        return getattr(self, "sqlite_catalog", None)
+
+    def _cleanup_working_database_on_destroy(self, event: Any) -> None:
+        if event.widget is not self.root:
+            return
+        database = getattr(self, "sqlite_catalog", None)
+        if database is not None:
+            database.close()
+        temporary = getattr(self, "_sqlite_working_directory", None)
+        if temporary is not None:
+            temporary.cleanup()
+
+    @staticmethod
+    def _file_signature(path: Path) -> tuple[str, str]:
+        def digest(candidate: Path) -> str:
+            if not candidate.is_file():
+                return ""
+            value = hashlib.sha256()
+            with candidate.open("rb") as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    value.update(block)
+            return value.hexdigest()
+
+        return digest(path), digest(Path(str(path) + "-wal"))
+
+    @staticmethod
+    def _working_database_from(source: Path | None = None) -> tuple[
+        tempfile.TemporaryDirectory[str], SQLiteCatalog
+    ]:
+        temporary = tempfile.TemporaryDirectory(prefix="ps2tdb-working-")
+        filename = Path(temporary.name) / "working.ps2tdb"
+        try:
+            if source is not None:
+                read_only = sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)
+                destination = sqlite3.connect(filename)
+                try:
+                    read_only.backup(destination)
+                finally:
+                    destination.close()
+                    read_only.close()
+            catalog = SQLiteCatalog(filename)
+            return temporary, catalog
+        except BaseException:
+            temporary.cleanup()
+            raise
+
+    def _install_working_database(self, source: Path | None = None) -> None:
+        temporary, catalog = self._working_database_from(source)
+        old_catalog = getattr(self, "sqlite_catalog", None)
+        old_directory = getattr(self, "_sqlite_working_directory", None)
+        if old_catalog is not None:
+            old_catalog.close()
+        if old_directory is not None:
+            old_directory.cleanup()
+        self.sqlite_catalog = catalog
+        self._sqlite_working_directory = temporary
+        self._sqlite_dirty = False
+        self._sqlite_undo_history = []
+        self._source_signature = self._file_signature(source) if source is not None else None
 
     def _build_ui(self) -> None:
         self.root.option_add("*Font", "TkDefaultFont 10")
@@ -1808,6 +1894,112 @@ class TextureDatabaseApp:
 
     def refresh(self) -> None:
         selected = self.table.selection()[0] if self.table.selection() else None
+        database = self._active_sqlite_catalog()
+        if database is not None:
+            if self._detail_draft_dirty() and self._detail_id:
+                options = dict(database.game_choices())
+                page_rows, _ = database.query_page(
+                    query=self.search_var.get(),
+                    game_identity=options.get(self.game_filter.get()),
+                    folder=self.folder_filter.get(),
+                    unfiled_label=UNFILED_LABEL,
+                    dimensions=self.dimension_filter.get(),
+                    missing_serial_only=self.missing_serial_only.get(),
+                    sort_column=self.sort_column,
+                    descending=self.sort_descending,
+                    limit=self.page_size,
+                    offset=(self.current_page - 1) * self.page_size,
+                )
+                if self._detail_id not in {entry["id"] for entry in page_rows}:
+                    if not self._confirm_detail_draft():
+                        self._restore_view_state()
+                        return
+            for row in self.table.get_children():
+                self.table.delete(row)
+            game_choices = database.game_choices()
+            self._sqlite_game_filters = dict(game_choices)
+            games = [label for label, _identity in game_choices]
+            options = ["All games", *games]
+            current_filter = self.game_filter.get() if hasattr(self, "game_filter") else "All games"
+            self.game_filter["values"] = options
+            self.game_filter.set(current_filter if current_filter in options else "All games")
+            folders = database.folders()
+            folder_options = ["All folders", UNFILED_LABEL, *folders]
+            current_folder = self.folder_filter.get() if hasattr(self, "folder_filter") else "All folders"
+            self.folder_filter["values"] = folder_options
+            self.folder_filter.set(current_folder if current_folder in folder_options else "All folders")
+            if self.dimension_filter.get() not in DIMENSION_FILTERS:
+                self.dimension_filter.set(DIMENSION_FILTERS[0])
+            self.folder_picker["values"] = [UNFILED_LABEL, *folders]
+            page_results, result_count = database.query_page(
+                query=self.search_var.get(),
+                game_identity=self._sqlite_game_filters.get(self.game_filter.get()),
+                folder=self.folder_filter.get(),
+                unfiled_label=UNFILED_LABEL,
+                dimensions=self.dimension_filter.get(),
+                missing_serial_only=self.missing_serial_only.get(),
+                sort_column=self.sort_column,
+                descending=self.sort_descending,
+                limit=self.page_size,
+                offset=(self.current_page - 1) * self.page_size,
+            )
+            total_pages = max(1, (result_count + self.page_size - 1) // self.page_size)
+            clamped_page = min(self.current_page, total_pages)
+            if clamped_page != self.current_page:
+                self.current_page = clamped_page
+                page_results, result_count = database.query_page(
+                    query=self.search_var.get(),
+                    game_identity=self._sqlite_game_filters.get(self.game_filter.get()),
+                    folder=self.folder_filter.get(),
+                    unfiled_label=UNFILED_LABEL,
+                    dimensions=self.dimension_filter.get(),
+                    missing_serial_only=self.missing_serial_only.get(),
+                    sort_column=self.sort_column,
+                    descending=self.sort_descending,
+                    limit=self.page_size,
+                    offset=(self.current_page - 1) * self.page_size,
+                )
+            for entry in page_results:
+                dimensions = (f'{entry["width"]}×{entry["height"]}'
+                              if entry["width"] and entry["height"] else "Unknown")
+                alpha = "Yes" if entry["alpha"] is True else "No" if entry["alpha"] is False else "Unknown"
+                file_status = "Available" if database._file_available(entry["path"]) else "Missing"
+                self.table.insert("", "end", iid=entry["id"], values=(
+                    _game_label(entry), entry["file_name"], dimensions, alpha, file_status, entry["folder"],
+                ))
+            if selected and self.table.exists(selected):
+                self.table.selection_set(selected)
+            elif selected:
+                self.clear_details()
+            texture_count = database.table_count("textures")
+            game_count = len(games)
+            folder_count = len(folders)
+            self.status.set(
+                f"{texture_count} textures · {game_count} games · {folder_count} folders · "
+                f"{result_count} matching"
+                + ("" if result_count else " · No matches — adjust the search or filters")
+                + (" · Unsaved changes" if self._sqlite_dirty else "")
+                + (f" · {self.database_path}" if self.database_path else " · New database")
+            )
+            for column, label in self.column_labels.items():
+                marker = (" ▼" if self.sort_descending else " ▲") if column == self.sort_column else ""
+                self.table.heading(column, text=label + marker)
+            self.page_status.set(
+                f"Page {self.current_page} of {total_pages} · Showing "
+                f"{len(page_results)} of {result_count}"
+            )
+            self.previous_page_button.configure(state="normal" if self.current_page > 1 else "disabled")
+            self.next_page_button.configure(state="normal" if self.current_page < total_pages else "disabled")
+            self.root.title(
+                ("* " if self._sqlite_dirty else "") + "PS2 Texture Database"
+                + (f" — {self.database_path.name}" if self.database_path else "")
+            )
+            self._view_state = (
+                self.search_var.get(), self.game_filter.get(), self.folder_filter.get(),
+                self.dimension_filter.get(), self.missing_serial_only.get(),
+                self.current_page, self.page_size,
+            )
+            return
         if self._detail_draft_dirty() and self._detail_id:
             results_before_render = sort_textures(
                 self.catalog.search(
@@ -2017,6 +2209,9 @@ class TextureDatabaseApp:
         selected = self.table.selection()
         if not selected:
             return None
+        database = self._active_sqlite_catalog()
+        if database is not None:
+            return database.get_texture(selected[0])
         return next((row for row in self.catalog.textures if row["id"] == selected[0]), None)
 
     def on_select(self, _event: Any = None) -> None:
@@ -2034,7 +2229,8 @@ class TextureDatabaseApp:
                 self.table.selection_set(intended_id)
             else:
                 self.table.selection_remove(*self.table.selection())
-            entry = next(
+            database = self._active_sqlite_catalog()
+            entry = database.get_texture(intended_id) if database is not None else next(
                 (row for row in self.catalog.textures if row["id"] == intended_id), None
             )
         if not entry:
@@ -2045,7 +2241,7 @@ class TextureDatabaseApp:
             return
         self._detail_id = entry["id"]
         self.path_label.configure(text=entry["path"])
-        available = self.catalog.file_available(entry)
+        available = TextureCatalog.file_available(entry)
         self.file_status.configure(
             text="Source file is available" if available
             else "Source file is missing — locate it to update this record",
@@ -2116,6 +2312,59 @@ class TextureDatabaseApp:
             messagebox.showinfo("Scan in progress", "Wait for the scan to finish before undoing.",
                                 parent=self.root)
             return
+        database = self._active_sqlite_catalog()
+        if database is not None:
+            if not self._confirm_detail_draft():
+                return
+            history = getattr(self, "_sqlite_undo_history", [])
+            if not history:
+                messagebox.showinfo("Undo", "There is no catalog change to undo.", parent=self.root)
+                return
+            _action, texture_id, before, after = history.pop()
+            if _action == "add texture":
+                database.delete_texture(texture_id)
+                self._sqlite_dirty = bool(history)
+                self.table.selection_remove(*self.table.selection())
+                self.refresh()
+                return
+            if _action == "create folder":
+                if not database.delete_empty_folder(after["name"]):
+                    history.append((_action, texture_id, before, after))
+                    messagebox.showinfo(
+                        "Undo unavailable", "The folder is now in use and cannot be undone.",
+                        parent=self.root,
+                    )
+                    return
+                self._sqlite_dirty = bool(history)
+                self.refresh()
+                return
+            if _action == "folder scan":
+                database.delete_textures(before["ids"])
+                for folder_name in before["folders"]:
+                    database.delete_empty_folder(folder_name)
+                self._sqlite_dirty = bool(history)
+                self.refresh()
+                return
+            current = database.get_texture(texture_id)
+            if current is None or any(current.get(field) != value for field, value in after.items()):
+                history.clear()
+                messagebox.showinfo(
+                    "Undo unavailable",
+                    "The catalog changed after the last undoable action. Undo history was cleared.",
+                    parent=self.root,
+                )
+                return
+            try:
+                database.update_texture_fields(texture_id, before)
+            except (ValueError, sqlite3.Error) as error:
+                history.append((_action, texture_id, before, after))
+                messagebox.showerror("Could not undo catalog change", str(error), parent=self.root)
+                return
+            self._sqlite_dirty = bool(history)
+            self.table.selection_remove(*self.table.selection())
+            self.clear_details()
+            self.refresh()
+            return
         history = getattr(self, "_undo_history", [])
         previous_action = history[-1] if history else None
         if not self._confirm_detail_draft():
@@ -2154,6 +2403,28 @@ class TextureDatabaseApp:
             return
         selected = self.folder_picker.get()
         folder = "" if selected == UNFILED_LABEL else selected
+        database = self._active_sqlite_catalog()
+        if database is not None:
+            previous = entry["folder"]
+            if previous == folder:
+                return
+            try:
+                database.update_texture_fields(entry["id"], {"folder": folder})
+            except (ValueError, sqlite3.Error) as error:
+                messagebox.showerror("Could not assign folder", str(error), parent=self.root)
+                return
+            self._sqlite_undo_history.append(
+                ("folder assignment", entry["id"], {"folder": previous}, {"folder": folder})
+            )
+            del self._sqlite_undo_history[:-5]
+            self._sqlite_dirty = True
+            self.detail_vars["folder"].set(folder)
+            self._detail_id = entry["id"]
+            self._detail_baseline = self._detail_values()
+            self.refresh()
+            if self.table.exists(entry["id"]):
+                self.table.selection_set(entry["id"])
+            return
         before = self._catalog_snapshot()
         if self.catalog.assign_folder(entry["id"], folder):
             self._record_undo("folder assignment", before)
@@ -2164,6 +2435,9 @@ class TextureDatabaseApp:
             self.table.selection_set(entry["id"])
 
     def save_details(self) -> bool:
+        database = self._active_sqlite_catalog()
+        if database is not None:
+            return self._save_sqlite_details(database)
         selected = self._selected_entry()
         detail_id = getattr(self, "_detail_id", None)
         entry = next(
@@ -2218,6 +2492,61 @@ class TextureDatabaseApp:
             self.on_select()
         return True
 
+    def _save_sqlite_details(self, database: SQLiteCatalog) -> bool:
+        selected = self._selected_entry()
+        detail_id = getattr(self, "_detail_id", None)
+        entry = database.get_texture(detail_id) if detail_id else selected
+        if detail_id and (selected is None or selected["id"] != detail_id):
+            return False
+        if not entry:
+            messagebox.showinfo("Select a texture", "Select a texture before editing its details.")
+            return False
+        serial_field = self.detail_vars.get("game_serial")
+        serial_text = serial_field.get().strip() if serial_field else entry["game_serial"]
+        serial = normalize_serial(serial_text) if serial_text else ""
+        if serial_text and not serial:
+            messagebox.showerror(
+                "Invalid game serial",
+                "Enter a serial such as SLUS-12345, or leave it blank.",
+                parent=self.root,
+            )
+            return False
+        fields = {
+            "game": self.detail_vars["game"].get().strip() or "Unassigned",
+            "game_serial": serial,
+            "description": self.detail_vars["description"].get().strip(),
+            "tags": list(dict.fromkeys(
+                tag.strip() for tag in re.split(
+                    r"[,;]", self.detail_vars["tags"].get()
+                ) if tag.strip()
+            )),
+            "folder": self.detail_vars["folder"].get().strip().strip("/\\"),
+            "alpha_behavior": (
+                self.detail_vars["alpha_behavior"].get().strip()
+                or ALPHA_BEHAVIOR_OPTIONS[0]
+            ),
+            "alpha_notes": self.alpha_notes_text.get("1.0", "end-1c").strip(),
+        }
+        before = {field: entry[field] for field in fields}
+        try:
+            changed = database.update_texture_fields(entry["id"], fields)
+        except (ValueError, sqlite3.Error) as error:
+            messagebox.showerror("Could not save texture details", str(error), parent=self.root)
+            return False
+        if changed:
+            self._sqlite_undo_history.append(
+                ("texture details", entry["id"], before, fields.copy())
+            )
+            del self._sqlite_undo_history[:-5]
+            self._sqlite_dirty = True
+        self._detail_id = None
+        self._detail_baseline = None
+        self.refresh()
+        if self.table.exists(entry["id"]):
+            self.table.selection_set(entry["id"])
+            self.on_select()
+        return True
+
     def remove_texture(self) -> None:
         if not self._confirm_detail_draft():
             return
@@ -2231,6 +2560,19 @@ class TextureDatabaseApp:
             "The original file will not be deleted.",
             parent=self.root,
         ):
+            return
+        database = self._active_sqlite_catalog()
+        if database is not None:
+            try:
+                removed = database.delete_texture(entry["id"])
+            except sqlite3.Error as error:
+                messagebox.showerror("Could not remove texture", str(error), parent=self.root)
+                return
+            if removed:
+                self._sqlite_dirty = True
+                self._sqlite_undo_history.clear()
+            self.clear_details()
+            self.refresh()
             return
         before = self._catalog_snapshot()
         self.catalog.remove(entry["id"])
@@ -2286,6 +2628,10 @@ class TextureDatabaseApp:
 
     def _title_suggestions(self) -> dict[str, str]:
         titles = dict(getattr(self, "_user_title_mapping", {}))
+        database = self._active_sqlite_catalog()
+        if database is not None:
+            titles.update(database.serial_title_suggestions())
+            return titles
         catalog = getattr(self, "catalog", None)
         if catalog is not None:
             titles.update(catalog.serial_title_suggestions())
@@ -2340,8 +2686,6 @@ class TextureDatabaseApp:
             if (selected_path.is_file()
                     and selected_path.suffix.lower() in (".json", ".csv", ".txt")):
                 database_path, backup_path, migrated_count = migrate_legacy_catalog(filename)
-                catalog = TextureCatalog.load(database_path)
-                self.database_path = database_path
                 messagebox.showinfo(
                     "Legacy database migrated",
                     f"Migrated {migrated_count} textures to SQLite.\n\n"
@@ -2351,12 +2695,14 @@ class TextureDatabaseApp:
                     parent=self.root,
                 )
             else:
-                catalog = TextureCatalog.load(filename)
-                self.database_path = selected_path
+                database_path = selected_path
+            self._install_working_database(database_path)
         except (OSError, ValueError, sqlite3.Error, json.JSONDecodeError, csv.Error) as error:
             messagebox.showerror("Could not open database", str(error))
             return
-        self.catalog = catalog
+        self.database_path = database_path
+        self._catalog = TextureCatalog()
+        self._sqlite_compat_override = False
         self._undo_history = []
         self._saved_catalog_snapshot = self._catalog_snapshot()
         self._detail_id = None
@@ -2365,20 +2711,66 @@ class TextureDatabaseApp:
     def save_database(self) -> bool:
         if not self._confirm_detail_draft():
             return False
+        if self._active_sqlite_catalog() is None:
+            if self.database_path is None:
+                return self.save_as()
+            try:
+                if self._protected_destination(self.database_path, include_database=False):
+                    raise ValueError("Choose a destination that is not a cataloged texture.")
+                self.catalog.save(self.database_path)
+            except (OSError, ValueError, sqlite3.Error) as error:
+                messagebox.showerror("Could not save database", str(error))
+                return False
+            return True
         if self.database_path is None:
             return self.save_as()
+        return self._save_working_database(self.database_path)
+
+    def _save_working_database(self, destination: Path) -> bool:
+        destination = destination.expanduser().resolve()
         try:
-            if self._protected_destination(self.database_path, include_database=False):
+            if self._protected_destination(destination, include_database=False):
                 messagebox.showerror(
                     "Could not save database",
                     "Choose a destination that is not a cataloged texture.",
                     parent=self.root,
                 )
                 return False
-            self.catalog.save(self.database_path)
+            if (self.database_path is not None
+                    and _same_report_path(destination, self.database_path)
+                    and self._source_signature is not None
+                    and self._file_signature(destination) != self._source_signature):
+                raise ValueError(
+                    "The database changed outside this application after it was opened. "
+                    "Reopen it before saving to avoid overwriting those changes."
+                )
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if destination.suffix.lower() in (".ps2tdb", ".sqlite", ".db"):
+                temporary = destination.with_name(
+                    f".{destination.name}.{uuid.uuid4().hex}.tmp"
+                )
+                try:
+                    self.sqlite_catalog.backup_to(temporary)
+                    with SQLiteCatalog(temporary) as check:
+                        integrity = check.connection.execute("PRAGMA integrity_check").fetchone()[0]
+                        if integrity != "ok":
+                            raise sqlite3.DatabaseError(
+                                f"Saved database failed integrity check: {integrity}"
+                            )
+                    os.replace(temporary, destination)
+                finally:
+                    temporary.unlink(missing_ok=True)
+                    Path(str(temporary) + "-wal").unlink(missing_ok=True)
+                    Path(str(temporary) + "-shm").unlink(missing_ok=True)
+            else:
+                self.sqlite_catalog.export_legacy(destination)
         except (OSError, ValueError, sqlite3.Error) as error:
             messagebox.showerror("Could not save database", str(error))
             return False
+        self.database_path = destination
+        self._source_signature = self._file_signature(destination)
+        self._sqlite_dirty = False
+        self._sqlite_undo_history.clear()
         self._saved_catalog_snapshot = self._catalog_snapshot()
         self.refresh()
         return True
@@ -2392,15 +2784,24 @@ class TextureDatabaseApp:
         )
         if not filename:
             return False
-        previous_path = self.database_path
-        self.database_path = Path(filename)
-        if self.save_database():
-            return True
-        self.database_path = previous_path
-        self.refresh()
-        return False
+        if self._active_sqlite_catalog() is None:
+            previous_path = self.database_path
+            self.database_path = Path(filename)
+            if self.save_database():
+                return True
+            self.database_path = previous_path
+            self.refresh()
+            return False
+        return self._save_working_database(Path(filename))
 
     def _protected_destination(self, filename: str | Path, include_database: bool = True) -> bool:
+        database = self._active_sqlite_catalog()
+        if database is not None:
+            if database.contains_local_path(filename):
+                return True
+            if include_database and getattr(self, "database_path", None):
+                return _same_report_path(filename, self.database_path)
+            return False
         paths = [entry.get("path") for entry in self.catalog.textures]
         if include_database:
             paths.append(getattr(self, "database_path", None))
@@ -2425,7 +2826,13 @@ class TextureDatabaseApp:
                     parent=self.root,
                 )
                 return
-            TextureCatalog(self.catalog.textures, self.catalog.folders).save(filename)
+            database = self._active_sqlite_catalog()
+            if database is None:
+                TextureCatalog(self.catalog.textures, self.catalog.folders).save(filename)
+            elif Path(filename).suffix.lower() in (".ps2tdb", ".sqlite", ".db"):
+                database.backup_to(filename)
+            else:
+                database.export_legacy(filename)
         except (OSError, ValueError, sqlite3.Error) as error:
             messagebox.showerror("Could not save backup", str(error), parent=self.root)
             return
@@ -2483,11 +2890,17 @@ class TextureDatabaseApp:
                     parent=self.root,
                 )
                 return
-            with tempfile.TemporaryDirectory(prefix="ps2tdb-export-") as temporary:
-                database_path = Path(temporary) / "catalog.ps2tdb"
-                with SQLiteCatalog(database_path) as database:
-                    database.import_records(self.catalog.textures, self.catalog.folders)
-                    exported = database.export_manifest(filename)
+            database = self._active_sqlite_catalog()
+            if database is None:
+                with tempfile.TemporaryDirectory(prefix="ps2tdb-export-") as temporary:
+                    database_path = Path(temporary) / "catalog.ps2tdb"
+                    with SQLiteCatalog(database_path) as compatibility_database:
+                        compatibility_database.import_records(
+                            self.catalog.textures, self.catalog.folders
+                        )
+                        exported = compatibility_database.export_manifest(filename)
+            else:
+                exported = database.export_manifest(filename)
         except (OSError, ValueError, sqlite3.Error) as error:
             messagebox.showerror("Could not export contribution", str(error), parent=self.root)
             return
@@ -2500,7 +2913,9 @@ class TextureDatabaseApp:
     def confirm_replace_catalog(self) -> bool:
         if not self._confirm_detail_draft():
             return False
-        if not self.catalog.is_dirty:
+        dirty = self._sqlite_dirty if self._active_sqlite_catalog() is not None \
+            else self.catalog.is_dirty
+        if not dirty:
             return True
         answer = messagebox.askyesnocancel(
             "Unsaved changes",
@@ -2522,6 +2937,12 @@ class TextureDatabaseApp:
             )
             return
         if self.confirm_replace_catalog():
+            database = getattr(self, "sqlite_catalog", None)
+            if database is not None:
+                database.close()
+            temporary = getattr(self, "_sqlite_working_directory", None)
+            if temporary is not None:
+                temporary.cleanup()
             self.root.destroy()
 
     def merge_database(self) -> None:
@@ -2976,6 +3397,42 @@ class TextureDatabaseApp:
             self.status.set("Scan results discarded; texture detail edits were left unchanged.")
             return
         assert scanned is not None
+        database = self._active_sqlite_catalog()
+        if database is not None:
+            existing_folders = {
+                row["name"] for row in database.connection.execute("SELECT name FROM folders")
+            }
+            new_folders = [folder for folder in scanned.folders if folder not in existing_folders]
+            new_records = []
+            merged = 0
+            for entry in scanned.textures:
+                if database.find_duplicate(entry) is None:
+                    new_records.append(entry)
+                else:
+                    merged += 1
+            try:
+                added = database.import_records(new_records, folders=scanned.folders)
+            except (OSError, ValueError, sqlite3.Error) as error:
+                self.status.set(f"Could not add scan results: {error}")
+                messagebox.showerror("Could not add scan results", str(error), parent=self.root)
+                return
+            if new_records or new_folders:
+                self._sqlite_undo_history.append((
+                    "folder scan", "", {
+                        "ids": [str(entry["id"]) for entry in new_records],
+                        "folders": new_folders,
+                    }, {},
+                ))
+                del self._sqlite_undo_history[:-5]
+                self._sqlite_dirty = True
+            self.refresh()
+            messagebox.showinfo(
+                "Scan complete",
+                f"Added {added} new textures; {merged} matching records were already present; "
+                f"skipped {skipped} duplicates, excluded, or unreadable files.",
+                parent=self.root,
+            )
+            return
         before = self._catalog_snapshot()
         added = 0
         merged = 0
@@ -3010,6 +3467,47 @@ class TextureDatabaseApp:
         if not game or not game.strip():
             return
         path = Path(filename)
+        database = self._active_sqlite_catalog()
+        if database is not None:
+            try:
+                stat = path.stat()
+                record = {
+                    "game": game.strip(),
+                    "path": str(path.resolve()),
+                    "file_name": path.name,
+                    "game_serial": (
+                        extract_serial(game.strip()) or serial
+                        or extract_serial(str(path.resolve())) or ""
+                    ),
+                    "source_kind": classify_folder(path.parent) or "",
+                    "description": path.stem.replace("_", " ").replace("-", " "),
+                    "file_size": stat.st_size,
+                    "sha256": _file_sha256(path),
+                    **image_metadata(path),
+                }
+                duplicate = database.find_duplicate(record)
+                if duplicate:
+                    messagebox.showinfo(
+                        "Already in database",
+                        "This texture is already listed for that game.",
+                    )
+                    return
+                database.import_records([record])
+                entry = database.find_duplicate(record)
+                if entry is None:
+                    raise sqlite3.DatabaseError("The added texture could not be retrieved.")
+            except (OSError, ValueError, sqlite3.Error) as error:
+                messagebox.showerror("Could not read texture", str(error))
+                return
+            self._sqlite_undo_history.append(
+                ("add texture", entry["id"], {}, {})
+            )
+            del self._sqlite_undo_history[:-5]
+            self._sqlite_dirty = True
+            self.refresh()
+            self.table.selection_set(entry["id"])
+            self.on_select()
+            return
         before = self._catalog_snapshot()
         try:
             stat = path.stat()
@@ -3038,6 +3536,28 @@ class TextureDatabaseApp:
             "Create subfolder", "Folder name (nest folders with /, e.g. Characters/Player):"
         )
         if not name:
+            return
+        database = self._active_sqlite_catalog()
+        if database is not None:
+            try:
+                added = database.add_folder(name)
+            except ValueError as error:
+                messagebox.showerror("Could not create folder", str(error), parent=self.root)
+                return
+            if not added:
+                messagebox.showinfo("Folder already exists", "Enter a new folder name.")
+                return
+            self._sqlite_undo_history.append(
+                ("create folder", name, {}, {"name": name.strip().strip("/\\")})
+            )
+            del self._sqlite_undo_history[:-5]
+            self._sqlite_dirty = True
+            self.refresh()
+            messagebox.showinfo(
+                "Folder created",
+                f'Created database folder "{name.strip()}". '
+                "Assign it to a texture using Database subfolder.",
+            )
             return
         before = self._catalog_snapshot()
         if not self.catalog.add_folder(name):

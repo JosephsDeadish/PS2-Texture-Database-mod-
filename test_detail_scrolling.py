@@ -253,13 +253,21 @@ class DetailScrollingTkTests(unittest.TestCase):
         self.root.update()
         window.detail_vars["description"].set("Changed")
         window.save_details()
-        replacement = app.TextureCatalog([{"game": "New", "path": "other.png"}])
-        with (patch.object(app.filedialog, "askopenfilename", return_value="new.json"),
-              patch.object(app.messagebox, "askyesnocancel", return_value=False),
-              patch.object(app.TextureCatalog, "load", return_value=replacement)):
-            window.open_database()
-        self.assertIs(window.catalog, replacement)
-        self.assertEqual(window._undo_history, [])
+        with tempfile.TemporaryDirectory() as temporary:
+            replacement = Path(temporary) / "new.json"
+            app.TextureCatalog([{"game": "New", "path": "other.png"}]).save(replacement)
+            with (patch.object(app.filedialog, "askopenfilename", return_value=str(replacement)),
+                  patch.object(app.messagebox, "askyesnocancel", return_value=False),
+                  patch.object(app.messagebox, "showinfo"),
+                  patch.object(app.messagebox, "showerror") as showerror):
+                window.open_database()
+            showerror.assert_not_called()
+            self.assertEqual(
+                window.sqlite_catalog.search(query="New", limit=1)[0]["game"], "New"
+            )
+            self.assertEqual(window.catalog.textures, [])
+            self.assertEqual(window._undo_history, [])
+            self.assertEqual(window._sqlite_undo_history, [])
 
     def test_opening_legacy_catalog_migrates_to_sqlite_and_retains_backup(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -280,7 +288,8 @@ class DetailScrollingTkTests(unittest.TestCase):
             self.assertEqual(source.read_bytes(), original_bytes)
             self.assertEqual(source.with_suffix(".json.bak").read_bytes(), original_bytes)
             self.assertEqual(
-                self.window.catalog.textures[0]["pcsx2_identifier"], "preserved-target"
+                self.window.sqlite_catalog.search(limit=1)[0]["pcsx2_identifier"],
+                "preserved-target",
             )
 
     def test_undo_serial_assignment_restores_deduplicated_records(self):

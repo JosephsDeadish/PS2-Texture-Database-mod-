@@ -5,11 +5,11 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
-import os
 import posixpath
 import re
 import sqlite3
 import shutil
+import os
 import tempfile
 import uuid
 from contextlib import contextmanager
@@ -214,6 +214,7 @@ class SQLiteCatalog:
         self.connection = sqlite3.connect(self.filename)
         self.connection.row_factory = sqlite3.Row
         self.connection.create_function("catalog_path_key", 1, _path_key, deterministic=True)
+        self.connection.create_function("catalog_file_available", 1, self._file_available)
         self.connection.execute("PRAGMA foreign_keys = ON")
         self.connection.execute("PRAGMA busy_timeout = 5000")
         if self.filename != ":memory:":
@@ -229,6 +230,13 @@ class SQLiteCatalog:
 
     def close(self) -> None:
         self.connection.close()
+
+    @staticmethod
+    def _file_available(path: str | None) -> int:
+        try:
+            return int(bool(path and Path(path).is_file()))
+        except OSError:
+            return 0
 
     def backup_to(self, filename: str | Path) -> None:
         destination = Path(filename)
@@ -762,6 +770,96 @@ class SQLiteCatalog:
             )
         ]
 
+    def add_folder(self, name: str) -> bool:
+        folder = _clean_folder(name)
+        with self.transaction() as connection:
+            cursor = connection.execute(
+                "INSERT OR IGNORE INTO folders(name) VALUES (?)", (folder,)
+            )
+            return cursor.rowcount > 0
+
+    def delete_empty_folder(self, name: str) -> bool:
+        with self.transaction() as connection:
+            cursor = connection.execute(
+                "DELETE FROM folders WHERE name=? AND NOT EXISTS "
+                "(SELECT 1 FROM textures WHERE folder=?)",
+                (name, name),
+            )
+            return cursor.rowcount > 0
+
+    def find_duplicate(self, raw: dict[str, Any]) -> dict[str, Any] | None:
+        record = _clean_record(raw)
+        clauses = ["g.disc_serial=?" if record["game_serial"] else
+                   "g.disc_serial='' AND g.title=? COLLATE NOCASE"]
+        params: list[Any] = [record["game_serial"] or record["game"]]
+        if record["pcsx2_identifier_explicit"]:
+            clauses.extend((
+                "t.pcsx2_identifier=? COLLATE NOCASE",
+                "t.pcsx2_filename=? COLLATE NOCASE",
+            ))
+            params.extend((record["pcsx2_identifier"], record["file_name"]))
+        elif record["file_sha256"]:
+            clauses.append("t.file_sha256=?")
+            params.append(record["file_sha256"])
+        else:
+            clauses.append("t.local_path_key=?")
+            params.append(_path_key(record["path"]))
+        row = self.connection.execute(
+            """SELECT t.id FROM textures t JOIN games g ON g.id=t.game_id
+               WHERE """ + " AND ".join(f"({clause})" for clause in clauses) +
+            " ORDER BY t.id LIMIT 1",
+            params,
+        ).fetchone()
+        return self.get_texture(row["id"]) if row else None
+
+    def game_choices(self) -> list[tuple[str, tuple[str, str]]]:
+        """Return bounded selector labels and their (identity kind, value) keys."""
+        identities: dict[tuple[str, str], list[str]] = {}
+        for row in self.connection.execute(
+            """SELECT DISTINCT title, disc_serial FROM games
+               ORDER BY title COLLATE NOCASE, disc_serial COLLATE NOCASE"""
+        ):
+            key = ("serial", row["disc_serial"]) if row["disc_serial"] else ("name", row["title"])
+            identities.setdefault(key, []).append(row["title"])
+        labels: list[tuple[str, tuple[str, str]]] = []
+        used = {"All games"}
+        for identity in sorted(identities):
+            kind, value = identity
+            title = min(
+                identities[identity],
+                key=lambda name: (
+                    kind == "serial" and name.casefold() in ("unassigned", value.casefold()),
+                    name.casefold(), name,
+                ),
+            )
+            label = title
+            if kind == "serial" and value not in title:
+                label = f"{title} ({value})"
+            candidate, suffix_index = label, 0
+            while candidate in used:
+                suffix_index += 1
+                suffix = "no serial" if kind == "name" else value
+                candidate = f"{label} [{suffix}]" if suffix_index == 1 \
+                    else f"{label} [{suffix} {suffix_index}]"
+            used.add(candidate)
+            labels.append((candidate, identity))
+        return sorted(labels, key=lambda item: (item[0].casefold(), item[0]))
+
+    def serial_title_suggestions(self) -> dict[str, str]:
+        titles: dict[str, dict[str, str]] = {}
+        for row in self.connection.execute(
+            """SELECT disc_serial, title FROM games WHERE disc_serial!=''
+               ORDER BY title COLLATE NOCASE"""
+        ):
+            serial, title = row["disc_serial"], row["title"].strip()
+            if not title or title.casefold() == "unassigned" or title.casefold() == serial.casefold():
+                continue
+            titles.setdefault(serial, {}).setdefault(title.casefold(), title)
+        return {
+            serial: next(iter(names.values()))
+            for serial, names in titles.items() if len(names) == 1
+        }
+
     def register_contributor(self, contributor_id: str, display_name: str) -> None:
         contributor_id = contributor_id.strip()
         display_name = display_name.strip()
@@ -880,6 +978,161 @@ class SQLiteCatalog:
             params,
         )
         return [self._row_to_record(row) for row in rows]
+
+    def query_page(
+        self,
+        *,
+        query: str = "",
+        game_identity: tuple[str, str] | None = None,
+        folder: str = "All folders",
+        unfiled_label: str = "Unfiled",
+        dimensions: str = "All dimensions",
+        missing_serial_only: bool = False,
+        sort_column: str = "game",
+        descending: bool = False,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Filter, sort, count and page records in SQL; only the selected page is materialized."""
+        if limit < 1 or offset < 0:
+            raise ValueError("limit must be positive and offset must be non-negative.")
+        sort_expressions = {
+            "game": ("g.title COLLATE NOCASE",),
+            "file": ("t.pcsx2_filename COLLATE NOCASE",),
+            "folder": ("t.folder COLLATE NOCASE",),
+            "file_status": ("catalog_file_available(t.local_path)",),
+            "size": ("t.width", "t.height"),
+            "alpha": ("t.alpha",),
+        }
+        try:
+            sort_columns = sort_expressions[sort_column]
+        except KeyError as error:
+            raise ValueError(f"Unknown texture sort column: {sort_column}") from error
+
+        clauses: list[str] = []
+        params: list[Any] = []
+        search_join, search_params = self._search_sql(query)
+        from_sql = "FROM textures t JOIN games g ON g.id=t.game_id"
+        if search_join and "WHERE texture_search MATCH ?" in search_join:
+            from_sql += " " + search_join.split(" WHERE ", 1)[0]
+            clauses.append("texture_search MATCH ?")
+            params.extend(search_params)
+        elif search_join:
+            from_sql += " " + search_join
+            params.extend(search_params)
+        if game_identity is not None:
+            kind, value = game_identity
+            if kind == "serial":
+                clauses.append("g.disc_serial=?")
+            elif kind == "name":
+                clauses.append("g.disc_serial='' AND g.title=?")
+            else:
+                raise ValueError("Invalid game identity.")
+            params.append(value)
+        if folder != "All folders":
+            clauses.append("t.folder=?")
+            params.append("" if folder == unfiled_label else folder)
+        if dimensions == "Unknown":
+            clauses.append("(t.width IS NULL OR t.width=0 OR t.height IS NULL OR t.height=0)")
+        elif dimensions in ("Square", "Landscape", "Portrait"):
+            clauses.append("t.width>0 AND t.height>0")
+            clauses.append({
+                "Square": "t.width=t.height",
+                "Landscape": "t.width>t.height",
+                "Portrait": "t.height>t.width",
+            }[dimensions])
+        elif dimensions != "All dimensions":
+            raise ValueError(f"Unknown dimension filter: {dimensions}")
+        if missing_serial_only:
+            clauses.append("g.disc_serial=''")
+        where = " WHERE " + " AND ".join(f"({clause})" for clause in clauses) if clauses else ""
+        total = self.connection.execute(
+            f"SELECT COUNT(*) {from_sql}{where}", params
+        ).fetchone()[0]
+        direction = "DESC" if descending else "ASC"
+        null_tests = " OR ".join(
+            f"{column} IS NULL" + (f" OR {column}=''" if "COLLATE" in column or column == "t.folder COLLATE NOCASE" else "")
+            for column in sort_columns
+        )
+        null_order = f"CASE WHEN {null_tests} THEN 1 ELSE 0 END ASC"
+        sort_order = ", ".join(f"{column} {direction}" for column in sort_columns)
+        rows = self.connection.execute(
+            f"""SELECT t.*, g.title AS game, g.disc_serial AS game_serial,
+                       g.executable_crc, g.region, g.revision
+                {from_sql}{where}
+                ORDER BY {null_order}, {sort_order}, t.id ASC
+                LIMIT ? OFFSET ?""",
+            [*params, limit, offset],
+        )
+        return [self._row_to_record(row) for row in rows], total
+
+    def get_texture(self, texture_id: str) -> dict[str, Any] | None:
+        record = self._record_by_id(texture_id)
+        if record is None:
+            return None
+        record["related"] = [
+            {"id": row["target_texture_id"], "relation": row["relation_type"]}
+            for row in self.connection.execute(
+                """SELECT target_texture_id, relation_type FROM texture_relationships
+                   WHERE source_texture_id=? ORDER BY target_texture_id, relation_type""",
+                (texture_id,),
+            )
+        ]
+        return record
+
+    def contains_local_path(self, path: str | Path) -> bool:
+        key = _path_key(str(path))
+        return self.connection.execute(
+            "SELECT 1 FROM textures WHERE local_path_key=? LIMIT 1", (key,)
+        ).fetchone() is not None
+
+    def update_texture_fields(self, texture_id: str, fields: dict[str, Any]) -> bool:
+        """Apply validated GUI metadata edits atomically without replacing the record."""
+        if not fields:
+            return False
+        current = self._record_by_id(texture_id)
+        if current is None:
+            raise ValueError("The selected texture is no longer in this catalog.")
+        incoming = dict(current)
+        incoming.update(fields)
+        normalized = _clean_record(incoming)
+        choices = {field: "incoming" for field in fields}
+        with self.transaction() as connection:
+            current = self._record_by_id(texture_id)
+            if current is None:
+                raise ValueError("The selected texture is no longer in this catalog.")
+            return self._update_merged_record(connection, current, normalized, choices, None)
+
+    def delete_texture(self, texture_id: str) -> bool:
+        with self.transaction() as connection:
+            cursor = connection.execute("DELETE FROM textures WHERE id=?", (texture_id,))
+            connection.execute(
+                """DELETE FROM visual_assets WHERE id NOT IN
+                   (SELECT visual_asset_id FROM visual_asset_textures)"""
+            )
+            return cursor.rowcount > 0
+
+    def delete_textures(self, texture_ids: Iterable[str]) -> int:
+        ids = tuple(dict.fromkeys(str(texture_id) for texture_id in texture_ids))
+        if not ids:
+            return 0
+        with self.transaction() as connection:
+            connection.execute(
+                "CREATE TEMP TABLE IF NOT EXISTS delete_texture_ids(id TEXT PRIMARY KEY)"
+            )
+            connection.execute("DELETE FROM delete_texture_ids")
+            connection.executemany(
+                "INSERT INTO delete_texture_ids(id) VALUES (?)", ((item,) for item in ids)
+            )
+            cursor = connection.execute(
+                "DELETE FROM textures WHERE id IN (SELECT id FROM delete_texture_ids)"
+            )
+            connection.execute("DELETE FROM delete_texture_ids")
+            connection.execute(
+                """DELETE FROM visual_assets WHERE id NOT IN
+                   (SELECT visual_asset_id FROM visual_asset_textures)"""
+            )
+            return cursor.rowcount
 
     @staticmethod
     def _row_to_record(row: sqlite3.Row) -> dict[str, Any]:

@@ -191,7 +191,14 @@ class TextureCatalogTests(unittest.TestCase):
             self.assertEqual(window.database_path, source.with_suffix(".ps2tdb"))
             self.assertEqual(source.read_bytes(), original_bytes)
             self.assertEqual(source.with_suffix(".json.bak").read_bytes(), original_bytes)
-            self.assertEqual(window.catalog.textures[0]["pcsx2_identifier"], "preserved-target")
+            self.assertEqual(
+                window.sqlite_catalog.get_texture(
+                    window.sqlite_catalog.search(limit=1)[0]["id"]
+                )["pcsx2_identifier"],
+                "preserved-target",
+            )
+            window.sqlite_catalog.close()
+            window._sqlite_working_directory.cleanup()
             messages.showerror.assert_not_called()
             messages.showinfo.assert_called_once()
 
@@ -1354,6 +1361,187 @@ class BackgroundScanTests(unittest.TestCase):
         self.window.scan_button.configure.assert_called_once_with(state="disabled")
         self.window.cancel_scan_button.configure.assert_called_once_with(state="normal")
         self.window.scan_progress.start.assert_called_once_with(12)
+
+
+@unittest.skipIf(app.tk is None, "Tkinter is unavailable")
+class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        try:
+            self.root = app.tk.Tk()
+        except app.tk.TclError as error:
+            self.skipTest(f"Tk display is unavailable: {error}")
+        self.addCleanup(self.root.destroy)
+        self.window = TextureDatabaseApp(self.root)
+
+        def cleanup_working_database():
+            self.window.sqlite_catalog.close()
+            self.window._sqlite_working_directory.cleanup()
+
+        self.addCleanup(cleanup_working_database)
+
+    def record(self, **overrides):
+        record = {
+            "id": "gui-texture-a",
+            "game": "GUI Test Game",
+            "game_serial": "SLUS-12345",
+            "path": str(Path(self.temporary.name) / "textures" / "a.png"),
+            "file_name": "a.png",
+            "pcsx2_identifier": "replacement-a",
+            "pcsx2_identifier_explicit": True,
+            "file_sha256": "a" * 64,
+            "decoded_pixel_hash": "b" * 64,
+            "rgb_hash": "c" * 64,
+            "alpha_hash": "d" * 64,
+            "perceptual_hash": "e" * 16,
+            "description": "Original description",
+            "tags": ["original"],
+            "folder": "World",
+            "metadata": {"source": "scanner"},
+            "related": [{"id": "gui-texture-b", "relation": "same_scene"}],
+        }
+        record.update(overrides)
+        return record
+
+    def test_new_catalog_uses_sqlite_working_database(self):
+        self.assertIsInstance(self.window.sqlite_catalog, app.SQLiteCatalog)
+        self.assertEqual(self.window.sqlite_catalog.table_count("textures"), 0)
+        self.assertEqual(self.window.catalog.textures, [])
+
+    def test_refresh_queries_sqlite_without_searching_compatibility_catalog(self):
+        with (
+            patch.object(
+                self.window.sqlite_catalog, "query_page",
+                wraps=self.window.sqlite_catalog.query_page,
+            ) as query_page,
+            patch.object(
+                TextureCatalog, "search",
+                side_effect=AssertionError("in-memory catalog search used"),
+            ),
+        ):
+            self.window.refresh()
+        query_page.assert_called_once()
+        self.assertEqual(self.window.catalog.textures, [])
+
+    def test_add_file_writes_sqlite_and_undo_removes_the_record(self):
+        texture_path = Path(self.temporary.name) / "new.png"
+        texture_path.write_bytes(b"texture data")
+        with (
+            patch.object(app.filedialog, "askopenfilename", return_value=str(texture_path)),
+            patch.object(app.simpledialog, "askstring", return_value="GUI Test Game"),
+            patch.object(app, "_file_sha256", return_value="a" * 64),
+            patch.object(app, "image_metadata", return_value={}),
+        ):
+            self.window.add_file()
+        self.assertEqual(self.window.sqlite_catalog.table_count("textures"), 1)
+        self.assertEqual(self.window.catalog.textures, [])
+        self.window.undo_catalog_change()
+        self.assertEqual(self.window.sqlite_catalog.table_count("textures"), 0)
+
+    def test_create_folder_and_undo_use_sqlite(self):
+        with (
+            patch.object(app.simpledialog, "askstring", return_value="New Folder"),
+            patch.object(app.messagebox, "showinfo"),
+        ):
+            self.window.create_folder()
+        self.assertEqual(
+            self.window.sqlite_catalog.connection.execute(
+                "SELECT name FROM folders WHERE name='New Folder'"
+            ).fetchone()["name"],
+            "New Folder",
+        )
+        self.assertEqual(self.window.catalog.folders, [])
+        self.window.undo_catalog_change()
+        self.assertIsNone(self.window.sqlite_catalog.connection.execute(
+            "SELECT name FROM folders WHERE name='New Folder'"
+        ).fetchone())
+
+    def test_open_edit_save_reopen_preserves_unrelated_sqlite_metadata(self):
+        source = Path(self.temporary.name) / "source.ps2tdb"
+        second = self.record(
+            id="gui-texture-b", file_name="b.png", pcsx2_identifier="replacement-b",
+            file_sha256="f" * 64, decoded_pixel_hash="b" * 64, related=[],
+        )
+        with app.SQLiteCatalog(source) as initial:
+            initial.import_records([self.record(), second])
+            initial.register_contributor("community", "Community Curator")
+            initial.record_revision(
+                "gui-texture-a", {"description": "Earlier contribution"},
+                "community", "accepted",
+            )
+            original_relationships = [
+                tuple(row) for row in initial.connection.execute(
+                    "SELECT source_texture_id, target_texture_id, relation_type "
+                    "FROM texture_relationships ORDER BY 1, 2, 3"
+                )
+            ]
+            original_assets = [
+                tuple(row) for row in initial.connection.execute(
+                    "SELECT id, decoded_pixel_hash FROM visual_assets ORDER BY id"
+                )
+            ]
+
+        with (
+            patch.object(app.filedialog, "askopenfilename", return_value=str(source)),
+            patch.object(TextureCatalog, "load", side_effect=AssertionError("full load used")),
+        ):
+            self.window.open_database()
+
+        self.assertEqual(self.window.sqlite_catalog.table_count("textures"), 2)
+        self.assertEqual(self.window.catalog.textures, [])
+        self.assertEqual(
+            self.window.sqlite_catalog.get_texture("gui-texture-a")["description"],
+            "Original description",
+        )
+
+        self.window.table.selection_set("gui-texture-a")
+        self.window.on_select()
+        self.window.detail_vars["description"].set("Edited in the GUI")
+        self.window.detail_vars["tags"].set("edited, retained")
+        self.assertTrue(self.window.save_details())
+        self.assertTrue(self.window._sqlite_dirty)
+        self.assertEqual(
+            self.window.sqlite_catalog.get_texture("gui-texture-a")["description"],
+            "Edited in the GUI",
+        )
+        self.assertEqual(self.window.sqlite_catalog.get_texture("gui-texture-b")["description"],
+                         second["description"])
+        self.assertTrue(self.window.save_database())
+
+        with app.SQLiteCatalog(source) as reopened:
+            edited = reopened.get_texture("gui-texture-a")
+            self.assertEqual(edited["description"], "Edited in the GUI")
+            self.assertEqual(edited["tags"], ["edited", "retained"])
+            self.assertEqual(edited["path"], self.record()["path"])
+            self.assertEqual(edited["pcsx2_identifier"], "replacement-a")
+            self.assertTrue(edited["pcsx2_identifier_explicit"])
+            self.assertEqual(edited["file_sha256"], "a" * 64)
+            self.assertEqual(edited["decoded_pixel_hash"], "b" * 64)
+            self.assertEqual(edited["metadata"], {"source": "scanner"})
+            self.assertEqual(reopened.get_texture("gui-texture-b")["description"],
+                             second["description"])
+            self.assertEqual(
+                [tuple(row) for row in reopened.connection.execute(
+                    "SELECT source_texture_id, target_texture_id, relation_type "
+                    "FROM texture_relationships ORDER BY 1, 2, 3"
+                )],
+                original_relationships,
+            )
+            self.assertEqual(
+                [tuple(row) for row in reopened.connection.execute(
+                    "SELECT id, decoded_pixel_hash FROM visual_assets ORDER BY id"
+                )],
+                original_assets,
+            )
+            self.assertEqual(reopened.revision_history("gui-texture-a")[0]["contributor_id"],
+                             "community")
+            self.assertEqual(reopened.revision_history("gui-texture-a")[0]["moderation_status"],
+                             "accepted")
+            self.assertEqual(
+                reopened.connection.execute("SELECT COUNT(*) FROM contributors").fetchone()[0],
+                1,
+            )
 
 
 if __name__ == "__main__":
