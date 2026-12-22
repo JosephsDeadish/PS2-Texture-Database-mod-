@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import os
 import posixpath
 import re
 import sqlite3
+import shutil
 import tempfile
 import uuid
 from contextlib import contextmanager
@@ -1561,3 +1563,71 @@ def import_legacy_catalog(filename: str | Path, destination: str | Path) -> int:
     """Create or extend an SQLite catalog by transactionally importing a legacy file."""
     with SQLiteCatalog(destination) as catalog:
         return catalog.import_legacy(filename)
+
+
+def migrate_legacy_catalog(
+    filename: str | Path, destination: str | Path | None = None
+) -> tuple[Path, Path, int]:
+    """Create a verified backup and atomically migrate a legacy catalog to SQLite.
+
+    The source is never modified or deleted. Existing backup or destination files
+    are not overwritten.
+    """
+    source = Path(filename).expanduser().resolve()
+    if source.suffix.lower() not in (".json", ".csv", ".txt") or not source.is_file():
+        raise ValueError("Migration source must be an existing JSON, CSV, or TXT catalog.")
+    target = (
+        Path(destination).expanduser().resolve()
+        if destination is not None
+        else source.with_suffix(".ps2tdb")
+    )
+    try:
+        same_file = os.path.samefile(source, target)
+    except (FileNotFoundError, OSError):
+        same_file = os.path.normcase(os.path.realpath(source)) == os.path.normcase(
+            os.path.realpath(target)
+        )
+    if same_file:
+        raise ValueError("Migration destination must differ from the legacy catalog.")
+    if target.exists():
+        raise FileExistsError(f"Migration destination already exists: {target}")
+    backup = source.with_suffix(source.suffix + ".bak")
+    if backup.exists():
+        raise FileExistsError(f"Legacy backup already exists: {backup}")
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, backup)
+
+    def digest(path: Path) -> str:
+        value = hashlib.sha256()
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                value.update(block)
+        return value.hexdigest()
+
+    if digest(source) != digest(backup):
+        raise OSError("Legacy backup verification failed; migration was not started.")
+
+    temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with SQLiteCatalog(temporary) as catalog:
+            imported = catalog.import_legacy(source)
+            actual = int(catalog.connection.execute("SELECT COUNT(*) FROM textures").fetchone()[0])
+            if actual != imported:
+                raise sqlite3.DatabaseError("Imported texture count did not validate.")
+            if catalog.connection.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise sqlite3.DatabaseError("Migrated database failed its integrity check.")
+        os.replace(temporary, target)
+        try:
+            directory_fd = os.open(target.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        except OSError:
+            pass
+    finally:
+        temporary.unlink(missing_ok=True)
+        Path(str(temporary) + "-wal").unlink(missing_ok=True)
+        Path(str(temporary) + "-shm").unlink(missing_ok=True)
+    return target, backup, imported

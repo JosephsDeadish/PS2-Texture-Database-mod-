@@ -161,6 +161,29 @@ class ReadableReportTests(unittest.TestCase):
 
 
 class TextureCatalogTests(unittest.TestCase):
+    def test_sqlite_catalog_save_and_load_round_trip(self):
+        catalog = TextureCatalog([{
+            "id": "sqlite-roundtrip",
+            "game": "Example",
+            "game_serial": "SLUS-12345",
+            "path": r"C:\PS2\texture.png",
+            "file_name": "texture.png",
+            "pcsx2_identifier": "replacement-target",
+            "sha256": "a" * 64,
+            "description": "Portable description",
+            "tags": ["tree", "green"],
+            "folder": "World/Trees",
+        }], ["Empty"])
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "catalog.ps2tdb"
+            catalog.save(path)
+            loaded = TextureCatalog.load(path)
+        self.assertEqual(len(loaded.textures), 1)
+        self.assertEqual(loaded.textures[0]["id"], "sqlite-roundtrip")
+        self.assertEqual(loaded.textures[0]["pcsx2_identifier"], "replacement-target")
+        self.assertEqual(loaded.textures[0]["tags"], ["tree", "green"])
+        self.assertEqual(loaded.folders, ["Empty", "World/Trees"])
+
     def test_scans_images_and_records_png_dimensions_and_alpha(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

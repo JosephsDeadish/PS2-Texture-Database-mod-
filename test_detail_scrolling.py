@@ -261,6 +261,28 @@ class DetailScrollingTkTests(unittest.TestCase):
         self.assertIs(window.catalog, replacement)
         self.assertEqual(window._undo_history, [])
 
+    def test_opening_legacy_catalog_migrates_to_sqlite_and_retains_backup(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "legacy.json"
+            original_catalog = app.TextureCatalog([{
+                "game": "Game", "game_serial": "SLUS-12345", "path": "texture.png",
+                "pcsx2_identifier": "preserved-target", "description": "Original",
+            }])
+            original_catalog.save(source)
+            original_bytes = source.read_bytes()
+            with (patch.object(app.filedialog, "askopenfilename", return_value=str(source)),
+                  patch.object(app.messagebox, "showinfo"),
+                  patch.object(app.messagebox, "showerror") as showerror):
+                self.window.open_database()
+            showerror.assert_not_called()
+            self.assertEqual(self.window.database_path, source.with_suffix(".ps2tdb"))
+            self.assertTrue(source.exists())
+            self.assertEqual(source.read_bytes(), original_bytes)
+            self.assertEqual(source.with_suffix(".json.bak").read_bytes(), original_bytes)
+            self.assertEqual(
+                self.window.catalog.textures[0]["pcsx2_identifier"], "preserved-target"
+            )
+
     def test_undo_serial_assignment_restores_deduplicated_records(self):
         window = self.window
         window.catalog = app.TextureCatalog([

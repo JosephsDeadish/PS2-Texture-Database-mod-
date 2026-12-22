@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from database import SCHEMA_VERSION, SQLiteCatalog, _clean_record
+from database import SCHEMA_VERSION, SQLiteCatalog, _clean_record, migrate_legacy_catalog
 
 
 class SQLiteCatalogTests(unittest.TestCase):
@@ -489,6 +489,36 @@ class SQLiteCatalogTests(unittest.TestCase):
                 self.assertEqual(item["tags"], ["one", "two"] if suffix == ".csv" or suffix == ".txt"
                                  else ["tree", "green"])
                 self.assertIn("Empty", catalog.folders())
+
+    def test_legacy_migration_verifies_backup_and_preserves_source(self):
+        source = Path(self.temporary.name) / "legacy.json"
+        source.write_text(json.dumps({"textures": [self.record()], "folders": ["Empty"]}),
+                          encoding="utf-8")
+        original = source.read_bytes()
+        destination, backup, count = migrate_legacy_catalog(source)
+        self.assertEqual(destination, source.with_suffix(".ps2tdb"))
+        self.assertEqual(backup, source.with_suffix(".json.bak"))
+        self.assertEqual(source.read_bytes(), original)
+        self.assertEqual(backup.read_bytes(), original)
+        self.assertEqual(count, 1)
+        with SQLiteCatalog(destination) as catalog:
+            self.assertEqual(catalog.table_count("textures"), 1)
+            self.assertEqual(catalog.folders(), ["Empty", "World/Trees"])
+
+    def test_legacy_migration_never_overwrites_existing_backup_or_target(self):
+        source = Path(self.temporary.name) / "legacy.csv"
+        source.write_text("record_type,id,game,path,file_name\n", encoding="utf-8")
+        backup = source.with_suffix(".csv.bak")
+        backup.write_text("keep backup", encoding="utf-8")
+        with self.assertRaises(FileExistsError):
+            migrate_legacy_catalog(source)
+        self.assertEqual(backup.read_text(encoding="utf-8"), "keep backup")
+        backup.unlink()
+        destination = source.with_suffix(".ps2tdb")
+        destination.write_text("keep target", encoding="utf-8")
+        with self.assertRaises(FileExistsError):
+            migrate_legacy_catalog(source)
+        self.assertEqual(destination.read_text(encoding="utf-8"), "keep target")
 
     def test_legacy_export_round_trips_json_csv_and_tsv(self):
         source = self.record(
