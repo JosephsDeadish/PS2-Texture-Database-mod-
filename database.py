@@ -1596,7 +1596,8 @@ class SQLiteCatalog:
 
     def search_entities(
         self, query: str = "", *, game_identity: tuple[str, str] | None = None,
-        entity_type: str | None = None, category_id: str | None = None,
+        release_id: str | None = None, entity_type: str | None = None,
+        category_id: str | None = None,
         limit: int = 100, offset: int = 0,
     ) -> tuple[list[dict[str, Any]], int]:
         if limit < 1 or offset < 0:
@@ -1639,6 +1640,11 @@ class SQLiteCatalog:
                            WHERE eg.entity_id=e.id AND {game_clause})"""
             )
             parameters.extend(game_parameters)
+        if release_id:
+            clauses.append(
+                "EXISTS(SELECT 1 FROM entity_games eg WHERE eg.entity_id=e.id AND eg.game_id=?)"
+            )
+            parameters.append(release_id)
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         total = self.connection.execute(
             f"""SELECT COUNT(*) FROM entities e
@@ -1672,6 +1678,215 @@ class SQLiteCatalog:
             ).fetchone()[0]
             results.append(result)
         return results, total
+
+    def game_release_choices(
+        self, game_identity: tuple[str, str] | None = None,
+    ) -> list[dict[str, str]]:
+        """Return release identities and display labels for the game-library filter."""
+        where = ""
+        parameters: tuple[str, ...] = ()
+        if game_identity is not None:
+            clause, parameters = self._game_identity_where(game_identity)
+            where = " WHERE " + clause
+        rows = self.connection.execute(
+            """SELECT g.id,g.title,g.disc_serial,g.region,g.revision,g.executable_crc
+               FROM games g""" + where +
+            " ORDER BY g.title COLLATE NOCASE,g.disc_serial COLLATE NOCASE,"
+            "g.region COLLATE NOCASE,g.revision COLLATE NOCASE,g.executable_crc COLLATE NOCASE",
+            parameters,
+        )
+        return [
+            {
+                "id": row["id"],
+                "title": row["title"],
+                "disc_serial": row["disc_serial"],
+                "region": row["region"],
+                "revision": row["revision"],
+                "executable_crc": row["executable_crc"],
+                "label": " · ".join(
+                    value for value in (
+                        row["title"],
+                        row["disc_serial"],
+                        row["region"],
+                        f"Rev {row['revision']}" if row["revision"] else "",
+                    ) if value
+                ),
+            }
+            for row in rows
+        ]
+
+    def _universal_texture_page(
+        self, query: str, *, game_identity: tuple[str, str] | None,
+        release_id: str | None, limit: int, offset: int,
+    ) -> tuple[list[dict[str, Any]], int]:
+        terms = list(dict.fromkeys(
+            term.casefold() for term in TOKEN_RE.findall(str(query))
+        ))
+        clauses: list[str] = []
+        parameters: list[Any] = []
+        for term in terms:
+            pattern = f"%{term}%"
+            clauses.append(
+                """t.id IN (
+                       SELECT texture_id FROM search_terms WHERE term LIKE ?
+                       UNION
+                       SELECT tc.texture_id FROM texture_categories tc
+                       JOIN categories c ON c.id=tc.category_id WHERE c.name LIKE ?
+                       UNION
+                       SELECT a.texture_id FROM texture_entity_associations a
+                       JOIN texture_roles r ON r.id=a.role_id
+                       WHERE r.name LIKE ? OR a.usage_context LIKE ?
+                   )"""
+            )
+            parameters.extend((term + "%", pattern, pattern, pattern))
+
+        exact = str(query).strip()
+        exact_clause = ""
+        if exact:
+            exact_clause = """(
+                t.pcsx2_identifier=? COLLATE NOCASE
+                OR t.pcsx2_filename=? COLLATE NOCASE
+                OR t.file_sha256=? COLLATE NOCASE
+                OR t.decoded_pixel_hash=? COLLATE NOCASE
+                OR EXISTS(SELECT 1 FROM texture_hashes h
+                          WHERE h.texture_id=t.id AND h.value=? COLLATE NOCASE)
+            )"""
+            clauses.append(exact_clause)
+            parameters.extend((exact, exact, exact, exact, exact))
+
+        if game_identity is not None:
+            game_clause, game_parameters = self._game_identity_where(game_identity)
+            clauses.append(game_clause)
+            parameters.extend(game_parameters)
+        if release_id:
+            clauses.append("g.id=?")
+            parameters.append(release_id)
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        count = self.connection.execute(
+            "SELECT COUNT(*) FROM textures t JOIN games g ON g.id=t.game_id" + where,
+            parameters,
+        ).fetchone()[0]
+        priority = f"CASE WHEN {exact_clause} THEN 0 ELSE 1 END," if exact else ""
+        page_parameters = list(parameters)
+        if exact:
+            page_parameters.extend((exact, exact, exact, exact, exact))
+        page_parameters.extend((limit, offset))
+        rows = self.connection.execute(
+            f"""SELECT t.*,g.id AS game_id,g.title AS game,g.disc_serial AS game_serial,
+                       g.executable_crc,g.region,g.revision
+                FROM textures t JOIN games g ON g.id=t.game_id{where}
+                ORDER BY {priority}g.title COLLATE NOCASE,t.pcsx2_filename COLLATE NOCASE,t.id
+                LIMIT ? OFFSET ?""",
+            page_parameters,
+        )
+        return [
+            {**self._row_to_record(row), "game_id": row["game_id"]}
+            for row in rows
+        ], count
+
+    def universal_search(
+        self, query: str = "", *, result_type: str = "All results",
+        game_identity: tuple[str, str] | None = None, release_id: str | None = None,
+        limit: int = 25, offset: int = 0,
+    ) -> dict[str, dict[str, Any]]:
+        """Search games, entities, and textures in bounded SQLite pages."""
+        if limit < 1 or offset < 0:
+            raise ValueError("limit must be positive and offset must be non-negative.")
+        types = {
+            "All results": ("Games", "Entities", "Textures"),
+            "Games": ("Games",),
+            "Entities": ("Entities",),
+            "Textures": ("Textures",),
+        }
+        try:
+            selected = types[result_type]
+        except KeyError as error:
+            raise ValueError("Unknown universal search result type.") from error
+        results: dict[str, dict[str, Any]] = {}
+        if "Games" in selected:
+            terms = list(dict.fromkeys(
+                term.casefold() for term in TOKEN_RE.findall(str(query))
+            ))
+            token_clauses: list[str] = []
+            game_parameters: list[Any] = []
+            for term in terms:
+                pattern = f"%{term}%"
+                token_clauses.append(
+                    """(g.title LIKE ? COLLATE NOCASE
+                       OR g.disc_serial LIKE ? COLLATE NOCASE
+                       OR g.executable_crc LIKE ? COLLATE NOCASE
+                       OR g.region LIKE ? COLLATE NOCASE
+                       OR g.revision LIKE ? COLLATE NOCASE
+                       OR EXISTS(SELECT 1 FROM game_titles gt
+                                 WHERE gt.game_id=g.id
+                                   AND gt.normalized_title LIKE ? COLLATE NOCASE))"""
+                )
+                game_parameters.extend((pattern,) * 6)
+            normalized_serial = re.sub(r"[\s_.-]", "", str(query)).upper()
+            serial_match = bool(re.fullmatch(r"[A-Z]{2,5}\d{5}", normalized_serial))
+            game_search = " AND ".join(token_clauses)
+            if serial_match:
+                serial_clause = "upper(replace(g.disc_serial,'-',''))=?"
+                game_search = (
+                    f"({game_search} OR {serial_clause})" if game_search else serial_clause
+                )
+                game_parameters.append(normalized_serial)
+            game_clauses = [game_search] if game_search else []
+            if game_identity is not None:
+                clause, values = self._game_identity_where(game_identity)
+                game_clauses.append(clause)
+                game_parameters.extend(values)
+            if release_id:
+                game_clauses.append("g.id=?")
+                game_parameters.append(release_id)
+            game_where = " WHERE " + " AND ".join(game_clauses) if game_clauses else ""
+            total = self.connection.execute(
+                "SELECT COUNT(*) FROM games g" + game_where, game_parameters
+            ).fetchone()[0]
+            exact = str(query).strip()
+            ordering = (
+                "CASE WHEN g.title=? COLLATE NOCASE THEN 0 "
+                "WHEN EXISTS(SELECT 1 FROM game_titles gt WHERE gt.game_id=g.id "
+                "AND gt.normalized_title=? COLLATE NOCASE) THEN 1 ELSE 2 END,"
+                if exact else ""
+            )
+            page_parameters = list(game_parameters)
+            if exact:
+                page_parameters.extend((exact, exact.casefold()))
+            page_parameters.extend((limit, offset))
+            rows = self.connection.execute(
+                f"""SELECT g.id,g.title,g.disc_serial,g.executable_crc,g.region,g.revision,
+                           (SELECT COUNT(*) FROM textures t WHERE t.game_id=g.id) AS texture_count
+                    FROM games g{game_where}
+                    ORDER BY {ordering}g.title COLLATE NOCASE,g.disc_serial COLLATE NOCASE,
+                             g.region COLLATE NOCASE,g.revision COLLATE NOCASE,g.id
+                    LIMIT ? OFFSET ?""",
+                page_parameters,
+            )
+            results["Games"] = {"items": [dict(row) for row in rows], "total": total}
+        if "Entities" in selected:
+            rows, total = self.search_entities(
+                query, game_identity=game_identity, release_id=release_id,
+                limit=limit, offset=offset,
+            )
+            for entity in rows:
+                entity["games"] = [
+                    dict(row) for row in self.connection.execute(
+                        """SELECT g.id,g.title,g.disc_serial,g.region,g.revision
+                           FROM entity_games eg JOIN games g ON g.id=eg.game_id
+                           WHERE eg.entity_id=?
+                           ORDER BY g.title COLLATE NOCASE,g.region COLLATE NOCASE""",
+                        (entity["id"],),
+                    )
+                ]
+            results["Entities"] = {"items": rows, "total": total}
+        if "Textures" in selected:
+            rows, total = self._universal_texture_page(
+                query, game_identity=game_identity, release_id=release_id,
+                limit=limit, offset=offset,
+            )
+            results["Textures"] = {"items": rows, "total": total}
+        return results
 
     def related_entities_page(
         self, entity_id: str, *, limit: int = 50, offset: int = 0,

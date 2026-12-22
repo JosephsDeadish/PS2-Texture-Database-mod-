@@ -619,6 +619,97 @@ class SQLiteCatalogTests(unittest.TestCase):
                 self.assertEqual(len(catalog.search(limit=1)), 1)
                 self.assertEqual(len(catalog.search(limit=2, offset=1)), 2)
 
+    def test_universal_search_covers_release_entities_roles_identifiers_and_hashes(self):
+        first_record = self.record(
+            id="spyro-roof", game="Spyro: Example Release",
+            game_serial="SLUS-12345", region="NTSC-U", revision="1.00",
+            file_name="replacement-roof-001.png",
+            pcsx2_identifier="replacement-roof-001",
+            description="Stone roof texture", decoded_pixel_hash="f" * 64,
+            file_sha256="1" * 64, path="",
+        )
+        second_record = self.record(
+            id="other-roof", game="Different Example",
+            game_serial="SLES-54321", region="PAL", revision="2.00",
+            file_name="other-roof.png", pcsx2_identifier="other-roof-target",
+            decoded_pixel_hash="f" * 64, file_sha256="2" * 64,
+            description="Portable metadata for a windmill", path="",
+        )
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([first_record, second_record])
+            spyro_game_id = catalog.connection.execute(
+                "SELECT id FROM games WHERE disc_serial='SLUS-12345'"
+            ).fetchone()["id"]
+            other_game_id = catalog.connection.execute(
+                "SELECT id FROM games WHERE disc_serial='SLES-54321'"
+            ).fetchone()["id"]
+            spyro = catalog.create_entity(
+                "Spyro", "Character", aliases=("Purple Dragon",),
+                game_identity=("serial", "SLUS-12345"),
+            )
+            tor_farm = catalog.create_entity(
+                "Tor's Farm", "Location", game_identity=("serial", "SLUS-12345"),
+            )
+            house = catalog.create_entity(
+                "Tor's House", "Building", game_identity=("serial", "SLUS-12345"),
+            )
+            other_spyro = catalog.create_entity(
+                "Spyro", "Character", game_identity=("serial", "SLES-54321"),
+            )
+            catalog.add_entity_relationship(house, tor_farm, "part of")
+            catalog.associate_texture(
+                "spyro-roof", spyro, role="Roof", usage_context="Exterior",
+            )
+            category = catalog.add_category("Architecture")
+            catalog.set_texture_category("spyro-roof", category)
+
+            self.assertEqual(catalog.universal_search("Purple Dragon")["Entities"]["total"], 1)
+            self.assertEqual(catalog.universal_search("Tor's House")["Entities"]["items"][0]["id"],
+                             house)
+            self.assertEqual(catalog.universal_search("Tor's Farm")["Entities"]["items"][0]["id"],
+                             tor_farm)
+            self.assertEqual(catalog.universal_search("Roof")["Textures"]["items"][0]["id"],
+                             "spyro-roof")
+            self.assertEqual(catalog.universal_search("Architecture")["Textures"]["total"], 1)
+            self.assertEqual(
+                catalog.universal_search("replacement-roof-001.png")["Textures"]["items"][0]["id"],
+                "spyro-roof",
+            )
+            duplicate_hash = catalog.universal_search("f" * 64)["Textures"]
+            self.assertEqual(
+                {row["id"] for row in duplicate_hash["items"]},
+                {"spyro-roof", "other-roof"},
+            )
+            self.assertEqual(
+                catalog.universal_search(
+                    "f" * 64, result_type="Textures", release_id=spyro_game_id
+                )["Textures"]["items"][0]["id"],
+                "spyro-roof",
+            )
+            self.assertEqual(
+                catalog.universal_search(
+                    "f" * 64, result_type="Textures", release_id=other_game_id
+                )["Textures"]["items"][0]["id"],
+                "other-roof",
+            )
+            self.assertEqual(
+                catalog.universal_search("SLUS12345")["Games"]["items"][0]["id"],
+                spyro_game_id,
+            )
+            identical_entity_names = catalog.universal_search(
+                "Spyro", result_type="Entities"
+            )["Entities"]["items"]
+            self.assertEqual(
+                {row["id"] for row in identical_entity_names}, {spyro, other_spyro}
+            )
+            self.assertEqual(
+                catalog.universal_search("windmill")["Textures"]["items"][0]["id"],
+                "other-roof",
+            )
+            releases = catalog.game_release_choices(("serial", "SLUS-12345"))
+            self.assertEqual([release["id"] for release in releases], [spyro_game_id])
+            self.assertIn("NTSC-U", releases[0]["label"])
+
     def test_query_page_filters_sorts_and_returns_only_requested_rows(self):
         records = [
             self.record(
