@@ -3020,7 +3020,13 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
     def test_gallery_decodes_in_worker_and_rejects_excessive_dimensions(self):
         valid = Path(self.temporary.name) / "valid.png"
         oversized = Path(self.temporary.name) / "oversized.png"
+        unsupported = Path(self.temporary.name) / "unsupported.dds"
         write_test_png(valid)
+        with Image.new("RGBA", (4, 4), (100, 30, 20, 255)) as image:
+            image.save(unsupported, pixel_format="DXT1")
+        unsupported_data = bytearray(unsupported.read_bytes())
+        unsupported_data[84:88] = b"ZZZZ"
+        unsupported.write_bytes(unsupported_data)
         data = bytearray(valid.read_bytes())
         data[16:24] = struct.pack(">II", app.MAX_THUMBNAIL_PIXELS + 1, 1)
         data[29:33] = struct.pack(">I", zlib.crc32(data[12:29]) & 0xFFFFFFFF)
@@ -3030,6 +3036,8 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
                         pcsx2_identifier="valid", related=[]),
             self.record(id="oversized", path=str(oversized), file_name=oversized.name,
                         pcsx2_identifier="oversized", related=[]),
+            self.record(id="unsupported", path=str(unsupported), file_name=unsupported.name,
+                        pcsx2_identifier="unsupported", related=[]),
         ])
         self.window.refresh()
         calls = []
@@ -3049,6 +3057,8 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.assertTrue(all(name.startswith("texture-thumbnail-") for name in calls))
         self.assertIsNotNone(self.window._gallery_cards[("main", "valid")]["image"])
         self.assertIn("dimensions", self.window._gallery_cards[("main", "oversized")]["status"].cget("text"))
+        self.assertIn("Preview unavailable", self.window._gallery_cards[("main", "unsupported")]["status"].cget("text"))
+        self.assertTrue(all(thread.is_alive() for thread in self.window._thumbnail_threads))
 
     def test_gallery_filter_changes_cancel_obsolete_thumbnail_requests(self):
         texture_ids = self._import_gallery_records(6, png_ids=set(range(6)))

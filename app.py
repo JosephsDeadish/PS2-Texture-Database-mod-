@@ -1392,7 +1392,7 @@ class TextureDatabaseApp:
                     context, generation, texture_id, cache_key, encoded,
                     metadata, "",
                 )
-            except (OSError, ValueError, EOFError, SyntaxError, struct.error,
+            except (OSError, ValueError, EOFError, SyntaxError, NotImplementedError, struct.error,
                     Image.DecompressionBombError) as error:
                 result = (context, generation, texture_id, None, None, None,
                           f"Preview unavailable: {error}")
@@ -2930,7 +2930,7 @@ class TextureDatabaseApp:
     def export_selected_entity(self) -> None:
         database = self._active_sqlite_catalog()
         entity_id = getattr(self, "_encyclopedia_entity_id", None)
-        parent = getattr(self, "_encyclopedia_window", None) or self.root
+        parent = self.root
         if database is None or entity_id is None:
             messagebox.showinfo(
                 "Select an entity",
@@ -3100,7 +3100,7 @@ class TextureDatabaseApp:
             self._encyclopedia_load_collection(reset=True)
             self.refresh()
         except (ValueError, sqlite3.Error) as error:
-            messagebox.showerror("Could not save entity", str(error), parent=self._encyclopedia_window)
+            messagebox.showerror("Could not save entity", str(error), parent=self.root)
 
     def _encyclopedia_assign_category(self) -> None:
         database = self._active_sqlite_catalog()
@@ -3114,7 +3114,7 @@ class TextureDatabaseApp:
                 self._encyclopedia_open_entity(entity_id, remember=False)
                 self.refresh()
         except (ValueError, sqlite3.Error) as error:
-            messagebox.showerror("Could not assign category", str(error), parent=self._encyclopedia_window)
+            messagebox.showerror("Could not assign category", str(error), parent=self.root)
 
     def _encyclopedia_classify_selected_texture(self) -> None:
         database = self._active_sqlite_catalog()
@@ -3124,7 +3124,7 @@ class TextureDatabaseApp:
             messagebox.showinfo(
                 "Choose a texture and category",
                 "Select a texture in the main window and a category in the encyclopedia.",
-                parent=self._encyclopedia_window,
+                parent=self.root,
             )
             return
         try:
@@ -3133,7 +3133,7 @@ class TextureDatabaseApp:
             self.refresh()
         except (ValueError, sqlite3.Error) as error:
             messagebox.showerror(
-                "Could not classify texture", str(error), parent=self._encyclopedia_window
+                "Could not classify texture", str(error), parent=self.root
             )
 
     def _encyclopedia_add_relationship(self) -> None:
@@ -3145,7 +3145,7 @@ class TextureDatabaseApp:
             messagebox.showinfo(
                 "Choose an entity",
                 "Save and select one entity, then choose another entity from the search results.",
-                parent=self._encyclopedia_window,
+                parent=self.root,
             )
             return
         try:
@@ -3155,7 +3155,7 @@ class TextureDatabaseApp:
                 self.refresh()
         except (ValueError, sqlite3.Error) as error:
             messagebox.showerror(
-                "Could not add relationship", str(error), parent=self._encyclopedia_window
+                "Could not add relationship", str(error), parent=self.root
             )
 
     def _encyclopedia_link_selected_texture(self) -> None:
@@ -3166,7 +3166,7 @@ class TextureDatabaseApp:
             messagebox.showinfo(
                 "Choose a texture and entity",
                 "Select a texture in the main window and an entity in the encyclopedia.",
-                parent=self._encyclopedia_window,
+                parent=self.root,
             )
             return
         try:
@@ -3182,7 +3182,7 @@ class TextureDatabaseApp:
             self.refresh()
         except (ValueError, sqlite3.Error) as error:
             messagebox.showerror(
-                "Could not link texture", str(error), parent=self._encyclopedia_window
+                "Could not link texture", str(error), parent=self.root
             )
 
     def _encyclopedia_load_collection(self, *, reset: bool = False) -> None:
@@ -3301,7 +3301,7 @@ class TextureDatabaseApp:
             if offset is None:
                 messagebox.showinfo(
                     "Texture unavailable", "This texture is no longer in the catalog.",
-                    parent=self._encyclopedia_window,
+                    parent=self.root,
                 )
                 return
             self._suppress_search_refresh = True
