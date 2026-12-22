@@ -1257,6 +1257,9 @@ class TextureDatabaseApp:
         self._sqlite_compat_override = False
         self._sqlite_dirty = False
         self._sqlite_undo_history: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = []
+        self._sqlite_redo_history: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = []
+        self._selected_texture_ids: set[str] = set()
+        self._select_all_matching = False
         self._sqlite_game_filters: dict[str, tuple[str, str]] = {}
         self._source_signature: tuple[str, str] | None = None
         self._undo_history: list[tuple[str, tuple[Any, Any], tuple[Any, Any]]] = []
@@ -1383,6 +1386,7 @@ class TextureDatabaseApp:
         menu.add_cascade(label="File", menu=file_menu)
         edit_menu = tk.Menu(menu, tearoff=False)
         edit_menu.add_command(label="Undo supported catalog change", command=self.undo_catalog_change)
+        edit_menu.add_command(label="Redo", command=self.redo_catalog_change)
         menu.add_cascade(label="Edit", menu=edit_menu)
         self.root.config(menu=menu)
 
@@ -1535,7 +1539,22 @@ class TextureDatabaseApp:
         self.table.bind("<Alt-Right>", self._next_page_shortcut)
         self._attach_tooltip(
             self.table, "Right-click to copy a cell or row. Ctrl+C (Cmd+C on macOS) copies the "
-            "selected row; Alt-Left/Alt-Right changes pages."
+            "selected row; Ctrl/Shift select multiple rows; Alt-Left/Alt-Right changes pages."
+        )
+        selection_tools = ttk.Frame(left, padding=(4, 4))
+        selection_tools.grid(row=1, column=0, columnspan=2, sticky="ew")
+        ttk.Button(selection_tools, text="Select page", command=self.select_current_page).pack(side="left")
+        ttk.Button(
+            selection_tools, text="Select all matching", command=self.select_all_matching
+        ).pack(side="left", padx=4)
+        ttk.Button(selection_tools, text="Clear selection", command=self.clear_bulk_selection).pack(side="left")
+        ttk.Button(selection_tools, text="Bulk edit…", command=self.bulk_edit_selected).pack(
+            side="left", padx=4
+        )
+        self.selection_status = tk.StringVar(value="0 selected")
+        ttk.Label(selection_tools, textvariable=self.selection_status).pack(side="right")
+        self._attach_tooltip(
+            selection_tools, "Select this page or all database records matching current filters."
         )
         paging = ttk.Frame(left, padding=(4, 6))
         paging.grid(row=2, column=0, columnspan=2, sticky="ew")
@@ -1909,6 +1928,7 @@ class TextureDatabaseApp:
         selected = self.table.selection()[0] if self.table.selection() else None
         database = self._active_sqlite_catalog()
         if database is not None:
+            self._refreshing_table = True
             if self._detail_draft_dirty() and self._detail_id:
                 options = dict(database.game_choices())
                 page_rows, _ = database.query_page(
@@ -1925,6 +1945,7 @@ class TextureDatabaseApp:
                 )
                 if self._detail_id not in {entry["id"] for entry in page_rows}:
                     if not self._confirm_detail_draft():
+                        self._refreshing_table = False
                         self._restore_view_state()
                         return
             for row in self.table.get_children():
@@ -1982,6 +2003,12 @@ class TextureDatabaseApp:
                 ))
             if selected and self.table.exists(selected):
                 self.table.selection_set(selected)
+            retained = [
+                texture_id for texture_id in self._selected_texture_ids
+                if self.table.exists(texture_id)
+            ]
+            if retained:
+                self.table.selection_add(*retained)
             elif selected:
                 self.clear_details()
             texture_count = database.table_count("textures")
@@ -2012,6 +2039,8 @@ class TextureDatabaseApp:
                 self.dimension_filter.get(), self.missing_serial_only.get(),
                 self.current_page, self.page_size,
             )
+            self._refreshing_table = False
+            self._update_selection_status(result_count)
             return
         if self._detail_draft_dirty() and self._detail_id:
             results_before_render = sort_textures(
@@ -2228,6 +2257,15 @@ class TextureDatabaseApp:
         return next((row for row in self.catalog.textures if row["id"] == selected[0]), None)
 
     def on_select(self, _event: Any = None) -> None:
+        if self._active_sqlite_catalog() is not None and not getattr(
+            self, "_refreshing_table", False
+        ):
+            visible = set(self.table.get_children())
+            chosen = set(self.table.selection())
+            self._selected_texture_ids.difference_update(visible)
+            self._selected_texture_ids.update(chosen)
+            self._select_all_matching = False
+            self._update_selection_status()
         entry = self._selected_entry()
         intended_id = entry["id"] if entry else None
         if self._detail_id is not None and intended_id != self._detail_id and self._detail_draft_dirty():
@@ -2294,6 +2332,209 @@ class TextureDatabaseApp:
         self.alpha_notes_text.insert("1.0", entry["alpha_notes"])
         self._detail_baseline = self._detail_values()
 
+    def _matching_texture_count(self) -> int:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            return 0
+        _rows, count = database.query_page(
+            query=self.search_var.get(),
+            game_identity=self._sqlite_game_filters.get(self.game_filter.get()),
+            folder=self.folder_filter.get(),
+            unfiled_label=UNFILED_LABEL,
+            dimensions=self.dimension_filter.get(),
+            missing_serial_only=self.missing_serial_only.get(),
+            sort_column=self.sort_column,
+            descending=self.sort_descending,
+            limit=1,
+            offset=0,
+        )
+        return count
+
+    def _update_selection_status(self, matching_count: int | None = None) -> None:
+        if not hasattr(self, "selection_status"):
+            return
+        if self._select_all_matching:
+            count = matching_count if matching_count is not None else self._matching_texture_count()
+            self.selection_status.set(f"{count:,} matching selected")
+        else:
+            self.selection_status.set(f"{len(self._selected_texture_ids):,} selected")
+
+    def select_current_page(self) -> None:
+        self._select_all_matching = False
+        self._selected_texture_ids = set(self.table.get_children())
+        self._refreshing_table = True
+        self.table.selection_set(*self.table.get_children())
+        self._refreshing_table = False
+        self._update_selection_status()
+
+    def select_all_matching(self) -> None:
+        if self._active_sqlite_catalog() is None:
+            messagebox.showinfo("SQLite catalog required", "Open a SQLite working catalog first.",
+                                parent=self.root)
+            return
+        count = self._matching_texture_count()
+        self._select_all_matching = True
+        self._selected_texture_ids.clear()
+        self._refreshing_table = True
+        children = self.table.get_children()
+        if children:
+            self.table.selection_set(*children)
+        self._refreshing_table = False
+        self._update_selection_status(count)
+
+    def clear_bulk_selection(self) -> None:
+        self._select_all_matching = False
+        self._selected_texture_ids.clear()
+        self._refreshing_table = True
+        self.table.selection_remove(*self.table.selection())
+        self._refreshing_table = False
+        self._update_selection_status()
+
+    def _capture_bulk_selection(self, fields: tuple[str, ...]) -> str:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            raise ValueError("Bulk editing requires an open SQLite catalog.")
+        if self._select_all_matching:
+            return database.create_undo_capture(
+                fields,
+                query=self.search_var.get(),
+                query_game_identity=self._sqlite_game_filters.get(self.game_filter.get()),
+                folder=self.folder_filter.get(),
+                dimensions=self.dimension_filter.get(),
+                missing_serial_only=self.missing_serial_only.get(),
+                sort_column=self.sort_column,
+                descending=self.sort_descending,
+                limit=500,
+            )
+        if not self._selected_texture_ids:
+            raise ValueError("Select one or more textures first.")
+        return database.create_undo_capture(fields, texture_ids=self._selected_texture_ids)
+
+    def _push_sqlite_delta(self, label: str, token: str) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            return
+        count = database.finalize_undo_capture(token)
+        if not count:
+            database.discard_undo_capture(token)
+            return
+        self._sqlite_undo_history.append(("sqlite delta", label, {"token": token}, {}))
+        self._sqlite_redo_history.clear()
+        while len(self._sqlite_undo_history) > 50:
+            _kind, _label, before, _after = self._sqlite_undo_history.pop(0)
+            old_token = before.get("token")
+            if old_token:
+                database.discard_undo_capture(old_token)
+        self._sqlite_dirty = True
+
+    def bulk_edit_selected(self) -> None:
+        if not self._confirm_detail_draft():
+            return
+        database = self._active_sqlite_catalog()
+        if database is None:
+            messagebox.showinfo("SQLite catalog required", "Bulk editing requires SQLite.", parent=self.root)
+            return
+        count = self._matching_texture_count() if self._select_all_matching else len(
+            self._selected_texture_ids
+        )
+        if not count:
+            messagebox.showinfo("Select textures", "Select one or more textures to edit.", parent=self.root)
+            return
+
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Bulk edit textures")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        ttk.Label(
+            dialog,
+            text=f"{count:,} texture(s) will be affected. Leave a field unchanged to preserve its values.",
+            wraplength=480,
+        ).grid(row=0, column=0, columnspan=3, sticky="w", padx=12, pady=10)
+
+        editable = (
+            ("game", "Game title", "replace"),
+            ("description", "Description", "replace"),
+            ("tags", "Tags", "append"),
+            ("folder", "Folder", "replace"),
+            ("source_kind", "Classification", "replace"),
+            ("alpha_behavior", "Transparency observation", "replace"),
+            ("alpha_notes", "Transparency notes", "replace"),
+        )
+        operation_choices = {
+            "replace": ("Leave unchanged", "Replace", "Clear"),
+            "append": ("Leave unchanged", "Replace", "Append", "Remove", "Clear"),
+        }
+        edits: dict[str, tuple[tk.StringVar, tk.StringVar]] = {}
+        for row, (field, label, kind) in enumerate(editable, start=1):
+            ttk.Label(dialog, text=label).grid(row=row, column=0, sticky="w", padx=12, pady=3)
+            operation = tk.StringVar(value="Leave unchanged")
+            value = tk.StringVar()
+            ttk.Combobox(
+                dialog, textvariable=operation, values=operation_choices[kind],
+                state="readonly", width=18,
+            ).grid(row=row, column=1, sticky="ew", padx=4, pady=3)
+            ttk.Entry(dialog, textvariable=value, width=32).grid(
+                row=row, column=2, sticky="ew", padx=4, pady=3
+            )
+            edits[field] = (operation, value)
+
+        def commit() -> None:
+            patch: dict[str, Any] = {}
+            for field, (operation_var, value_var) in edits.items():
+                operation = operation_var.get()
+                value = value_var.get().strip()
+                if operation == "Leave unchanged":
+                    continue
+                if operation != "Clear" and not value:
+                    messagebox.showerror("Missing value", f"Enter a value for {field}.", parent=dialog)
+                    return
+                if field == "tags":
+                    selected_tags = [part.strip() for part in re.split(r"[,;]", value) if part.strip()]
+                    if operation == "Clear":
+                        patch[field] = []
+                    elif operation == "Replace":
+                        patch[field] = list(dict.fromkeys(selected_tags))
+                    else:
+                        patch[field] = (operation, list(dict.fromkeys(selected_tags)))
+                else:
+                    patch[field] = "" if operation == "Clear" else value
+            if not patch:
+                dialog.destroy()
+                return
+            if not messagebox.askyesno(
+                "Confirm bulk edit",
+                f"Apply the selected changes to {count:,} texture(s)?",
+                parent=dialog,
+            ):
+                return
+            fields = tuple(patch)
+            token = self._capture_bulk_selection(fields)
+            try:
+                tag_operation = None
+                if isinstance(patch.get("tags"), tuple):
+                    operation, tags = patch.pop("tags")
+                    tag_operation = (operation, tags)
+                if patch or tag_operation:
+                    database.update_textures_fields(
+                        database.undo_capture_texture_ids(token), patch,
+                        tag_operation=tag_operation,
+                    )
+                self._push_sqlite_delta("Bulk texture edit", token)
+            except (ValueError, OSError, sqlite3.Error) as error:
+                database.discard_undo_capture(token)
+                messagebox.showerror("Bulk edit failed", str(error), parent=dialog)
+                return
+            dialog.destroy()
+            self.refresh()
+            messagebox.showinfo("Bulk edit complete", f"Updated {count:,} selected texture(s).",
+                                parent=self.root)
+
+        buttons = ttk.Frame(dialog)
+        buttons.grid(row=len(editable) + 1, column=0, columnspan=3, sticky="e", padx=12, pady=10)
+        ttk.Button(buttons, text="Cancel", command=dialog.destroy).pack(side="right")
+        ttk.Button(buttons, text="Apply", command=commit).pack(side="right", padx=6)
+        dialog.columnconfigure(2, weight=1)
+
     def clear_details(self) -> None:
         self._detail_id = None
         self._detail_baseline = None
@@ -2334,6 +2575,19 @@ class TextureDatabaseApp:
                 messagebox.showinfo("Undo", "There is no catalog change to undo.", parent=self.root)
                 return
             _action, texture_id, before, after = history.pop()
+            if _action == "sqlite delta":
+                token = before["token"]
+                try:
+                    database.apply_undo_capture(token, undo=True)
+                except (ValueError, sqlite3.Error) as error:
+                    history.append((_action, texture_id, before, after))
+                    messagebox.showerror("Could not undo catalog change", str(error), parent=self.root)
+                    return
+                self._sqlite_redo_history.append((_action, texture_id, before, after))
+                self._sqlite_dirty = bool(history)
+                self.clear_details()
+                self.refresh()
+                return
             if _action == "add texture":
                 database.delete_texture(texture_id)
                 self._sqlite_dirty = bool(history)
@@ -2408,6 +2662,31 @@ class TextureDatabaseApp:
         self.clear_details()
         self.refresh()
 
+    def redo_catalog_change(self) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            messagebox.showinfo(
+                "Redo", "Redo is available for SQLite catalog edits.", parent=self.root
+            )
+            return
+        if not self._confirm_detail_draft():
+            return
+        history = self._sqlite_redo_history
+        if not history:
+            messagebox.showinfo("Redo", "There is no catalog change to redo.", parent=self.root)
+            return
+        action = history.pop()
+        try:
+            database.apply_undo_capture(action[2]["token"], undo=False)
+        except (ValueError, sqlite3.Error) as error:
+            history.append(action)
+            messagebox.showerror("Could not redo catalog change", str(error), parent=self.root)
+            return
+        self._sqlite_undo_history.append(action)
+        self._sqlite_dirty = True
+        self.clear_details()
+        self.refresh()
+
     def assign_selected_folder(self, _event: Any = None) -> None:
         if not self._confirm_detail_draft():
             return
@@ -2421,16 +2700,14 @@ class TextureDatabaseApp:
             previous = entry["folder"]
             if previous == folder:
                 return
+            token = database.create_undo_capture(("folder",), texture_ids=(entry["id"],))
             try:
                 database.update_texture_fields(entry["id"], {"folder": folder})
             except (ValueError, sqlite3.Error) as error:
+                database.discard_undo_capture(token)
                 messagebox.showerror("Could not assign folder", str(error), parent=self.root)
                 return
-            self._sqlite_undo_history.append(
-                ("folder assignment", entry["id"], {"folder": previous}, {"folder": folder})
-            )
-            del self._sqlite_undo_history[:-5]
-            self._sqlite_dirty = True
+            self._push_sqlite_delta("Folder assignment", token)
             self.detail_vars["folder"].set(folder)
             self._detail_id = entry["id"]
             self._detail_baseline = self._detail_values()
@@ -2540,18 +2817,17 @@ class TextureDatabaseApp:
             ),
             "alpha_notes": self.alpha_notes_text.get("1.0", "end-1c").strip(),
         }
-        before = {field: entry[field] for field in fields}
+        token = database.create_undo_capture(tuple(fields), texture_ids=(entry["id"],))
         try:
             changed = database.update_texture_fields(entry["id"], fields)
         except (ValueError, sqlite3.Error) as error:
+            database.discard_undo_capture(token)
             messagebox.showerror("Could not save texture details", str(error), parent=self.root)
             return False
         if changed:
-            self._sqlite_undo_history.append(
-                ("texture details", entry["id"], before, fields.copy())
-            )
-            del self._sqlite_undo_history[:-5]
-            self._sqlite_dirty = True
+            self._push_sqlite_delta("Texture details", token)
+        else:
+            database.discard_undo_capture(token)
         self._detail_id = None
         self._detail_baseline = None
         self.refresh()
@@ -3538,14 +3814,17 @@ class TextureDatabaseApp:
                 parent=self.root,
             ):
                 return
+            token = database.create_undo_capture(("game",), game_identity=identity)
             try:
                 changed = database.update_game_group(identity, {"game": title})
             except (ValueError, sqlite3.Error) as error:
+                database.discard_undo_capture(token)
                 messagebox.showerror("Could not rename game", str(error), parent=self.root)
                 return
             if changed:
-                self._sqlite_dirty = True
-                self._sqlite_undo_history.clear()
+                self._push_sqlite_delta("Rename game", token)
+            else:
+                database.discard_undo_capture(token)
             self.table.selection_remove(*self.table.selection())
             self.clear_details()
             self.folder_picker.set("")
@@ -3634,13 +3913,14 @@ class TextureDatabaseApp:
                 parent=self.root,
             ):
                 return
+            token = database.create_undo_capture(("game_serial",), game_identity=identity)
             try:
                 database.update_game_group(identity, {"game_serial": normalized})
             except (ValueError, sqlite3.Error) as error:
+                database.discard_undo_capture(token)
                 messagebox.showerror("Could not assign serial", str(error), parent=self.root)
                 return
-            self._sqlite_dirty = True
-            self._sqlite_undo_history.clear()
+            self._push_sqlite_delta("Assign game serial", token)
             self.table.selection_remove(*self.table.selection())
             self.clear_details()
             self.folder_picker.set("")
@@ -3731,14 +4011,20 @@ class TextureDatabaseApp:
             parent=self.root,
         ):
             return
+        token = database.create_undo_capture(
+            ("game", "game_serial", "region", "executable_crc", "revision"),
+            game_identity=identity,
+        )
         try:
             changed = database.update_game_group(identity, fields)
         except (ValueError, sqlite3.Error) as error:
+            database.discard_undo_capture(token)
             messagebox.showerror("Could not correct release", str(error), parent=self.root)
             return
         if changed:
-            self._sqlite_dirty = True
-            self._sqlite_undo_history.clear()
+            self._push_sqlite_delta("Correct game release", token)
+        else:
+            database.discard_undo_capture(token)
         self.table.selection_remove(*self.table.selection())
         self.clear_details()
         self.reset_page()

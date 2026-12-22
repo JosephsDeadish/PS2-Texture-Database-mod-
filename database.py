@@ -1060,6 +1060,8 @@ class SQLiteCatalog:
                 "SELECT 1 FROM textures WHERE id=?", (texture_id,)
             ).fetchone() is None:
                 raise ValueError("Cannot record a revision for an unknown texture.")
+            if not record_revision:
+                return True
             if contributor_id and connection.execute(
                 "SELECT 1 FROM contributors WHERE id=?", (contributor_id,)
             ).fetchone() is None:
@@ -1388,22 +1390,211 @@ class SQLiteCatalog:
                 raise ValueError("The selected texture is no longer in this catalog.")
             return self._update_merged_record(connection, current, normalized, choices, None)
 
+    def create_undo_capture(
+        self,
+        fields: Iterable[str],
+        *,
+        texture_ids: Iterable[str] | None = None,
+        game_identity: tuple[str, str] | None = None,
+        query: str = "",
+        query_game_identity: tuple[str, str] | None = None,
+        folder: str = "All folders",
+        dimensions: str = "All dimensions",
+        missing_serial_only: bool = False,
+        sort_column: str = "game",
+        descending: bool = False,
+        limit: int = 500,
+    ) -> str:
+        """Store bounded per-record field deltas in SQLite TEMP storage."""
+        selected_fields = tuple(dict.fromkeys(fields))
+        if not selected_fields:
+            raise ValueError("Undo captures require at least one field.")
+        token = uuid.uuid4().hex
+        self.connection.execute(
+            """CREATE TEMP TABLE IF NOT EXISTS gui_undo_changes(
+                   action_id TEXT NOT NULL, texture_id TEXT NOT NULL,
+                   before_json TEXT NOT NULL, after_json TEXT,
+                   PRIMARY KEY(action_id, texture_id)
+               )"""
+        )
+        self.connection.execute(
+            "CREATE TEMP TABLE IF NOT EXISTS gui_undo_fields("
+            "action_id TEXT PRIMARY KEY, fields_json TEXT NOT NULL)"
+        )
+        self.connection.execute(
+            "INSERT INTO gui_undo_fields(action_id, fields_json) VALUES (?, ?)",
+            (token, _json(selected_fields)),
+        )
+        if texture_ids is not None:
+            self.connection.execute(
+                "CREATE TEMP TABLE IF NOT EXISTS gui_undo_selection("
+                "action_id TEXT NOT NULL, texture_id TEXT NOT NULL, "
+                "PRIMARY KEY(action_id, texture_id))"
+            )
+            self.connection.executemany(
+                "INSERT OR IGNORE INTO gui_undo_selection(action_id, texture_id) VALUES (?, ?)",
+                ((token, str(texture_id)) for texture_id in texture_ids),
+            )
+            rows = self.connection.execute(
+                """SELECT t.id FROM textures t
+                   JOIN gui_undo_selection s ON s.texture_id=t.id AND s.action_id=?
+                   ORDER BY t.id""", (token,),
+            )
+        elif game_identity is not None:
+            clause, parameters = self._game_identity_where(game_identity)
+            rows = self.connection.execute(
+                f"""SELECT t.id FROM textures t JOIN games g ON g.id=t.game_id
+                    WHERE {clause} ORDER BY t.id""", parameters,
+            )
+        else:
+            offset = 0
+            while True:
+                page, _ = self.query_page(
+                    query=query, folder=folder, dimensions=dimensions,
+                    game_identity=query_game_identity,
+                    missing_serial_only=missing_serial_only,
+                    sort_column=sort_column, descending=descending,
+                    limit=limit, offset=offset,
+                )
+                if not page:
+                    break
+                for record in page:
+                    values = {field: record[field] for field in selected_fields}
+                    self.connection.execute(
+                        """INSERT INTO gui_undo_changes(action_id, texture_id, before_json)
+                           VALUES (?, ?, ?)""",
+                        (token, record["id"], _json(values)),
+                    )
+                offset += len(page)
+                if len(page) < limit:
+                    break
+            return token
+        for row in rows:
+            record = self.get_texture(row["id"])
+            values = {field: record[field] for field in selected_fields}
+            self.connection.execute(
+                """INSERT INTO gui_undo_changes(action_id, texture_id, before_json)
+                   VALUES (?, ?, ?)""",
+                (token, row["id"], _json(values)),
+            )
+        return token
+
+    def finalize_undo_capture(self, token: str) -> int:
+        fields_row = self.connection.execute(
+            "SELECT fields_json FROM gui_undo_fields WHERE action_id=?", (token,)
+        ).fetchone()
+        if fields_row is None:
+            raise ValueError("Unknown undo capture.")
+        fields = json.loads(fields_row["fields_json"])
+        count = 0
+        with self.transaction() as connection:
+            rows = connection.execute(
+                "SELECT texture_id FROM gui_undo_changes WHERE action_id=? ORDER BY texture_id",
+                (token,),
+            )
+            for row in rows:
+                current = self.get_texture(row["texture_id"])
+                if current is None:
+                    continue
+                values = {field: current[field] for field in fields}
+                connection.execute(
+                    """UPDATE gui_undo_changes SET after_json=?
+                       WHERE action_id=? AND texture_id=?""",
+                    (_json(values), token, row["texture_id"]),
+                )
+                count += 1
+            connection.execute(
+                """DELETE FROM gui_undo_changes
+                   WHERE action_id=? AND (after_json IS NULL OR before_json=after_json)""",
+                (token,),
+            )
+        return count
+
+    def apply_undo_capture(self, token: str, *, undo: bool) -> int:
+        """Apply one field-delta action atomically and reject divergent records."""
+        if not self.connection.execute(
+            "SELECT 1 FROM gui_undo_changes WHERE action_id=? LIMIT 1", (token,)
+        ).fetchone():
+            raise ValueError("The undo action has no remaining changes.")
+        with self.transaction() as connection:
+            cursor = connection.execute(
+                """SELECT texture_id, before_json, after_json
+                   FROM gui_undo_changes WHERE action_id=? ORDER BY texture_id""",
+                (token,),
+            )
+            count = 0
+            while rows := cursor.fetchmany(100):
+                for row in rows:
+                    expected = json.loads(row["after_json"] if undo else row["before_json"])
+                    target = json.loads(row["before_json"] if undo else row["after_json"])
+                    current = self.get_texture(row["texture_id"])
+                    if current is None or any(
+                        current.get(field) != value for field, value in expected.items()
+                    ):
+                        raise ValueError(
+                            "A record changed after this action; undo/redo was cancelled."
+                        )
+                    incoming = dict(current)
+                    incoming.update(target)
+                    normalized = _clean_record(incoming)
+                    self._update_merged_record(
+                        connection, current, normalized,
+                        {field: "incoming" for field in target}, None,
+                        record_revision=False,
+                    )
+                    count += 1
+        return count
+
+    def discard_undo_capture(self, token: str) -> None:
+        self.connection.execute("DELETE FROM gui_undo_changes WHERE action_id=?", (token,))
+        self.connection.execute("DELETE FROM gui_undo_fields WHERE action_id=?", (token,))
+        self.connection.execute("DELETE FROM gui_undo_selection WHERE action_id=?", (token,))
+
+    def undo_capture_texture_ids(self, token: str) -> Iterable[str]:
+        """Yield captured texture IDs without materializing the action in memory."""
+        cursor = self.connection.execute(
+            "SELECT texture_id FROM gui_undo_changes WHERE action_id=? ORDER BY texture_id",
+            (token,),
+        )
+        while rows := cursor.fetchmany(500):
+            for row in rows:
+                yield row["texture_id"]
+
     def update_textures_fields(
-        self, texture_ids: Iterable[str], fields: dict[str, Any]
+        self, texture_ids: Iterable[str], fields: dict[str, Any],
+        cancel_event: Any = None,
+        tag_operation: tuple[str, list[str]] | None = None,
     ) -> int:
         """Apply one validated metadata patch to selected records in one transaction."""
         if not fields:
             return 0
         count = 0
         with self.transaction() as connection:
-            for texture_id in dict.fromkeys(str(item) for item in texture_ids):
+            for item in texture_ids:
+                texture_id = str(item)
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("Bulk edit cancelled; no changes were committed.")
                 current = self._record_by_id(texture_id)
                 if current is None:
                     continue
                 incoming = dict(current)
                 incoming.update(fields)
+                if tag_operation is not None:
+                    operation, tags = tag_operation
+                    old_tags = list(current.get("tags") or [])
+                    if operation == "Append":
+                        incoming["tags"] = list(dict.fromkeys([*old_tags, *tags]))
+                    elif operation == "Remove":
+                        removed = {tag.casefold() for tag in tags}
+                        incoming["tags"] = [
+                            tag for tag in old_tags if tag.casefold() not in removed
+                        ]
+                    else:
+                        raise ValueError("Unsupported bulk tag operation.")
                 normalized = _clean_record(incoming)
                 choices = {field: "incoming" for field in fields}
+                if tag_operation is not None:
+                    choices["tags"] = "incoming"
                 count += int(self._update_merged_record(
                     connection, current, normalized, choices, None
                 ))
@@ -1790,9 +1981,12 @@ class SQLiteCatalog:
         incoming: dict[str, Any],
         fields: dict[str, str],
         contributor_id: str | None,
+        *,
+        record_revision: bool = True,
     ) -> bool:
         allowed = {
-            "description", "game", "game_serial", "source_kind", "tags", "metadata", "folder",
+            "description", "game", "game_serial", "executable_crc", "region", "revision",
+            "source_kind", "tags", "metadata", "folder",
             *HASH_FIELDS, "width", "height", "image_format", "alpha", "transparency",
             "palette", "mipmap_count", "file_size", "alpha_behavior", "alpha_notes",
             "visual_asset_metadata",
