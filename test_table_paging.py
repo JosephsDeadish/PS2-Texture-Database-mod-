@@ -17,6 +17,21 @@ class TablePagingShortcutTests(unittest.TestCase):
         window.previous_page.assert_called_once_with()
         window.next_page.assert_called_once_with()
 
+    def test_copy_selected_row_and_empty_selection(self):
+        window = object.__new__(TextureDatabaseApp)
+        window.table = Mock()
+        window.root = Mock()
+        window.table.selection.return_value = ()
+        self.assertEqual(window._copy_selected_table_row(None), "break")
+        window.table.item.assert_not_called()
+        window.root.clipboard_clear.assert_not_called()
+        window.table.selection.return_value = ("row-1",)
+        window.table.item.return_value = ("Game", "texture.png", 256)
+        self.assertEqual(window._copy_selected_table_row(None), "break")
+        window.table.item.assert_called_once_with("row-1", "values")
+        window.root.clipboard_clear.assert_called_once_with()
+        window.root.clipboard_append.assert_called_once_with("Game\ttexture.png\t256")
+
 
 class ClearFiltersTests(unittest.TestCase):
     def test_clear_suppresses_search_trace_and_refreshes_once_with_final_values(self):
@@ -86,6 +101,22 @@ class TablePagingShortcutTkTests(unittest.TestCase):
                 self.assertIn(f"Page {page} of 3", window.page_status.get())
         propagated.assert_not_called()
         self.assertEqual(str(window.previous_page_button["state"]), "disabled")
+
+    def test_copy_shortcut_copies_selected_row_and_preserves_focus(self):
+        window = self.window
+        row = window.table.get_children()[0]
+        window.table.selection_set(row)
+        expected = "\t".join(map(str, window.table.item(row, "values")))
+        propagated = Mock()
+        window.table.bind("<Control-c>", propagated, add="+")
+        self.send_key(window.table, "<Control-c>")
+        self.assertEqual(self.root.clipboard_get(), expected)
+        self.assertIs(self.root.focus_get(), window.table)
+        self.assertTrue(window.table.bind("<Command-c>"))
+        propagated.assert_not_called()
+        window.table.selection_remove(row)
+        self.send_key(window.table, "<Control-c>")
+        self.assertEqual(self.root.clipboard_get(), expected)
 
     def test_text_fields_do_not_trigger_paging(self):
         window = self.window

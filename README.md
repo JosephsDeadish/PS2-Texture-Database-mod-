@@ -154,6 +154,8 @@ cannot be saved, the appearance still changes for the current session.
   and use Previous/Next to browse. With the table focused, Alt-Left and
   Alt-Right also change pages. Changing search terms, filters, or page size
   returns to the first page.
+- With the texture table focused, Ctrl+C (Cmd+C on macOS) copies the selected
+  row as tab-separated values. Right-click a cell for additional copy options.
 - Create nested database folders using names such as `World/Grass`. These are
   catalog labels; original texture files are not moved or changed. Use the
   quick folder assignment selector on a selected texture to place it in an

@@ -1320,10 +1320,13 @@ class TextureDatabaseApp:
         self.table.bind("<Button-3>", self._table_context_menu)
         self.table.bind("<Button-2>", self._table_context_menu)
         self.table.bind("<Control-1>", self._table_context_menu)
+        self.table.bind("<Control-c>", self._copy_selected_table_row)
+        self.table.bind("<Command-c>", self._copy_selected_table_row)
         self.table.bind("<Alt-Left>", self._previous_page_shortcut)
         self.table.bind("<Alt-Right>", self._next_page_shortcut)
         self._attach_tooltip(
-            self.table, "Select a texture. Right-click to copy; use Alt-Left/Alt-Right to change pages."
+            self.table, "Right-click to copy a cell or row. Ctrl+C (Cmd+C on macOS) copies the "
+            "selected row; Alt-Left/Alt-Right changes pages."
         )
         paging = ttk.Frame(left, padding=(4, 6))
         paging.grid(row=2, column=0, columnspan=2, sticky="ew")
@@ -1578,7 +1581,7 @@ class TextureDatabaseApp:
         )
         menu.add_command(
             label="Copy row",
-            command=lambda: self._copy_to_clipboard("\t".join(map(str, self.table.item(row, "values")))),
+            command=lambda: self._copy_table_row(row),
         )
         entry = self._selected_entry()
         if entry:
@@ -1587,6 +1590,15 @@ class TextureDatabaseApp:
             menu.add_command(label="Copy file SHA-256", state="normal" if entry["sha256"] else "disabled",
                              command=lambda: self._copy_to_clipboard(entry["sha256"]))
         menu.tk_popup(event.x_root, event.y_root)
+        return "break"
+
+    def _copy_table_row(self, row: str) -> None:
+        self._copy_to_clipboard("\t".join(map(str, self.table.item(row, "values"))))
+
+    def _copy_selected_table_row(self, _event: Any) -> str:
+        selected = self.table.selection()
+        if selected:
+            self._copy_table_row(selected[0])
         return "break"
 
     def _copy_to_clipboard(self, value: str) -> None:
