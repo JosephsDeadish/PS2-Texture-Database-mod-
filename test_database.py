@@ -121,6 +121,68 @@ class SQLiteCatalogTests(unittest.TestCase):
                 self.assertEqual(len(catalog.search(limit=1)), 1)
                 self.assertEqual(len(catalog.search(limit=2, offset=1)), 2)
 
+    def test_compare_reports_additions_differences_and_ambiguous_releases(self):
+        baseline_path = Path(self.temporary.name) / "baseline.sqlite"
+        incoming_path = Path(self.temporary.name) / "incoming.sqlite"
+        baseline = self.record()
+        changed = self.record(
+            id="changed", description="Updated description", tags=["tree", "updated"],
+        )
+        addition = self.record(
+            id="addition", file_name="new.png", pcsx2_identifier="new-target",
+            file_sha256="f" * 64,
+        )
+        ambiguous = self.record(
+            id="ambiguous", file_name="pal.png", pcsx2_identifier="pal-target",
+            region="PAL",
+        )
+        with SQLiteCatalog(baseline_path) as current, SQLiteCatalog(incoming_path) as other:
+            current.import_records([baseline])
+            other.import_records([changed, addition, ambiguous])
+            before_count = current.table_count("textures")
+            comparison = current.compare(other)
+
+            self.assertEqual(comparison["new_count"], 1)
+            self.assertEqual(comparison["shared_count"], 1)
+            self.assertEqual(comparison["different_count"], 1)
+            self.assertEqual(comparison["ambiguous_count"], 1)
+            self.assertFalse(comparison["details_truncated"])
+            self.assertEqual(comparison["new_textures"][0]["file_name"], "new.png")
+            self.assertEqual(comparison["differences"][0]["fields"], ["description", "tags"])
+            self.assertEqual(comparison["ambiguous"][0]["file_name"], "pal.png")
+            self.assertEqual(comparison["ambiguous"][0]["incoming_release"]["region"], "PAL")
+            self.assertEqual(current.table_count("textures"), before_count)
+
+            capped = current.compare(other, detail_limit=0)
+            self.assertEqual(capped["new_count"], 1)
+            self.assertEqual(capped["different_count"], 1)
+            self.assertEqual(capped["ambiguous_count"], 1)
+            self.assertEqual(capped["new_textures"], [])
+            self.assertEqual(capped["differences"], [])
+            self.assertEqual(capped["ambiguous"], [])
+            self.assertTrue(capped["details_truncated"])
+
+    def test_compare_uses_normalized_path_when_file_hash_is_missing(self):
+        baseline_path = Path(self.temporary.name) / "baseline.sqlite"
+        incoming_path = Path(self.temporary.name) / "incoming.sqlite"
+        entry = self.record(
+            file_sha256="", path=str(Path(self.temporary.name) / "local" / "texture.png"),
+        )
+        with SQLiteCatalog(baseline_path) as current, SQLiteCatalog(incoming_path) as other:
+            current.import_records([entry])
+            other.import_records([dict(entry, id="incoming", description="Different note")])
+            comparison = current.compare(other)
+            self.assertEqual(comparison["shared_count"], 1)
+            self.assertEqual(comparison["different_count"], 1)
+            self.assertEqual(comparison["new_count"], 0)
+
+    def test_compare_rejects_bad_other_catalog_and_detail_limit(self):
+        with SQLiteCatalog(self.path) as catalog:
+            with self.assertRaises(TypeError):
+                catalog.compare(object())
+            with self.assertRaises(ValueError):
+                catalog.compare(catalog, detail_limit=-1)
+
     def test_import_legacy_json_csv_and_tsv(self):
         for suffix in (".json", ".csv", ".txt"):
             legacy = Path(self.temporary.name) / f"legacy{suffix}"

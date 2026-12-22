@@ -53,6 +53,12 @@ JSON catalog objects/lists and CSV/TXT catalogs can be migrated explicitly with
 `SQLiteCatalog.import_legacy(...)` or `import_legacy_catalog(...)`; failed
 imports roll back. `export_legacy(...)` writes the existing JSON/CSV/TXT
 formats, and SQLite's online backup API is exposed as `backup_to(...)`.
+The read-only `SQLiteCatalog.compare(other, detail_limit=1000)` API streams
+through the incoming catalog, compares file hashes (or normalized local paths
+when hashes are missing), reports field differences and additions, and separates
+release-ambiguous matches by serial/title, executable CRC, region, and revision.
+Returned detail arrays are capped while their counts remain complete, so a large
+comparison does not need to retain either catalog or every difference in memory.
 
 Texture rows retain their own stable IDs and PCSX2 identifiers; equal file or
 decoded-pixel hashes do not deduplicate replacement targets. Game serial,
@@ -65,7 +71,7 @@ contribution manifest, including relationships; it can be imported with
 
 This is a storage foundation, not a completed application migration: the GUI
 still loads catalogs in memory, JSON import still materializes its input, and
-merge/compare, scan caching, image-derived hashes, and GUI-to-SQLite wiring
+SQLite merge, scan caching, image-derived hashes, and GUI-to-SQLite wiring
 remain separate work. The indexed token fallback matches complete normalized
 words, whereas FTS5 also supports token-prefix search. A local synthetic 10,000
 record run on Linux, Python 3.12.3, SQLite 3.45.1 measured 2.711 s to import,
