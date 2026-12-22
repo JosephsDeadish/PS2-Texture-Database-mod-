@@ -4473,6 +4473,7 @@ class SQLiteCatalog:
 
     def export_legacy(self, filename: str | Path) -> int:
         destination = Path(filename)
+        self._require_separate_export_destination(destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
         suffix = destination.suffix.lower()
         if suffix not in (".json", ".csv", ".txt"):
@@ -4750,6 +4751,7 @@ class SQLiteCatalog:
     ) -> int:
         """Write the human-readable report in stable SQL order without catalog materialization."""
         destination = Path(filename).expanduser().resolve()
+        self._require_separate_export_destination(destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
         ids = tuple(dict.fromkeys(str(item) for item in (texture_ids or ())))
         temporary: Path | None = None

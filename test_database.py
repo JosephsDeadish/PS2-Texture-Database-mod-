@@ -319,6 +319,41 @@ class SQLiteCatalogTests(unittest.TestCase):
             self.assertEqual(reopened.table_count("textures"), 2)
             self.assertIsNotNone(reopened.get_texture("unselected"))
 
+    def test_legacy_and_report_exports_reject_source_and_filesystem_aliases(self):
+        hardlink = Path(self.temporary.name) / "legacy-hardlink.json"
+        symlink = Path(self.temporary.name) / "report-symlink.txt"
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([self.record(id="selected")])
+            aliases = [self.path]
+            try:
+                os.link(self.path, hardlink)
+            except OSError:
+                pass
+            else:
+                aliases.append(hardlink)
+            try:
+                symlink.symlink_to(self.path)
+            except OSError:
+                pass
+            else:
+                aliases.append(symlink)
+            with patch("database.tempfile.NamedTemporaryFile") as temporary_file:
+                for destination in aliases:
+                    for export in (catalog.export_legacy, catalog.write_readable_report):
+                        with self.subTest(destination=destination, export=export.__name__):
+                            with self.assertRaisesRegex(ValueError, "separate SQLite"):
+                                export(destination)
+                temporary_file.assert_not_called()
+            legacy = Path(self.temporary.name) / "ordinary.json"
+            report = Path(self.temporary.name) / "ordinary.txt"
+            self.assertEqual(catalog.export_legacy(legacy), 1)
+            self.assertEqual(catalog.write_readable_report(report), 1)
+            self.assertEqual(json.loads(legacy.read_text(encoding="utf-8"))["textures"][0]["id"],
+                             "selected")
+            self.assertIn("Example Game", report.read_text(encoding="utf-8"))
+        with SQLiteCatalog(self.path) as reopened:
+            self.assertIsNotNone(reopened.get_texture("selected"))
+
     def test_scoped_export_uses_private_staging_and_cleans_up_on_failure(self):
         destination = Path(self.temporary.name) / "private-subset.sqlite"
         destination.write_bytes(b"existing destination")
