@@ -23,6 +23,10 @@ FINGERPRINT_ALGORITHMS = (
     "phash64",
     "alpha_phash64",
 )
+_DCT_COSINES = tuple(
+    tuple(math.cos((2 * position + 1) * frequency * math.pi / 64) for position in range(32))
+    for frequency in range(8)
+)
 
 
 def _pixel_digest(algorithm: str, width: int, height: int, pixels: bytes) -> str:
@@ -42,13 +46,15 @@ def _dct_hash(image: Image.Image) -> str:
         for horizontal in range(8):
             ch = 1 / math.sqrt(2) if horizontal == 0 else 1.0
             coefficient = 0.0
+            horizontal_cosines = _DCT_COSINES[horizontal]
+            vertical_cosines = _DCT_COSINES[vertical]
             for y in range(32):
-                vertical_term = math.cos((2 * y + 1) * vertical * math.pi / 64)
+                vertical_term = vertical_cosines[y]
                 row_offset = y * 32
                 for x in range(32):
                     coefficient += (
                         values[row_offset + x]
-                        * math.cos((2 * x + 1) * horizontal * math.pi / 64)
+                        * horizontal_cosines[x]
                         * vertical_term
                     )
             coefficients.append(coefficient * cv * ch)

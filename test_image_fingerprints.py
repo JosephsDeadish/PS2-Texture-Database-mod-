@@ -32,6 +32,15 @@ class ImageFingerprintTests(unittest.TestCase):
         ):
             self.assertEqual(png_hashes[algorithm], bmp_hashes[algorithm])
 
+    def test_perceptual_hash_v1_digest_remains_stable(self):
+        image = Image.new("RGB", (16, 12), (40, 100, 170))
+        result = fingerprint_bytes(image_bytes(image))
+        perceptual_hash = next(
+            item["digest"] for item in result["fingerprints"]
+            if item["algorithm"] == "phash64"
+        )
+        self.assertEqual(perceptual_hash, "f7c3594b83b67840")
+
     def test_rgb_alpha_and_rgba_fingerprints_are_distinct_signals(self):
         opaque = Image.new("RGBA", (16, 16), (220, 30, 80, 255))
         transparent = Image.new("RGBA", (16, 16), (220, 30, 80, 0))
