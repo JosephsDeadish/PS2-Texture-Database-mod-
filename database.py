@@ -845,6 +845,159 @@ class SQLiteCatalog:
             labels.append((candidate, identity))
         return sorted(labels, key=lambda item: (item[0].casefold(), item[0]))
 
+    @staticmethod
+    def _game_identity_where(identity: tuple[str, str]) -> tuple[str, tuple[str, ...]]:
+        kind, value = identity
+        if kind == "serial":
+            return "g.disc_serial=?", (value,)
+        if kind == "name":
+            return "g.disc_serial='' AND g.title=?", (value,)
+        raise ValueError("Invalid game identity.")
+
+    def game_group_summary(self, identity: tuple[str, str]) -> dict[str, Any]:
+        clause, parameters = self._game_identity_where(identity)
+        row = self.connection.execute(
+            f"""SELECT MIN(g.title) AS title, MIN(g.disc_serial) AS disc_serial,
+                       COUNT(t.id) AS texture_count
+                FROM games g JOIN textures t ON t.game_id=g.id WHERE {clause}""",
+            parameters,
+        ).fetchone()
+        if row is None or not row["texture_count"]:
+            raise ValueError("The selected game is no longer in this catalog.")
+        return dict(row)
+
+    def update_game_group(
+        self, identity: tuple[str, str], fields: dict[str, str]
+    ) -> int:
+        """Correct a game's title, serial, or release metadata atomically."""
+        allowed = {"game", "game_serial", "region", "executable_crc", "revision"}
+        if not fields or set(fields) - allowed:
+            raise ValueError("Unsupported game correction fields.")
+        clause, parameters = self._game_identity_where(identity)
+        summary = self.game_group_summary(identity)
+        title = str(fields.get("game", summary["title"])).strip()
+        serial = str(fields.get("game_serial", summary["disc_serial"])).strip().upper()
+        if not title:
+            raise ValueError("Game title must not be blank.")
+        if serial:
+            normalized = re.sub(r"[\s_.-]", "", serial)
+            if not re.fullmatch(r"[A-Z]{2,5}\d{5}", normalized):
+                raise ValueError(f"Invalid game serial: {serial}")
+            serial = f"{normalized[:-5]}-{normalized[-5:]}"
+
+        with self.transaction() as connection:
+            old_games = connection.execute(
+                f"SELECT * FROM games g WHERE {clause} ORDER BY id", parameters
+            ).fetchall()
+            if not old_games:
+                raise ValueError("The selected game is no longer in this catalog.")
+            old_ids = tuple(row["id"] for row in old_games)
+            connection.execute(
+                "CREATE TEMP TABLE IF NOT EXISTS correction_game_ids(id TEXT PRIMARY KEY)"
+            )
+            connection.execute("DELETE FROM correction_game_ids")
+            connection.executemany(
+                "INSERT INTO correction_game_ids(id) VALUES (?)", ((item,) for item in old_ids)
+            )
+            if (identity[0] == "name" and serial) or (
+                identity[0] == "serial" and serial != identity[1]
+            ) or any(key in fields for key in ("region", "executable_crc", "revision")):
+                for game in old_games:
+                    crc = fields.get("executable_crc", game["executable_crc"])
+                    region = fields.get("region", game["region"])
+                    release_revision = fields.get("revision", game["revision"])
+                    collision = connection.execute(
+                        """SELECT 1 FROM textures source
+                           JOIN correction_game_ids selected ON selected.id=source.game_id
+                           JOIN textures target ON target.pcsx2_identifier=source.pcsx2_identifier
+                                COLLATE NOCASE
+                              AND target.pcsx2_filename=source.pcsx2_filename COLLATE NOCASE
+                           JOIN games target_game ON target_game.id=target.game_id
+                           WHERE target_game.disc_serial=?
+                             AND target_game.executable_crc=?
+                             AND target_game.region=? COLLATE NOCASE
+                             AND target_game.revision=? COLLATE NOCASE
+                             AND target.id NOT IN (
+                                 SELECT id FROM textures WHERE game_id IN
+                                 (SELECT id FROM correction_game_ids)
+                             )
+                           LIMIT 1""",
+                        (serial, crc, region, release_revision),
+                    ).fetchone()
+                    if collision is not None:
+                        raise ValueError(
+                            "This correction collides with an existing replacement target. "
+                            "No records were changed."
+                        )
+
+            changed = 0
+            for old_game in old_games:
+                crc = fields.get("executable_crc", old_game["executable_crc"])
+                region = fields.get("region", old_game["region"])
+                release_revision = fields.get("revision", old_game["revision"])
+                target_id = self._game_id({
+                    "game": title, "game_serial": serial, "executable_crc": crc,
+                    "region": region, "revision": release_revision,
+                })
+                aliases = connection.execute(
+                    "SELECT title, normalized_title FROM game_titles WHERE game_id=?",
+                    (old_game["id"],),
+                ).fetchall()
+                connection.execute(
+                    """INSERT INTO games(id, title, disc_serial, executable_crc, region, revision)
+                       VALUES (?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(id) DO UPDATE SET title=excluded.title,
+                           disc_serial=excluded.disc_serial""",
+                    (target_id, title, serial, crc, region, release_revision),
+                )
+                connection.executemany(
+                    "INSERT OR IGNORE INTO game_titles(game_id,title,normalized_title) "
+                    "VALUES (?,?,?)",
+                    ((target_id, row["title"], row["normalized_title"]) for row in aliases),
+                )
+                connection.execute(
+                    "INSERT OR IGNORE INTO game_titles(game_id,title,normalized_title) "
+                    "VALUES (?,?,?)",
+                    (target_id, title, title.casefold()),
+                )
+                for texture in connection.execute(
+                    "SELECT id FROM textures WHERE game_id=? ORDER BY id", (old_game["id"],)
+                ):
+                    texture_id = texture["id"]
+                    connection.execute(
+                        "UPDATE textures SET game_id=? WHERE id=?", (target_id, texture_id)
+                    )
+                    before = {
+                        "game": old_game["title"], "game_serial": old_game["disc_serial"],
+                        "executable_crc": old_game["executable_crc"],
+                        "region": old_game["region"], "revision": old_game["revision"],
+                    }
+                    after = {
+                        "game": title, "game_serial": serial, "executable_crc": crc,
+                        "region": region, "revision": release_revision,
+                    }
+                    if before != after:
+                        revision_number = connection.execute(
+                            "SELECT COALESCE(MAX(revision),0)+1 FROM record_revisions "
+                            "WHERE texture_id=?", (texture_id,)
+                        ).fetchone()[0]
+                        connection.execute(
+                            """INSERT INTO record_revisions(
+                                   texture_id, revision, payload_json, moderation_status
+                               ) VALUES (?, ?, ?, 'unreviewed')""",
+                            (texture_id, revision_number, _json({
+                                "before": before, "after": after, "source": "game correction",
+                            })),
+                        )
+                        changed += 1
+            connection.execute(
+                """DELETE FROM games
+                   WHERE id IN (SELECT id FROM correction_game_ids)
+                     AND NOT EXISTS (SELECT 1 FROM textures WHERE textures.game_id=games.id)"""
+            )
+            connection.execute("DELETE FROM correction_game_ids")
+            return changed
+
     def serial_title_suggestions(self) -> dict[str, str]:
         titles: dict[str, dict[str, str]] = {}
         for row in self.connection.execute(
@@ -1102,6 +1255,83 @@ class SQLiteCatalog:
             if current is None:
                 raise ValueError("The selected texture is no longer in this catalog.")
             return self._update_merged_record(connection, current, normalized, choices, None)
+
+    def update_textures_fields(
+        self, texture_ids: Iterable[str], fields: dict[str, Any]
+    ) -> int:
+        """Apply one validated metadata patch to selected records in one transaction."""
+        if not fields:
+            return 0
+        count = 0
+        with self.transaction() as connection:
+            for texture_id in dict.fromkeys(str(item) for item in texture_ids):
+                current = self._record_by_id(texture_id)
+                if current is None:
+                    continue
+                incoming = dict(current)
+                incoming.update(fields)
+                normalized = _clean_record(incoming)
+                choices = {field: "incoming" for field in fields}
+                count += int(self._update_merged_record(
+                    connection, current, normalized, choices, None
+                ))
+        return count
+
+    def relink_texture(self, texture_id: str, filename: str | Path, metadata: dict[str, Any]) -> dict[str, Any]:
+        path = Path(filename).expanduser().resolve()
+        if not path.is_file():
+            raise ValueError(f"Texture file does not exist: {path}")
+        with self.transaction() as connection:
+            current = self.get_texture(texture_id)
+            if current is None:
+                raise ValueError("The selected texture is no longer in this catalog.")
+            if connection.execute(
+                """SELECT 1 FROM textures
+                   WHERE game_id=? AND id!=? AND pcsx2_identifier=? COLLATE NOCASE
+                     AND pcsx2_filename=? COLLATE NOCASE LIMIT 1""",
+                (connection.execute("SELECT game_id FROM textures WHERE id=?",
+                                    (texture_id,)).fetchone()["game_id"],
+                 texture_id, current["pcsx2_identifier"], path.name),
+            ).fetchone():
+                raise ValueError(
+                    "Another texture already uses this replacement target and filename."
+                )
+            fields = {
+                "source_kind": metadata.get("source_kind", ""),
+                "file_size": metadata.get("file_size"),
+                **{field: metadata.get(field) for field in HASH_FIELDS},
+                "width": metadata.get("width"),
+                "height": metadata.get("height"),
+                "image_format": metadata.get(
+                    "image_format", path.suffix.lstrip(".").lower()
+                ),
+                "alpha": metadata.get("alpha"),
+            }
+            incoming = dict(current)
+            incoming.update(fields)
+            normalized = _clean_record(incoming)
+            self._update_merged_record(
+                connection, current, normalized,
+                {field: "incoming" for field in fields}, None,
+            )
+            connection.execute(
+            "UPDATE textures SET local_path=?, local_path_key=?, pcsx2_filename=? WHERE id=?",
+            (str(path), _path_key(str(path)), path.name, texture_id),
+            )
+            refreshed = self.get_texture(texture_id)
+            search_content = self._searchable(refreshed)
+            connection.execute("DELETE FROM search_terms WHERE texture_id=?", (texture_id,))
+            connection.executemany(
+                "INSERT OR IGNORE INTO search_terms(texture_id,term) VALUES (?,?)",
+                ((texture_id, term.casefold()) for term in TOKEN_RE.findall(search_content)),
+            )
+            if self.fts5_available:
+                connection.execute("DELETE FROM texture_search WHERE texture_id=?", (texture_id,))
+                connection.execute(
+                    "INSERT INTO texture_search(texture_id,content) VALUES (?,?)",
+                    (texture_id, search_content),
+                )
+            return refreshed
 
     def delete_texture(self, texture_id: str) -> bool:
         with self.transaction() as connection:
@@ -2055,6 +2285,225 @@ class SQLiteCatalog:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
         return count
+
+    def export_subset(
+        self,
+        filename: str | Path,
+        *,
+        game_identities: Iterable[tuple[str, str]] | None = None,
+        texture_ids: Iterable[str] | None = None,
+        folders: Iterable[str] | None = None,
+    ) -> int:
+        """Export a bounded SQLite snapshot subset, retaining associated metadata."""
+        destination = Path(filename).expanduser().resolve()
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        game_identities = tuple(dict.fromkeys(game_identities or ()))
+        texture_ids = tuple(dict.fromkeys(str(item) for item in (texture_ids or ())))
+        folders = tuple(dict.fromkeys(str(item).strip("/\\") for item in (folders or ())))
+        if not (game_identities or texture_ids or folders):
+            raise ValueError("Choose at least one game, texture, or folder to export.")
+
+        temporary = destination.with_name(
+            f".{destination.name}.{uuid.uuid4().hex}.tmp"
+        )
+        try:
+            self.backup_to(temporary)
+            with SQLiteCatalog(temporary) as subset:
+                with subset.transaction() as connection:
+                    conditions: list[str] = []
+                    parameters: list[Any] = []
+                    if game_identities:
+                        choices = []
+                        for kind, value in game_identities:
+                            if kind == "serial":
+                                choices.append("g.disc_serial=?")
+                            elif kind == "name":
+                                choices.append("(g.disc_serial='' AND g.title=?)")
+                            else:
+                                raise ValueError("Invalid game identity.")
+                            parameters.append(value)
+                        conditions.append("(" + " OR ".join(choices) + ")")
+                    if texture_ids:
+                        connection.execute(
+                            "CREATE TEMP TABLE subset_ids(id TEXT PRIMARY KEY)"
+                        )
+                        connection.executemany(
+                            "INSERT OR IGNORE INTO subset_ids(id) VALUES (?)",
+                            ((texture_id,) for texture_id in texture_ids),
+                        )
+                        conditions.append("t.id IN (SELECT id FROM subset_ids)")
+                    if folders:
+                        folder_parts: list[str] = []
+                        for folder in folders:
+                            folder_parts.append(
+                                "(t.folder=? OR t.folder LIKE ? ESCAPE '\\')"
+                            )
+                            escaped = folder.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                            parameters.extend((folder, escaped + "/%"))
+                        conditions.append("(" + " OR ".join(folder_parts) + ")")
+                    where = " OR ".join(conditions)
+                    connection.execute(
+                        f"""DELETE FROM textures WHERE id NOT IN (
+                                SELECT t.id FROM textures t
+                                JOIN games g ON g.id=t.game_id
+                                WHERE {where}
+                            )""",
+                        parameters,
+                    )
+                    connection.execute(
+                        """DELETE FROM visual_assets WHERE id NOT IN
+                           (SELECT visual_asset_id FROM visual_asset_textures)"""
+                    )
+                    connection.execute(
+                        """DELETE FROM games WHERE NOT EXISTS
+                           (SELECT 1 FROM textures WHERE textures.game_id=games.id)"""
+                    )
+                    connection.execute(
+                        """DELETE FROM folders WHERE NOT EXISTS
+                           (SELECT 1 FROM textures WHERE textures.folder=folders.name
+                              OR textures.folder LIKE folders.name || '/%')"""
+                    )
+                    connection.execute(
+                        """DELETE FROM contributors WHERE NOT EXISTS
+                           (SELECT 1 FROM record_revisions
+                            WHERE record_revisions.contributor_id=contributors.id)"""
+                    )
+                    if connection.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                        raise sqlite3.DatabaseError("Filtered export failed integrity check.")
+                count = subset.table_count("textures")
+                if destination.suffix.lower() in (".ps2tdb", ".sqlite", ".db"):
+                    subset.connection.execute("PRAGMA wal_checkpoint(FULL)")
+                elif destination.suffix.lower() in (".json", ".csv", ".txt"):
+                    subset.export_legacy(destination)
+                    return count
+                else:
+                    raise ValueError("Unsupported export format.")
+            if destination.suffix.lower() in (".ps2tdb", ".sqlite", ".db"):
+                os.replace(temporary, destination)
+            return count
+        finally:
+            temporary.unlink(missing_ok=True)
+            Path(str(temporary) + "-wal").unlink(missing_ok=True)
+            Path(str(temporary) + "-shm").unlink(missing_ok=True)
+
+    def write_readable_report(
+        self,
+        filename: str | Path,
+        *,
+        game_identity: tuple[str, str] | None = None,
+        folder: str | None = None,
+        texture_ids: Iterable[str] | None = None,
+    ) -> int:
+        """Write the human-readable report in stable SQL order without catalog materialization."""
+        destination = Path(filename).expanduser().resolve()
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        ids = tuple(dict.fromkeys(str(item) for item in (texture_ids or ())))
+        temporary: Path | None = None
+        count = 0
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=destination.parent,
+                prefix=".texture-report-", delete=False,
+            ) as stream:
+                temporary = Path(stream.name)
+                stream.write("PS2 Texture Database\n=====================\n\n")
+                clauses: list[str] = []
+                parameters: list[Any] = []
+                if game_identity is not None:
+                    kind, value = game_identity
+                    if kind == "serial":
+                        clauses.append("g.disc_serial=?")
+                    elif kind == "name":
+                        clauses.append("g.disc_serial='' AND g.title=?")
+                    else:
+                        raise ValueError("Invalid game identity.")
+                    parameters.append(value)
+                if folder is not None:
+                    clauses.append("t.folder=?")
+                    parameters.append(folder)
+                if ids:
+                    stream_table = self.connection
+                    stream_table.execute("CREATE TEMP TABLE IF NOT EXISTS report_ids(id TEXT PRIMARY KEY)")
+                    stream_table.execute("DELETE FROM report_ids")
+                    stream_table.executemany(
+                        "INSERT OR IGNORE INTO report_ids(id) VALUES (?)",
+                        ((item,) for item in ids),
+                    )
+                    clauses.append("t.id IN (SELECT id FROM report_ids)")
+                where = " WHERE " + " AND ".join(clauses) if clauses else ""
+                rows = self.connection.execute(
+                    f"""SELECT t.*, g.title AS game, g.disc_serial AS game_serial,
+                               g.executable_crc, g.region, g.revision
+                        FROM textures t JOIN games g ON g.id=t.game_id
+                        {where}
+                        ORDER BY g.title COLLATE NOCASE, g.disc_serial COLLATE NOCASE,
+                                 t.folder COLLATE NOCASE, t.pcsx2_filename COLLATE NOCASE,
+                                 t.local_path_key, t.id""",
+                    parameters,
+                )
+                previous_game: tuple[str, str] | None = None
+                previous_folder: tuple[str, str] | None = None
+
+                def field(label: str, value: Any) -> None:
+                    parts = str(value).splitlines() or [""]
+                    stream.write(f"    {label}: {parts[0]}\n")
+                    for part in parts[1:]:
+                        stream.write(f"      {part}\n")
+
+                for raw in rows:
+                    entry = self._row_to_record(raw)
+                    identity = (
+                        ("serial", entry["game_serial"]) if entry["game_serial"]
+                        else ("name", entry["game"])
+                    )
+                    if identity != previous_game:
+                        if previous_game is not None:
+                            stream.write("\n")
+                        label = (
+                            f'{entry["game"]} [serial: {entry["game_serial"]}]'
+                            if entry["game_serial"] else f'{entry["game"]} [no serial]'
+                        )
+                        stream.write(f"Game: {label}\n")
+                        previous_game, previous_folder = identity, None
+                    group = (identity[1], entry["folder"])
+                    if group != previous_folder:
+                        stream.write(
+                            f'  Folder: "{entry["folder"]}"\n' if entry["folder"]
+                            else "  Folder: (Unfiled)\n"
+                        )
+                        previous_folder = group
+                    stream.write(f'  - {entry["file_name"] or "(Unknown filename)"}\n')
+                    field("Game", entry["game"])
+                    if entry["game_serial"]:
+                        field("Game serial", entry["game_serial"])
+                    field("PCSX2 filename stem", Path(entry["file_name"]).stem or "Unknown")
+                    if entry["sha256"]:
+                        field("SHA-256", entry["sha256"])
+                    if entry["source_kind"]:
+                        field("Source kind", entry["source_kind"])
+                    field("Path", entry["path"] or "Unknown")
+                    width, height = entry["width"], entry["height"]
+                    dimensions = f'{width if width is not None else "?"}×{height if height is not None else "?"}'
+                    field("Dimensions", dimensions if width is not None or height is not None else "Unknown")
+                    alpha = entry["alpha"]
+                    field("Alpha channel", "yes" if alpha is True else "no" if alpha is False else "unknown")
+                    if entry["description"]:
+                        field("Description", entry["description"])
+                    if entry["tags"]:
+                        field("Tags", ", ".join(entry["tags"]))
+                    if entry["alpha_behavior"]:
+                        field("In-game alpha behavior", entry["alpha_behavior"])
+                    if entry["alpha_notes"]:
+                        field("Alpha notes", entry["alpha_notes"])
+                    stream.write("\n")
+                    count += 1
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, destination)
+            return count
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
     def export_manifest(self, filename: str | Path) -> int:
         destination = Path(filename)
