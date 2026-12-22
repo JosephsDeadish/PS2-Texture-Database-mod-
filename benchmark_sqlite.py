@@ -192,12 +192,9 @@ def run_fingerprint_generation(count: int = 100) -> dict[str, int | float | str]
             base_database_bytes = (
                 catalog.connection.execute("PRAGMA page_count").fetchone()[0] * page_size
             )
-            tracemalloc.start()
             started = time.perf_counter()
             result = catalog.generate_missing_fingerprints()
             generation_seconds = time.perf_counter() - started
-            _current, peak = tracemalloc.get_traced_memory()
-            tracemalloc.stop()
             database_bytes = sum(
                 path.stat().st_size for path in root.glob("generation.ps2tdb*")
             )
@@ -214,7 +211,6 @@ def run_fingerprint_generation(count: int = 100) -> dict[str, int | float | str]
                 ),
                 "unchanged": result["unchanged"],
                 "skipped": result["skipped"],
-                "python_tracemalloc_peak_bytes": peak,
                 "process_peak_rss_bytes": process_peak_rss_bytes(),
                 "sqlite_catalog_bytes": database_bytes,
                 "fingerprint_storage_overhead_bytes": (
@@ -259,7 +255,6 @@ def run_fingerprint_search(count: int) -> dict[str, int | float | str | bool | N
                     )
             index_seconds = time.perf_counter() - started
             query_digest = hashlib.sha256(b"benchmark-image-0").hexdigest()[:16]
-            tracemalloc.start()
             started = time.perf_counter()
             result = catalog.search_similar_textures(
                 [{"algorithm": "phash64", "version": 1, "digest": query_digest}],
@@ -267,8 +262,6 @@ def run_fingerprint_search(count: int) -> dict[str, int | float | str | bool | N
                 candidate_limit=5000,
             )
             search_ms = (time.perf_counter() - started) * 1000
-            _current, peak = tracemalloc.get_traced_memory()
-            tracemalloc.stop()
             rss_bytes = process_peak_rss_bytes()
             catalog_bytes = sum(
                 path.stat().st_size for path in Path(temporary).glob("fingerprints.ps2tdb*")
@@ -284,7 +277,6 @@ def run_fingerprint_search(count: int) -> dict[str, int | float | str | bool | N
                 "candidate_count": result["candidate_count"],
                 "candidates_truncated": result["candidates_truncated"],
                 "results_returned": len(result["results"]),
-                "python_tracemalloc_search_peak_bytes": peak,
                 "process_peak_rss_bytes": rss_bytes,
                 "sqlite_catalog_bytes": catalog_bytes,
                 "fingerprint_storage_overhead_bytes": (
