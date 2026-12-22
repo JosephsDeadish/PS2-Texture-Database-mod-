@@ -1239,6 +1239,7 @@ class SQLiteCatalog:
             ("source_kind", "source folder type"),
             ("tags", "tags"),
             ("metadata", "metadata"),
+            ("visual_asset_metadata", "visual asset metadata"),
             ("folder", "folder"),
             ("file_sha256", "file SHA-256"),
             ("decoded_pixel_hash", "decoded pixel hash"),
@@ -1337,10 +1338,15 @@ class SQLiteCatalog:
 
             assert exact is not None
             current = exact
+            current_asset_metadata = self.visual_asset_metadata(current["id"])
+            incoming_asset_metadata = other.visual_asset_metadata(incoming["id"])
             shared_count += 1
             changed = []
             for field, label in fields:
-                left, right = current[field], incoming[field]
+                if field == "visual_asset_metadata":
+                    left, right = current_asset_metadata, incoming_asset_metadata
+                else:
+                    left, right = current[field], incoming[field]
                 if field == "tags":
                     different = sorted(tag.casefold() for tag in left) != sorted(
                         tag.casefold() for tag in right
@@ -1364,10 +1370,16 @@ class SQLiteCatalog:
                         "game_serial": incoming["game_serial"] or current["game_serial"],
                         "field_values": {
                             label: {
-                                "current": current[field][:] if isinstance(current[field], list)
-                                else current[field],
-                                "selected": incoming[field][:] if isinstance(incoming[field], list)
-                                else incoming[field],
+                                "current": (
+                                    current_asset_metadata if field == "visual_asset_metadata"
+                                    else current[field][:] if isinstance(current[field], list)
+                                    else current[field]
+                                ),
+                                "selected": (
+                                    incoming_asset_metadata if field == "visual_asset_metadata"
+                                    else incoming[field][:] if isinstance(incoming[field], list)
+                                    else incoming[field]
+                                ),
                             }
                             for field, label in changed
                         },
@@ -1399,6 +1411,16 @@ class SQLiteCatalog:
         ).fetchone()
         return self._row_to_record(row) if row is not None else None
 
+    def visual_asset_metadata(self, texture_id: str) -> dict[str, Any]:
+        row = self.connection.execute(
+            """SELECT va.metadata_json
+               FROM visual_assets va
+               JOIN visual_asset_textures vat ON vat.visual_asset_id=va.id
+               WHERE vat.texture_id=?""",
+            (texture_id,),
+        ).fetchone()
+        return json.loads(row["metadata_json"]) if row else {}
+
     def _update_merged_record(
         self,
         connection: sqlite3.Connection,
@@ -1411,6 +1433,7 @@ class SQLiteCatalog:
             "description", "game", "game_serial", "source_kind", "tags", "metadata", "folder",
             *HASH_FIELDS, "width", "height", "image_format", "alpha", "transparency",
             "palette", "mipmap_count", "file_size", "alpha_behavior", "alpha_notes",
+            "visual_asset_metadata",
         }
         if set(fields) - allowed:
             raise ValueError("Merge choices contain unsupported fields.")
@@ -1421,8 +1444,16 @@ class SQLiteCatalog:
         ):
             raise ValueError("Field choices must be current, incoming, or combine tags.")
         previous = _clean_record(current)
+        current_asset_metadata = self.visual_asset_metadata(current["id"])
+        incoming_asset_metadata = _portable(incoming.get("visual_asset_metadata", {}))
+        update_asset_metadata = (
+            fields.get("visual_asset_metadata") == "incoming"
+            and current_asset_metadata != incoming_asset_metadata
+        )
         updated = dict(previous)
         for field, selected in fields.items():
+            if field == "visual_asset_metadata":
+                continue
             if selected == "incoming":
                 updated[field] = incoming[field]
             elif selected == "combine" and field == "tags":
@@ -1436,11 +1467,22 @@ class SQLiteCatalog:
             elif selected not in ("current", "combine"):
                 raise ValueError(f"Unsupported field choice for {field}.")
         updated = _clean_record(updated)
-        if updated == previous:
+        if updated == previous and not update_asset_metadata:
             return False
 
-        old_payload = _json(previous)
-        new_payload = _json(updated)
+        if "visual_asset_metadata" in fields:
+            old_payload = _json({
+                "texture": previous,
+                "visual_asset_metadata": current_asset_metadata,
+            })
+            new_payload = _json({
+                "texture": updated,
+                "visual_asset_metadata": (
+                    incoming_asset_metadata if update_asset_metadata else current_asset_metadata
+                ),
+            })
+        else:
+            old_payload, new_payload = _json(previous), _json(updated)
         old_game_id = self._game_id(previous)
         game_id = self._game_id(updated)
         connection.execute(
@@ -1508,6 +1550,11 @@ class SQLiteCatalog:
                 "INSERT INTO visual_asset_textures(visual_asset_id, texture_id) VALUES (?, ?)",
                 (asset_id, updated["id"]),
             )
+            if update_asset_metadata:
+                connection.execute(
+                    "UPDATE visual_assets SET metadata_json=? WHERE id=?",
+                    (_json(incoming_asset_metadata), asset_id),
+                )
 
         search_record = dict(updated)
         search_record["file_name"] = updated["file_name"]
@@ -1590,6 +1637,7 @@ class SQLiteCatalog:
             ).fetchone() is None:
                 raise ValueError(f"Unknown incoming texture id in merge choices: {texture_id}")
         counts = {"added": 0, "updated": 0, "skipped": 0, "unresolved": 0}
+        merge_actor_contributor_id = contributor_id
         with self.transaction() as connection:
             connection.execute(
                 "CREATE TEMP TABLE merge_id_map(source_id TEXT PRIMARY KEY, target_id TEXT)"
@@ -1599,24 +1647,27 @@ class SQLiteCatalog:
                 for contributor in other.connection.execute(
                     "SELECT id, display_name FROM contributors ORDER BY id"
                 ):
-                    contributor_id = contributor["id"]
+                    source_contributor_id = contributor["id"]
                     display_name = contributor["display_name"]
                     existing = connection.execute(
-                        "SELECT display_name FROM contributors WHERE id=?", (contributor_id,)
+                        "SELECT display_name FROM contributors WHERE id=?", (source_contributor_id,)
                     ).fetchone()
                     if existing is not None and existing["display_name"] != display_name:
                         suffix = hashlib.sha256(display_name.encode("utf-8")).hexdigest()[:12]
-                        contributor_id = f"{contributor_id}:{suffix}"
+                        mapped_contributor_id = f"{source_contributor_id}:{suffix}"
                         collision = connection.execute(
-                            "SELECT display_name FROM contributors WHERE id=?", (contributor_id,)
+                            "SELECT display_name FROM contributors WHERE id=?",
+                            (mapped_contributor_id,),
                         ).fetchone()
                         if collision is not None and collision["display_name"] != display_name:
                             raise ValueError("Contributor identity collision during merge.")
+                    else:
+                        mapped_contributor_id = source_contributor_id
                     connection.execute(
                         "INSERT OR IGNORE INTO contributors(id, display_name) VALUES (?, ?)",
-                        (contributor_id, display_name),
+                        (mapped_contributor_id, display_name),
                     )
-                    contributor_map[contributor["id"]] = contributor_id
+                    contributor_map[source_contributor_id] = mapped_contributor_id
 
                 if include_folders:
                     connection.executemany(
@@ -1629,6 +1680,9 @@ class SQLiteCatalog:
                         **incoming,
                         "path": "",
                         "metadata": _portable(incoming["metadata"]),
+                        "visual_asset_metadata": _portable(
+                            other.visual_asset_metadata(incoming["id"])
+                        ),
                     }
                     choice = choices.get(incoming["id"])
                     if choice is not None and not isinstance(choice, dict):
@@ -1647,28 +1701,44 @@ class SQLiteCatalog:
                                 )
                                 continue
                             choice = {"action": "add"}
-                        elif (len(candidates) == 1
-                              and self._same_game_identity(candidates[0], incoming)
-                              and self._same_release(candidates[0], incoming)
-                              and not any(
-                                  (
-                                      sorted(tag.casefold() for tag in candidates[0][field])
-                                      != sorted(tag.casefold() for tag in incoming[field])
-                                  ) if field == "tags" else
-                                  candidates[0][field] != incoming[field]
-                                  for field in (
-                                      "description", "game", "game_serial", "source_kind",
-                                      "tags", "metadata", "folder", "file_sha256", "decoded_pixel_hash",
-                                      "rgb_hash", "alpha_hash", "perceptual_hash", "width",
-                                      "height", "image_format", "alpha", "transparency",
-                                      "palette", "mipmap_count", "file_size",
-                                      "alpha_behavior", "alpha_notes",
-                                  )
-                              )):
-                            choice = {
-                                "action": "skip",
-                                "target_id": candidates[0]["id"],
-                            }
+                        elif len(candidates) == 1:
+                            candidate = candidates[0]
+                            unchanged = (
+                                self._same_game_identity(candidate, incoming)
+                                and self._same_release(candidate, incoming)
+                            )
+                            comparison_fields = (
+                                "description", "game", "game_serial", "source_kind", "tags",
+                                "metadata", "visual_asset_metadata", "folder", *HASH_FIELDS,
+                                "width", "height",
+                                "image_format", "alpha", "transparency", "palette",
+                                "mipmap_count", "file_size", "alpha_behavior", "alpha_notes",
+                            )
+                            for field in comparison_fields:
+                                current_value = (
+                                    self.visual_asset_metadata(candidate["id"])
+                                    if field == "visual_asset_metadata" else candidate[field]
+                                )
+                                incoming_value = incoming[field]
+                                differs = (
+                                    sorted(tag.casefold() for tag in current_value)
+                                    != sorted(tag.casefold() for tag in incoming_value)
+                                ) if field == "tags" else current_value != incoming_value
+                                if differs:
+                                    unchanged = False
+                                    break
+                            if unchanged:
+                                choice = {
+                                    "action": "skip",
+                                    "target_id": candidate["id"],
+                                }
+                            else:
+                                counts["unresolved"] += 1
+                                connection.execute(
+                                    "INSERT INTO merge_id_map(source_id, target_id) VALUES (?, NULL)",
+                                    (incoming["id"],),
+                                )
+                                continue
                         else:
                             counts["unresolved"] += 1
                             connection.execute(
@@ -1727,7 +1797,7 @@ class SQLiteCatalog:
                     if not isinstance(fields, dict):
                         raise ValueError(f"Field choices for {incoming['id']} must be an object.")
                     if self._update_merged_record(
-                        connection, current, incoming, fields, contributor_id
+                        connection, current, incoming, fields, merge_actor_contributor_id
                     ):
                         counts["updated"] += 1
                     else:
@@ -1832,11 +1902,33 @@ class SQLiteCatalog:
                     asset_metadata = _json(
                         _portable(json.loads(asset["metadata_json"]))
                     )
-                    if target_asset["metadata_json"] == "{}" and asset_metadata != "{}":
+                    decision = choices.get(asset["texture_id"])
+                    selected_asset_metadata = (
+                        isinstance(decision, dict)
+                        and decision.get("action") == "update"
+                        and decision.get("fields", {}).get("visual_asset_metadata") == "incoming"
+                    )
+                    selected_addition = (
+                        isinstance(decision, dict) and decision.get("action") == "add"
+                    )
+                    imported_new_asset = (
+                        decision is None and mapping["target_id"] == asset["texture_id"]
+                    )
+                    if asset_metadata == target_asset["metadata_json"]:
+                        continue
+                    if selected_asset_metadata or selected_addition:
                         connection.execute(
                             "UPDATE visual_assets SET metadata_json=? WHERE id=?",
                             (asset_metadata, target_asset["id"]),
                         )
+                    elif imported_new_asset:
+                        if target_asset["metadata_json"] == "{}":
+                            connection.execute(
+                                "UPDATE visual_assets SET metadata_json=? WHERE id=?",
+                                (asset_metadata, target_asset["id"]),
+                            )
+                        else:
+                            counts["unresolved"] += 1
                     connection.execute(
                         """INSERT OR IGNORE INTO visual_asset_textures(
                                visual_asset_id, texture_id

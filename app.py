@@ -1674,9 +1674,13 @@ class TextureDatabaseApp:
             self._bind_detail_scrolling(child)
 
     def _scroll_detail_canvas(self, event: Any) -> str:
-        if event.num == 4:
+        tk_version = str(self.root.tk.call("info", "patchlevel"))
+        tk9_x11_wheel = tk_version.startswith("9.") and (
+            self.root.tk.call("tk", "windowingsystem") == "x11"
+        )
+        if event.num == 4 or (tk9_x11_wheel and event.num == 8):
             units = -1
-        elif event.num == 5:
+        elif event.num == 5 or (tk9_x11_wheel and event.num == 9):
             units = 1
         else:
             scale = 1 if self.root.tk.call("tk", "windowingsystem") == "aqua" else 120
@@ -2846,8 +2850,8 @@ class TextureDatabaseApp:
         if current is None:
             raise ValueError("SQLite merging requires the authoritative SQLite working catalog.")
         if self.database_path is None:
-            backup = Path(current.filename).with_name(
-                f"pre-merge-{uuid.uuid4().hex[:12]}.ps2tdb"
+            backup = Path(tempfile.gettempdir()) / (
+                f"PS2TDB-pre-merge-{uuid.uuid4().hex[:12]}.ps2tdb"
             )
         else:
             backup = self.database_path.with_name(
@@ -2856,6 +2860,7 @@ class TextureDatabaseApp:
         current.backup_to(backup)
         counts = current.merge_from(imported, choices)
         self._sqlite_dirty = True
+        self._last_merge_backup = backup
         return counts, backup
 
     @staticmethod
@@ -3285,7 +3290,7 @@ class TextureDatabaseApp:
             f"Updated: {merge_counts['updated']}\n"
             f"Unchanged: {unchanged}\n"
             f"Skipped: {skipped}\n"
-            f"Conflicting records reviewed: {comparison.get('different_count', 0)}\n"
+            f"Conflicting records detected: {comparison.get('different_count', 0)}\n"
             f"Unresolved: {merge_counts['unresolved']}\n"
             "Rejected: 0\n\n"
             f"Backup: {backup}",
@@ -3400,7 +3405,7 @@ class TextureDatabaseApp:
                         incoming_release, ensure_ascii=False
                     )
             if not result.get("ambiguous"):
-                yield "  (None)"
+                yield "  (No ambiguous matches)"
             if result.get("details_truncated"):
                 yield ""
                 yield "Details are capped; counts above include records not listed here."

@@ -1504,6 +1504,18 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         ):
             self.window.merge_database()
         self.assertEqual(self.window.sqlite_catalog.table_count("textures"), 2)
+        identifiers = {
+            row["pcsx2_identifier"] for row in self.window.sqlite_catalog.connection.execute(
+                "SELECT pcsx2_identifier FROM textures ORDER BY pcsx2_identifier"
+            )
+        }
+        self.assertEqual(identifiers, {"replacement-a", "replacement-b"})
+        self.assertEqual(
+            self.window.sqlite_catalog.connection.execute(
+                "SELECT COUNT(*) FROM visual_asset_textures"
+            ).fetchone()[0],
+            2,
+        )
         self.assertEqual(
             self.window.sqlite_catalog.get_texture("gui-texture-a")["description"],
             "Incoming description",
@@ -1519,9 +1531,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             "same_scene",
         )
         self.assertEqual(source.read_bytes(), source_before)
-        self.assertTrue(list(
-            Path(self.window._sqlite_working_directory.name).glob("pre-merge-*.ps2tdb")
-        ))
+        self.assertTrue(self.window._last_merge_backup.is_file())
 
         destination = Path(self.temporary.name) / "merged.ps2tdb"
         self.window.database_path = destination
@@ -1529,8 +1539,10 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         with app.SQLiteCatalog(destination) as reopened:
             self.assertEqual(reopened.table_count("textures"), 2)
             self.assertEqual(reopened.get_texture("incoming-b")["path"], "")
-            self.assertEqual(reopened.revision_history("gui-texture-a")[0]["contributor_id"],
-                             "community")
+            self.assertTrue(any(
+                row["contributor_id"] == "community"
+                for row in reopened.revision_history("gui-texture-a")
+            ))
             self.assertEqual(
                 reopened.connection.execute(
                     "SELECT relation_type FROM texture_relationships"

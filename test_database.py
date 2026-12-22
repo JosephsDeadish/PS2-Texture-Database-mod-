@@ -378,6 +378,7 @@ class SQLiteCatalogTests(unittest.TestCase):
         first = self.record(
             id="source-a", path="/private/contributor/tree.png", file_name="tree.png",
             pcsx2_identifier="tree-target",
+            metadata={"local_path": "/private/contributor/metadata.txt"},
         )
         second = self.record(
             id="source-b", path="/private/contributor/variant.png", file_name="variant.png",
@@ -395,15 +396,29 @@ class SQLiteCatalogTests(unittest.TestCase):
             incoming.record_revision(
                 "source-b", {"description": "Related texture"}, "community-id", "unreviewed",
             )
+            incoming.connection.execute(
+                "UPDATE visual_assets SET metadata_json='{\"curated\":\"asset note\"}'"
+            )
             result = target.merge_from(incoming)
             self.assertEqual(result["added"], 2)
             self.assertEqual(target.get_texture("source-a")["path"], "")
             self.assertEqual(target.get_texture("source-b")["path"], "")
+            self.assertNotEqual(
+                target.get_texture("source-a")["metadata"]["local_path"],
+                "/private/contributor/metadata.txt",
+            )
             self.assertEqual(
                 target.connection.execute(
                     "SELECT COUNT(*) FROM visual_asset_textures"
                 ).fetchone()[0],
                 2,
+            )
+            self.assertEqual(
+                target.connection.execute(
+                    "SELECT metadata_json FROM visual_assets WHERE decoded_pixel_hash=?",
+                    ("b" * 64,),
+                ).fetchone()[0],
+                '{"curated":"asset note"}',
             )
             self.assertEqual(
                 target.connection.execute(
@@ -504,6 +519,41 @@ class SQLiteCatalogTests(unittest.TestCase):
                 },
             })
             self.assertEqual(target.get_texture("current")["tags"], ["Tree", "World", "Nature"])
+
+    def test_visual_asset_metadata_conflicts_require_explicit_resolution(self):
+        destination = Path(self.temporary.name) / "merge-destination.sqlite"
+        source = Path(self.temporary.name) / "merge-source.sqlite"
+        current = self.record(id="current")
+        incoming = self.record(id="incoming", description="Updated note")
+        with SQLiteCatalog(destination) as target, SQLiteCatalog(source) as other:
+            target.import_records([current])
+            other.import_records([incoming])
+            with target.transaction() as connection:
+                connection.execute(
+                    "UPDATE visual_assets SET metadata_json='{\"existing\":\"kept\"}'"
+                )
+            with other.transaction() as connection:
+                connection.execute(
+                    "UPDATE visual_assets SET metadata_json='{\"incoming\":\"preserved\"}'"
+                )
+            comparison = target.compare(other)
+            self.assertIn("visual_asset_metadata", comparison["differences"][0]["field_keys"])
+            unresolved = target.merge_from(other)
+            self.assertEqual(unresolved["unresolved"], 1)
+            self.assertEqual(target.visual_asset_metadata("current"), {"existing": "kept"})
+            target.register_contributor("merge-actor", "Local Curator")
+            target.merge_from(other, {
+                "incoming": {
+                    "action": "update", "target_id": "current",
+                    "fields": {
+                        "description": "incoming",
+                        "visual_asset_metadata": "incoming",
+                    },
+                },
+            }, contributor_id="merge-actor")
+            self.assertEqual(target.visual_asset_metadata("current"), {"incoming": "preserved"})
+            latest = target.revision_history("current")[0]
+            self.assertEqual(latest["contributor_id"], "merge-actor")
 
     def test_merge_surfaces_and_updates_metadata_only_conflicts(self):
         destination = Path(self.temporary.name) / "merge-destination.sqlite"
