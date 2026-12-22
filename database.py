@@ -742,6 +742,169 @@ class SQLiteCatalog:
             record["related"] = related
             yield record
 
+    @staticmethod
+    def _same_game_identity(left: dict[str, Any], right: dict[str, Any]) -> bool:
+        if left["game_serial"] or right["game_serial"]:
+            return bool(left["game_serial"]) and left["game_serial"] == right["game_serial"]
+        return left["game"].casefold() == right["game"].casefold()
+
+    @staticmethod
+    def _same_release(left: dict[str, Any], right: dict[str, Any]) -> bool:
+        return all(
+            (left[field] or "").casefold() == (right[field] or "").casefold()
+            for field in ("executable_crc", "region", "revision")
+        )
+
+    @staticmethod
+    def _same_texture_key(left: dict[str, Any], right: dict[str, Any]) -> bool:
+        if left["file_sha256"] and right["file_sha256"]:
+            return left["file_sha256"].casefold() == right["file_sha256"].casefold()
+        if left["file_sha256"] or right["file_sha256"]:
+            return False
+        left_path = os.path.normcase(os.path.normpath(left["path"])).casefold()
+        right_path = os.path.normcase(os.path.normpath(right["path"])).casefold()
+        return bool(left_path) and left_path == right_path
+
+    def _matching_records(self, record: dict[str, Any]) -> Iterator[dict[str, Any]]:
+        if record["file_sha256"]:
+            rows = self.connection.execute(
+                """SELECT t.*, g.title AS game, g.disc_serial AS game_serial,
+                          g.executable_crc, g.region, g.revision
+                   FROM textures t JOIN games g ON g.id=t.game_id
+                   WHERE t.file_sha256=? ORDER BY t.id""",
+                (record["file_sha256"],),
+            )
+        elif record["path"]:
+            rows = self.connection.execute(
+                """SELECT t.*, g.title AS game, g.disc_serial AS game_serial,
+                          g.executable_crc, g.region, g.revision
+                   FROM textures t JOIN games g ON g.id=t.game_id
+                   WHERE t.local_path=? ORDER BY t.id""",
+                (record["path"],),
+            )
+        else:
+            return
+        for row in rows:
+            candidate = self._row_to_record(row)
+            if self._same_game_identity(candidate, record) and self._same_texture_key(
+                candidate, record
+            ):
+                yield candidate
+
+    def compare(
+        self, other: "SQLiteCatalog", detail_limit: int = 1000
+    ) -> dict[str, Any]:
+        """Compare two catalogs without changing them or materializing either catalog.
+
+        Returned detail arrays are capped at ``detail_limit``; total counts remain
+        complete and ``details_truncated`` indicates whether any details were omitted.
+        Records sharing a texture key but differing in CRC, region, or revision are
+        reported as ambiguous instead of being treated as an automatic match.
+        """
+        if not isinstance(other, SQLiteCatalog):
+            raise TypeError("other must be an SQLiteCatalog.")
+        if detail_limit < 0:
+            raise ValueError("detail_limit must be non-negative.")
+        fields = (
+            ("description", "description"),
+            ("game", "game name"),
+            ("game_serial", "game serial"),
+            ("source_kind", "source folder type"),
+            ("tags", "tags"),
+            ("folder", "folder"),
+            ("width", "width"),
+            ("height", "height"),
+            ("alpha", "alpha channel"),
+            ("alpha_behavior", "in-game alpha behavior"),
+            ("alpha_notes", "alpha notes"),
+        )
+        new_textures: list[dict[str, str]] = []
+        differences: list[dict[str, Any]] = []
+        ambiguous: list[dict[str, Any]] = []
+        new_count = shared_count = different_count = ambiguous_count = 0
+
+        for incoming in other._export_rows():
+            exact: dict[str, Any] | None = None
+            exact_count = 0
+            candidate_count = 0
+            current_releases: list[dict[str, str]] = []
+            for candidate in self._matching_records(incoming):
+                candidate_count += 1
+                if self._same_release(candidate, incoming):
+                    exact_count += 1
+                    if exact is None:
+                        exact = candidate
+                elif len(current_releases) < detail_limit:
+                    current_releases.append({
+                        field: candidate[field]
+                        for field in ("executable_crc", "region", "revision")
+                    })
+            if not candidate_count:
+                new_count += 1
+                if len(new_textures) < detail_limit:
+                    new_textures.append({
+                        "game": incoming["game"],
+                        "file_name": incoming["file_name"],
+                    })
+                continue
+            if exact_count != 1:
+                ambiguous_count += 1
+                if len(ambiguous) < detail_limit:
+                    ambiguous.append({
+                        "game": incoming["game"],
+                        "file_name": incoming["file_name"],
+                        "game_serial": incoming["game_serial"],
+                        "current_releases": current_releases,
+                        "matching_record_count": candidate_count,
+                        "exact_release_match_count": exact_count,
+                        "incoming_release": {
+                            field: incoming[field]
+                            for field in ("executable_crc", "region", "revision")
+                        },
+                    })
+                continue
+
+            assert exact is not None
+            current = exact
+            shared_count += 1
+            changed = [(field, label) for field, label in fields
+                       if current[field] != incoming[field]]
+            if changed:
+                different_count += 1
+                if len(differences) < detail_limit:
+                    differences.append({
+                        "game": incoming["game"],
+                        "file_name": incoming["file_name"],
+                        "fields": [label for _, label in changed],
+                        "current_game": current["game"],
+                        "incoming_game": incoming["game"],
+                        "game_serial": incoming["game_serial"] or current["game_serial"],
+                        "field_values": {
+                            label: {
+                                "current": current[field][:] if isinstance(current[field], list)
+                                else current[field],
+                                "selected": incoming[field][:] if isinstance(incoming[field], list)
+                                else incoming[field],
+                            }
+                            for field, label in changed
+                        },
+                    })
+
+        return {
+            "new_count": new_count,
+            "shared_count": shared_count,
+            "different_count": different_count,
+            "ambiguous_count": ambiguous_count,
+            "new_textures": new_textures,
+            "differences": differences,
+            "ambiguous": ambiguous,
+            "details_truncated": (
+                new_count > len(new_textures)
+                or different_count > len(differences)
+                or ambiguous_count > len(ambiguous)
+            ),
+        }
+
     def export_legacy(self, filename: str | Path) -> int:
         destination = Path(filename)
         destination.parent.mkdir(parents=True, exist_ok=True)
