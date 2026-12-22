@@ -1371,6 +1371,11 @@ class TextureDatabaseApp:
         self._scan_active = False
         self._scan_results: queue.Queue[tuple[Any, int, Exception | None]] = queue.Queue()
         self._scan_progress: queue.Queue[int] = queue.Queue()
+        self._scan_integration_results: queue.Queue[tuple[Any, int, Exception | None, str | None]] = queue.Queue()
+        self._scan_integration_progress: queue.Queue[tuple[int, int, int, int, int]] = queue.Queue(maxsize=1)
+        self._scan_phase = ""
+        self._scan_progress_dialog: Any = None
+        self._scan_review_filename: str | None = None
         self._scan_cancel_event = threading.Event()
         self._comparison_texts: set[Any] = set()
         self.page_size = 100
@@ -1398,6 +1403,9 @@ class TextureDatabaseApp:
         database = getattr(self, "sqlite_catalog", None)
         if database is not None:
             database.close()
+        review_filename = getattr(self, "_scan_review_filename", None)
+        if review_filename:
+            self._remove_scan_review_database(review_filename)
         temporary = getattr(self, "_sqlite_working_directory", None)
         if temporary is not None:
             temporary.cleanup()
@@ -2624,6 +2632,15 @@ class TextureDatabaseApp:
         relink = ttk.Button(right, text="Relink / locate file…", command=self.relink_file)
         relink.pack(anchor="w", pady=(0, 10))
         self._attach_tooltip(relink, "Choose the current source file for this database record.")
+        versions_button = ttk.Button(
+            right, text="Local file versions…", command=self.show_local_file_versions
+        )
+        versions_button.pack(anchor="w", pady=(0, 10))
+        self._attach_tooltip(
+            versions_button,
+            "Inspect locally available original and replacement files for this target and "
+            "choose which local version is used for preview.",
+        )
         for name, label in (
             ("game", "Game"), ("game_serial", "Game serial (e.g. SLUS-12345)"),
             ("description", "Display name / description"),
@@ -8528,6 +8545,10 @@ class TextureDatabaseApp:
         )
         self._scan_dumps_only = self.dumps_only.get() if hasattr(self, "dumps_only") else False
         self._scan_active = True
+        self._scan_phase = "scanning"
+        self._scan_results = queue.Queue()
+        self._scan_integration_results = queue.Queue()
+        self._scan_integration_progress = queue.Queue(maxsize=1)
         self._scan_cancel_event = threading.Event()
         self._scan_progress = queue.Queue(maxsize=1)
         self.scan_button.configure(state="disabled")
@@ -8560,7 +8581,15 @@ class TextureDatabaseApp:
         self._scan_cancel_event.set()
         if hasattr(self, "cancel_scan_button"):
             self.cancel_scan_button.configure(state="disabled")
-        self.status.set("Canceling scan… The current file operation will finish first.")
+        text = (
+            "Canceling database integration… the SQLite transaction will roll back."
+            if self._scan_phase == "integrating"
+            else "Canceling scan… The current file operation will finish first."
+        )
+        self.status.set(text)
+        dialog = self._scan_progress_dialog
+        if dialog is not None and dialog.winfo_exists():
+            dialog.status_label.configure(text=text)
 
     def _scan_folder_worker(self, folder: str, game: str) -> None:
         def progress(processed: int) -> None:
@@ -8601,7 +8630,246 @@ class TextureDatabaseApp:
             return
         self._scan_results.put((scanned, skipped, None))
 
+    def _show_scan_integration_progress(self) -> None:
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Integrating scanned textures")
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        frame = ttk.Frame(dialog, padding=16)
+        frame.pack(fill="both", expand=True)
+        status_label = ttk.Label(
+            frame, text="Preparing SQLite integration…", wraplength=440, justify="left"
+        )
+        status_label.pack(fill="x", pady=(0, 12))
+        cancel = ttk.Button(frame, text="Cancel integration", command=self.cancel_scan)
+        cancel.pack(anchor="e")
+        dialog.status_label = status_label
+        dialog.protocol("WM_DELETE_WINDOW", self.cancel_scan)
+        self._scan_progress_dialog = dialog
+        try:
+            dialog.grab_set()
+        except tk.TclError:
+            pass
+
+    def _close_scan_progress_dialog(self) -> None:
+        dialog = self._scan_progress_dialog
+        self._scan_progress_dialog = None
+        if dialog is not None:
+            try:
+                dialog.grab_release()
+                dialog.destroy()
+            except tk.TclError:
+                pass
+
+    def _start_scan_integration(self, spool: Any, skipped: int) -> None:
+        database = self._active_sqlite_catalog()
+        self._scan_phase = "integrating"
+        if database is None:
+            spool.close()
+            self._scan_integration_results.put(
+                (None, skipped, ValueError("The SQLite working catalog is unavailable."), None)
+            )
+            return
+        descriptor, review_path = tempfile.mkstemp(
+            prefix="ps2tdb-scan-review-", suffix=".sqlite"
+        )
+        os.close(descriptor)
+        self._show_scan_integration_progress()
+        worker = threading.Thread(
+            target=self._scan_integration_worker,
+            args=(spool, skipped, database.filename, review_path),
+            name="texture-scan-integration",
+            daemon=True,
+        )
+        try:
+            worker.start()
+        except RuntimeError as error:
+            spool.close()
+            self._remove_scan_review_database(review_path)
+            self._scan_integration_results.put((None, skipped, error, None))
+
+    @staticmethod
+    def _remove_scan_review_database(filename: str) -> None:
+        for path in (filename, filename + "-wal", filename + "-shm"):
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
+
+    def _scan_integration_worker(
+        self, spool: Any, skipped: int, database_filename: str, review_filename: str
+    ) -> None:
+        review_connection = None
+        try:
+            review_connection = sqlite3.connect(review_filename)
+            review_connection.execute(
+                """CREATE TABLE review_items(
+                       record_number INTEGER PRIMARY KEY,
+                       action TEXT NOT NULL,
+                       reason TEXT NOT NULL,
+                       texture_id TEXT NOT NULL DEFAULT '',
+                       file_name TEXT NOT NULL DEFAULT '',
+                       game_serial TEXT NOT NULL DEFAULT '',
+                       pcsx2_identifier TEXT NOT NULL DEFAULT '',
+                       search_text TEXT NOT NULL,
+                       record_json TEXT NOT NULL,
+                       evidence_json TEXT NOT NULL
+                   )"""
+            )
+            review_connection.execute(
+                "CREATE INDEX review_items_action_idx ON review_items(action,record_number)"
+            )
+            review_connection.commit()
+            spool.seek(0)
+
+            def save_review(decision: Any, record: dict[str, Any], evidence: list[dict[str, Any]]) -> None:
+                file_name = str(record.get("file_name") or "")
+                game_serial = str(record.get("game_serial") or "")
+                identifier = str(record.get("pcsx2_identifier") or "")
+                search_text = " ".join((
+                    file_name, game_serial, identifier, str(record.get("path") or ""),
+                    decision.reason, decision.action,
+                )).casefold()
+                review_connection.execute(
+                    """INSERT INTO review_items(
+                           record_number,action,reason,texture_id,file_name,game_serial,
+                           pcsx2_identifier,search_text,record_json,evidence_json
+                       ) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        decision.record_number, decision.action, decision.reason,
+                        decision.texture_id or "", file_name, game_serial, identifier,
+                        search_text, json.dumps(record, ensure_ascii=False),
+                        json.dumps(evidence, ensure_ascii=False),
+                    ),
+                )
+
+            def progress(result: Any) -> None:
+                values = (
+                    result.total_scanned, result.recognized, result.linked,
+                    result.ambiguous, result.imported,
+                )
+                try:
+                    self._scan_integration_progress.put_nowait(values)
+                except queue.Full:
+                    try:
+                        self._scan_integration_progress.get_nowait()
+                    except queue.Empty:
+                        pass
+                    try:
+                        self._scan_integration_progress.put_nowait(values)
+                    except queue.Full:
+                        pass
+
+            with SQLiteCatalog(database_filename) as worker_catalog:
+                result = worker_catalog.integrate_scanned_records(
+                    (json.loads(line) for line in spool),
+                    cancel_check=self._scan_cancel_event,
+                    progress_callback=progress,
+                    review_callback=save_review,
+                )
+            review_connection.commit()
+            review_connection.close()
+            review_connection = None
+            self._scan_integration_results.put((result, skipped, None, review_filename))
+        except Exception as error:
+            if review_connection is not None:
+                review_connection.close()
+            self._remove_scan_review_database(review_filename)
+            self._scan_integration_results.put((None, skipped, error, None))
+        finally:
+            spool.close()
+
+    def _finish_scan_controls(self) -> None:
+        self._scan_phase = ""
+        self._scan_active = False
+        self._close_scan_progress_dialog()
+        if hasattr(self, "scan_progress"):
+            self.scan_progress.stop()
+        if hasattr(self, "cancel_scan_button"):
+            self.cancel_scan_button.configure(state="disabled")
+        if hasattr(self, "scan_button"):
+            self.scan_button.configure(state="normal")
+
+    def _complete_scan_integration(
+        self, result: Any, skipped: int, review_filename: str | None
+    ) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            self._remove_scan_review_database(review_filename or "")
+            return
+        if result.undo_token:
+            self._sqlite_undo_history.append((
+                "recognition scan", "", {"token": result.undo_token}, {},
+            ))
+            for action in self._sqlite_redo_history:
+                self._discard_sqlite_history_action(database, action)
+            self._sqlite_redo_history.clear()
+            while len(self._sqlite_undo_history) > 50:
+                self._discard_sqlite_history_action(database, self._sqlite_undo_history.pop(0))
+            self._sqlite_dirty = True
+        self.refresh()
+        self.status.set(
+            f"Scan complete · scanned {result.total_scanned}; matched {result.recognized}; "
+            f"linked {result.linked}; ambiguous {result.ambiguous}; "
+            f"undocumented {result.imported}."
+        )
+        messagebox.showinfo(
+            "Scan complete",
+            f"Scanned {result.total_scanned}; matched {result.recognized}; "
+            f"linked {result.linked}; ambiguous {result.ambiguous}; "
+            f"undocumented {result.imported}; conflicting {result.conflicts}; "
+            f"skipped {result.skipped + skipped}; local versions added "
+            f"{result.versions_added}.\n\n"
+            "Uncertain matches were not accepted automatically. Existing catalog metadata "
+            "and available local files were preserved.",
+            parent=self.root,
+        )
+        if review_filename and result.total_scanned:
+            self._show_scan_review_dialog(review_filename)
+
     def _poll_scan_result(self) -> None:
+        if self._scan_phase == "integrating":
+            progress = None
+            while True:
+                try:
+                    progress = self._scan_integration_progress.get_nowait()
+                except queue.Empty:
+                    break
+            if progress is not None and not self._scan_cancel_event.is_set():
+                scanned, matched, linked, ambiguous, undocumented = progress
+                text = (
+                    f"Integrating… scanned {scanned}; matched {matched}; linked {linked}; "
+                    f"ambiguous {ambiguous}; undocumented {undocumented}."
+                )
+                self.status.set(text)
+                if self._scan_progress_dialog is not None:
+                    self._scan_progress_dialog.status_label.configure(text=text)
+            try:
+                result, skipped, error, review_filename = (
+                    self._scan_integration_results.get_nowait()
+                )
+            except queue.Empty:
+                self.root.after(100, self._poll_scan_result)
+                return
+            self._finish_scan_controls()
+            if error is not None:
+                if isinstance(error, InterruptedError) or self._scan_cancel_event.is_set():
+                    self.status.set("Scan canceled. SQLite changes were rolled back.")
+                    return
+                self.status.set(f"Could not add scan results: {error}")
+                messagebox.showerror(
+                    "Could not add scan results", str(error), parent=self.root
+                )
+                return
+            if self._scan_cancel_event.is_set():
+                self._remove_scan_review_database(review_filename or "")
+                self.status.set("Scan canceled. SQLite changes were rolled back.")
+                return
+            self._complete_scan_integration(result, skipped, review_filename)
+            return
+
         processed = 0
         while True:
             try:
@@ -8613,93 +8881,33 @@ class TextureDatabaseApp:
         try:
             scanned, skipped, error = self._scan_results.get_nowait()
         except queue.Empty:
-            self.root.after(100, self._poll_scan_result)
+            if self._scan_active:
+                self.root.after(100, self._poll_scan_result)
             return
-        if hasattr(self, "scan_progress"):
-            self.scan_progress.stop()
-        if hasattr(self, "cancel_scan_button"):
-            self.cancel_scan_button.configure(state="disabled")
-        self.scan_button.configure(state="normal")
-        self._scan_active = False
         if self._scan_cancel_event.is_set():
             if scanned is not None and not isinstance(scanned, TextureCatalog):
                 scanned.close()
+            self._finish_scan_controls()
             self.status.set("Scan canceled. No scan results were added to the database.")
             return
         if error is not None:
+            self._finish_scan_controls()
             self.status.set(f"Could not scan folder: {error}")
             messagebox.showerror("Could not scan folder", str(error), parent=self.root)
             return
         if not self._confirm_detail_draft():
             if scanned is not None and not isinstance(scanned, TextureCatalog):
                 scanned.close()
+            self._finish_scan_controls()
             self.status.set("Scan results discarded; texture detail edits were left unchanged.")
             return
         assert scanned is not None
         database = self._active_sqlite_catalog()
         if database is not None and not isinstance(scanned, TextureCatalog):
-            try:
-                result = database.integrate_scanned_records(
-                    (json.loads(line) for line in scanned),
-                    cancel_check=self._scan_cancel_event,
-                )
-            except InterruptedError:
-                scanned.close()
-                self.status.set("Scan canceled. No scan results were added to the database.")
-                return
-            except (OSError, ValueError, sqlite3.Error) as error:
-                scanned.close()
-                self.status.set(f"Could not add scan results: {error}")
-                messagebox.showerror("Could not add scan results", str(error), parent=self.root)
-                return
-            if result.undo_token:
-                self._sqlite_undo_history.append((
-                    "recognition scan", "", {"token": result.undo_token}, {},
-                ))
-                for action in self._sqlite_redo_history:
-                    self._discard_sqlite_history_action(database, action)
-                self._sqlite_redo_history.clear()
-                while len(self._sqlite_undo_history) > 50:
-                    self._discard_sqlite_history_action(database, self._sqlite_undo_history.pop(0))
-                self._sqlite_dirty = True
-            review = [
-                decision for decision in result.decisions
-                if decision.action in ("ambiguous", "conflict", "skipped")
-            ][:25]
-            names: dict[int, str] = {}
-            try:
-                if review:
-                    scanned.seek(0)
-                    wanted = {decision.record_number for decision in review}
-                    for number, line in enumerate(scanned, start=1):
-                        if number in wanted:
-                            names[number] = str(json.loads(line).get("path", ""))
-                            if len(names) == len(wanted):
-                                break
-            except (OSError, ValueError):
-                pass
-            finally:
-                scanned.close()
-            self.refresh()
-            details = ""
-            if review:
-                details = "\n\nReview (select the catalog texture and use Relink File):\n" + "\n".join(
-                    f"{names.get(item.record_number, 'File ' + str(item.record_number))}: {item.reason}"
-                    for item in review
-                )
-                if result.ambiguous + result.conflicts + result.skipped > len(review):
-                    details += "\nAdditional review details are not shown."
-            messagebox.showinfo(
-                "Scan complete",
-                f"Recognized {result.recognized}; added {result.imported}; "
-                f"ambiguous {result.ambiguous}; conflicting {result.conflicts}; "
-                f"skipped {result.skipped + skipped}.\n\n"
-                "Recognition uses the game serial and exact replacement identity; "
-                "existing available files and catalog metadata are retained."
-                f"{details}",
-                parent=self.root,
-            )
+            self._start_scan_integration(scanned, skipped)
+            self.root.after(100, self._poll_scan_result)
             return
+        self._finish_scan_controls()
         if database is not None:
             existing_folders = {
                 row["name"] for row in database.connection.execute("SELECT name FROM folders")
@@ -8752,6 +8960,326 @@ class TextureDatabaseApp:
             f"skipped {skipped} duplicates, excluded, or unreadable files.",
             parent=self.root,
         )
+
+    def _show_scan_review_dialog(self, filename: str) -> None:
+        connection = sqlite3.connect(f"file:{filename}?mode=rw", uri=True)
+        connection.row_factory = sqlite3.Row
+        self._scan_review_filename = filename
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Scan recognition review")
+        dialog.geometry("1050x650")
+        dialog.transient(self.root)
+        container = ttk.Frame(dialog, padding=10)
+        container.pack(fill="both", expand=True)
+        top = ttk.Frame(container)
+        top.pack(fill="x", pady=(0, 8))
+        ttk.Label(top, text="Search review results:").pack(side="left")
+        search_var = tk.StringVar()
+        search = ttk.Entry(top, textvariable=search_var)
+        search.pack(side="left", fill="x", expand=True, padx=8)
+        self._bind_copy_menu(search, editable=True)
+        self._attach_tooltip(
+            search, "Search every scanned record by filename, serial, identifier, path, or decision."
+        )
+        columns = ("action", "game_serial", "identifier", "filename", "reason")
+        table = ttk.Treeview(
+            container, columns=columns, show="headings", selectmode="extended", height=12,
+        )
+        for column, title, width in (
+            ("action", "Decision", 110),
+            ("game_serial", "Game serial", 100),
+            ("identifier", "PCSX2 identifier", 160),
+            ("filename", "Local file", 180),
+            ("reason", "Recognition evidence", 450),
+        ):
+            table.heading(column, text=title)
+            table.column(column, width=width, minwidth=80, stretch=column == "reason")
+        table.pack(fill="both", expand=True)
+        self._bind_copy_menu(table)
+
+        pager = ttk.Frame(container)
+        pager.pack(fill="x", pady=(6, 8))
+        page_state = {"page": 0, "total": 0, "page_size": 50}
+        page_label = ttk.Label(pager, anchor="center")
+        previous = ttk.Button(pager, text="← Previous")
+        next_button = ttk.Button(pager, text="Next →")
+        previous.pack(side="left")
+        page_label.pack(side="left", fill="x", expand=True)
+        next_button.pack(side="right")
+
+        decision_details = ttk.LabelFrame(container, text="Record and candidate evidence", padding=8)
+        decision_details.pack(fill="both", expand=True, pady=(0, 8))
+        details = tk.Text(decision_details, height=8, wrap="word", state="disabled")
+        details.pack(fill="both", expand=True)
+        self._bind_copy_menu(details)
+        candidate_row = ttk.Frame(container)
+        candidate_row.pack(fill="x")
+        ttk.Label(candidate_row, text="Reviewed target:").pack(side="left")
+        candidate_var = tk.StringVar()
+        candidate_picker = ttk.Combobox(
+            candidate_row, textvariable=candidate_var, state="readonly", width=70,
+        )
+        candidate_picker.pack(side="left", fill="x", expand=True, padx=8)
+        candidate_ids: dict[str, str] = {}
+        self._bind_copy_menu(candidate_picker)
+        attach = ttk.Button(candidate_row, text="Attach selected file(s) to target")
+        attach.pack(side="right")
+        self._attach_tooltip(
+            attach,
+            "Explicitly link selected scan files only when the chosen target is a candidate "
+            "for each selected row. Existing metadata is not replaced.",
+        )
+
+        current_rows: dict[str, sqlite3.Row] = {}
+
+        def display_page() -> None:
+            query = search_var.get().strip().casefold()
+            where = " WHERE search_text LIKE ?" if query else ""
+            parameters: tuple[Any, ...] = (f"%{query}%",) if query else ()
+            page_state["total"] = connection.execute(
+                "SELECT COUNT(*) FROM review_items" + where, parameters
+            ).fetchone()[0]
+            max_page = max(
+                0, (page_state["total"] - 1) // page_state["page_size"]
+            )
+            page_state["page"] = min(page_state["page"], max_page)
+            rows = connection.execute(
+                """SELECT * FROM review_items""" + where
+                + " ORDER BY record_number LIMIT ? OFFSET ?",
+                (*parameters, page_state["page_size"],
+                 page_state["page"] * page_state["page_size"]),
+            ).fetchall()
+            for item in table.get_children():
+                table.delete(item)
+            current_rows.clear()
+            for row in rows:
+                row_key = str(row["record_number"])
+                current_rows[row_key] = row
+                table.insert(
+                    "", "end", iid=row_key,
+                    values=(
+                        row["action"], row["game_serial"], row["pcsx2_identifier"],
+                        row["file_name"], row["reason"],
+                    ),
+                )
+            page_count = max(1, max_page + 1)
+            page_label.configure(
+                text=f"{page_state['total']} records · page {page_state['page'] + 1} of {page_count}"
+            )
+            previous.configure(
+                command=lambda: change_page(-1),
+                state="normal" if page_state["page"] else "disabled",
+            )
+            next_button.configure(
+                command=lambda: change_page(1),
+                state="normal" if page_state["page"] < max_page else "disabled",
+            )
+            update_candidate_choices()
+
+        def change_page(amount: int) -> None:
+            page_state["page"] = max(0, page_state["page"] + amount)
+            display_page()
+
+        def selected_rows() -> list[sqlite3.Row]:
+            return [
+                current_rows[key] for key in table.selection() if key in current_rows
+            ]
+
+        def update_candidate_choices(_event: Any = None) -> None:
+            rows = selected_rows()
+            candidate_ids.clear()
+            choices = []
+            if rows:
+                evidence = json.loads(rows[0]["evidence_json"])
+                for candidate in evidence:
+                    label = (
+                        f"{candidate['texture_id']} · {candidate['game']} "
+                        f"({candidate['game_serial']} {candidate['region']} "
+                        f"{candidate['revision']}; {candidate['release_status']})"
+                    )
+                    candidate_ids[label] = candidate["texture_id"]
+                    choices.append(label)
+            candidate_picker.configure(values=choices)
+            candidate_var.set(choices[0] if choices else "")
+            attach.configure(state="normal" if choices else "disabled")
+
+        def show_selection(_event: Any = None) -> None:
+            rows = selected_rows()
+            update_candidate_choices()
+            if not rows:
+                return
+            row = rows[0]
+            record = json.loads(row["record_json"])
+            evidence = json.loads(row["evidence_json"])
+            text = [
+                f"Decision: {row['action']}",
+                f"Reason: {row['reason']}",
+                f"Local file: {record.get('path', '')}",
+                f"Game: {record.get('game', '')} [{record.get('game_serial', '')}]",
+                f"Replacement target: {record.get('pcsx2_identifier', '')} / "
+                f"{record.get('file_name', '')}",
+                f"File SHA-256: {record.get('file_sha256', '')}",
+                f"Decoded image hash: {record.get('decoded_pixel_hash', '')}",
+                f"Dimensions / format: {record.get('width')} × {record.get('height')} "
+                f"{record.get('image_format', '')}",
+                "Release evidence: "
+                f"CRC {record.get('executable_crc', '')}; region {record.get('region', '')}; "
+                f"revision {record.get('revision', '')}",
+                "Candidate records:",
+            ]
+            text.extend(
+                f"  {item['texture_id']} · {item['game']} [{item['game_serial']}], "
+                f"CRC {item['executable_crc']}, {item['region']} {item['revision']} "
+                f"({item['release_status']})"
+                for item in evidence
+            )
+            if not evidence:
+                text.append("  No automatic candidate; do not infer identity from hash alone.")
+            details.configure(state="normal")
+            details.delete("1.0", "end")
+            details.insert("1.0", "\n".join(text))
+            details.configure(state="disabled")
+
+        def attach_selected() -> None:
+            rows = selected_rows()
+            target_id = candidate_ids.get(candidate_var.get())
+            if not rows or not target_id:
+                return
+            associations = []
+            skipped_rows = 0
+            for row in rows:
+                evidence = json.loads(row["evidence_json"])
+                if target_id not in {item["texture_id"] for item in evidence}:
+                    skipped_rows += 1
+                    continue
+                associations.append((target_id, json.loads(row["record_json"])))
+            if not associations:
+                messagebox.showwarning(
+                    "No compatible decisions",
+                    "The selected target is not a candidate for the selected records.",
+                    parent=dialog,
+                )
+                return
+            try:
+                linked = self.sqlite_catalog.attach_file_versions(associations)
+            except (OSError, ValueError, sqlite3.Error) as error:
+                messagebox.showerror("Could not link local files", str(error), parent=dialog)
+                return
+            if linked:
+                self._sqlite_dirty = True
+                self.refresh()
+            for row in rows:
+                if target_id in {
+                    item["texture_id"] for item in json.loads(row["evidence_json"])
+                }:
+                    connection.execute(
+                        "UPDATE review_items SET action='manually_linked' WHERE record_number=?",
+                        (row["record_number"],),
+                    )
+            connection.commit()
+            display_page()
+            messagebox.showinfo(
+                "Review decisions applied",
+                f"Attached {linked} new local file version(s); "
+                f"{skipped_rows} selected record(s) were incompatible.",
+                parent=dialog,
+            )
+
+        attach.configure(command=attach_selected)
+        table.bind("<<TreeviewSelect>>", show_selection)
+        search_var.trace_add("write", lambda *_args: reset_search_page())
+
+        def reset_search_page() -> None:
+            page_state["page"] = 0
+            display_page()
+
+        def close_review() -> None:
+            try:
+                connection.close()
+            finally:
+                self._remove_scan_review_database(filename)
+                self._scan_review_filename = None
+                dialog.destroy()
+
+        dialog.protocol("WM_DELETE_WINDOW", close_review)
+        display_page()
+        if table.get_children():
+            first = table.get_children()[0]
+            table.selection_set(first)
+            show_selection()
+        search.focus_set()
+
+    def show_local_file_versions(self) -> None:
+        if not self._confirm_detail_draft():
+            return
+        database = self._active_sqlite_catalog()
+        texture_id = self._detail_id
+        if database is None or texture_id is None:
+            return
+        versions = database.file_versions(texture_id)
+        if not versions:
+            messagebox.showinfo(
+                "No local versions",
+                "No locally linked file versions are available for this texture.",
+                parent=self.root,
+            )
+            return
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Local texture versions")
+        dialog.transient(self.root)
+        dialog.geometry("760x340")
+        container = ttk.Frame(dialog, padding=10)
+        container.pack(fill="both", expand=True)
+        table = ttk.Treeview(
+            container,
+            columns=("preferred", "availability", "classification", "size", "format", "sha256", "path"),
+            show="headings",
+            height=9,
+        )
+        for column, title, width in (
+            ("preferred", "Preview", 70), ("availability", "Status", 85),
+            ("classification", "Version", 90), ("size", "Dimensions", 100),
+            ("format", "Format", 70), ("sha256", "File SHA-256", 160),
+            ("path", "Local file", 300),
+        ):
+            table.heading(column, text=title)
+            table.column(column, width=width, minwidth=60, stretch=column == "path")
+        table.pack(fill="both", expand=True)
+        self._bind_copy_menu(table)
+        version_ids: dict[str, str] = {}
+        for version in versions:
+            item_id = version["id"]
+            version_ids[item_id] = item_id
+            table.insert(
+                "", "end", iid=item_id,
+                values=(
+                    "Preferred" if version["is_preferred"] else "",
+                    "Available" if version["available"] else "Unavailable",
+                    version["classification"],
+                    f"{version['width'] or '?'} × {version['height'] or '?'}",
+                    version["image_format"],
+                    version["file_sha256"],
+                    version["local_path"],
+                ),
+            )
+        def choose_preview() -> None:
+            selected = table.selection()
+            if not selected:
+                return
+            try:
+                database.set_preferred_file_version(texture_id, version_ids[selected[0]])
+            except (OSError, ValueError, sqlite3.Error) as error:
+                messagebox.showerror(
+                    "Could not select preview", str(error), parent=dialog
+                )
+                return
+            self._sqlite_dirty = True
+            self.refresh()
+            dialog.destroy()
+
+        ttk.Button(
+            container, text="Use selected as preview", command=choose_preview
+        ).pack(anchor="e", pady=(8, 0))
 
     def add_file(self) -> None:
         if not self._confirm_detail_draft():

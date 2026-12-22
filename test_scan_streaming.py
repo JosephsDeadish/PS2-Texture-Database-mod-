@@ -1,5 +1,6 @@
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -74,10 +75,24 @@ class ScanGuiIntegrationTests(unittest.TestCase):
             window._scan_progress = app.queue.Queue(maxsize=1)
             window._scan_cancel_event = threading.Event()
             window._scan_active = True
+            review_files = []
+
+            def keep_review_file(filename):
+                review_files.append(filename)
+
+            def finish_integration():
+                deadline = time.monotonic() + 5
+                while window._scan_active and time.monotonic() < deadline:
+                    window_root.update()
+                    time.sleep(0.01)
+                self.assertFalse(window._scan_active, "scan integration did not finish")
+
             with patch.object(app.messagebox, "showinfo"), \
-                    patch.object(window, "_confirm_detail_draft", return_value=True):
+                    patch.object(window, "_confirm_detail_draft", return_value=True), \
+                    patch.object(window, "_show_scan_review_dialog", side_effect=keep_review_file):
                 window._scan_folder_worker(str(folder), "Example")
                 window._poll_scan_result()
+                finish_integration()
                 record = database.get_texture("documented")
                 self.assertEqual(record["path"], str(image))
                 self.assertEqual(record["file_sha256"], "a" * 64)
@@ -87,9 +102,12 @@ class ScanGuiIntegrationTests(unittest.TestCase):
                 window._scan_active = True
                 window._scan_folder_worker(str(folder), "Example")
                 window._poll_scan_result()
+                finish_integration()
                 self.assertEqual(database.table_count("textures"), 1)
                 window.undo_catalog_change()
                 self.assertEqual(database.get_texture("documented")["path"], "")
+            for filename in review_files:
+                window._remove_scan_review_database(filename)
 
 
 if __name__ == "__main__":

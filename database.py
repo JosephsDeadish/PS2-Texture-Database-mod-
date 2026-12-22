@@ -2044,6 +2044,44 @@ class SQLiteCatalog:
                 (version["local_path"], _path_key(version["local_path"]), texture_id),
             )
 
+    def attach_file_versions(
+        self, associations: Iterable[tuple[str, dict[str, Any]]]
+    ) -> int:
+        """Attach explicitly reviewed local files to existing replacement targets."""
+        cleaned = [(_clean_record(record), texture_id) for texture_id, record in associations]
+        attached = 0
+        with self.transaction() as connection:
+            for record, texture_id in cleaned:
+                target = connection.execute(
+                    """SELECT t.pcsx2_filename,t.pcsx2_identifier,t.local_path,
+                              g.disc_serial
+                       FROM textures t JOIN games g ON g.id=t.game_id WHERE t.id=?""",
+                    (texture_id,),
+                ).fetchone()
+                if target is None:
+                    raise ValueError(f"Unknown texture target: {texture_id}")
+                if (
+                    record["game_serial"] != target["disc_serial"]
+                    or record["pcsx2_identifier"].casefold()
+                    != target["pcsx2_identifier"].casefold()
+                    or record["file_name"].casefold()
+                    != target["pcsx2_filename"].casefold()
+                ):
+                    raise ValueError(
+                        "A reviewed local file does not match the selected game and "
+                        "replacement identity."
+                    )
+                _version_id, inserted = self._insert_file_version(
+                    connection, record, texture_id,
+                )
+                attached += int(inserted)
+                if record["path"] and not self._file_available(target["local_path"]):
+                    connection.execute(
+                        """UPDATE textures SET local_path=?,local_path_key=? WHERE id=?""",
+                        (record["path"], _path_key(record["path"]), texture_id),
+                    )
+        return attached
+
     def _insert_record(self, connection: sqlite3.Connection, record: dict[str, Any]) -> None:
         game_id = self._game_id(record)
         connection.execute(
