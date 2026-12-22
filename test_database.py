@@ -15,6 +15,18 @@ class SQLiteCatalogTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.path = Path(self.temporary.name) / "catalog.sqlite"
 
+    def remove_encyclopedia_schema(self, catalog):
+        catalog.connection.commit()
+        catalog.connection.execute("PRAGMA foreign_keys=OFF")
+        for table in (
+            "entity_revisions", "entity_search_terms", "entity_categories",
+            "texture_categories", "texture_entity_associations", "entity_relationships",
+            "entity_games", "entity_aliases", "entities", "categories",
+            "entity_relation_types", "texture_roles", "entity_types",
+        ):
+            catalog.connection.execute(f"DROP TABLE {table}")
+        catalog.connection.execute("PRAGMA foreign_keys=ON")
+
     def record(self, **overrides):
         result = {
             "id": "texture-a",
@@ -175,6 +187,7 @@ class SQLiteCatalogTests(unittest.TestCase):
         )
         with SQLiteCatalog(self.path) as catalog:
             catalog.import_records([record])
+            self.remove_encyclopedia_schema(catalog)
             catalog.connection.execute("DROP INDEX textures_path_key_idx")
             catalog.connection.execute("DROP INDEX textures_replacement_target_idx")
             catalog.connection.execute("ALTER TABLE textures DROP COLUMN local_path_key")
@@ -194,6 +207,7 @@ class SQLiteCatalogTests(unittest.TestCase):
 
     def test_schema_v2_migrates_replacement_target_index(self):
         with SQLiteCatalog(self.path) as catalog:
+            self.remove_encyclopedia_schema(catalog)
             catalog.connection.execute("DROP INDEX textures_replacement_target_idx")
             catalog.connection.execute(
                 "ALTER TABLE textures DROP COLUMN pcsx2_identifier_explicit"
@@ -213,6 +227,7 @@ class SQLiteCatalogTests(unittest.TestCase):
         record = self.record()
         with SQLiteCatalog(self.path) as catalog:
             catalog.import_records([record])
+            self.remove_encyclopedia_schema(catalog)
             catalog.connection.execute(
                 "ALTER TABLE textures DROP COLUMN pcsx2_identifier_explicit"
             )
@@ -223,6 +238,22 @@ class SQLiteCatalogTests(unittest.TestCase):
                 SCHEMA_VERSION,
             )
             self.assertTrue(migrated.search(limit=1)[0]["pcsx2_identifier_explicit"])
+
+    def test_schema_v4_migrates_encyclopedia_without_losing_catalog_data(self):
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([self.record()])
+            catalog.register_contributor("curator", "Curator")
+            catalog.record_revision("texture-a", {"note": "original"}, "curator")
+            self.remove_encyclopedia_schema(catalog)
+            catalog.connection.execute("PRAGMA user_version = 4")
+        with SQLiteCatalog(self.path) as migrated:
+            self.assertEqual(migrated.connection.execute("PRAGMA user_version").fetchone()[0],
+                             SCHEMA_VERSION)
+            self.assertEqual(migrated.get_texture("texture-a")["pcsx2_identifier"],
+                             "000000000000ABCD")
+            self.assertEqual(migrated.revision_history("texture-a")[0]["contributor_id"],
+                             "curator")
+            self.assertTrue(migrated.entity_types())
 
     def test_derived_replacement_identifier_remains_implicit_after_round_trip(self):
         record = self.record(
