@@ -223,6 +223,64 @@ class DetailScrollingTkTests(unittest.TestCase):
         self.assertEqual(window.folder_picker.get(), "World")
         self.assertFalse(window.catalog.is_dirty)
 
+    def test_selection_change_prompts_save_discard_or_cancel(self):
+        window = self.window
+        window.catalog = app.TextureCatalog([
+            {"game": "Game", "path": "one.png", "description": "Original"},
+            {"game": "Game", "path": "two.png", "description": "Second"},
+        ])
+        window.refresh()
+        first, second = window.table.get_children()
+        window.table.selection_set(first)
+        self.root.update()
+        window.detail_vars["description"].set("Edited")
+
+        with patch.object(app.messagebox, "askyesnocancel", return_value=None) as prompt:
+            window.table.selection_set(second)
+            window.on_select()
+        prompt.assert_called_once()
+        self.assertEqual(window.table.selection(), (first,))
+        self.assertEqual(window.detail_vars["description"].get(), "Edited")
+        self.assertEqual(window.catalog.textures[0]["description"], "Original")
+
+        with patch.object(app.messagebox, "askyesnocancel", return_value=False):
+            window.table.selection_set(second)
+            window.on_select()
+        self.assertEqual(window.table.selection(), (second,))
+        self.assertEqual(window.catalog.textures[0]["description"], "Original")
+        self.assertEqual(window.detail_vars["description"].get(), "Second")
+
+        window.table.selection_set(first)
+        window.on_select()
+        window.detail_vars["description"].set("Saved edit")
+        with patch.object(app.messagebox, "askyesnocancel", return_value=True):
+            window.table.selection_set(second)
+            window.on_select()
+        self.assertEqual(window.catalog.textures[0]["description"], "Saved edit")
+        self.assertEqual(window.detail_vars["description"].get(), "Second")
+        self.assertTrue(window.catalog.is_dirty)
+
+    def test_cancelled_filter_change_restores_view_and_keeps_detail_draft(self):
+        window = self.window
+        window.catalog = app.TextureCatalog([
+            {"game": "Game", "path": "one.png", "description": "Original"},
+            {"game": "Other", "path": "two.png", "description": "Second"},
+        ])
+        window.refresh()
+        first = next(row for row in window.table.get_children()
+                     if window.catalog._index and
+                     window.table.item(row, "values")[1] == "one.png")
+        window.table.selection_set(first)
+        self.root.update()
+        window.detail_vars["description"].set("Unsaved")
+        window.game_filter.set("Other")
+        with patch.object(app.messagebox, "askyesnocancel", return_value=None):
+            window.reset_page()
+        self.assertEqual(window.game_filter.get(), "All games")
+        self.assertEqual(window.table.selection(), (first,))
+        self.assertEqual(window.detail_vars["description"].get(), "Unsaved")
+        self.assertEqual(window.catalog.textures[0]["description"], "Original")
+
 
 if __name__ == "__main__":
     unittest.main()

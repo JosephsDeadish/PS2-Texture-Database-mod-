@@ -71,9 +71,8 @@ cannot be saved, the appearance still changes for the current session.
   You can edit the game name and serial. Choose
   **Auto-detect from folders** when scanning a folder containing several games.
   Serial matching is based on folder names, not a verification of the game.
-  The supplied database is bundled as `assets/ps2-serials.csv`. Its source and
-  license are not recorded in the supplied file. Entries are suggestions, not
-  proof of game identity: unsupported serial formats are skipped, and serials
+  The supplied serial/title reference is bundled as `assets/ps2-serials.csv`.
+  Entries are suggestions, not proof of game identity: unsupported serial formats are skipped, and serials
   with conflicting database titles are ignored unless covered by the vetted
   built-in list. If the file is unavailable, the built-in list still works.
   Existing catalog names and explicit user mappings take precedence.

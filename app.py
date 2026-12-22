@@ -1166,6 +1166,8 @@ class TextureDatabaseApp:
         self._user_title_mapping: dict[str, str] = _read_saved_title_mapping()
         self.database_path: Path | None = None
         self._detail_id: str | None = None
+        self._detail_baseline: tuple[str, ...] | None = None
+        self._view_state: tuple[Any, ...] | None = None
         self._scan_active = False
         self._scan_results: queue.Queue[tuple[TextureCatalog | None, int, Exception | None]] = queue.Queue()
         self._comparison_texts: set[Any] = set()
@@ -1708,6 +1710,20 @@ class TextureDatabaseApp:
 
     def refresh(self) -> None:
         selected = self.table.selection()[0] if self.table.selection() else None
+        if self._detail_draft_dirty() and self._detail_id:
+            results_before_render = sort_textures(
+                self.catalog.search(
+                    self.search_var.get(), self.game_filter.get(), self.folder_filter.get(),
+                    self.dimension_filter.get(),
+                    missing_serial_only=self.missing_serial_only.get(),
+                ),
+                self.sort_column, self.sort_descending,
+            )
+            page_rows, _ = paginate_textures(results_before_render, self.current_page, self.page_size)
+            if self._detail_id not in {entry["id"] for entry in page_rows}:
+                if not self._confirm_detail_draft():
+                    self._restore_view_state()
+                    return
         for row in self.table.get_children():
             self.table.delete(row)
         games = self.catalog.game_options()
@@ -1768,8 +1784,66 @@ class TextureDatabaseApp:
             ("* " if self.catalog.is_dirty else "") + "PS2 Texture Database"
             + (f" — {self.database_path.name}" if self.database_path else "")
         )
+        self._view_state = (
+            self.search_var.get(), self.game_filter.get(), self.folder_filter.get(),
+            self.dimension_filter.get(), self.missing_serial_only.get(),
+            self.current_page, self.page_size,
+        )
+
+    def _detail_values(self) -> tuple[str, ...]:
+        values = getattr(self, "detail_vars", {})
+        return (
+            *(values[name].get() for name in
+              ("game", "game_serial", "description", "tags", "folder", "alpha_behavior")
+              if name in values),
+            self.alpha_notes_text.get("1.0", "end-1c"),
+        )
+
+    def _detail_draft_dirty(self) -> bool:
+        return (
+            getattr(self, "_detail_id", None) is not None
+            and getattr(self, "_detail_baseline", None) is not None
+            and self._detail_values() != self._detail_baseline
+        )
+
+    def _confirm_detail_draft(self) -> bool:
+        if not self._detail_draft_dirty():
+            return True
+        answer = messagebox.askyesnocancel(
+            "Unsaved texture details",
+            "Save the current texture details before continuing?\n\n"
+            "Choose No to discard the detail edits, or Cancel to stay here.",
+            parent=self.root,
+        )
+        if answer is None:
+            return False
+        if answer:
+            return self.save_details()
+        self.clear_details()
+        return True
+
+    def _restore_view_state(self) -> None:
+        state = self._view_state
+        if state is None:
+            return
+        self._suppress_search_refresh = True
+        try:
+            (search, game, folder, dimensions, missing_serial,
+             self.current_page, self.page_size) = state
+            self.search_var.set(search)
+            self.game_filter.set(game)
+            self.folder_filter.set(folder)
+            self.dimension_filter.set(dimensions)
+            self.missing_serial_only.set(missing_serial)
+            self.page_size_picker.set(str(self.page_size))
+        finally:
+            self._suppress_search_refresh = False
+        self.refresh()
 
     def sort_by(self, column: str) -> None:
+        if not self._confirm_detail_draft():
+            self._restore_view_state()
+            return
         if column == self.sort_column:
             self.sort_descending = not self.sort_descending
         else:
@@ -1779,6 +1853,9 @@ class TextureDatabaseApp:
         self.refresh()
 
     def reset_page(self) -> None:
+        if not self._confirm_detail_draft():
+            self._restore_view_state()
+            return
         self.current_page = 1
         self.refresh()
 
@@ -1787,6 +1864,9 @@ class TextureDatabaseApp:
             self.reset_page()
 
     def clear_filters(self) -> None:
+        if not self._confirm_detail_draft():
+            self._restore_view_state()
+            return
         self._suppress_search_refresh = True
         try:
             self.game_filter.set("All games")
@@ -1805,12 +1885,18 @@ class TextureDatabaseApp:
             return
         if page_size not in PAGE_SIZE_OPTIONS or page_size == self.page_size:
             return
+        if not self._confirm_detail_draft():
+            self._restore_view_state()
+            return
         self.page_size = page_size
         self.current_page = 1
         self.refresh()
 
     def previous_page(self) -> None:
         if self.current_page > 1:
+            if not self._confirm_detail_draft():
+                self._restore_view_state()
+                return
             self.current_page -= 1
             self.refresh()
 
@@ -1819,6 +1905,9 @@ class TextureDatabaseApp:
         return "break"
 
     def next_page(self) -> None:
+        if not self._confirm_detail_draft():
+            self._restore_view_state()
+            return
         self.current_page += 1
         self.refresh()
 
@@ -1834,6 +1923,22 @@ class TextureDatabaseApp:
 
     def on_select(self, _event: Any = None) -> None:
         entry = self._selected_entry()
+        intended_id = entry["id"] if entry else None
+        if self._detail_id is not None and intended_id != self._detail_id and self._detail_draft_dirty():
+            previous_id = self._detail_id
+            if self.table.exists(previous_id):
+                self.table.selection_set(previous_id)
+            else:
+                self.table.selection_remove(*self.table.selection())
+            if not self._confirm_detail_draft():
+                return "break"
+            if intended_id is not None and self.table.exists(intended_id):
+                self.table.selection_set(intended_id)
+            else:
+                self.table.selection_remove(*self.table.selection())
+            entry = next(
+                (row for row in self.catalog.textures if row["id"] == intended_id), None
+            )
         if not entry:
             if self._detail_id is not None:
                 self.clear_details()
@@ -1880,9 +1985,11 @@ class TextureDatabaseApp:
                 reference_vars[field].set(value)
         self.alpha_notes_text.delete("1.0", "end")
         self.alpha_notes_text.insert("1.0", entry["alpha_notes"])
+        self._detail_baseline = self._detail_values()
 
     def clear_details(self) -> None:
         self._detail_id = None
+        self._detail_baseline = None
         for variable in self.detail_vars.values():
             variable.set("")
         for variable in getattr(self, "reference_vars", {}).values():
@@ -1901,20 +2008,27 @@ class TextureDatabaseApp:
         if self.catalog.assign_folder(entry["id"], folder):
             self.detail_vars["folder"].set(folder)
             self._detail_id = entry["id"]
+            self._detail_baseline = self._detail_values()
             self.refresh()
             self.table.selection_set(entry["id"])
 
-    def save_details(self) -> None:
-        entry = self._selected_entry()
+    def save_details(self) -> bool:
+        selected = self._selected_entry()
+        detail_id = getattr(self, "_detail_id", None)
+        entry = next(
+            (row for row in self.catalog.textures if row["id"] == detail_id), None
+        ) if detail_id else selected
+        if detail_id and (selected is None or selected["id"] != detail_id):
+            return False
         if not entry:
             messagebox.showinfo("Select a texture", "Select a texture before editing its details.")
-            return
+            return False
         serial_field = self.detail_vars.get("game_serial")
         serial_text = serial_field.get().strip() if serial_field else entry["game_serial"]
         serial = normalize_serial(serial_text) if serial_text else ""
         if serial_text and not serial:
             messagebox.showerror("Invalid game serial", "Enter a serial such as SLUS-12345, or leave it blank.")
-            return
+            return False
         previous = entry.copy()
         previous_folders = self.catalog.folders.copy()
         entry["game"] = self.detail_vars["game"].get().strip() or "Unassigned"
@@ -1943,12 +2057,17 @@ class TextureDatabaseApp:
             self.catalog._reindex()
         if duplicate or entry != previous or self.catalog.folders != previous_folders:
             self.catalog.mark_dirty()
-        self.refresh()
-        self.table.selection_set(entry["id"])
         self._detail_id = None
-        self.on_select()
+        self._detail_baseline = None
+        self.refresh()
+        if self.table.exists(entry["id"]):
+            self.table.selection_set(entry["id"])
+            self.on_select()
+        return True
 
     def remove_texture(self) -> None:
+        if not self._confirm_detail_draft():
+            return
         entry = self._selected_entry()
         if not entry:
             messagebox.showinfo("Select a texture", "Select a texture to remove from this database.")
@@ -1965,6 +2084,8 @@ class TextureDatabaseApp:
         self.refresh()
 
     def relink_file(self) -> None:
+        if not self._confirm_detail_draft():
+            return
         entry = self._selected_entry()
         if not entry:
             messagebox.showinfo("Select a texture", "Select a texture whose source file you want to locate.")
@@ -2052,6 +2173,8 @@ class TextureDatabaseApp:
         )
         if not filename:
             return
+        if not self._confirm_detail_draft():
+            return
         if not self.confirm_replace_catalog():
             return
         try:
@@ -2065,6 +2188,8 @@ class TextureDatabaseApp:
         self.refresh()
 
     def save_database(self) -> bool:
+        if not self._confirm_detail_draft():
+            return False
         if self.database_path is None:
             return self.save_as()
         try:
@@ -2106,6 +2231,8 @@ class TextureDatabaseApp:
         return any(path and _same_report_path(filename, path) for path in paths)
 
     def save_backup(self) -> None:
+        if not self._confirm_detail_draft():
+            return
         filename = filedialog.asksaveasfilename(
             title="Save backup copy",
             defaultextension=".json",
@@ -2129,6 +2256,8 @@ class TextureDatabaseApp:
         messagebox.showinfo("Backup saved", f"Saved a backup copy to:\n{filename}", parent=self.root)
 
     def confirm_replace_catalog(self) -> bool:
+        if not self._confirm_detail_draft():
+            return False
         if not self.catalog.is_dirty:
             return True
         answer = messagebox.askyesnocancel(
@@ -2160,6 +2289,8 @@ class TextureDatabaseApp:
                 "Wait for the folder scan to finish before merging another database.",
                 parent=self.root,
             )
+            return
+        if not self._confirm_detail_draft():
             return
         filename = filedialog.askopenfilename(
             title="Choose a database to merge",
@@ -2327,6 +2458,8 @@ class TextureDatabaseApp:
         if getattr(self, "_scan_active", False):
             messagebox.showerror("Could not rename game", "Wait for the scan to finish.", parent=self.root)
             return
+        if not self._confirm_detail_draft():
+            return
         game = self.game_filter.get()
         try:
             serial, entries = self.catalog.serial_group(game)
@@ -2365,6 +2498,8 @@ class TextureDatabaseApp:
         self.reset_page()
 
     def assign_game_serial(self) -> None:
+        if not self._confirm_detail_draft():
+            return
         game = self.game_filter.get()
         try:
             count = self.catalog.serial_assignment_count(game)
@@ -2407,6 +2542,8 @@ class TextureDatabaseApp:
         self.reset_page()
 
     def export_game_database(self) -> None:
+        if not self._confirm_detail_draft():
+            return
         game = self.game_filter.get()
         if game == "All games":
             game = simpledialog.askstring(
@@ -2448,6 +2585,8 @@ class TextureDatabaseApp:
         )
 
     def export_report(self) -> None:
+        if not self._confirm_detail_draft():
+            return
         filename = filedialog.asksaveasfilename(
             title="Export readable texture report",
             defaultextension=".txt",
@@ -2469,6 +2608,8 @@ class TextureDatabaseApp:
 
     def scan_folder(self) -> None:
         if self._scan_active:
+            return
+        if not self._confirm_detail_draft():
             return
         folder = filedialog.askdirectory(title="Choose a texture folder to scan")
         if not folder:
@@ -2549,6 +2690,8 @@ class TextureDatabaseApp:
         )
 
     def add_file(self) -> None:
+        if not self._confirm_detail_draft():
+            return
         filename = filedialog.askopenfilename(title="Choose a texture file")
         if not filename:
             return
