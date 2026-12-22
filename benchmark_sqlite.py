@@ -24,6 +24,12 @@ except ImportError:
 
 
 def process_peak_rss_bytes() -> int | None:
+    try:
+        for line in Path("/proc/self/status").read_text(encoding="ascii").splitlines():
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
     if resource is None:
         return None
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
