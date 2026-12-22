@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 MANIFEST_VERSION = 1
 HASH_FIELDS = (
     "file_sha256",
@@ -29,6 +29,17 @@ HASH_FIELDS = (
     "alpha_hash",
     "perceptual_hash",
 )
+HASH_FINGERPRINT_ALGORITHMS = {
+    "file_sha256": "file_sha256",
+    "decoded_pixel_hash": "rgba_sha256",
+    "rgb_hash": "rgb_sha256",
+    "alpha_hash": "alpha_sha256",
+    "perceptual_hash": "phash64",
+}
+IMAGE_FINGERPRINT_ALGORITHMS = frozenset({
+    "file_sha256", "rgba_sha256", "rgb_sha256", "alpha_sha256",
+    "phash64", "alpha_phash64",
+})
 SEARCH_FIELDS = (
     "game", "game_serial", "file_name", "pcsx2_identifier", "description", "tags",
     "folder", "alpha_behavior", "alpha_notes", "source_kind",
@@ -84,6 +95,10 @@ SCAN_DECISION_PRIORITY = {
 
 class ScanCancelled(InterruptedError):
     """Raised when a local scan import is cancelled and rolled back."""
+
+
+class FingerprintGenerationCancelled(InterruptedError):
+    """Raised when local fingerprint generation is cooperatively cancelled."""
 
 
 def _json(value: Any) -> str:
@@ -210,6 +225,7 @@ def _clean_record(raw: dict[str, Any]) -> dict[str, Any]:
         "variant_of": str(raw.get("variant_of") or "").strip(),
         "related": raw.get("related", []),
         "metadata": metadata,
+        "fingerprints": _clean_image_fingerprints(raw.get("fingerprints", [])),
     }
 
 
@@ -235,6 +251,49 @@ def _optional_bool(value: Any) -> bool | None:
     if value is False or value == 0 or (isinstance(value, str) and value.casefold() in ("false", "no", "0")):
         return False
     raise ValueError("alpha must be true, false, or null.")
+
+
+def _clean_image_fingerprints(value: Any) -> list[dict[str, Any]]:
+    if value is None:
+        return []
+    if not isinstance(value, list) or len(value) > 1000:
+        raise ValueError("fingerprints must be a list of at most 1,000 entries.")
+    fingerprints = []
+    for raw in value:
+        if not isinstance(raw, dict):
+            raise ValueError("Each image fingerprint must be an object.")
+        if any(key in raw for key in ("path", "local_path", "source_path")):
+            raise ValueError("Image fingerprints must not include local file paths.")
+        algorithm = raw.get("algorithm")
+        version = raw.get("version")
+        digest = str(raw.get("digest") or "").lower()
+        if algorithm not in IMAGE_FINGERPRINT_ALGORITHMS:
+            raise ValueError("Unsupported image fingerprint algorithm.")
+        if type(version) is not int or version < 0:
+            raise ValueError("Image fingerprint version must be a non-negative integer.")
+        expected_length = 16 if algorithm in ("phash64", "alpha_phash64") else 64
+        if len(digest) != expected_length or not re.fullmatch(r"[a-f0-9]+", digest):
+            raise ValueError(f"Invalid digest for image fingerprint {algorithm}.")
+        source_hash = str(raw.get("source_file_sha256") or "").lower()
+        if source_hash and not re.fullmatch(r"[a-f0-9]{64}", source_hash):
+            raise ValueError("source_file_sha256 must contain exactly 64 hexadecimal characters.")
+        role = str(raw.get("image_role") or "unknown")
+        if role not in ("original", "replacement", "unknown"):
+            raise ValueError("Invalid image fingerprint role.")
+        characteristics = raw.get("characteristics", {})
+        if not isinstance(characteristics, dict):
+            raise ValueError("Image fingerprint characteristics must be an object.")
+        fingerprints.append({
+            "algorithm": algorithm,
+            "version": version,
+            "digest": digest,
+            "source_file_sha256": source_hash,
+            "image_role": role,
+            "width": _optional_nonnegative_int(raw.get("width"), "fingerprint width"),
+            "height": _optional_nonnegative_int(raw.get("height"), "fingerprint height"),
+            "characteristics": characteristics,
+        })
+    return fingerprints
 
 
 def _clean_folder(value: Any) -> str:
@@ -366,6 +425,9 @@ class SQLiteCatalog:
         if version == 8:
             self._migrate_v8_to_v9()
             version = 9
+        if version == 9:
+            self._migrate_v9_to_v10()
+            version = 10
         if version == SCHEMA_VERSION:
             self._validate_schema()
             self.fts5_available = self._enable_fts and self._has_fts()
@@ -488,6 +550,7 @@ class SQLiteCatalog:
         self._migrate_v6_to_v7()
         self._migrate_v7_to_v8()
         self._migrate_v8_to_v9()
+        self._migrate_v9_to_v10()
         self.fts5_available = self._create_fts() if self._enable_fts else False
 
     def _migrate_v1_to_v2(self) -> None:
@@ -691,6 +754,100 @@ class SQLiteCatalog:
         except sqlite3.Error as error:
             self.connection.rollback()
             raise ValueError("Could not migrate SQLite catalog schema version 8 to 9.") from error
+
+    def _migrate_v9_to_v10(self) -> None:
+        try:
+            self._validate_schema(schema_version=9)
+            with self.transaction() as connection:
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS image_fingerprints(
+                           id TEXT PRIMARY KEY,
+                           texture_id TEXT NOT NULL REFERENCES textures(id) ON DELETE CASCADE,
+                           file_version_id TEXT REFERENCES texture_file_versions(id)
+                             ON DELETE CASCADE,
+                           image_role TEXT NOT NULL DEFAULT 'unknown'
+                             CHECK(image_role IN ('original','replacement','unknown')),
+                           algorithm TEXT NOT NULL,
+                           algorithm_version INTEGER NOT NULL CHECK(algorithm_version >= 0),
+                           digest TEXT NOT NULL,
+                           source_file_sha256 TEXT NOT NULL DEFAULT '',
+                           width INTEGER,
+                           height INTEGER,
+                           characteristics_json TEXT NOT NULL DEFAULT '{}'
+                       )"""
+                )
+                connection.execute(
+                    """CREATE INDEX IF NOT EXISTS image_fingerprints_exact_idx
+                       ON image_fingerprints(algorithm,algorithm_version,digest)"""
+                )
+                connection.execute(
+                    """CREATE INDEX IF NOT EXISTS image_fingerprints_texture_idx
+                       ON image_fingerprints(texture_id,file_version_id,algorithm)"""
+                )
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS image_fingerprint_bands(
+                           fingerprint_id TEXT NOT NULL
+                             REFERENCES image_fingerprints(id) ON DELETE CASCADE,
+                           band_number INTEGER NOT NULL,
+                           band_value TEXT NOT NULL,
+                           PRIMARY KEY(fingerprint_id,band_number)
+                       )"""
+                )
+                connection.execute(
+                    """CREATE INDEX IF NOT EXISTS image_fingerprint_bands_lookup_idx
+                       ON image_fingerprint_bands(band_number,band_value,fingerprint_id)"""
+                )
+                algorithm_fields = {
+                    "file_sha256": "file_sha256",
+                    "decoded_pixel_hash": "rgba_sha256",
+                    "rgb_hash": "rgb_sha256",
+                    "alpha_hash": "alpha_sha256",
+                    "perceptual_hash": "phash64",
+                }
+                for source_table in ("textures", "texture_file_versions"):
+                    if source_table == "textures":
+                        rows = connection.execute(
+                            """SELECT t.id AS texture_id,NULL AS file_version_id,
+                                      t.source_kind AS source_kind,t.width,t.height,
+                                      t.file_sha256,t.decoded_pixel_hash,t.rgb_hash,
+                                      t.alpha_hash,t.perceptual_hash
+                               FROM textures t"""
+                        )
+                    else:
+                        rows = connection.execute(
+                            """SELECT v.texture_id,v.id AS file_version_id,
+                                      v.source_kind,v.width,v.height,v.file_sha256,
+                                      v.decoded_pixel_hash,v.rgb_hash,v.alpha_hash,
+                                      v.perceptual_hash
+                               FROM texture_file_versions v"""
+                        )
+                    for row in rows:
+                        image_role = (
+                            "replacement" if row["source_kind"] == "replacement"
+                            else "original" if row["source_kind"] == "dump" else "unknown"
+                        )
+                        for field, algorithm in algorithm_fields.items():
+                            digest = str(row[field] or "").lower()
+                            if not digest:
+                                continue
+                            fingerprint_id = self._image_fingerprint_id(
+                                row["texture_id"], row["file_version_id"], image_role,
+                                algorithm, 0, digest, "",
+                            )
+                            connection.execute(
+                                """INSERT OR IGNORE INTO image_fingerprints(
+                                       id,texture_id,file_version_id,image_role,algorithm,
+                                       algorithm_version,digest,width,height
+                                   ) VALUES(?,?,?,?,?,0,?,?,?)""",
+                                (
+                                    fingerprint_id, row["texture_id"],
+                                    row["file_version_id"], image_role, algorithm,
+                                    digest, row["width"], row["height"],
+                                ),
+                            )
+                connection.execute("PRAGMA user_version=10")
+        except sqlite3.Error as error:
+            raise ValueError("Could not migrate SQLite catalog schema version 9 to 10.") from error
 
     def _set_catalog_identity(self, identity: str) -> None:
         if not isinstance(identity, str) or not re.fullmatch(
@@ -963,6 +1120,17 @@ class SQLiteCatalog:
                 "action_id", "texture_id", "version_id",
                 "before_available", "after_available",
             }
+        if schema_version >= 10:
+            expected.update({
+                "image_fingerprints": {
+                    "id", "texture_id", "file_version_id", "image_role", "algorithm",
+                    "algorithm_version", "digest", "source_file_sha256", "width", "height",
+                    "characteristics_json",
+                },
+                "image_fingerprint_bands": {
+                    "fingerprint_id", "band_number", "band_value",
+                },
+            })
         if schema_version == 1:
             expected["textures"].discard("local_path_key")
         if schema_version < 4:
@@ -1006,6 +1174,18 @@ class SQLiteCatalog:
             }
             if "entity_identity_target_idx" not in existing_indexes:
                 raise ValueError("SQLite catalog schema is missing entity identity mapping index.")
+        if schema_version >= 10:
+            existing_indexes = {
+                row["name"] for row in self.connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index'"
+                )
+            }
+            if not {
+                "image_fingerprints_exact_idx",
+                "image_fingerprints_texture_idx",
+                "image_fingerprint_bands_lookup_idx",
+            }.issubset(existing_indexes):
+                raise ValueError("SQLite catalog schema is missing image fingerprint indexes.")
 
     def _has_fts(self) -> bool:
         row = self.connection.execute(
@@ -2143,6 +2323,383 @@ class SQLiteCatalog:
             versions.append(version)
         return versions
 
+    def generate_missing_fingerprints(
+        self,
+        texture_ids: Iterable[str] | None = None,
+        *,
+        progress: Any = None,
+        cancel_check: Any = None,
+        batch_size: int = 50,
+    ) -> dict[str, Any]:
+        """Fingerprint available local image versions in bounded, cancellable batches."""
+        if not 1 <= batch_size <= 500:
+            raise ValueError("Fingerprint batches must contain between 1 and 500 files.")
+        selected_ids = (
+            tuple(dict.fromkeys(str(item) for item in texture_ids if str(item)))
+            if texture_ids is not None else ()
+        )
+        if len(selected_ids) > 5000:
+            raise ValueError("Fingerprint generation is limited to 5,000 selected textures.")
+        if selected_ids:
+            self.connection.execute(
+                """CREATE TEMP TABLE IF NOT EXISTS fingerprint_selected_textures(
+                       texture_id TEXT PRIMARY KEY
+                   )"""
+            )
+            self.connection.execute("DELETE FROM fingerprint_selected_textures")
+            self.connection.executemany(
+                "INSERT OR IGNORE INTO fingerprint_selected_textures(texture_id) VALUES(?)",
+                ((item,) for item in selected_ids),
+            )
+
+        from image_fingerprints import fingerprint_file
+
+        result = {
+            "processed": 0, "fingerprinted": 0, "skipped": 0,
+            "errors": [], "cancelled": False,
+        }
+        after_id = ""
+        try:
+            while True:
+                if self._scan_cancelled(cancel_check):
+                    raise FingerprintGenerationCancelled("Fingerprint generation cancelled.")
+                selected_join = (
+                    "JOIN fingerprint_selected_textures s ON s.texture_id=fv.texture_id"
+                    if selected_ids else ""
+                )
+                rows = self.connection.execute(
+                    f"""SELECT fv.id,fv.texture_id,fv.local_path,fv.file_sha256,
+                               fv.source_kind,fv.classification,fv.width,fv.height
+                        FROM texture_file_versions fv {selected_join}
+                        WHERE fv.id>? AND fv.local_path!=''
+                          AND catalog_file_available(fv.local_path)=1
+                          AND (SELECT COUNT(DISTINCT f.algorithm)
+                               FROM image_fingerprints f
+                               WHERE f.file_version_id=fv.id
+                                 AND f.algorithm_version=1
+                                 AND f.source_file_sha256=fv.file_sha256)<6
+                        ORDER BY fv.id LIMIT ?""",
+                    (after_id, batch_size),
+                ).fetchall()
+                if not rows:
+                    break
+                for version in rows:
+                    if self._scan_cancelled(cancel_check):
+                        raise FingerprintGenerationCancelled(
+                            "Fingerprint generation cancelled."
+                        )
+                    after_id = version["id"]
+                    result["processed"] += 1
+                    try:
+                        fingerprints = fingerprint_file(version["local_path"])
+                        record = self._record_by_id(version["texture_id"])
+                        if record is None:
+                            result["skipped"] += 1
+                            continue
+                        record.update({
+                            "path": version["local_path"],
+                            "source_kind": version["source_kind"],
+                            "file_size": fingerprints["file_size"],
+                            "file_sha256": fingerprints["source_file_sha256"],
+                            "decoded_pixel_hash": "",
+                            "rgb_hash": "",
+                            "alpha_hash": "",
+                            "perceptual_hash": "",
+                            "width": fingerprints["width"],
+                            "height": fingerprints["height"],
+                            "image_format": Path(version["local_path"]).suffix.lstrip(".").lower(),
+                            "alpha": (
+                                fingerprints["characteristics"]["alpha_min"] < 255
+                            ),
+                        })
+                        for item in fingerprints["fingerprints"]:
+                            item["image_role"] = version["classification"]
+                            item["source_file_sha256"] = fingerprints["source_file_sha256"]
+                            item["width"] = fingerprints["width"]
+                            item["height"] = fingerprints["height"]
+                            item["characteristics"] = fingerprints["characteristics"]
+                        file_values = {
+                            "file_sha256": fingerprints["source_file_sha256"],
+                            "decoded_pixel_hash": next(
+                                item["digest"] for item in fingerprints["fingerprints"]
+                                if item["algorithm"] == "rgba_sha256"
+                            ),
+                            "rgb_hash": next(
+                                item["digest"] for item in fingerprints["fingerprints"]
+                                if item["algorithm"] == "rgb_sha256"
+                            ),
+                            "alpha_hash": next(
+                                item["digest"] for item in fingerprints["fingerprints"]
+                                if item["algorithm"] == "alpha_sha256"
+                            ),
+                            "perceptual_hash": next(
+                                item["digest"] for item in fingerprints["fingerprints"]
+                                if item["algorithm"] == "phash64"
+                            ),
+                        }
+                        for field, value in file_values.items():
+                            record[field] = value
+                        with self.transaction() as connection:
+                            version_id, _inserted = self._record_file_version(
+                                connection, record, version["texture_id"],
+                            )
+                            if version_id is None:
+                                result["skipped"] += 1
+                                continue
+                            connection.execute(
+                                """UPDATE texture_file_versions SET
+                                       file_sha256=?,decoded_pixel_hash=?,rgb_hash=?,
+                                       alpha_hash=?,perceptual_hash=?,width=?,height=?,
+                                       image_format=?,alpha=?,file_size=?
+                                   WHERE id=?""",
+                                (
+                                    file_values["file_sha256"],
+                                    file_values["decoded_pixel_hash"],
+                                    file_values["rgb_hash"], file_values["alpha_hash"],
+                                    file_values["perceptual_hash"], fingerprints["width"],
+                                    fingerprints["height"], record["image_format"],
+                                    int(record["alpha"]), fingerprints["file_size"], version_id,
+                                ),
+                            )
+                            for item in fingerprints["fingerprints"]:
+                                self._insert_image_fingerprint(
+                                    connection, version["texture_id"], item,
+                                    file_version_id=version_id,
+                                )
+                        result["fingerprinted"] += 1
+                    except (OSError, ValueError, SyntaxError, NotImplementedError) as error:
+                        result["skipped"] += 1
+                        if len(result["errors"]) < 50:
+                            result["errors"].append({
+                                "texture_id": version["texture_id"],
+                                "path": version["local_path"],
+                                "error": str(error),
+                            })
+                    if callable(progress):
+                        progress(result["processed"], result["fingerprinted"], result["skipped"])
+        except FingerprintGenerationCancelled:
+            result["cancelled"] = True
+        finally:
+            if selected_ids:
+                self.connection.execute("DELETE FROM fingerprint_selected_textures")
+        return result
+
+    def search_similar_textures(
+        self,
+        fingerprints: dict[str, Any] | list[dict[str, Any]],
+        *,
+        max_hamming: int = 14,
+        game_serial: str = "",
+        region: str = "",
+        revision: str = "",
+        image_role: str = "any",
+        limit: int = 25,
+        offset: int = 0,
+        candidate_limit: int = 5000,
+        exclude_texture_id: str = "",
+    ) -> dict[str, Any]:
+        """Search indexed portable fingerprints without decoding catalog images."""
+        from image_fingerprints import fingerprint_bands, hamming_distance
+
+        if not 0 <= max_hamming <= 64:
+            raise ValueError("max_hamming must be between 0 and 64.")
+        if not 1 <= limit <= 100 or offset < 0:
+            raise ValueError("Search pages must contain 1–100 results and a non-negative offset.")
+        if not 1 <= candidate_limit <= 10000:
+            raise ValueError("candidate_limit must be between 1 and 10,000.")
+        if image_role not in ("any", "original", "replacement"):
+            raise ValueError("image_role must be any, original, or replacement.")
+        raw_items = fingerprints.get("fingerprints", []) if isinstance(fingerprints, dict) else fingerprints
+        query_items = _clean_image_fingerprints(raw_items)
+        if not query_items:
+            raise ValueError("The reference image has no supported fingerprints.")
+        query_by_algorithm: dict[str, list[dict[str, Any]]] = {}
+        for item in query_items:
+            query_by_algorithm.setdefault(item["algorithm"], []).append(item)
+
+        clauses = []
+        parameters: list[Any] = []
+        exact_algorithms = (
+            "file_sha256", "rgba_sha256", "rgb_sha256", "alpha_sha256",
+            "phash64", "alpha_phash64",
+        )
+        for algorithm in exact_algorithms:
+            for item in query_by_algorithm.get(algorithm, []):
+                clauses.append("(f.algorithm=? AND f.digest=?)")
+                parameters.extend((algorithm, item["digest"]))
+        for algorithm in ("phash64", "alpha_phash64"):
+            for item in query_by_algorithm.get(algorithm, []):
+                for band_number, band_value in enumerate(fingerprint_bands(item["digest"])):
+                    clauses.append(
+                        """(f.algorithm=? AND f.algorithm_version=1 AND EXISTS(
+                               SELECT 1 FROM image_fingerprint_bands b
+                               WHERE b.fingerprint_id=f.id AND b.band_number=?
+                                 AND b.band_value=?))"""
+                    )
+                    parameters.extend((algorithm, band_number, band_value))
+        where = ["(" + " OR ".join(clauses) + ")"]
+        if game_serial:
+            where.append("g.disc_serial=? COLLATE NOCASE")
+            serial = re.sub(r"[\s-]", "", game_serial).upper()
+            parameters.append(
+                f"{serial[:-5]}-{serial[-5:]}" if re.fullmatch(r"[A-Z]{2,5}\d{5}", serial)
+                else game_serial.strip().upper()
+            )
+        if region:
+            where.append("g.region=? COLLATE NOCASE")
+            parameters.append(region.strip())
+        if revision:
+            where.append("g.revision=? COLLATE NOCASE")
+            parameters.append(revision.strip())
+        if image_role != "any":
+            where.append("f.image_role=?")
+            parameters.append(image_role)
+        if exclude_texture_id:
+            where.append("f.texture_id!=?")
+            parameters.append(exclude_texture_id)
+        sql_where = " AND ".join(where)
+        groups = self.connection.execute(
+            f"""SELECT f.texture_id,COALESCE(f.file_version_id,'') AS version_key,
+                       f.image_role
+                FROM image_fingerprints f
+                JOIN textures t ON t.id=f.texture_id
+                JOIN games g ON g.id=t.game_id
+                WHERE {sql_where}
+                GROUP BY f.texture_id,COALESCE(f.file_version_id,''),f.image_role
+                ORDER BY f.texture_id,version_key,f.image_role LIMIT ?""",
+            [*parameters, candidate_limit + 1],
+        ).fetchall()
+        truncated = len(groups) > candidate_limit
+        groups = groups[:candidate_limit]
+        self.connection.execute(
+            """CREATE TEMP TABLE IF NOT EXISTS reverse_search_candidates(
+                   texture_id TEXT NOT NULL,version_key TEXT NOT NULL,image_role TEXT NOT NULL,
+                   PRIMARY KEY(texture_id,version_key,image_role)
+               )"""
+        )
+        self.connection.execute("DELETE FROM reverse_search_candidates")
+        self.connection.executemany(
+            """INSERT OR IGNORE INTO reverse_search_candidates(
+                   texture_id,version_key,image_role
+               ) VALUES(?,?,?)""",
+            ((row["texture_id"], row["version_key"], row["image_role"]) for row in groups),
+        )
+        rows = self.connection.execute(
+            """SELECT t.*,g.id AS game_id,g.title AS game,g.disc_serial AS game_serial,
+                      g.executable_crc,g.region,g.revision,
+                      f.file_version_id,f.image_role,f.algorithm,f.algorithm_version,
+                      f.digest,f.source_file_sha256,f.width AS fingerprint_width,
+                      f.height AS fingerprint_height,f.characteristics_json,
+                      v.local_path AS version_path,v.classification AS version_classification,
+                      catalog_file_available(v.local_path) AS local_image_available,
+                      c.version_key
+               FROM reverse_search_candidates c
+               JOIN textures t ON t.id=c.texture_id
+               JOIN games g ON g.id=t.game_id
+               JOIN image_fingerprints f ON f.texture_id=c.texture_id
+                    AND COALESCE(f.file_version_id,'')=c.version_key
+                    AND f.image_role=c.image_role
+               LEFT JOIN texture_file_versions v ON v.id=f.file_version_id
+               ORDER BY c.texture_id,c.version_key,f.algorithm,f.algorithm_version"""
+        )
+        candidate_map: dict[tuple[str, str, str], dict[str, Any]] = {}
+        for row in rows:
+            key = (row["texture_id"], row["version_key"], row["image_role"])
+            candidate = candidate_map.get(key)
+            if candidate is None:
+                candidate = {
+                    "record": self._row_to_record(row),
+                    "texture_id": row["texture_id"],
+                    "version_id": row["file_version_id"],
+                    "image_role": row["image_role"],
+                    "local_path": row["version_path"] or "",
+                    "local_image_available": bool(row["local_image_available"]),
+                    "fingerprints": {},
+                }
+                candidate_map[key] = candidate
+            candidate["fingerprints"].setdefault(row["algorithm"], []).append({
+                "version": row["algorithm_version"],
+                "digest": row["digest"],
+                "source_file_sha256": row["source_file_sha256"],
+                "width": row["fingerprint_width"],
+                "height": row["fingerprint_height"],
+                "characteristics": json.loads(row["characteristics_json"]),
+            })
+
+        results = []
+        for candidate in candidate_map.values():
+            evidence = []
+            distances = []
+            target_fingerprints = candidate["fingerprints"]
+            exact_pairs = (
+                ("file_sha256", "Exact file SHA-256"),
+                ("rgba_sha256", "Exact decoded RGBA pixels"),
+                ("rgb_sha256", "Exact RGB pixels"),
+                ("alpha_sha256", "Exact alpha channel"),
+            )
+            for algorithm, label in exact_pairs:
+                query_values = {
+                    item["digest"] for item in query_by_algorithm.get(algorithm, [])
+                }
+                if query_values.intersection(
+                    item["digest"] for item in target_fingerprints.get(algorithm, [])
+                ):
+                    evidence.append(label)
+            for algorithm, label in (
+                ("phash64", "Perceptual image pattern"),
+                ("alpha_phash64", "Transparency pattern"),
+            ):
+                query_values = [
+                    item["digest"] for item in query_by_algorithm.get(algorithm, [])
+                    if item["version"] == 1
+                ]
+                target_values = [
+                    item["digest"] for item in target_fingerprints.get(algorithm, [])
+                    if item["version"] == 1
+                ]
+                distance = min(
+                    (
+                        hamming_distance(left, right)
+                        for left in query_values for right in target_values
+                    ),
+                    default=None,
+                )
+                if distance is not None and distance <= max_hamming:
+                    evidence.append(f"{label} distance {distance}/64")
+                    distances.append(distance)
+            if not evidence:
+                continue
+            if any(value.startswith(("Exact file", "Exact decoded", "Exact RGB"))
+                   for value in evidence):
+                similarity = 100.0
+            elif distances:
+                similarity = round(100.0 - min(distances) * 100.0 / 64.0, 1)
+            else:
+                similarity = 0.0
+            candidate.pop("fingerprints")
+            candidate.update({
+                "evidence": evidence,
+                "similarity": similarity,
+                "record": candidate["record"],
+            })
+            results.append(candidate)
+        results.sort(
+            key=lambda item: (
+                -item["similarity"], len(item["evidence"]) * -1,
+                item["record"]["game"].casefold(),
+                item["record"]["file_name"].casefold(), item["texture_id"],
+                item["version_id"] or "",
+            )
+        )
+        return {
+            "results": results[offset:offset + limit],
+            "total": len(results),
+            "offset": offset,
+            "limit": limit,
+            "candidate_count": len(groups),
+            "candidates_truncated": truncated,
+        }
+
     def set_preferred_file_version(self, texture_id: str, version_id: str) -> None:
         version = self.connection.execute(
             """SELECT local_path,available FROM texture_file_versions
@@ -2239,7 +2796,24 @@ class SQLiteCatalog:
             ) VALUES (""" + ",".join("?" for _ in values) + ")",
             values,
         )
-        self._insert_file_version(connection, record, record["id"])
+        version_id, _inserted = self._insert_file_version(
+            connection, record, record["id"]
+        )
+        image_role = (
+            "replacement" if record["source_kind"] == "replacement"
+            else "original" if record["source_kind"] == "dump" else "unknown"
+        )
+        for field, algorithm in HASH_FINGERPRINT_ALGORITHMS.items():
+            if record[field]:
+                self._insert_image_fingerprint(
+                    connection, record["id"], {
+                        "algorithm": algorithm, "version": 0, "digest": record[field],
+                        "image_role": image_role, "width": record["width"],
+                        "height": record["height"],
+                    }, file_version_id=version_id,
+                )
+        for fingerprint in record["fingerprints"]:
+            self._insert_image_fingerprint(connection, record["id"], fingerprint)
         for kind in HASH_FIELDS:
             if record[kind]:
                 connection.execute(
@@ -5328,6 +5902,13 @@ class SQLiteCatalog:
                FROM texture_relationships ORDER BY source_texture_id, target_texture_id, relation_type"""
         ))
         next_relationship = next(relationships, None)
+        fingerprints = iter(self.connection.execute(
+            """SELECT texture_id,algorithm,algorithm_version,digest,source_file_sha256,
+                      image_role,width,height,characteristics_json
+               FROM image_fingerprints WHERE algorithm_version>0
+               ORDER BY texture_id,image_role,algorithm,algorithm_version,digest"""
+        ))
+        next_fingerprint = next(fingerprints, None)
         for row in rows:
             related = []
             while next_relationship is not None and next_relationship["source_texture_id"] == row["id"]:
@@ -5338,6 +5919,24 @@ class SQLiteCatalog:
                 next_relationship = next(relationships, None)
             record = self._row_to_record(row)
             record["related"] = related
+            record["fingerprints"] = []
+            while (
+                next_fingerprint is not None
+                and next_fingerprint["texture_id"] == row["id"]
+            ):
+                record["fingerprints"].append({
+                    "algorithm": next_fingerprint["algorithm"],
+                    "version": next_fingerprint["algorithm_version"],
+                    "digest": next_fingerprint["digest"],
+                    "source_file_sha256": next_fingerprint["source_file_sha256"],
+                    "image_role": next_fingerprint["image_role"],
+                    "width": next_fingerprint["width"],
+                    "height": next_fingerprint["height"],
+                    "characteristics": json.loads(
+                        next_fingerprint["characteristics_json"]
+                    ),
+                })
+                next_fingerprint = next(fingerprints, None)
             yield record
 
     @staticmethod
@@ -5791,7 +6390,84 @@ class SQLiteCatalog:
                WHERE t.id=?""",
             (texture_id,),
         ).fetchone()
-        return self._row_to_record(row) if row is not None else None
+        if row is None:
+            return None
+        record = self._row_to_record(row)
+        record["fingerprints"] = self.image_fingerprints(texture_id)
+        return record
+
+    def image_fingerprints(self, texture_id: str) -> list[dict[str, Any]]:
+        """Return portable image fingerprints without exposing local file paths."""
+        return [
+            {
+                "algorithm": row["algorithm"],
+                "version": row["algorithm_version"],
+                "digest": row["digest"],
+                "source_file_sha256": row["source_file_sha256"],
+                "image_role": row["image_role"],
+                "width": row["width"],
+                "height": row["height"],
+                "characteristics": json.loads(row["characteristics_json"]),
+            }
+            for row in self.connection.execute(
+                """SELECT algorithm,algorithm_version,digest,source_file_sha256,image_role,
+                          width,height,characteristics_json
+                   FROM image_fingerprints WHERE texture_id=? AND algorithm_version>0
+                   ORDER BY image_role,algorithm,algorithm_version,digest""",
+                (texture_id,),
+            )
+        ]
+
+    @staticmethod
+    def _image_fingerprint_id(
+        texture_id: str, file_version_id: str | None, image_role: str,
+        algorithm: str, version: int, digest: str, source_file_sha256: str,
+    ) -> str:
+        return uuid.uuid5(
+            TEXTURE_ID_NAMESPACE,
+            _json([
+                "image-fingerprint", texture_id, file_version_id, image_role,
+                algorithm, version, digest, source_file_sha256,
+            ]),
+        ).hex
+
+    def _insert_image_fingerprint(
+        self,
+        connection: sqlite3.Connection,
+        texture_id: str,
+        fingerprint: dict[str, Any],
+        *,
+        file_version_id: str | None = None,
+    ) -> str:
+        item = _clean_image_fingerprints([fingerprint])[0]
+        fingerprint_id = self._image_fingerprint_id(
+            texture_id, file_version_id, item["image_role"], item["algorithm"],
+            item["version"], item["digest"], item["source_file_sha256"],
+        )
+        connection.execute(
+            """INSERT OR IGNORE INTO image_fingerprints(
+                   id,texture_id,file_version_id,image_role,algorithm,algorithm_version,
+                   digest,source_file_sha256,width,height,characteristics_json
+               ) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                fingerprint_id, texture_id, file_version_id, item["image_role"],
+                item["algorithm"], item["version"], item["digest"],
+                item["source_file_sha256"], item["width"], item["height"],
+                _json(_portable(item["characteristics"])),
+            ),
+        )
+        if item["algorithm"] in ("phash64", "alpha_phash64") and item["version"] == 1:
+            for index in range(4):
+                connection.execute(
+                    """INSERT OR IGNORE INTO image_fingerprint_bands(
+                           fingerprint_id,band_number,band_value
+                       ) VALUES(?,?,?)""",
+                    (
+                        fingerprint_id, index,
+                        item["digest"][index * 4:(index + 1) * 4],
+                    ),
+                )
+        return fingerprint_id
 
     def visual_asset_metadata(self, texture_id: str) -> dict[str, Any]:
         row = self.connection.execute(
@@ -5846,6 +6522,21 @@ class SQLiteCatalog:
             and current_asset_metadata != incoming_asset_metadata
         )
         updated = dict(previous)
+        known_fingerprints = {
+            (
+                item["algorithm"], item["version"], item["digest"],
+                item["source_file_sha256"], item["image_role"],
+            )
+            for item in previous["fingerprints"]
+        }
+        for item in incoming["fingerprints"]:
+            key = (
+                item["algorithm"], item["version"], item["digest"],
+                item["source_file_sha256"], item["image_role"],
+            )
+            if key not in known_fingerprints:
+                updated["fingerprints"].append(item)
+                known_fingerprints.add(key)
         for field, selected in fields.items():
             if field == "visual_asset_metadata":
                 continue
@@ -5949,6 +6640,8 @@ class SQLiteCatalog:
                     "INSERT INTO texture_hashes(texture_id, kind, value) VALUES (?, ?, ?)",
                     (updated["id"], kind, updated[kind]),
                 )
+        for fingerprint in updated["fingerprints"]:
+            self._insert_image_fingerprint(connection, updated["id"], fingerprint)
         connection.execute(
             "DELETE FROM visual_asset_textures WHERE texture_id=?", (updated["id"],)
         )
@@ -7342,6 +8035,7 @@ class SQLiteCatalog:
                             "image_format", "alpha", "transparency", "palette", "mipmap_count",
                             "description", "tags", "source_kind", "folder", "alpha_behavior",
                             "alpha_notes", "file_size", "related", "metadata",
+                            "fingerprints",
                         )
                     }
                     json.dump(_portable(record), stream, ensure_ascii=False, separators=(",", ":"))
