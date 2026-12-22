@@ -1763,6 +1763,189 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
                 self.fail("malformed SQLite source was unexpectedly accepted")
         self.assertEqual(source.read_bytes(), before)
 
+    def test_import_rejects_sqlite_triggers_and_views_before_staging(self):
+        source = Path(self.temporary.name) / "schema-objects.ps2tdb"
+        with app.SQLiteCatalog(source) as incoming:
+            incoming.import_records([self.record(id="source-texture", related=[])])
+            incoming.connection.execute(
+                "CREATE TRIGGER untrusted_import_trigger AFTER INSERT ON textures "
+                "BEGIN SELECT catalog_file_available('/path/not-to-be-probed'); "
+                "UPDATE textures SET description='trigger ran' "
+                "WHERE id='source-texture'; END"
+            )
+            incoming.connection.execute(
+                "CREATE VIEW untrusted_import_view AS "
+                "SELECT description FROM textures"
+            )
+            incoming.connection.execute("PRAGMA user_version = 3")
+            incoming.connection.commit()
+        before = source.read_bytes()
+
+        calls = []
+        original_file_available = app.SQLiteCatalog._file_available
+
+        def track_file_available(catalog, path):
+            calls.append(path)
+            return original_file_available(catalog, path)
+
+        with (
+            patch.object(app.SQLiteCatalog, "_file_available", track_file_available),
+            self.assertRaisesRegex(ValueError, "trigger/view"),
+        ):
+            with app.TextureDatabaseApp._staged_sqlite_catalog(source):
+                self.fail("SQLite with trigger/view schema objects was accepted")
+
+        self.assertEqual(source.read_bytes(), before)
+        self.assertEqual(calls, [])
+        with sqlite3.connect(source) as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT description FROM textures WHERE id='source-texture'"
+                ).fetchone()[0],
+                "Original description",
+            )
+
+    def test_import_rejects_unsafe_table_and_index_ddl(self):
+        unsafe_objects = (
+            (
+                "check-function-plain",
+                "CREATE TABLE unsafe_check(value TEXT "
+                "CHECK(catalog_file_available(value)))",
+            ),
+            (
+                "check-function-double-quoted",
+                'CREATE TABLE unsafe_check(value TEXT '
+                'CHECK("catalog_file_available"/**/(\'/etc/passwd\')))',
+            ),
+            (
+                "check-function-bracket-quoted",
+                "CREATE TABLE unsafe_check(value TEXT "
+                "CHECK([catalog_file_available]/**/('/etc/passwd')))",
+            ),
+            (
+                "check-function-backtick-quoted",
+                "CREATE TABLE unsafe_check(value TEXT "
+                "CHECK(`catalog_file_available`/**/('/etc/passwd')))",
+            ),
+            (
+                "generated-column",
+                "CREATE TABLE unsafe_generated(value TEXT, derived TEXT "
+                "GENERATED ALWAYS AS(length(value)) STORED)",
+            ),
+            (
+                "expression-index",
+                "CREATE INDEX unsafe_expression ON textures(length(description))",
+            ),
+            (
+                "partial-index",
+                "CREATE INDEX unsafe_partial ON textures(description) "
+                "WHERE description IS NOT NULL",
+            ),
+        )
+        for label, ddl in unsafe_objects:
+            with self.subTest(schema=label):
+                source = Path(self.temporary.name) / f"{label}.ps2tdb"
+                with app.SQLiteCatalog(source) as incoming:
+                    incoming.import_records([self.record(
+                        id=f"source-{label}", related=[],
+                    )])
+                    incoming.connection.execute(ddl)
+                    incoming.connection.execute("PRAGMA user_version = 3")
+                    incoming.connection.commit()
+                before = source.read_bytes()
+                calls = []
+                original_file_available = app.SQLiteCatalog._file_available
+
+                def track_file_available(catalog, path):
+                    calls.append(path)
+                    return original_file_available(catalog, path)
+
+                with (
+                    patch.object(app.SQLiteCatalog, "_file_available", track_file_available),
+                    self.assertRaises(ValueError),
+                ):
+                    with app.TextureDatabaseApp._staged_sqlite_catalog(source):
+                        self.fail(f"unsafe {label} schema was accepted")
+                self.assertEqual(source.read_bytes(), before)
+                self.assertEqual(calls, [])
+
+    def test_import_accepts_canonical_older_sqlite_schemas_without_source_mutation(self):
+        for version in (1, 2, 3, 4):
+            with self.subTest(version=version):
+                source = Path(self.temporary.name) / f"version-{version}.ps2tdb"
+                with app.SQLiteCatalog(source) as incoming:
+                    incoming.import_records([self.record(
+                        id=f"version-{version}-texture", related=[],
+                    )])
+                    incoming.register_contributor("legacy-curator", "Legacy Curator")
+                    incoming.record_revision(
+                        f"version-{version}-texture",
+                        {"description": "Historical note"},
+                        "legacy-curator",
+                    )
+                    connection = incoming.connection
+                    connection.execute("PRAGMA foreign_keys = OFF")
+                    for table in (
+                        "entity_revisions", "entity_search_terms", "entity_categories",
+                        "texture_categories", "texture_entity_associations",
+                        "entity_relationships", "entity_games", "entity_aliases",
+                        "entities", "categories", "entity_relation_types",
+                        "texture_roles", "entity_types",
+                    ):
+                        connection.execute(f"DROP TABLE {table}")
+                    if version == 1:
+                        connection.execute("DROP INDEX textures_path_key_idx")
+                    if version < 3:
+                        connection.execute("DROP INDEX textures_replacement_target_idx")
+                    if version == 1:
+                        connection.execute("ALTER TABLE textures DROP COLUMN local_path_key")
+                    if version < 4:
+                        connection.execute(
+                            "ALTER TABLE textures DROP COLUMN pcsx2_identifier_explicit"
+                        )
+                    connection.execute(f"PRAGMA user_version = {version}")
+                    connection.commit()
+                before = source.read_bytes()
+
+                with app.TextureDatabaseApp._staged_sqlite_catalog(source) as staged:
+                    self.assertEqual(
+                        staged.connection.execute("PRAGMA user_version").fetchone()[0],
+                        app.SCHEMA_VERSION,
+                    )
+                    texture = staged.get_texture(f"version-{version}-texture")
+                    self.assertEqual(texture["description"], "Original description")
+                    self.assertTrue(texture["pcsx2_identifier_explicit"])
+                    self.assertEqual(
+                        staged.revision_history(f"version-{version}-texture")[0][
+                            "contributor_id"
+                        ],
+                        "legacy-curator",
+                    )
+                self.assertEqual(source.read_bytes(), before)
+
+                with app.SQLiteCatalog(source) as migrated:
+                    self.assertEqual(
+                        migrated.connection.execute("PRAGMA user_version").fetchone()[0],
+                        app.SCHEMA_VERSION,
+                    )
+                migrated_source = source.read_bytes()
+                with app.TextureDatabaseApp._staged_sqlite_catalog(source) as staged:
+                    self.assertEqual(
+                        staged.connection.execute("PRAGMA user_version").fetchone()[0],
+                        app.SCHEMA_VERSION,
+                    )
+                    self.assertEqual(
+                        staged.get_texture(f"version-{version}-texture")["description"],
+                        "Original description",
+                    )
+                    self.assertEqual(
+                        staged.revision_history(f"version-{version}-texture")[0][
+                            "contributor_id"
+                        ],
+                        "legacy-curator",
+                    )
+                self.assertEqual(source.read_bytes(), migrated_source)
+
     def test_sqlite_merge_rolls_back_after_injected_insert_failure(self):
         source = Path(self.temporary.name) / "rollback-source.ps2tdb"
         with app.SQLiteCatalog(source) as incoming:
@@ -1838,6 +2021,232 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             decisions["incoming"]["fields"],
             {"description": "incoming", "tags": "combine", "folder": "combine"},
         )
+
+    def test_entity_conflict_dialog_applies_identity_choices_per_entity(self):
+        comparison = {
+            "encyclopedia": {
+                "differences": [{
+                    "incoming_id": "incoming-same-id",
+                    "current_id": "current-same-id",
+                    "name": "Existing character",
+                    "entity_type_id": "character",
+                    "current": (
+                        "character", "Existing character", "Old description",
+                        "confirmed", "{}",
+                    ),
+                    "incoming": (
+                        "character", "Incoming character", "New description",
+                        "pending", '{"source":"community"}',
+                    ),
+                }],
+                "ambiguous": [{
+                    "incoming_id": "incoming-ambiguous",
+                    "name": "Village",
+                    "entity_type_id": "location",
+                    "candidate_ids": ["village-a", "village-b"],
+                    "candidate_count": 2,
+                }],
+            },
+        }
+
+        def all_widgets(widget):
+            found = [widget]
+            for child in widget.winfo_children():
+                found.extend(all_widgets(child))
+            return found
+
+        def resolve_dialog():
+            window = next(
+                child for child in self.root.winfo_children()
+                if isinstance(child, app.tk.Toplevel)
+                and child.title() == "Resolve encyclopedia entities"
+            )
+            widgets = all_widgets(window)
+            tree = next(widget for widget in widgets if isinstance(widget, app.ttk.Treeview))
+            chooser = next(widget for widget in widgets if isinstance(widget, app.ttk.Combobox))
+            buttons = {widget.cget("text"): widget for widget in widgets
+                       if isinstance(widget, app.ttk.Button)}
+
+            first_options = chooser.cget("values")
+            self.assertEqual(len(first_options), 1)
+            chooser.set(first_options[0])
+            buttons["Apply choice to selected entity"].invoke()
+
+            tree.selection_set("entity-1")
+            self.root.update()
+            add_choice = (
+                "Keep both: add incoming separately (preserves incoming fields)"
+            )
+            self.assertIn(add_choice, chooser.cget("values"))
+            chooser.set(add_choice)
+            buttons["Apply choice to selected entity"].invoke()
+            buttons["Continue merge"].invoke()
+
+        self.root.after(50, resolve_dialog)
+        choices = self.window._resolve_sqlite_entity_conflicts(comparison)
+        self.assertEqual(
+            choices,
+            {
+                "incoming-same-id": {
+                    "action": "keep", "target_id": "current-same-id",
+                },
+                "incoming-ambiguous": {"action": "add"},
+            },
+        )
+
+    def test_entity_conflict_dialog_cancel_returns_none(self):
+        comparison = {
+            "encyclopedia": {
+                "differences": [{
+                    "incoming_id": "incoming",
+                    "current_id": "current",
+                    "name": "Character",
+                    "entity_type_id": "character",
+                    "current": ("character", "Character", "Old", "confirmed", "{}"),
+                    "incoming": ("character", "Character", "New", "pending", "{}"),
+                }],
+                "ambiguous": [],
+            },
+        }
+
+        def cancel_dialog():
+            window = next(
+                child for child in self.root.winfo_children()
+                if isinstance(child, app.tk.Toplevel)
+                and child.title() == "Resolve encyclopedia entities"
+            )
+            button = next(
+                widget for widget in all_widgets(window)
+                if isinstance(widget, app.ttk.Button) and widget.cget("text") == "Cancel"
+            )
+            button.invoke()
+
+        def all_widgets(widget):
+            found = [widget]
+            for child in widget.winfo_children():
+                found.extend(all_widgets(child))
+            return found
+
+        self.root.after(50, cancel_dialog)
+        self.assertIsNone(self.window._resolve_sqlite_entity_conflicts(comparison))
+
+    def test_entity_review_dialog_paginates_conflicts_and_preserves_choice_state(self):
+        comparison = {
+            "encyclopedia": {
+                "differences": [],
+                "ambiguous": [{
+                    "incoming_id": f"incoming-{index}",
+                    "name": f"Entity {index}",
+                    "entity_type_id": "character",
+                    "candidate_ids": [f"candidate-{index}"],
+                    "candidate_count": 1,
+                } for index in range(51)],
+            },
+        }
+
+        def all_widgets(widget):
+            found = [widget]
+            for child in widget.winfo_children():
+                found.extend(all_widgets(child))
+            return found
+
+        def navigate_dialog():
+            window = next(
+                child for child in self.root.winfo_children()
+                if isinstance(child, app.tk.Toplevel)
+                and child.title() == "Resolve encyclopedia entities"
+            )
+            widgets = all_widgets(window)
+            tree = next(widget for widget in widgets if isinstance(widget, app.ttk.Treeview))
+            chooser = next(widget for widget in widgets if isinstance(widget, app.ttk.Combobox))
+            buttons = {widget.cget("text"): widget for widget in widgets
+                       if isinstance(widget, app.ttk.Button)}
+            self.assertIn(
+                "Accepting incoming fields onto a matched entity is not supported",
+                next(widget.cget("text") for widget in widgets
+                     if isinstance(widget, app.ttk.Label)
+                     and "Accepting incoming fields" in widget.cget("text")),
+            )
+            add_choice = "Keep both: add incoming separately (preserves incoming fields)"
+            chooser.set(add_choice)
+            buttons["Apply choice to selected entity"].invoke()
+            buttons["Next →"].invoke()
+            self.assertEqual(tree.get_children(), ("entity-50",))
+            status_label = next(
+                widget for widget in widgets
+                if isinstance(widget, app.ttk.Label) and widget.cget("textvariable")
+            )
+            self.assertEqual(
+                window.getvar(status_label.cget("textvariable")),
+                "Entities 51–51 of 51",
+            )
+            buttons["← Previous"].invoke()
+            self.assertEqual(
+                tree.item("entity-0", "values")[2],
+                add_choice,
+            )
+            buttons["Cancel"].invoke()
+
+        self.root.after(50, navigate_dialog)
+        self.assertIsNone(self.window._resolve_sqlite_entity_conflicts(comparison))
+
+    def test_truncated_encyclopedia_review_blocks_resolution(self):
+        comparisons = (
+            {"encyclopedia": {"details_truncated": True}},
+            {"encyclopedia": {"ambiguous": [{
+                "candidate_count": 21,
+                "candidate_ids": [f"candidate-{index}" for index in range(20)],
+            }]}},
+        )
+        with patch.object(app.messagebox, "showwarning") as warning:
+            for comparison in comparisons:
+                self.assertIsNone(self.window._resolve_sqlite_entity_conflicts(comparison))
+        self.assertEqual(warning.call_count, 2)
+        self.assertIn("cannot page through every", warning.call_args.args[1])
+
+    def test_comparison_preview_includes_encyclopedia_counts_and_field_values(self):
+        comparison = {
+            "new_count": 0, "shared_count": 0, "different_count": 0,
+            "ambiguous_count": 0, "new_textures": [], "differences": [], "ambiguous": [],
+            "encyclopedia": {
+                "new_count": 1, "shared_count": 0, "different_count": 1,
+                "ambiguous_count": 1, "source_metadata_counts": {"entities": 2},
+                "new_entities": [{
+                    "incoming_id": "new-entity", "name": "Forest",
+                    "entity_type_id": "location",
+                }],
+                "differences": [{
+                    "incoming_id": "incoming", "current_id": "current",
+                    "name": "Hero", "current": (
+                        "character", "Hero", "Existing bio", "confirmed", "{}",
+                    ), "incoming": (
+                        "character", "Hero", "Incoming bio", "pending", "{}",
+                    ),
+                }],
+                "ambiguous": [{
+                    "incoming_id": "ambiguous", "name": "Castle",
+                    "candidate_ids": ["castle-a"], "candidate_count": 1,
+                }],
+                "details_truncated": False,
+            },
+        }
+        window = self.window._show_database_comparison(comparison)
+        self.addCleanup(window.destroy)
+        def all_widgets(widget):
+            found = [widget]
+            for child in widget.winfo_children():
+                found.extend(all_widgets(child))
+            return found
+
+        text = next(
+            widget for widget in all_widgets(window) if isinstance(widget, app.tk.Text)
+        )
+        content = text.get("1.0", "end")
+        for expected in (
+            "Encyclopedia entities:", "New: 1", "Metadata records",
+            "Forest", "Incoming bio", "Existing bio", "Castle", "castle-a",
+        ):
+            self.assertIn(expected, content)
 
     def test_open_edit_save_reopen_preserves_unrelated_sqlite_metadata(self):
         source = Path(self.temporary.name) / "source.ps2tdb"
@@ -2211,7 +2620,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.window._encyclopedia_open_related()
         self.assertEqual(self.window._encyclopedia_entity_id, second)
 
-    def test_scoped_encyclopedia_export_preserves_attribution_and_blocks_lossy_gui_merge(self):
+    def test_scoped_encyclopedia_export_and_gui_merge_preserve_entity_data(self):
         source = self.window.sqlite_catalog
         source.import_records([self.record(id="shared", related=[])])
         source.register_contributor("entity-curator", "Entity Curator")
@@ -2277,11 +2686,17 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             patch.object(self.window, "_show_database_comparison", return_value=preview),
             patch.object(self.window.root, "wait_window"),
             patch.object(self.window, "_resolve_sqlite_merge_conflicts", return_value={}),
+            patch.object(
+                self.window, "_resolve_sqlite_entity_conflicts",
+                return_value={house: {"action": "keep", "target_id": house}},
+            ),
             patch.object(app.messagebox, "askyesno", return_value=True),
             patch.object(app.messagebox, "showerror") as showerror,
+            patch.object(app.messagebox, "showinfo"),
         ):
             self.window.merge_database()
-        self.assertIn("cannot yet preserve", showerror.call_args.args[1])
+        showerror.assert_not_called()
+        self.assertEqual(source.get_entity(house)["name"], "House")
         self.assertEqual(
             source.connection.execute("SELECT COUNT(*) FROM entities").fetchone()[0], before
         )

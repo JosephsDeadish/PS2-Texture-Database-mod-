@@ -1,0 +1,798 @@
+from contextlib import contextmanager
+import hashlib
+import tkinter as tk
+from tkinter import ttk
+import unittest
+from pathlib import Path
+import shutil
+import tempfile
+import uuid
+from unittest.mock import Mock, patch
+
+import app
+from app import TextureDatabaseApp
+from database import SQLiteCatalog
+
+
+def logical_snapshot(catalog):
+    table_names = [
+        row["name"] for row in catalog.connection.execute(
+            """SELECT name FROM sqlite_master
+               WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"""
+        )
+    ]
+    return {
+        table: tuple(
+            tuple(row) for row in catalog.connection.execute(f'SELECT * FROM "{table}"')
+        )
+        for table in table_names
+    }
+
+
+class CommunityEncyclopediaMergeTests(unittest.TestCase):
+    def setUp(self):
+        self.current = SQLiteCatalog(":memory:")
+        self.incoming = SQLiteCatalog(":memory:")
+        # Keep SQLite in-memory while giving merge_from distinct catalog identities.
+        self.current.filename = "independent-current-memory-catalog"
+        self.incoming.filename = "independent-incoming-memory-catalog"
+        self.addCleanup(self.incoming.close)
+        self.addCleanup(self.current.close)
+
+    @staticmethod
+    def texture_record(texture_id, filename, identifier, **overrides):
+        record = {
+            "id": texture_id,
+            "game": "Community Test Game",
+            "game_serial": "SLUS-12345",
+            "file_name": filename,
+            "pcsx2_identifier": identifier,
+            "pcsx2_identifier_explicit": True,
+            "description": "Stone wall",
+            "tags": ["stone", "wall"],
+            "path": "",
+            "related": [],
+        }
+        record.update(overrides)
+        return record
+
+    @staticmethod
+    def logical_snapshot(catalog):
+        return logical_snapshot(catalog)
+
+    def build_encyclopedia_contributions(self):
+        shared_current = self.texture_record(
+            "current-shared", "shared-wall.png", "shared-wall-target",
+            path="/local/catalog/shared-wall.png",
+        )
+        shared_incoming = self.texture_record(
+            "incoming-shared", "shared-wall.png", "shared-wall-target",
+            path="/source/private/shared-wall.png",
+        )
+        self.current.import_records([shared_current])
+        self.incoming.import_records([
+            shared_incoming,
+            self.texture_record(
+                "incoming-interior-texture", "interior-wall.png", "interior-wall-target",
+                path="/source/private/interior-wall.png",
+            ),
+        ])
+
+        self.current.register_contributor("local-curator", "Local Curator")
+        self.current_entity = self.current.create_entity(
+            "The Keep",
+            "Other",
+            description="Recipient's established description",
+            aliases=("Old Keep",),
+            game_identity=("serial", "SLUS-12345"),
+            confirmation_status="confirmed",
+            contributor_id="local-curator",
+        )
+
+        self.incoming.register_contributor("community-curator", "Community Curator")
+        incoming_keep = self.incoming.create_entity(
+            "The Keep",
+            "Other",
+            description="An independently cataloged keep",
+            aliases=("Stone Keep",),
+            game_identity=("serial", "SLUS-12345"),
+            confirmation_status="suggested",
+            contributor_id="community-curator",
+        )
+        incoming_alternate_identity = self.incoming.create_entity(
+            "The Keep",
+            "Other",
+            description="A separately cataloged interpretation",
+            aliases=("Second Keep",),
+            game_identity=("serial", "SLUS-12345"),
+            confirmation_status="suggested",
+            contributor_id="community-curator",
+        )
+        interior = self.incoming.create_entity(
+            "Keep interior",
+            "Other",
+            description="The inner stone hall",
+            game_identity=("serial", "SLUS-12345"),
+            confirmation_status="confirmed",
+            contributor_id="community-curator",
+        )
+        exterior = self.incoming.create_entity(
+            "Keep exterior",
+            "Other",
+            description="The outer stone wall",
+            game_identity=("serial", "SLUS-12345"),
+            confirmation_status="confirmed",
+            contributor_id="community-curator",
+        )
+        category = self.incoming.add_category(
+            "Architecture", description="Built structures",
+        )
+        subcategory = self.incoming.add_category(
+            "Stonework", parent_id=category, description="Stone surfaces",
+        )
+        self.incoming.assign_entity_category(incoming_keep, category)
+        self.incoming.assign_entity_category(interior, subcategory)
+        self.incoming.assign_entity_category(exterior, subcategory)
+        self.incoming.add_entity_relationship(
+            incoming_keep, interior, "contains",
+            metadata={"evidence": "interior plan"},
+        )
+        self.incoming.add_entity_relationship(
+            incoming_keep, exterior, "contains",
+            metadata={"evidence": "exterior photograph"},
+        )
+
+        self.incoming.associate_texture(
+            "incoming-shared", incoming_keep, role="Masonry",
+            usage_context="exterior", confirmation_status="confirmed",
+            metadata={"surface": "outer wall"}, contributor_id="community-curator",
+        )
+        self.incoming.associate_texture(
+            "incoming-shared", interior, role="Wall surface",
+            usage_context="interior", confirmation_status="confirmed",
+            metadata={"surface": "inner hall"}, contributor_id="community-curator",
+        )
+        self.incoming.associate_texture(
+            "incoming-shared", exterior, role="Wall surface",
+            usage_context="exterior", confirmation_status="suggested",
+            metadata={"surface": "outer face"}, contributor_id="community-curator",
+        )
+        self.incoming.associate_texture(
+            "incoming-interior-texture", interior, role="Wall surface",
+            usage_context="interior", confirmation_status="confirmed",
+            metadata={"placement": "north wall"}, contributor_id="community-curator",
+        )
+        self.incoming.set_texture_category(
+            "incoming-shared", subcategory,
+            confirmation_status="confirmed", contributor_id="community-curator",
+        )
+        self.incoming.set_texture_category(
+            "incoming-interior-texture", subcategory,
+            confirmation_status="suggested", contributor_id="community-curator",
+        )
+        self.incoming.record_revision(
+            "incoming-shared", {"note": "Shared masonry texture submitted"},
+            contributor_id="community-curator", moderation_status="accepted",
+        )
+        return {
+            "incoming_keep": incoming_keep,
+            "incoming_alternate_identity": incoming_alternate_identity,
+            "interior": interior,
+            "exterior": exterior,
+            "category": category,
+            "subcategory": subcategory,
+            "shared_current": "current-shared",
+            "shared_incoming": "incoming-shared",
+        }
+
+    def test_merge_maps_independent_entities_and_preserves_classification_and_provenance(self):
+        identities = self.build_encyclopedia_contributions()
+        source_before = self.logical_snapshot(self.incoming)
+        source_paths = {
+            texture_id: self.incoming.get_texture(texture_id)["path"]
+            for texture_id in ("incoming-shared", "incoming-interior-texture")
+        }
+
+        comparison = self.current.compare(self.incoming)
+        encyclopedia = comparison["encyclopedia"]
+        self.assertEqual(encyclopedia["ambiguous_count"], 2)
+        self.assertEqual(
+            {entry["incoming_id"] for entry in encyclopedia["ambiguous"]},
+            {identities["incoming_keep"], identities["incoming_alternate_identity"]},
+        )
+        self.assertEqual(encyclopedia["new_count"], 2)
+
+        choices = {
+            identities["incoming_keep"]: {
+                "action": "keep",
+                "target_id": self.current_entity,
+            },
+            identities["incoming_alternate_identity"]: {"action": "add"},
+        }
+        first_counts = self.current.merge_from(
+            self.incoming, entity_choices=choices,
+        )
+
+        self.assertEqual(first_counts["added"], 1)
+        self.assertEqual(first_counts["unresolved"], 0)
+        self.assertEqual(
+            self.current.get_entity(self.current_entity)["description"],
+            "Recipient's established description",
+        )
+        self.assertEqual(
+            self.current.get_entity(identities["incoming_alternate_identity"])["description"],
+            "A separately cataloged interpretation",
+        )
+        self.assertEqual(
+            self.current.get_texture("current-shared")["path"],
+            "/local/catalog/shared-wall.png",
+        )
+        self.assertEqual(
+            self.current.get_texture("incoming-interior-texture")["path"],
+            "",
+        )
+        self.assertEqual(
+            {entity["name"] for entity in self.current.get_entity(self.current_entity)["relationships"]},
+            {"Keep interior", "Keep exterior"},
+        )
+        relationship_metadata = self.current.connection.execute(
+            """SELECT metadata_json FROM entity_relationships
+               WHERE source_entity_id=? AND target_entity_id=? AND relation_type='contains'""",
+            (self.current_entity, identities["interior"]),
+        ).fetchone()
+        self.assertIn("interior plan", relationship_metadata["metadata_json"])
+        self.assertCountEqual(
+            self.current.get_entity(self.current_entity)["aliases"],
+            ["Old Keep", "Stone Keep"],
+        )
+
+        interior = self.current.get_entity(identities["interior"])
+        exterior = self.current.get_entity(identities["exterior"])
+        self.assertEqual(interior["categories"][0]["name"], "Stonework")
+        self.assertEqual(exterior["categories"][0]["name"], "Stonework")
+        self.assertEqual(
+            self.current.entity_texture_contexts(identities["interior"]),
+            ["interior"],
+        )
+        self.assertEqual(
+            self.current.entity_texture_contexts(identities["exterior"]),
+            ["exterior"],
+        )
+        interior_rows, interior_count = self.current.query_entity_textures(
+            identities["interior"], usage_context="interior",
+        )
+        self.assertEqual(interior_count, 2)
+        self.assertEqual(
+            {row["id"] for row in interior_rows},
+            {"current-shared", "incoming-interior-texture"},
+        )
+        shared_links = self.current.texture_entities("current-shared")
+        self.assertEqual(
+            {row["name"] for row in shared_links},
+            {"The Keep", "Keep interior", "Keep exterior"},
+        )
+        self.assertEqual(
+            {row["role"] for row in shared_links},
+            {"Masonry", "Wall surface"},
+        )
+
+        category_ids = {
+            row["name"]: row["id"] for row in self.current.categories()
+        }
+        self.assertIn("Architecture", category_ids)
+        stonework = next(
+            row for row in self.current.categories() if row["name"] == "Stonework"
+        )
+        self.assertEqual(stonework["parent_id"], category_ids["Architecture"])
+        self.assertEqual(
+            tuple(self.current.connection.execute(
+                """SELECT c.name,tc.confirmation_status,tc.contributor_id
+                   FROM texture_categories tc JOIN categories c ON c.id=tc.category_id
+                   WHERE tc.texture_id='current-shared'"""
+            ).fetchone()),
+            ("Stonework", "confirmed", "community-curator"),
+        )
+        association = self.current.connection.execute(
+            """SELECT confirmation_status,contributor_id,metadata_json
+               FROM texture_entity_associations
+               WHERE texture_id='current-shared' AND entity_id=? AND usage_context='interior'""",
+            (identities["interior"],),
+        ).fetchone()
+        self.assertEqual(association["confirmation_status"], "confirmed")
+        self.assertEqual(association["contributor_id"], "community-curator")
+        self.assertIn("inner hall", association["metadata_json"])
+        revisions = self.current.revision_history("current-shared")
+        self.assertEqual(
+            [(revision["contributor_id"], revision["moderation_status"])
+             for revision in revisions],
+            [("community-curator", "accepted")],
+        )
+        entity_revision = self.current.connection.execute(
+            """SELECT contributor_id FROM entity_revisions
+               WHERE entity_id=? ORDER BY revision DESC LIMIT 1""",
+            (identities["interior"],),
+        ).fetchone()
+        self.assertEqual(entity_revision["contributor_id"], "community-curator")
+
+        first_association_count = self.current.connection.execute(
+            "SELECT COUNT(*) FROM texture_entity_associations"
+        ).fetchone()[0]
+        first_entity_revision_count = self.current.connection.execute(
+            "SELECT COUNT(*) FROM entity_revisions"
+        ).fetchone()[0]
+        destination_after_first_merge = self.logical_snapshot(self.current)
+        second_counts = self.current.merge_from(
+            self.incoming,
+            entity_choices={
+                identities["incoming_keep"]: {
+                    "action": "keep",
+                    "target_id": self.current_entity,
+                },
+                identities["incoming_alternate_identity"]: {
+                    "action": "keep",
+                    "target_id": identities["incoming_alternate_identity"],
+                },
+            },
+        )
+        self.assertEqual(second_counts["added"], 0)
+        self.assertEqual(second_counts["unresolved"], 0)
+        self.assertEqual(
+            self.current.connection.execute(
+                "SELECT COUNT(*) FROM texture_entity_associations"
+            ).fetchone()[0],
+            first_association_count,
+        )
+        self.assertEqual(
+            self.current.connection.execute(
+                "SELECT COUNT(*) FROM entity_revisions"
+            ).fetchone()[0],
+            first_entity_revision_count,
+        )
+        self.assertEqual(
+            self.logical_snapshot(self.current),
+            destination_after_first_merge,
+        )
+        self.assertEqual(self.logical_snapshot(self.incoming), source_before)
+        self.assertEqual(
+            {texture_id: self.incoming.get_texture(texture_id)["path"]
+             for texture_id in source_paths},
+            source_paths,
+        )
+
+    def test_unresolved_entity_conflict_rolls_back_prior_texture_and_vocabulary_changes(self):
+        self.current.import_records([
+            self.texture_record("local-texture", "local.png", "local-target"),
+        ])
+        self.incoming.import_records([
+            self.texture_record(
+                "incoming-texture", "incoming.png", "incoming-target",
+                folder="New community folder",
+            ),
+        ])
+        self.current.create_entity("The Keep", "Other", description="Local identity")
+        self.incoming.register_contributor("incoming-curator", "Incoming Curator")
+        self.incoming.create_entity(
+            "The Keep", "Other", description="Conflicting independent identity",
+            contributor_id="incoming-curator",
+        )
+        self.incoming.add_category("New community category")
+        source_before = self.logical_snapshot(self.incoming)
+        texture_count_before = self.current.table_count("textures")
+        category_count_before = self.current.connection.execute(
+            "SELECT COUNT(*) FROM categories"
+        ).fetchone()[0]
+        folder_names_before = self.current.folders()
+
+        with self.assertRaisesRegex(ValueError, "Unresolved encyclopedia entity"):
+            self.current.merge_from(self.incoming)
+
+        self.assertEqual(self.current.table_count("textures"), texture_count_before)
+        self.assertEqual(
+            self.current.connection.execute("SELECT COUNT(*) FROM categories").fetchone()[0],
+            category_count_before,
+        )
+        self.assertEqual(self.current.folders(), folder_names_before)
+        self.assertIsNone(self.current.get_texture("incoming-texture"))
+        self.assertEqual(
+            self.current.connection.execute("SELECT COUNT(*) FROM contributors").fetchone()[0],
+            0,
+        )
+        self.assertEqual(self.logical_snapshot(self.incoming), source_before)
+
+
+class EncyclopediaMergeDialogTests(unittest.TestCase):
+    def test_real_tk_dialog_returns_explicit_keep_and_add_decisions(self):
+        if app.tk is None:
+            self.skipTest("Tk is unavailable")
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest("Tk display is unavailable")
+        self.addCleanup(root.destroy)
+        root.withdraw()
+
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        window.root = root
+        comparison = {
+            "encyclopedia": {
+                "differences": [],
+                "ambiguous": [
+                    {
+                        "incoming_id": "incoming-keep",
+                        "name": "The Keep",
+                        "entity_type_id": "type-place",
+                        "candidate_ids": ["existing-keep"],
+                    },
+                    {
+                        "incoming_id": "incoming-add",
+                        "name": "The Other Keep",
+                        "entity_type_id": "type-place",
+                        "candidate_ids": ["existing-other"],
+                    },
+                ],
+            },
+        }
+        callback_errors = []
+
+        def descendants(parent):
+            for child in parent.winfo_children():
+                yield child
+                yield from descendants(child)
+
+        def make_choices():
+            try:
+                dialogs = [
+                    child for child in root.winfo_children()
+                    if isinstance(child, tk.Toplevel)
+                    and child.title() == "Resolve encyclopedia entities"
+                ]
+                if not dialogs:
+                    root.after(10, make_choices)
+                    return
+                dialog = dialogs[0]
+                tree = next(
+                    widget for widget in descendants(dialog) if isinstance(widget, ttk.Treeview)
+                )
+                chooser = next(
+                    widget for widget in descendants(dialog) if isinstance(widget, ttk.Combobox)
+                )
+                buttons = {
+                    widget.cget("text"): widget
+                    for widget in descendants(dialog) if isinstance(widget, ttk.Button)
+                }
+
+                for item_id, expected in (
+                    ("entity-0", ("existing-keep", None)),
+                    ("entity-1", (None, "Keep both: add incoming separately")),
+                ):
+                    tree.selection_set(item_id)
+                    root.update()
+                    choices = chooser.cget("values")
+                    expected_choice = next(
+                        (
+                            value for value in choices
+                            if (
+                                expected[0] is not None
+                                and "Keep existing" in value
+                                and expected[0] in value
+                            ) or (
+                                expected[1] is not None
+                                and value.startswith(expected[1])
+                            )
+                        ),
+                        None,
+                    )
+                    if expected_choice is None:
+                        raise AssertionError(
+                            f"Missing dialog resolution {expected}; available={choices}"
+                        )
+                    chooser.set(expected_choice)
+                    buttons["Apply choice to selected entity"].invoke()
+                buttons["Continue merge"].invoke()
+            except BaseException as error:
+                callback_errors.append(error)
+                for child in root.winfo_children():
+                    if isinstance(child, tk.Toplevel):
+                        child.destroy()
+
+        root.after(10, make_choices)
+        result = window._resolve_sqlite_entity_conflicts(comparison)
+        self.assertEqual(callback_errors, [])
+        self.assertEqual(result, {
+            "incoming-keep": {"action": "keep", "target_id": "existing-keep"},
+            "incoming-add": {"action": "add"},
+        })
+
+
+class EncyclopediaMergeGuiEndToEndTests(unittest.TestCase):
+    def setUp(self):
+        self.project_root = Path(__file__).resolve().parent
+        self.file_prefix = f".community-encyclopedia-e2e-{uuid.uuid4().hex}"
+        self.destination_path = self.project_root / f"{self.file_prefix}-catalog.ps2tdb"
+        self.working_path = self.project_root / f"{self.file_prefix}-working.ps2tdb"
+        self.source_path = self.project_root / f"{self.file_prefix}-source.ps2tdb"
+        self.addCleanup(self._remove_artifacts)
+
+    def _remove_artifacts(self):
+        for path in self.project_root.glob(f"{self.file_prefix}*"):
+            if path.is_dir():
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                path.unlink(missing_ok=True)
+
+    def test_merge_through_gui_then_save_and_reopen_keeps_source_unchanged(self):
+        if app.tk is None:
+            self.skipTest("Tk is unavailable")
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest("Tk display is unavailable")
+        self.addCleanup(root.destroy)
+
+        make_record = CommunityEncyclopediaMergeTests.texture_record
+        with SQLiteCatalog(self.destination_path) as original:
+            original.import_records([
+                make_record(
+                    "local-shared", "shared-wall.png", "shared-wall-target",
+                    path="/local/catalog/shared-wall.png",
+                ),
+            ])
+            original.register_contributor("local-curator", "Local Curator")
+            local_entity_id = original.create_entity(
+                "The Keep",
+                "Other",
+                description="Recipient's established description",
+                aliases=("Old Keep",),
+                game_identity=("serial", "SLUS-12345"),
+                confirmation_status="confirmed",
+                contributor_id="local-curator",
+            )
+            original.backup_to(self.working_path)
+
+        source = SQLiteCatalog(self.source_path)
+        source.import_records([
+            make_record(
+                "source-shared", "shared-wall.png", "shared-wall-target",
+                path="/private/source/shared-wall.png",
+            ),
+            make_record(
+                "source-only", "interior-wall.png", "interior-wall-target",
+                path="/private/source/interior-wall.png",
+            ),
+        ])
+        source.register_contributor("community-curator", "Community Curator")
+        source_entity_id = source.create_entity(
+            "The Keep",
+            "Other",
+            description="An independently created encyclopedia identity",
+            aliases=("Stone Keep",),
+            game_identity=("serial", "SLUS-12345"),
+            confirmation_status="suggested",
+            contributor_id="community-curator",
+        )
+        category_id = source.add_category("Architecture")
+        source.assign_entity_category(source_entity_id, category_id)
+        source.associate_texture(
+            "source-shared", source_entity_id, role="Wall surface",
+            usage_context="interior", confirmation_status="confirmed",
+            metadata={"placement": "inner hall"}, contributor_id="community-curator",
+        )
+        source.associate_texture(
+            "source-only", source_entity_id, role="Wall surface",
+            usage_context="interior", confirmation_status="confirmed",
+            metadata={"placement": "north wall"}, contributor_id="community-curator",
+        )
+        source.set_texture_category(
+            "source-shared", category_id,
+            confirmation_status="confirmed", contributor_id="community-curator",
+        )
+        source.record_revision(
+            "source-shared", {"note": "Community texture evidence"},
+            contributor_id="community-curator", moderation_status="accepted",
+        )
+        source_before = logical_snapshot(source)
+        source_shared_path = source.get_texture("source-shared")["path"]
+        source_only_path = source.get_texture("source-only")["path"]
+        source.close()
+        source_digest_before = hashlib.sha256(self.source_path.read_bytes()).hexdigest()
+
+        current = SQLiteCatalog(self.working_path)
+        self.addCleanup(current.close)
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        window.root = root
+        window._catalog = app.TextureCatalog()
+        window.sqlite_catalog = current
+        window._sqlite_compat_override = False
+        window._sqlite_dirty = False
+        window._sqlite_undo_history = []
+        window._sqlite_redo_history = []
+        window.database_path = self.destination_path
+        window._source_signature = TextureDatabaseApp._file_signature(self.destination_path)
+        window._confirm_detail_draft = Mock(return_value=True)
+        window._comparison_texts = set()
+        window.dark_mode = tk.BooleanVar(master=root, value=False)
+        window._attach_tooltip = Mock()
+        window._bind_copy_menu = Mock()
+        window.table = Mock()
+        window.table.selection.return_value = ()
+        window.folder_picker = Mock()
+        window.clear_details = Mock()
+        window.refresh = Mock()
+
+        callback_errors = []
+        dialog_steps = []
+
+        def descendants(parent):
+            for child in parent.winfo_children():
+                yield child
+                yield from descendants(child)
+
+        def drive_merge_dialogs():
+            try:
+                dialogs = [
+                    child for child in root.winfo_children()
+                    if isinstance(child, tk.Toplevel)
+                ]
+                comparison = next(
+                    (dialog for dialog in dialogs if dialog.title() == "Database comparison"),
+                    None,
+                )
+                if comparison is not None and "comparison" not in dialog_steps:
+                    if not comparison.winfo_ismapped():
+                        root.after(10, drive_merge_dialogs)
+                        return
+                    preview_text = next(
+                        widget for widget in descendants(comparison)
+                        if isinstance(widget, tk.Text)
+                    )
+                    self.assertIn("Encyclopedia entities:", preview_text.get("1.0", "end"))
+                    dialog_steps.append("comparison")
+                    comparison.destroy()
+                    root.after(10, drive_merge_dialogs)
+                    return
+
+                resolution = next(
+                    (
+                        dialog for dialog in dialogs
+                        if dialog.title() == "Resolve encyclopedia entities"
+                    ),
+                    None,
+                )
+                if resolution is not None and "resolution" not in dialog_steps:
+                    tree = next(
+                        widget for widget in descendants(resolution)
+                        if isinstance(widget, ttk.Treeview)
+                    )
+                    chooser = next(
+                        widget for widget in descendants(resolution)
+                        if isinstance(widget, ttk.Combobox)
+                    )
+                    buttons = {
+                        widget.cget("text"): widget
+                        for widget in descendants(resolution)
+                        if isinstance(widget, ttk.Button)
+                    }
+                    first_row = tree.get_children()[0]
+                    tree.selection_set(first_row)
+                    root.update()
+                    keep_choice = next(
+                        (
+                            value for value in chooser.cget("values")
+                            if "Keep existing" in value and local_entity_id in value
+                        ),
+                        None,
+                    )
+                    if keep_choice is None:
+                        raise AssertionError(
+                            f"No keep-existing choice for {local_entity_id}: "
+                            f"{chooser.cget('values')}"
+                        )
+                    chooser.set(keep_choice)
+                    apply_button = next(
+                        button for label, button in buttons.items()
+                        if label.startswith("Apply choice")
+                    )
+                    continue_button = next(
+                        button for label, button in buttons.items()
+                        if label.startswith("Continue merge")
+                    )
+                    apply_button.invoke()
+                    dialog_steps.append("resolution")
+                    continue_button.invoke()
+                    return
+
+                if len(dialog_steps) < 2:
+                    root.after(10, drive_merge_dialogs)
+            except BaseException as error:
+                callback_errors.append(error)
+                for child in root.winfo_children():
+                    if isinstance(child, tk.Toplevel):
+                        child.destroy()
+
+        project_temp_directory = self.project_root
+
+        @contextmanager
+        def local_staging_directory(prefix=""):
+            staging_path = project_temp_directory / (
+                f"{self.file_prefix}-stage-{uuid.uuid4().hex}"
+            )
+            staging_path.mkdir()
+            try:
+                yield str(staging_path)
+            finally:
+                shutil.rmtree(staging_path, ignore_errors=True)
+
+        root.after(10, drive_merge_dialogs)
+        with (
+            patch.object(app.filedialog, "askopenfilename", return_value=str(self.source_path)),
+            patch.object(app.messagebox, "askyesno", return_value=True),
+            patch.object(app.messagebox, "showinfo") as showinfo,
+            patch.object(app.messagebox, "showerror") as showerror,
+            patch.object(app.messagebox, "showwarning") as showwarning,
+            patch.object(app.tempfile, "TemporaryDirectory", side_effect=local_staging_directory),
+        ):
+            window._merge_sqlite_database()
+
+        self.assertEqual(callback_errors, [])
+        self.assertEqual(dialog_steps, ["comparison", "resolution"])
+        showerror.assert_not_called()
+        showwarning.assert_not_called()
+        showinfo.assert_called_once()
+        self.assertTrue(window.save_database())
+        current.close()
+
+        with SQLiteCatalog(self.destination_path) as reopened:
+            entity = reopened.get_entity(local_entity_id)
+            self.assertEqual(entity["description"], "Recipient's established description")
+            self.assertCountEqual(entity["aliases"], ["Old Keep", "Stone Keep"])
+            self.assertEqual([category["name"] for category in entity["categories"]],
+                             ["Architecture"])
+            contexts, context_count = reopened.query_entity_textures(
+                local_entity_id, usage_context="interior",
+            )
+            self.assertEqual(context_count, 2)
+            self.assertEqual(
+                {record["id"] for record in contexts},
+                {"local-shared", "source-only"},
+            )
+            shared_association = reopened.connection.execute(
+                """SELECT a.confirmation_status,a.contributor_id,a.usage_context,
+                          r.name AS role,a.metadata_json
+                   FROM texture_entity_associations a
+                   JOIN texture_roles r ON r.id=a.role_id
+                   WHERE a.texture_id='local-shared' AND a.entity_id=?""",
+                (local_entity_id,),
+            ).fetchone()
+            self.assertEqual(shared_association["confirmation_status"], "confirmed")
+            self.assertEqual(shared_association["contributor_id"], "community-curator")
+            self.assertEqual(shared_association["usage_context"], "interior")
+            self.assertEqual(shared_association["role"], "Wall surface")
+            self.assertIn("inner hall", shared_association["metadata_json"])
+            self.assertIsNone(reopened.get_entity(source_entity_id))
+            self.assertEqual(reopened.get_texture("local-shared")["path"],
+                             "/local/catalog/shared-wall.png")
+            self.assertEqual(reopened.get_texture("source-only")["path"], "")
+            self.assertEqual(
+                reopened.revision_history("local-shared")[0]["contributor_id"],
+                "community-curator",
+            )
+
+        source_after = SQLiteCatalog(self.source_path)
+        try:
+            self.assertEqual(logical_snapshot(source_after), source_before)
+            self.assertEqual(
+                source_after.get_texture("source-shared")["path"], source_shared_path,
+            )
+            self.assertEqual(
+                source_after.get_texture("source-only")["path"], source_only_path,
+            )
+        finally:
+            source_after.close()
+        self.assertEqual(
+            hashlib.sha256(self.source_path.read_bytes()).hexdigest(),
+            source_digest_before,
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

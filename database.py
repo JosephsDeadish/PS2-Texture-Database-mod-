@@ -255,6 +255,19 @@ class SQLiteCatalog:
         finally:
             target.close()
 
+    def _require_separate_export_destination(self, destination: Path) -> None:
+        source_filename = self.connection.execute("PRAGMA database_list").fetchone()["file"]
+        if not source_filename:
+            return
+        try:
+            same_path = os.path.samefile(destination, source_filename)
+        except (FileNotFoundError, OSError):
+            same_path = os.path.normcase(os.path.realpath(destination)) == os.path.normcase(
+                os.path.realpath(source_filename)
+            )
+        if same_path:
+            raise ValueError("An export must use a separate SQLite database file.")
+
     def __enter__(self) -> "SQLiteCatalog":
         return self
 
@@ -3213,6 +3226,50 @@ class SQLiteCatalog:
             ):
                 yield candidate
 
+    @staticmethod
+    def _validate_merge_source(other: "SQLiteCatalog") -> None:
+        # Do not evaluate source views, virtual tables, generated columns, or triggers.
+        if other.connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type IN ('view','trigger') LIMIT 1"
+        ).fetchone():
+            raise ValueError("A merge source cannot contain views or triggers.")
+        tables = (
+            "games", "game_titles", "textures", "texture_hashes", "visual_assets",
+            "visual_asset_textures", "texture_relationships", "search_terms", "folders",
+            "contributors", "record_revisions", "entity_types", "texture_roles",
+            "categories", "entities", "entity_aliases", "entity_games",
+            "entity_relation_types", "entity_relationships", "texture_entity_associations",
+            "texture_categories", "entity_categories", "entity_search_terms", "entity_revisions",
+        )
+        table_types = {
+            row["name"]: row["type"]
+            for row in other.connection.execute("PRAGMA table_list")
+            if row["schema"] == "main"
+        }
+        for table in tables:
+            if table_types.get(table) != "table" or any(
+                row["hidden"] for row in other.connection.execute(
+                    f"PRAGMA table_xinfo({table})"
+                )
+            ):
+                raise ValueError(f"Unsafe merge source table: {table}.")
+        if other.connection.execute("PRAGMA foreign_key_check").fetchone():
+            raise ValueError("Merge source contains broken references.")
+
+    @staticmethod
+    def _portable_merge_texture(record: dict[str, Any]) -> dict[str, Any]:
+        return {
+            **record, "path": "",
+            **{
+                field: _portable(record[field])
+                for field in (
+                    "description", "tags", "metadata", "transparency", "palette",
+                    "alpha_behavior", "alpha_notes", "game", "region", "revision",
+                    "source_kind", "folder",
+                )
+            },
+        }
+
     def compare(
         self, other: "SQLiteCatalog", detail_limit: int = 1000
     ) -> dict[str, Any]:
@@ -3225,6 +3282,7 @@ class SQLiteCatalog:
         """
         if not isinstance(other, SQLiteCatalog):
             raise TypeError("other must be an SQLiteCatalog.")
+        self._validate_merge_source(other)
         if detail_limit < 0:
             raise ValueError("detail_limit must be non-negative.")
         fields = (
@@ -3260,6 +3318,7 @@ class SQLiteCatalog:
         release_detail_limit = min(detail_limit, 20)
 
         for incoming in other._export_rows():
+            incoming = self._portable_merge_texture(incoming)
             exact: dict[str, Any] | None = None
             exact_count = 0
             candidate_count = 0
@@ -3334,7 +3393,7 @@ class SQLiteCatalog:
             assert exact is not None
             current = exact
             current_asset_metadata = self.visual_asset_metadata(current["id"])
-            incoming_asset_metadata = other.visual_asset_metadata(incoming["id"])
+            incoming_asset_metadata = _portable(other.visual_asset_metadata(incoming["id"]))
             shared_count += 1
             changed = []
             for field, label in fields:
@@ -3342,6 +3401,7 @@ class SQLiteCatalog:
                     left, right = current_asset_metadata, incoming_asset_metadata
                 else:
                     left, right = current[field], incoming[field]
+                left = _portable(left)
                 if field == "tags":
                     different = sorted(tag.casefold() for tag in left) != sorted(
                         tag.casefold() for tag in right
@@ -3380,6 +3440,7 @@ class SQLiteCatalog:
                         },
                     })
 
+        encyclopedia = self._compare_encyclopedia(other, detail_limit)
         return {
             "new_count": new_count,
             "shared_count": shared_count,
@@ -3388,13 +3449,153 @@ class SQLiteCatalog:
             "new_textures": _portable(new_textures),
             "differences": _portable(differences),
             "ambiguous": _portable(ambiguous),
+            "encyclopedia": encyclopedia,
             "details_truncated": (
                 new_count > len(new_textures)
                 or different_count > len(differences)
                 or ambiguous_count > len(ambiguous)
                 or nested_details_truncated
+                or encyclopedia["details_truncated"]
             ),
         }
+
+    def _entity_merge_candidates(
+        self, entity: sqlite3.Row, limit: int = 20, *, type_id: str | None = None,
+    ) -> tuple[int, list[sqlite3.Row]]:
+        parameters = (entity["id"], _portable(entity["name"]),
+                      type_id if type_id is not None else entity["entity_type_id"])
+        count = self.connection.execute(
+            """SELECT COUNT(*) FROM entities WHERE id=? OR
+               (name=? COLLATE NOCASE AND entity_type_id=?)""", parameters,
+        ).fetchone()[0]
+        candidates = list(self.connection.execute(
+            """SELECT * FROM entities WHERE id=? OR
+               (name=? COLLATE NOCASE AND entity_type_id=?) ORDER BY id LIMIT ?""",
+            (*parameters, limit),
+        ))
+        return count, candidates
+
+    @staticmethod
+    def _portable_entity_values(
+        entity: sqlite3.Row, *, type_id: str | None = None,
+    ) -> tuple[Any, ...]:
+        return (
+            type_id if type_id is not None else entity["entity_type_id"],
+            _portable(entity["name"]),
+            _portable(entity["description"]), entity["confirmation_status"],
+            _json(_portable(json.loads(entity["metadata_json"]))),
+        )
+
+    @staticmethod
+    def _vocabulary_match(
+        connection: sqlite3.Connection, table: str, values: tuple[Any, ...],
+    ) -> str | None:
+        """Find an identical definition, never masking an ID or name collision."""
+        if table == "categories":
+            matches = connection.execute(
+                "SELECT * FROM categories WHERE id=? OR "
+                "(name=? COLLATE NOCASE AND parent_id IS ?)", values[:3],
+            ).fetchall()
+        else:
+            matches = connection.execute(
+                f"SELECT * FROM {table} WHERE id=? OR name=? COLLATE NOCASE", values[:2],
+            ).fetchall()
+        if not matches:
+            return None
+        if len(matches) != 1:
+            raise ValueError(f"Encyclopedia {table} definition conflict.")
+        existing = tuple(matches[0])
+        if existing[1:] != values[1:] or (
+            existing[0] != values[0] and not (existing[-1] == 1 and values[-1] == 1)
+        ):
+            raise ValueError(f"Encyclopedia {table} definition conflict.")
+        return existing[0]
+
+    def _same_entity_game_context(
+        self, entity_id: str, other: "SQLiteCatalog", incoming_id: str,
+    ) -> bool:
+        sql = """SELECT g.id,g.title,g.disc_serial,g.executable_crc,g.region,g.revision
+                 FROM entity_games eg JOIN games g ON g.id=eg.game_id
+                 WHERE eg.entity_id=? ORDER BY g.id"""
+        left = self.connection.execute(sql, (entity_id,))
+        right = other.connection.execute(sql, (incoming_id,))
+        while True:
+            current, incoming = left.fetchone(), right.fetchone()
+            if current is None or incoming is None:
+                return current is None and incoming is None
+            if tuple(current) != tuple(incoming):
+                return False
+
+    def _compare_encyclopedia(self, other: "SQLiteCatalog", limit: int) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "new_count": 0, "shared_count": 0, "different_count": 0,
+            "ambiguous_count": 0, "new_entities": [], "differences": [],
+            "ambiguous": [], "details_truncated": False,
+        }
+        tables = (
+            "entity_types", "texture_roles", "categories", "entity_relation_types",
+            "entities", "entity_aliases", "entity_games", "entity_categories",
+            "entity_relationships", "texture_entity_associations", "texture_categories",
+            "entity_revisions",
+        )
+        result["source_metadata_counts"] = {
+            table: other.connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            for table in tables
+        }
+        for entity in other.connection.execute("SELECT * FROM entities ORDER BY id"):
+            source_type = other.connection.execute(
+                "SELECT * FROM entity_types WHERE id=?", (entity["entity_type_id"],)
+            ).fetchone()
+            type_id = entity["entity_type_id"]
+            if source_type is not None:
+                try:
+                    type_id = self._vocabulary_match(
+                        self.connection, "entity_types",
+                        (source_type["id"], _portable(source_type["name"]),
+                         _portable(source_type["description"]), source_type["is_custom"]),
+                    ) or type_id
+                except ValueError:
+                    pass  # The merge will reject the conflicting vocabulary definition.
+            candidate_count, candidates = self._entity_merge_candidates(entity, type_id=type_id)
+            detail = {"incoming_id": entity["id"], "name": _portable(entity["name"]),
+                      "entity_type_id": entity["entity_type_id"]}
+            if not candidate_count:
+                count, key = "new_count", "new_entities"
+            elif candidate_count != 1 or candidates[0]["id"] != entity["id"]:
+                count, key = "ambiguous_count", "ambiguous"
+                detail["candidate_ids"] = [candidate["id"] for candidate in candidates]
+                detail["candidate_count"] = candidate_count
+                if candidate_count > len(candidates):
+                    result["details_truncated"] = True
+            elif (self._portable_entity_values(candidates[0]) != self._portable_entity_values(
+                      entity, type_id=type_id)
+                  or candidates[0]["contributor_id"] != entity["contributor_id"]
+                  or candidates[0]["created_at"] != entity["created_at"]
+                  or not self._same_entity_game_context(candidates[0]["id"], other, entity["id"])
+                  or (entity["contributor_id"] is not None and
+                      self.connection.execute(
+                          "SELECT display_name FROM contributors WHERE id=?",
+                          (entity["contributor_id"],),
+                      ).fetchone()[0] != other.connection.execute(
+                          "SELECT display_name FROM contributors WHERE id=?",
+                          (entity["contributor_id"],),
+                      ).fetchone()[0])):
+                count, key = "different_count", "differences"
+                detail["current_id"] = candidates[0]["id"]
+                detail["current"] = self._portable_entity_values(candidates[0])
+                detail["incoming"] = self._portable_entity_values(entity)
+                detail["game_context_differs"] = not self._same_entity_game_context(
+                    candidates[0]["id"], other, entity["id"]
+                )
+            else:
+                result["shared_count"] += 1
+                continue
+            result[count] += 1
+            if len(result[key]) < limit:
+                result[key].append(detail)
+            else:
+                result["details_truncated"] = True
+        return result
 
     def _record_by_id(self, texture_id: str) -> dict[str, Any] | None:
         row = self.connection.execute(
@@ -3627,6 +3828,290 @@ class SQLiteCatalog:
         )
         return True
 
+    def _merge_encyclopedia(
+        self, connection: sqlite3.Connection, other: "SQLiteCatalog",
+        choices: dict[str, dict[str, Any]], contributor_map: dict[str, str],
+    ) -> None:
+        """Merge portable encyclopedia data, rejecting any unhandled conflict."""
+        def contributor(identifier: str | None) -> str | None:
+            if identifier is None:
+                return None
+            if identifier not in contributor_map:
+                raise ValueError("Encyclopedia contributor is missing.")
+            return contributor_map[identifier]
+
+        def portable_json(value: str) -> str:
+            return _json(_portable(json.loads(value)))
+
+        vocabulary_maps: dict[str, dict[str, str]] = {}
+        for table in ("entity_types", "texture_roles"):
+            vocabulary_maps[table] = {}
+            mapped_targets: set[str] = set()
+            for row in other.connection.execute(f"SELECT * FROM {table} ORDER BY id"):
+                values = (row["id"], _portable(row["name"]),
+                          _portable(row["description"]), row["is_custom"])
+                target_id = self._vocabulary_match(connection, table, values)
+                if target_id is None:
+                    connection.execute(f"INSERT INTO {table} VALUES(?,?,?,?)", values)
+                    target_id = row["id"]
+                if target_id in mapped_targets:
+                    raise ValueError(f"Encyclopedia {table} definition conflict.")
+                mapped_targets.add(target_id)
+                vocabulary_maps[table][row["id"]] = target_id
+
+        for row in other.connection.execute("SELECT * FROM entity_relation_types ORDER BY name"):
+            values = (_portable(row["name"]), row["hierarchical"], row["is_custom"])
+            existing = connection.execute(
+                "SELECT * FROM entity_relation_types WHERE name=? COLLATE NOCASE",
+                (values[0],),
+            ).fetchone()
+            if existing and tuple(existing) != values:
+                raise ValueError("Encyclopedia relationship type conflict.")
+            if not existing:
+                connection.execute("INSERT INTO entity_relation_types VALUES(?,?,?)", values)
+
+        pending = {row["id"]: row for row in other.connection.execute("SELECT * FROM categories")}
+        category_map: dict[str, str] = {}
+        mapped_categories: set[str] = set()
+        while pending:
+            ready = [row for row in pending.values()
+                     if row["parent_id"] is None or row["parent_id"] not in pending]
+            if not ready:
+                raise ValueError("Category hierarchy contains a cycle.")
+            for row in ready:
+                parent_id = (category_map.get(row["parent_id"])
+                             if row["parent_id"] is not None else None)
+                if row["parent_id"] is not None and parent_id is None:
+                    raise ValueError("Category hierarchy has a missing parent.")
+                values = (row["id"], _portable(row["name"]), parent_id,
+                          _portable(row["description"]), row["is_custom"])
+                if values[2] is not None and not connection.execute(
+                    "SELECT 1 FROM categories WHERE id=?", (values[2],)
+                ).fetchone():
+                    raise ValueError("Category hierarchy has a missing parent.")
+                target_id = self._vocabulary_match(connection, "categories", values)
+                if target_id is None:
+                    connection.execute("INSERT INTO categories VALUES(?,?,?,?,?)", values)
+                    target_id = row["id"]
+                if target_id in mapped_categories:
+                    raise ValueError("Encyclopedia categories definition conflict.")
+                mapped_categories.add(target_id)
+                category_map[row["id"]] = target_id
+                del pending[row["id"]]
+
+        entity_map: dict[str, str] = {}
+        for row in other.connection.execute("SELECT * FROM entities ORDER BY id"):
+            type_id = vocabulary_maps["entity_types"][row["entity_type_id"]]
+            candidate_count, candidates = self._entity_merge_candidates(row, type_id=type_id)
+            choice = choices.get(row["id"])
+            values = (*self._portable_entity_values(row, type_id=type_id),
+                      contributor(row["contributor_id"]),
+                      row["created_at"])
+            if choice is None:
+                if not candidate_count:
+                    action = "add"
+                elif (candidate_count == 1 and candidates[0]["id"] == row["id"]
+                      and (*self._portable_entity_values(candidates[0]),
+                           candidates[0]["contributor_id"], candidates[0]["created_at"]) == values
+                      and self._same_entity_game_context(row["id"], other, row["id"])):
+                    action = "keep"
+                    choice = {"target_id": row["id"]}
+                else:
+                    raise ValueError(f"Unresolved encyclopedia entity: {row['id']}.")
+            elif isinstance(choice, dict):
+                action = choice.get("action")
+            else:
+                raise ValueError(f"Invalid encyclopedia entity choice: {row['id']}.")
+            if action == "add":
+                if connection.execute("SELECT 1 FROM entities WHERE id=?", (row["id"],)).fetchone():
+                    raise ValueError(f"Encyclopedia entity id already exists: {row['id']}.")
+                connection.execute(
+                    "INSERT INTO entities(id,entity_type_id,name,description,"
+                    "confirmation_status,metadata_json,contributor_id,created_at) "
+                    "VALUES(?,?,?,?,?,?,?,?)", (row["id"], *values),
+                )
+                entity_map[row["id"]] = row["id"]
+            elif action == "keep":
+                target = choice.get("target_id")
+                if not isinstance(target, str) or not connection.execute(
+                    """SELECT 1 FROM entities WHERE id=? AND
+                       (id=? OR (name=? COLLATE NOCASE AND entity_type_id=?))""",
+                    (target, row["id"], _portable(row["name"]), type_id),
+                ).fetchone():
+                    raise ValueError(f"Invalid encyclopedia entity target: {row['id']}.")
+                current_games = connection.execute(
+                    "SELECT 1 FROM entity_games WHERE entity_id=? LIMIT 1", (target,)
+                ).fetchone()
+                incoming_games = other.connection.execute(
+                    "SELECT 1 FROM entity_games WHERE entity_id=? LIMIT 1", (row["id"],)
+                ).fetchone()
+                if current_games and incoming_games and not self._same_entity_game_context(
+                    target, other, row["id"]
+                ):
+                    raise ValueError("Encyclopedia entity game contexts conflict.")
+                entity_map[row["id"]] = target
+            else:
+                raise ValueError(f"Unsupported encyclopedia entity action: {row['id']}.")
+
+        def texture(identifier: str) -> str:
+            mapped = connection.execute(
+                "SELECT target_id FROM merge_id_map WHERE source_id=?", (identifier,)
+            ).fetchone()
+            if mapped is None or mapped["target_id"] is None:
+                raise ValueError(f"Encyclopedia metadata has unresolved texture: {identifier}.")
+            return mapped["target_id"]
+
+        for row in other.connection.execute("SELECT * FROM entity_aliases"):
+            entity_id, alias = entity_map[row["entity_id"]], _portable(row["alias"])
+            normalized = alias.casefold()
+            existing = connection.execute(
+                "SELECT alias FROM entity_aliases WHERE entity_id=? AND normalized_alias=?",
+                (entity_id, normalized),
+            ).fetchone()
+            if existing and existing["alias"] != alias:
+                raise ValueError("Encyclopedia alias conflict.")
+            if not existing:
+                connection.execute("INSERT INTO entity_aliases VALUES(?,?,?)",
+                                   (entity_id, alias, normalized))
+
+        for row in other.connection.execute(
+            """SELECT eg.entity_id,g.* FROM entity_games eg
+               JOIN games g ON g.id=eg.game_id ORDER BY eg.entity_id,g.id"""
+        ):
+            game = connection.execute("SELECT * FROM games WHERE id=?", (row["id"],)).fetchone()
+            if game:
+                if any(game[key] != row[key] for key in
+                       ("disc_serial", "executable_crc", "region", "revision")):
+                    raise ValueError("Encyclopedia game identity conflict.")
+            else:
+                connection.execute(
+                    "INSERT INTO games VALUES(?,?,?,?,?,?)",
+                    (row["id"], _portable(row["title"]), row["disc_serial"],
+                     row["executable_crc"], row["region"], row["revision"]),
+                )
+            for title in other.connection.execute(
+                "SELECT title FROM games WHERE id=? UNION SELECT title FROM game_titles "
+                "WHERE game_id=?", (row["id"], row["id"]),
+            ):
+                clean_title = _portable(title["title"])
+                existing = connection.execute(
+                    "SELECT title FROM game_titles WHERE game_id=? AND normalized_title=?",
+                    (row["id"], clean_title.casefold()),
+                ).fetchone()
+                if existing and existing["title"] != clean_title:
+                    raise ValueError("Encyclopedia game title conflict.")
+                if not existing:
+                    connection.execute("INSERT INTO game_titles VALUES(?,?,?)",
+                                       (row["id"], clean_title, clean_title.casefold()))
+            connection.execute("INSERT OR IGNORE INTO entity_games VALUES(?,?)",
+                               (entity_map[row["entity_id"]], row["id"]))
+
+        for row in other.connection.execute("SELECT * FROM entity_categories"):
+            connection.execute("INSERT OR IGNORE INTO entity_categories VALUES(?,?)",
+                               (entity_map[row["entity_id"]], category_map[row["category_id"]]))
+
+        for row in other.connection.execute("SELECT * FROM entity_relationships"):
+            source, target = entity_map[row["source_entity_id"]], entity_map[row["target_entity_id"]]
+            if source == target:
+                raise ValueError("Encyclopedia relationship would become self-referential.")
+            values = (source, target, row["relation_type"], portable_json(row["metadata_json"]))
+            existing = connection.execute(
+                "SELECT metadata_json FROM entity_relationships WHERE source_entity_id=? "
+                "AND target_entity_id=? AND relation_type=?", values[:3],
+            ).fetchone()
+            if existing:
+                if existing["metadata_json"] != values[3]:
+                    raise ValueError("Encyclopedia relationship metadata conflict.")
+                continue
+            relation_type = connection.execute(
+                "SELECT hierarchical FROM entity_relation_types WHERE name=?", (values[2],)
+            ).fetchone()
+            if relation_type is None:
+                raise ValueError("Encyclopedia relationship type is missing.")
+            if relation_type["hierarchical"] and connection.execute(
+                """WITH RECURSIVE ancestors(id) AS (
+                       SELECT target_entity_id FROM entity_relationships r
+                       JOIN entity_relation_types t ON t.name=r.relation_type
+                       WHERE r.source_entity_id=? AND t.hierarchical=1
+                       UNION
+                       SELECT r.target_entity_id FROM entity_relationships r
+                       JOIN entity_relation_types t ON t.name=r.relation_type
+                       JOIN ancestors a ON r.source_entity_id=a.id WHERE t.hierarchical=1
+                   ) SELECT 1 FROM ancestors WHERE id=? LIMIT 1""", (target, source),
+            ).fetchone():
+                raise ValueError("Encyclopedia relationship would create a hierarchy cycle.")
+            connection.execute("INSERT INTO entity_relationships VALUES(?,?,?,?)", values)
+
+        for row in other.connection.execute("SELECT * FROM texture_categories"):
+            values = (texture(row["texture_id"]), category_map[row["category_id"]],
+                      row["confirmation_status"], contributor(row["contributor_id"]))
+            existing = connection.execute(
+                "SELECT * FROM texture_categories WHERE texture_id=? AND category_id=?",
+                values[:2],
+            ).fetchone()
+            if existing:
+                if tuple(existing) != values:
+                    raise ValueError("Texture category metadata conflict.")
+            else:
+                connection.execute("INSERT INTO texture_categories VALUES(?,?,?,?)", values)
+
+        for row in other.connection.execute("SELECT * FROM texture_entity_associations"):
+            values = (row["id"], texture(row["texture_id"]), entity_map[row["entity_id"]],
+                      vocabulary_maps["texture_roles"][row["role_id"]],
+                      _portable(row["usage_context"]), row["confirmation_status"],
+                      portable_json(row["metadata_json"]), contributor(row["contributor_id"]))
+            matches = connection.execute(
+                "SELECT * FROM texture_entity_associations WHERE id=? OR "
+                "(texture_id=? AND entity_id=? AND role_id=? AND usage_context=?)",
+                values[:5],
+            ).fetchall()
+            if matches:
+                if len(matches) != 1 or tuple(matches[0])[1:] != values[1:] or (
+                    matches[0]["id"] != values[0] and connection.execute(
+                        "SELECT 1 FROM texture_entity_associations WHERE id=?", (values[0],)
+                    ).fetchone()
+                ):
+                    raise ValueError("Texture entity association conflict.")
+            else:
+                connection.execute("INSERT INTO texture_entity_associations VALUES(?,?,?,?,?,?,?,?)",
+                                   values)
+
+        for row in other.connection.execute("SELECT * FROM entity_revisions ORDER BY revision,id"):
+            entity_id = entity_map[row["entity_id"]]
+            values = (contributor(row["contributor_id"]), row["created_at"],
+                      portable_json(row["payload_json"]), row["confirmation_status"])
+            if connection.execute(
+                "SELECT 1 FROM entity_revisions WHERE entity_id=? AND contributor_id IS ? "
+                "AND created_at=? AND payload_json=? AND confirmation_status=?",
+                (entity_id, *values),
+            ).fetchone():
+                continue
+            revision = row["revision"]
+            if connection.execute(
+                "SELECT 1 FROM entity_revisions WHERE entity_id=? AND revision=?",
+                (entity_id, revision),
+            ).fetchone():
+                revision = connection.execute(
+                    "SELECT COALESCE(MAX(revision),0)+1 FROM entity_revisions WHERE entity_id=?",
+                    (entity_id,),
+                ).fetchone()[0]
+            connection.execute(
+                "INSERT INTO entity_revisions(entity_id,revision,contributor_id,created_at,"
+                "payload_json,confirmation_status) VALUES(?,?,?,?,?,?)",
+                (entity_id, revision, *values),
+            )
+        for entity_id in set(entity_map.values()):
+            if connection.execute(
+                """SELECT 1 FROM texture_entity_associations a
+                   JOIN textures t ON t.id=a.texture_id
+                   WHERE a.entity_id=?
+                     AND EXISTS(SELECT 1 FROM entity_games eg WHERE eg.entity_id=a.entity_id)
+                     AND NOT EXISTS(SELECT 1 FROM entity_games eg WHERE eg.entity_id=a.entity_id
+                                    AND eg.game_id=t.game_id) LIMIT 1""", (entity_id,)
+            ).fetchone():
+                raise ValueError("Encyclopedia texture and entity game contexts conflict.")
+            self._refresh_entity_search(connection, entity_id)
+
     def merge_from(
         self,
         other: "SQLiteCatalog",
@@ -3634,6 +4119,7 @@ class SQLiteCatalog:
         *,
         include_folders: bool = True,
         contributor_id: str | None = None,
+        entity_choices: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, int]:
         """Apply explicit per-record merge decisions atomically.
 
@@ -3645,9 +4131,16 @@ class SQLiteCatalog:
         unresolved. An update target must be an exact replacement-target candidate
         from this catalog. Distinct PCSX2 identifiers remain separate even when
         their content hashes match.
+
+        ``entity_choices`` maps incoming entity IDs to ``{"action": "add"}``
+        or ``{"action": "keep", "target_id": ...}``. Keep explicitly retains
+        the target's entity fields while mapping incoming links to it. Missing
+        choices only add new or map identical entities; unresolved encyclopedia
+        conflicts raise ValueError and roll back the entire merge.
         """
         if not isinstance(other, SQLiteCatalog):
             raise TypeError("other must be an SQLiteCatalog.")
+        self._validate_merge_source(other)
         if other is self:
             raise ValueError("Cannot merge a catalog into itself.")
         try:
@@ -3658,25 +4151,19 @@ class SQLiteCatalog:
             )
         if same_path:
             raise ValueError("Cannot merge a catalog into itself.")
-        if any(
-            other.connection.execute(f"SELECT 1 FROM {table} {where} LIMIT 1").fetchone()
-            for table, where in (
-                ("entities", ""),
-                ("texture_categories", ""),
-                ("entity_types", "WHERE is_custom=1"),
-                ("texture_roles", "WHERE is_custom=1"),
-                ("categories", "WHERE is_custom=1"),
-                ("entity_relation_types", "WHERE is_custom=1"),
-            )
-        ):
-            raise ValueError(
-                "This contribution contains encyclopedia metadata that database merging "
-                "cannot yet preserve. No changes were made; keep the original contribution."
-            )
         if choices is None:
             choices = {}
         if not isinstance(choices, dict):
             raise TypeError("choices must map incoming texture IDs to decisions.")
+        if entity_choices is None:
+            entity_choices = {}
+        if not isinstance(entity_choices, dict):
+            raise TypeError("entity_choices must map incoming entity IDs to decisions.")
+        for entity_id in entity_choices:
+            if other.connection.execute(
+                "SELECT 1 FROM entities WHERE id=?", (entity_id,)
+            ).fetchone() is None:
+                raise ValueError(f"Unknown incoming entity id in merge choices: {entity_id}")
         for texture_id in choices:
             if other.connection.execute(
                 "SELECT 1 FROM textures WHERE id=?", (texture_id,)
@@ -3694,7 +4181,7 @@ class SQLiteCatalog:
                     "SELECT id, display_name FROM contributors ORDER BY id"
                 ):
                     source_contributor_id = contributor["id"]
-                    display_name = contributor["display_name"]
+                    display_name = _portable(contributor["display_name"])
                     existing = connection.execute(
                         "SELECT display_name FROM contributors WHERE id=?", (source_contributor_id,)
                     ).fetchone()
@@ -3718,18 +4205,14 @@ class SQLiteCatalog:
                 if include_folders:
                     connection.executemany(
                         "INSERT OR IGNORE INTO folders(name) VALUES (?)",
-                        ((folder,) for folder in other.folders()),
+                        ((_portable(folder),) for folder in other.folders()),
                     )
 
                 for incoming in other._export_rows():
-                    incoming = {
-                        **incoming,
-                        "path": "",
-                        "metadata": _portable(incoming["metadata"]),
-                        "visual_asset_metadata": _portable(
-                            other.visual_asset_metadata(incoming["id"])
-                        ),
-                    }
+                    incoming = self._portable_merge_texture(incoming)
+                    incoming["visual_asset_metadata"] = _portable(
+                        other.visual_asset_metadata(incoming["id"])
+                    )
                     choice = choices.get(incoming["id"])
                     if choice is not None and not isinstance(choice, dict):
                         raise ValueError(f"Invalid merge choice for {incoming['id']}.")
@@ -3765,6 +4248,7 @@ class SQLiteCatalog:
                                     self.visual_asset_metadata(candidate["id"])
                                     if field == "visual_asset_metadata" else candidate[field]
                                 )
+                                current_value = _portable(current_value)
                                 incoming_value = incoming[field]
                                 differs = (
                                     sorted(tag.casefold() for tag in current_value)
@@ -3982,6 +4466,7 @@ class SQLiteCatalog:
                            ) VALUES (?, ?)""",
                         (target_asset["id"], mapping["target_id"]),
                     )
+                self._merge_encyclopedia(connection, other, entity_choices, contributor_map)
             finally:
                 connection.execute("DROP TABLE merge_id_map")
         return counts
@@ -4079,8 +4564,9 @@ class SQLiteCatalog:
         texture_ids: Iterable[str] | None = None,
         folders: Iterable[str] | None = None,
     ) -> int:
-        """Export a bounded SQLite snapshot subset, retaining associated metadata."""
+        """Export selected textures, associated entities, and their hierarchy ancestors."""
         destination = Path(filename).expanduser().resolve()
+        self._require_separate_export_destination(destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
         game_identities = tuple(dict.fromkeys(game_identities or ()))
         texture_ids = tuple(dict.fromkeys(str(item) for item in (texture_ids or ())))
@@ -4088,10 +4574,8 @@ class SQLiteCatalog:
         if not (game_identities or texture_ids or folders):
             raise ValueError("Choose at least one game, texture, or folder to export.")
 
-        temporary = destination.with_name(
-            f".{destination.name}.{uuid.uuid4().hex}.tmp"
-        )
-        try:
+        with tempfile.TemporaryDirectory(prefix="ps2tdb-subset-") as directory:
+            temporary = Path(directory) / "subset.sqlite"
             self.backup_to(temporary)
             with SQLiteCatalog(temporary) as subset:
                 with subset.transaction() as connection:
@@ -4135,6 +4619,14 @@ class SQLiteCatalog:
                             )""",
                         parameters,
                     )
+                    if subset.fts5_available:
+                        connection.execute(
+                            "DELETE FROM texture_search WHERE texture_id NOT IN "
+                            "(SELECT id FROM textures)"
+                        )
+                        connection.execute(
+                            "INSERT INTO texture_search(texture_search) VALUES('optimize')"
+                        )
                     connection.execute(
                         """DELETE FROM visual_assets WHERE id NOT IN
                            (SELECT visual_asset_id FROM visual_asset_textures)"""
@@ -4143,13 +4635,52 @@ class SQLiteCatalog:
                         """WITH RECURSIVE linked(id) AS (
                                SELECT entity_id FROM texture_entity_associations
                                UNION
-                               SELECT CASE WHEN r.source_entity_id=linked.id
-                                           THEN r.target_entity_id ELSE r.source_entity_id END
+                               SELECT r.target_entity_id
                                FROM entity_relationships r JOIN linked
-                                 ON r.source_entity_id=linked.id OR r.target_entity_id=linked.id
+                                 ON r.source_entity_id=linked.id
+                               JOIN entity_relation_types rt ON rt.name=r.relation_type
+                               WHERE rt.hierarchical=1
                            )
                            DELETE FROM entities WHERE id NOT IN (SELECT id FROM linked)"""
                     )
+                    connection.execute(
+                        """CREATE TEMP TABLE subset_categories(id TEXT PRIMARY KEY)"""
+                    )
+                    connection.execute(
+                        """WITH RECURSIVE retained(id) AS (
+                               SELECT id FROM categories WHERE is_custom=0
+                               UNION SELECT category_id FROM texture_categories
+                               UNION SELECT category_id FROM entity_categories
+                               UNION SELECT c.parent_id FROM categories c
+                                 JOIN retained r ON r.id=c.id WHERE c.parent_id IS NOT NULL
+                           ) INSERT OR IGNORE INTO subset_categories SELECT id FROM retained"""
+                    )
+                    while True:
+                        deleted = connection.execute(
+                            """DELETE FROM categories
+                               WHERE id NOT IN (SELECT id FROM subset_categories)
+                                 AND NOT EXISTS (
+                                     SELECT 1 FROM categories child
+                                     WHERE child.parent_id=categories.id
+                                 )"""
+                        ).rowcount
+                        if not deleted:
+                            break
+                    if connection.execute(
+                        "SELECT 1 FROM categories WHERE id NOT IN "
+                        "(SELECT id FROM subset_categories) LIMIT 1"
+                    ).fetchone():
+                        raise ValueError("Cannot safely export a cyclic category hierarchy.")
+                    for table, referenced in (
+                        ("entity_types", "SELECT entity_type_id FROM entities"),
+                        ("texture_roles", "SELECT role_id FROM texture_entity_associations"),
+                        ("entity_relation_types", "SELECT relation_type FROM entity_relationships"),
+                    ):
+                        key = "name" if table == "entity_relation_types" else "id"
+                        connection.execute(
+                            f"DELETE FROM {table} WHERE is_custom=1 "
+                            f"AND {key} NOT IN ({referenced})"
+                        )
                     connection.execute(
                         """DELETE FROM games WHERE NOT EXISTS
                            (SELECT 1 FROM textures WHERE textures.game_id=games.id)
@@ -4181,19 +4712,33 @@ class SQLiteCatalog:
                         raise sqlite3.DatabaseError("Filtered export failed integrity check.")
                 count = subset.table_count("textures")
                 if destination.suffix.lower() in (".ps2tdb", ".sqlite", ".db"):
-                    subset.connection.execute("PRAGMA wal_checkpoint(FULL)")
+                    # Rebuild the copied file so deleted out-of-scope rows are not
+                    # recoverable from SQLite's freelist or the copied WAL.
+                    subset.connection.execute("VACUUM")
+                    checkpoint = subset.connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                    if checkpoint[0]:
+                        raise sqlite3.DatabaseError("Filtered export checkpoint failed.")
                 elif destination.suffix.lower() in (".json", ".csv", ".txt"):
                     subset.export_legacy(destination)
                     return count
                 else:
                     raise ValueError("Unsupported export format.")
             if destination.suffix.lower() in (".ps2tdb", ".sqlite", ".db"):
-                os.replace(temporary, destination)
+                staged: Path | None = None
+                try:
+                    with temporary.open("rb") as source, tempfile.NamedTemporaryFile(
+                        mode="wb", prefix=f".{destination.name}.",
+                        dir=destination.parent, delete=False,
+                    ) as output:
+                        staged = Path(output.name)
+                        shutil.copyfileobj(source, output)
+                        output.flush()
+                        os.fsync(output.fileno())
+                    os.replace(staged, destination)
+                finally:
+                    if staged is not None:
+                        staged.unlink(missing_ok=True)
             return count
-        finally:
-            temporary.unlink(missing_ok=True)
-            Path(str(temporary) + "-wal").unlink(missing_ok=True)
-            Path(str(temporary) + "-shm").unlink(missing_ok=True)
 
     def write_readable_report(
         self,
@@ -4340,6 +4885,7 @@ class SQLiteCatalog:
         folders: Iterable[str] | None = None,
     ) -> int:
         destination = Path(filename)
+        self._require_separate_export_destination(destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
         game_identities = tuple(game_identities or ())
         texture_ids = tuple(texture_ids or ())

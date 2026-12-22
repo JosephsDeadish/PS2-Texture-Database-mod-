@@ -1,6 +1,8 @@
 import csv
 import json
+import os
 import sqlite3
+import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -180,6 +182,217 @@ class SQLiteCatalogTests(unittest.TestCase):
                 "description": "history",
             })
             self.assertEqual(imported.get_texture("selected")["path"], "")
+
+    def test_scoped_export_keeps_only_associated_entities_and_ancestors(self):
+        sqlite_export = Path(self.temporary.name) / "scoped.sqlite"
+        manifest = Path(self.temporary.name) / "scoped.json"
+        secret = "OUTOFSCOPEMARKERQZX"
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([
+                self.record(id="selected"),
+                self.record(id="omitted", file_name="other.png",
+                            pcsx2_identifier="different", description=secret),
+            ])
+            parent = catalog.create_entity("Parent", "Location")
+            grandparent = catalog.create_entity("Grandparent", "Location")
+            selected = catalog.create_entity("Selected", "Object")
+            sibling = catalog.create_entity(secret, "Private type")
+            unrelated_child = catalog.create_entity("Other child", "Object")
+            catalog.add_entity_relationship(selected, parent, "part of")
+            catalog.add_entity_relationship(parent, grandparent, "located within")
+            catalog.add_entity_relationship(selected, sibling, "related to")
+            catalog.add_entity_relationship(unrelated_child, parent, "part of")
+            catalog.associate_texture("selected", selected, role="Selected role")
+            catalog.associate_texture("omitted", sibling, role="Private role")
+            used_parent = catalog.add_category("Used parent")
+            used_child = catalog.add_category("Used child", used_parent)
+            catalog.assign_entity_category(selected, used_child)
+            private_category = catalog.add_category("Private category")
+            catalog.assign_entity_category(sibling, private_category)
+            catalog.export_subset(sqlite_export, texture_ids=["selected"])
+            catalog.export_manifest(manifest, texture_ids=["selected"])
+            self.assertIsNotNone(catalog.get_entity(sibling))
+            self.assertIsNotNone(catalog.get_texture("omitted"))
+        with SQLiteCatalog(sqlite_export) as exported:
+            self.assertEqual({row["id"] for row in exported.connection.execute(
+                "SELECT id FROM entities"
+            )}, {selected, parent, grandparent})
+            self.assertEqual({row["id"] for row in exported.connection.execute(
+                "SELECT id FROM categories WHERE is_custom=1"
+            )}, {used_parent, used_child})
+            self.assertEqual([row["name"] for row in exported.connection.execute(
+                "SELECT name FROM texture_roles WHERE is_custom=1"
+            )], ["Selected role"])
+            self.assertFalse(exported.connection.execute(
+                "SELECT 1 FROM entity_types WHERE name='Private type'"
+            ).fetchone())
+            if exported.fts5_available:
+                self.assertFalse(exported.connection.execute(
+                    "SELECT 1 FROM texture_search WHERE texture_id='omitted'"
+                ).fetchone())
+        self.assertNotIn(secret.encode(), sqlite_export.read_bytes())
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        self.assertEqual({row["id"] for row in data["entities"]},
+                         {selected, parent, grandparent})
+        self.assertNotIn(secret, manifest.read_text(encoding="utf-8"))
+
+    def test_scoped_export_rejects_source_path_and_filesystem_aliases(self):
+        hardlink = Path(self.temporary.name) / "hardlink.sqlite"
+        symlink = Path(self.temporary.name) / "symlink.sqlite"
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([
+                self.record(id="selected"),
+                self.record(id="unselected", file_name="other.png",
+                            pcsx2_identifier="different"),
+            ])
+            aliases = [self.path]
+            try:
+                os.link(self.path, hardlink)
+            except OSError:
+                pass
+            else:
+                aliases.append(hardlink)
+            try:
+                symlink.symlink_to(self.path)
+            except OSError:
+                pass
+            else:
+                aliases.append(symlink)
+            with patch.object(catalog, "backup_to") as backup:
+                for destination in aliases:
+                    with self.subTest(destination=destination):
+                        with self.assertRaisesRegex(ValueError, "separate SQLite"):
+                            catalog.export_subset(destination, texture_ids=["selected"])
+                backup.assert_not_called()
+            self.assertEqual(catalog.table_count("textures"), 2)
+        with SQLiteCatalog(self.path) as reopened:
+            self.assertEqual(reopened.table_count("textures"), 2)
+            self.assertIsNotNone(reopened.get_texture("unselected"))
+
+    def test_scoped_export_protects_source_after_working_directory_changes(self):
+        relative = os.path.relpath(self.path)
+        with SQLiteCatalog(relative) as catalog:
+            catalog.import_records([self.record(id="selected")])
+            previous = os.getcwd()
+            try:
+                os.chdir(self.temporary.name)
+                with patch.object(catalog, "backup_to") as backup:
+                    with self.assertRaisesRegex(ValueError, "separate SQLite"):
+                        catalog.export_subset(self.path, texture_ids=["selected"])
+                    backup.assert_not_called()
+            finally:
+                os.chdir(previous)
+
+    def test_manifest_export_rejects_source_path_and_filesystem_aliases(self):
+        hardlink = Path(self.temporary.name) / "manifest-hardlink.json"
+        symlink = Path(self.temporary.name) / "manifest-symlink.json"
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([
+                self.record(id="selected"),
+                self.record(id="unselected", file_name="other.png",
+                            pcsx2_identifier="different"),
+            ])
+            aliases = [self.path]
+            try:
+                os.link(self.path, hardlink)
+            except OSError:
+                pass
+            else:
+                aliases.append(hardlink)
+            try:
+                symlink.symlink_to(self.path)
+            except OSError:
+                pass
+            else:
+                aliases.append(symlink)
+            with patch.object(catalog, "export_subset") as scoped_export, \
+                    patch("database.tempfile.NamedTemporaryFile") as temporary_file:
+                for destination in aliases:
+                    for options in ({}, {"texture_ids": ["selected"]}):
+                        with self.subTest(destination=destination, options=options):
+                            with self.assertRaisesRegex(ValueError, "separate SQLite"):
+                                catalog.export_manifest(destination, **options)
+                scoped_export.assert_not_called()
+                temporary_file.assert_not_called()
+            self.assertEqual(catalog.table_count("textures"), 2)
+        with SQLiteCatalog(self.path) as reopened:
+            self.assertEqual(reopened.table_count("textures"), 2)
+            self.assertIsNotNone(reopened.get_texture("unselected"))
+
+    def test_scoped_export_uses_private_staging_and_cleans_up_on_failure(self):
+        destination = Path(self.temporary.name) / "private-subset.sqlite"
+        destination.write_bytes(b"existing destination")
+        observed_directories = []
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([
+                self.record(id="selected"),
+                self.record(id="unselected", file_name="other.png",
+                            pcsx2_identifier="different", description="private staged data"),
+            ])
+            backup = catalog.backup_to
+
+            def failing_backup(filename):
+                staged = Path(filename)
+                observed_directories.append(staged.parent)
+                self.assertNotEqual(staged.parent.parent, destination.parent)
+                if os.name == "posix":
+                    self.assertEqual(stat.S_IMODE(staged.parent.stat().st_mode), 0o700)
+                backup(staged)
+                self.assertTrue(staged.exists())
+                raise RuntimeError("interrupted backup")
+
+            with patch.object(catalog, "backup_to", side_effect=failing_backup):
+                with self.assertRaisesRegex(RuntimeError, "interrupted backup"):
+                    catalog.export_subset(destination, texture_ids=["selected"])
+            self.assertEqual(destination.read_bytes(), b"existing destination")
+            self.assertEqual(catalog.table_count("textures"), 2)
+            self.assertEqual(len(observed_directories), 1)
+            self.assertFalse(observed_directories[0].exists())
+
+            def successful_backup(filename):
+                staged = Path(filename)
+                observed_directories.append(staged.parent)
+                if os.name == "posix":
+                    self.assertEqual(stat.S_IMODE(staged.parent.stat().st_mode), 0o700)
+                backup(staged)
+
+            failed_publications = []
+
+            def failing_replace(source, target):
+                failed_publications.append(Path(source))
+                raise OSError("publication failed")
+
+            with patch.object(catalog, "backup_to", side_effect=successful_backup), \
+                    patch("database.os.replace", side_effect=failing_replace):
+                with self.assertRaisesRegex(OSError, "publication failed"):
+                    catalog.export_subset(destination, texture_ids=["selected"])
+            self.assertEqual(destination.read_bytes(), b"existing destination")
+            self.assertFalse(observed_directories[-1].exists())
+            self.assertEqual(len(failed_publications), 1)
+            self.assertFalse(failed_publications[0].exists())
+
+            replace = os.replace
+            published = []
+
+            def checked_replace(source, target):
+                staged = Path(source)
+                self.assertEqual(staged.parent, destination.parent)
+                self.assertNotIn(b"private staged data", staged.read_bytes())
+                if os.name == "posix":
+                    self.assertEqual(stat.S_IMODE(staged.stat().st_mode), 0o600)
+                published.append(staged)
+                replace(source, target)
+
+            with patch.object(catalog, "backup_to", side_effect=successful_backup), \
+                    patch("database.os.replace", side_effect=checked_replace):
+                self.assertEqual(catalog.export_subset(destination, texture_ids=["selected"]), 1)
+            self.assertFalse(observed_directories[-1].exists())
+            self.assertEqual(len(published), 1)
+            self.assertFalse(published[0].exists())
+        with SQLiteCatalog(destination) as exported:
+            self.assertEqual(exported.table_count("textures"), 1)
+            self.assertIsNotNone(exported.get_texture("selected"))
+            self.assertIsNone(exported.get_texture("unselected"))
 
     def test_schema_v1_migrates_and_builds_path_keys(self):
         record = self.record(
@@ -528,6 +741,8 @@ class SQLiteCatalogTests(unittest.TestCase):
             self.assertEqual(result["added"], 2)
             self.assertEqual(target.get_texture("source-a")["path"], "")
             self.assertEqual(target.get_texture("source-b")["path"], "")
+            self.assertNotIn("/home/player/texture.png", target.get_texture("source-a")["alpha_notes"])
+            self.assertNotIn("C:\\Users\\player", target.get_texture("source-a")["alpha_notes"])
             self.assertNotEqual(
                 target.get_texture("source-a")["metadata"]["local_path"],
                 "/private/contributor/metadata.txt",
@@ -1196,6 +1411,291 @@ class SQLiteCatalogTests(unittest.TestCase):
             self.assertEqual(catalog.table_count("textures"), 10_000)
             self.assertEqual(len(catalog.search("synthetic catalog", limit=25)), 25)
             self.assertEqual(len(catalog.search("synthetic catalog", limit=25, offset=9990)), 10)
+
+    def test_merge_encyclopedia_preserves_portable_data_and_is_idempotent(self):
+        source_path = Path(self.temporary.name) / "encyclopedia-source.sqlite"
+        with SQLiteCatalog(self.path) as target, SQLiteCatalog(source_path) as source:
+            target.register_contributor("author", "Other author")
+            source.register_contributor("author", "Source author")
+            source.import_records([self.record(id="source-texture")])
+            parent = source.create_entity("Forest", "Location", aliases=["Woodland"],
+                                          game_identity=("serial", "SLUS-12345"),
+                                          contributor_id="author")
+            child = source.create_entity("Tree", "Landmark", contributor_id="author")
+            category = source.add_category("Special trees", "builtin:environment.vegetation")
+            source.assign_entity_category(child, category)
+            source.set_texture_category("source-texture", category, contributor_id="author")
+            source.add_entity_relationship(child, parent, "part of",
+                                           metadata={"note": "/home/player/secret.png"})
+            source.associate_texture("source-texture", child, role="Bark",
+                                     contributor_id="author",
+                                     metadata={"path": "/home/player/secret.png"})
+            preview = target.compare(source)["encyclopedia"]
+            self.assertEqual(preview["new_count"], 2)
+            self.assertEqual(preview["source_metadata_counts"]["entity_relationships"], 1)
+            target.merge_from(source)
+            self.assertEqual(target.get_texture("source-texture")["path"], "")
+            self.assertEqual(target.search_entities("Woodland")[1], 1)
+            self.assertEqual(target.query_entity_textures(parent, include_nested=True)[1], 1)
+            self.assertEqual(target.texture_entities("source-texture")[0]["role"], "Bark")
+            mapped_author = target.get_entity(child)["contributor_id"]
+            self.assertNotEqual(mapped_author, "author")
+            self.assertEqual(target.connection.execute(
+                "SELECT display_name FROM contributors WHERE id=?", (mapped_author,)
+            ).fetchone()[0], "Source author")
+            for table in ("entity_relationships", "texture_entity_associations", "entity_revisions"):
+                for row in target.connection.execute(f"SELECT * FROM {table}"):
+                    self.assertNotIn("/home/player/secret.png", str(tuple(row)))
+            before = {table: target.connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] for table in (
+                "entities", "entity_revisions", "entity_relationships", "entity_aliases",
+                "entity_categories", "texture_categories", "texture_entity_associations",
+            )}
+            target.merge_from(source)
+            self.assertEqual(before, {
+                table: target.connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                for table in before
+            })
+            self.assertNotEqual(source.get_texture("source-texture")["path"], "")
+
+    def test_merge_remaps_identical_custom_vocabulary_and_all_references(self):
+        source_path = Path(self.temporary.name) / "vocabulary-source.sqlite"
+        with SQLiteCatalog(self.path) as target, SQLiteCatalog(source_path) as source:
+            target.import_records([self.record(id="target")])
+            source.import_records([self.record(id="source")])
+            target_type = target.add_entity_type("Landmark", "A notable place")
+            source_type = source.add_entity_type("Landmark", "A notable place")
+            target_role = target.add_texture_role("Stone surface", "Visible stone")
+            source_role = source.add_texture_role("Stone surface", "Visible stone")
+            target_parent = target.add_category("Landscapes", description="Outdoor")
+            source_parent = source.add_category("Landscapes", description="Outdoor")
+            target_child = target.add_category("Rocks", target_parent, "Rock surfaces")
+            source_child = source.add_category("Rocks", source_parent, "Rock surfaces")
+            source_leaf = source.add_category("Pebbles", source_child, "Small rocks")
+            self.assertNotEqual((target_type, target_role, target_parent, target_child),
+                                (source_type, source_role, source_parent, source_child))
+            existing = target.create_entity("Stone", "Landmark")
+            incoming = source.create_entity("Stone", "Landmark")
+            exact = source.create_entity("Pebble", "Landmark")
+            row = list(source.connection.execute(
+                "SELECT * FROM entities WHERE id=?", (exact,)
+            ).fetchone())
+            row[1] = target_type
+            target.connection.execute("INSERT INTO entities VALUES(?,?,?,?,?,?,?,?)", row)
+            target.connection.commit()
+            source.assign_entity_category(incoming, source_child)
+            source.set_texture_category("source", source_leaf)
+            source.associate_texture("source", incoming, role="Stone surface")
+
+            preview = target.compare(source)["encyclopedia"]
+            self.assertEqual(preview["shared_count"], 1)
+            self.assertEqual(preview["ambiguous"][0]["candidate_ids"], [existing])
+            decisions = {incoming: {"action": "keep", "target_id": existing}}
+            target.merge_from(source, entity_choices=decisions)
+            self.assertEqual(target.get_entity(existing)["categories"][0]["id"], target_child)
+            self.assertEqual(target.connection.execute(
+                "SELECT parent_id FROM categories WHERE id=?", (source_leaf,)
+            ).fetchone()[0], target_child)
+            self.assertEqual(tuple(target.connection.execute(
+                "SELECT texture_id,category_id FROM texture_categories"
+            ).fetchone()), ("target", source_leaf))
+            self.assertEqual(tuple(target.connection.execute(
+                "SELECT texture_id,entity_id,role_id FROM texture_entity_associations"
+            ).fetchone()), ("target", existing, target_role))
+            self.assertIsNone(target.connection.execute(
+                "SELECT id FROM entity_types WHERE id=?", (source_type,)
+            ).fetchone())
+            target.merge_from(source, entity_choices=decisions)
+            self.assertEqual(target.connection.execute(
+                "SELECT COUNT(*) FROM texture_entity_associations"
+            ).fetchone()[0], 1)
+
+    def test_merge_rejects_different_custom_vocabulary_definitions_atomically(self):
+        for kind in ("entity_types", "texture_roles", "categories"):
+            with self.subTest(kind=kind):
+                target_path = Path(self.temporary.name) / f"target-{kind}.sqlite"
+                source_path = Path(self.temporary.name) / f"source-{kind}.sqlite"
+                with SQLiteCatalog(target_path) as target, SQLiteCatalog(source_path) as source:
+                    source.import_records([self.record(id="incoming")])
+                    if kind == "entity_types":
+                        target.add_entity_type("Custom", "one")
+                        source.add_entity_type("Custom", "two")
+                    elif kind == "texture_roles":
+                        target.add_texture_role("Custom", "one")
+                        source.add_texture_role("Custom", "two")
+                    else:
+                        target_parent = target.add_category("Parent", description="same")
+                        source_parent = source.add_category("Parent", description="same")
+                        target.add_category("Child", target_parent, "one")
+                        source.add_category("Child", source_parent, "two")
+                    with self.assertRaisesRegex(ValueError, "definition conflict"):
+                        target.merge_from(source)
+                    self.assertIsNone(target.get_texture("incoming"))
+
+    def test_merge_rejects_vocabulary_id_and_name_double_collision(self):
+        source_path = Path(self.temporary.name) / "collision.sqlite"
+        with SQLiteCatalog(self.path) as target, SQLiteCatalog(source_path) as source:
+            occupied = target.add_entity_type("Occupied", "definition")
+            target.add_entity_type("Matching", "definition")
+            source_id = source.add_entity_type("Matching", "definition")
+            source.connection.execute(
+                "UPDATE entity_types SET id=? WHERE id=?", (occupied, source_id)
+            )
+            source.connection.commit()
+            with self.assertRaisesRegex(ValueError, "definition conflict"):
+                target.merge_from(source)
+
+    def test_merge_rejects_collapsing_duplicate_source_root_categories(self):
+        source_path = Path(self.temporary.name) / "duplicate-root.sqlite"
+        with SQLiteCatalog(self.path) as target, SQLiteCatalog(source_path) as source:
+            target.add_category("Shared root")
+            source.add_category("Shared root")
+            source.connection.execute(
+                "INSERT INTO categories(id,name,parent_id,description,is_custom) "
+                "VALUES('second-root','Shared root',NULL,'',1)"
+            )
+            source.connection.commit()
+            with self.assertRaisesRegex(ValueError, "definition conflict"):
+                target.merge_from(source)
+            self.assertEqual(target.connection.execute(
+                "SELECT COUNT(*) FROM categories WHERE name='Shared root'"
+            ).fetchone()[0], 1)
+
+    def test_encyclopedia_merge_requires_explicit_identity_and_maps_texture(self):
+        source_path = Path(self.temporary.name) / "source.sqlite"
+        with SQLiteCatalog(self.path) as target, SQLiteCatalog(source_path) as source:
+            target.import_records([self.record(id="target-texture")])
+            source.import_records([self.record(id="source-texture")])
+            existing = target.create_entity("Tree", "Object", description="current")
+            incoming = source.create_entity("Tree", "Object", description="incoming")
+            source.associate_texture("source-texture", incoming, role="Bark")
+            comparison = target.compare(source)["encyclopedia"]
+            self.assertEqual(comparison["ambiguous"][0]["candidate_ids"], [existing])
+            with self.assertRaisesRegex(ValueError, "Unresolved encyclopedia entity"):
+                target.merge_from(source)
+            self.assertEqual(target.connection.execute(
+                "SELECT COUNT(*) FROM texture_entity_associations"
+            ).fetchone()[0], 0)
+            decision = {incoming: {"action": "keep", "target_id": existing}}
+            target.merge_from(source, entity_choices=decision)
+            self.assertEqual(target.get_entity(existing)["description"], "current")
+            self.assertEqual(target.texture_entities("target-texture")[0]["entity_id"], existing)
+            target.merge_from(source, entity_choices=decision)
+            self.assertEqual(target.connection.execute(
+                "SELECT COUNT(*) FROM texture_entity_associations"
+            ).fetchone()[0], 1)
+
+    def test_encyclopedia_merge_blocks_unresolved_texture_and_metadata_conflicts(self):
+        source_path = Path(self.temporary.name) / "source.sqlite"
+        with SQLiteCatalog(self.path) as target, SQLiteCatalog(source_path) as source:
+            target.import_records([self.record(id="target", description="current")])
+            source.import_records([self.record(id="incoming", description="incoming")])
+            entity = source.create_entity("Tree", "Object")
+            source.associate_texture("incoming", entity)
+            with self.assertRaisesRegex(ValueError, "unresolved texture"):
+                target.merge_from(source)
+            self.assertIsNone(target.get_entity(entity))
+            self.assertEqual(target.get_texture("target")["description"], "current")
+            target.connection.execute(
+                "UPDATE entity_types SET description='different' WHERE id='builtin:object'"
+            )
+            target.connection.commit()
+            with self.assertRaisesRegex(ValueError, "definition conflict"):
+                target.merge_from(source)
+            self.assertIsNone(target.get_entity(entity))
+
+    def test_encyclopedia_merge_rejects_mapped_hierarchy_cycle_atomically(self):
+        source_path = Path(self.temporary.name) / "source.sqlite"
+        with SQLiteCatalog(self.path) as target, SQLiteCatalog(source_path) as source:
+            a = target.create_entity("A", "Object")
+            b = target.create_entity("B", "Object")
+            target.add_entity_relationship(a, b, "part of")
+            source_a = source.create_entity("A", "Object")
+            source_b = source.create_entity("B", "Object")
+            source.add_entity_relationship(source_b, source_a, "part of")
+            source.import_records([self.record(id="new-texture")])
+            decisions = {
+                source_a: {"action": "keep", "target_id": a},
+                source_b: {"action": "keep", "target_id": b},
+            }
+            with self.assertRaisesRegex(ValueError, "hierarchy cycle"):
+                target.merge_from(source, entity_choices=decisions)
+            self.assertIsNone(target.get_texture("new-texture"))
+            self.assertEqual(target.connection.execute(
+                "SELECT COUNT(*) FROM entity_relationships"
+            ).fetchone()[0], 1)
+
+    def test_compare_entity_details_are_bounded_and_source_schema_is_not_executed(self):
+        source_path = Path(self.temporary.name) / "source.sqlite"
+        with SQLiteCatalog(self.path) as target, SQLiteCatalog(source_path) as source:
+            for _ in range(25):
+                target.create_entity("Tree", "Object")
+            source.create_entity("Tree", "Object")
+            preview = target.compare(source)["encyclopedia"]
+            self.assertEqual(preview["ambiguous"][0]["candidate_count"], 25)
+            self.assertEqual(len(preview["ambiguous"][0]["candidate_ids"]), 20)
+            self.assertTrue(preview["details_truncated"])
+            source.connection.execute(
+                "CREATE VIEW unsafe_view AS SELECT catalog_file_available('/private')"
+            )
+            source.connection.commit()
+            with self.assertRaisesRegex(ValueError, "views or triggers"):
+                target.compare(source)
+            with self.assertRaisesRegex(ValueError, "views or triggers"):
+                target.merge_from(source)
+
+    def test_merge_same_entity_id_requires_matching_game_context(self):
+        source_path = Path(self.temporary.name) / "source.sqlite"
+        with SQLiteCatalog(self.path) as target, SQLiteCatalog(source_path) as source:
+            target.import_records([self.record(id="target", game_serial="SLUS-54321")])
+            source.import_records([self.record(id="incoming")])
+            entity = source.create_entity("Tree", "Object",
+                                          game_identity=("serial", "SLUS-12345"))
+            row = source.connection.execute(
+                "SELECT * FROM entities WHERE id=?", (entity,)
+            ).fetchone()
+            target.connection.execute("INSERT INTO entities VALUES(?,?,?,?,?,?,?,?)", tuple(row))
+            game_id = target.connection.execute("SELECT id FROM games").fetchone()[0]
+            target.connection.execute("INSERT INTO entity_games VALUES(?,?)", (entity, game_id))
+            target.connection.commit()
+            preview = target.compare(source)["encyclopedia"]
+            self.assertEqual(preview["different_count"], 1)
+            self.assertTrue(preview["differences"][0]["game_context_differs"])
+            with self.assertRaisesRegex(ValueError, "Unresolved encyclopedia entity"):
+                target.merge_from(source)
+            with self.assertRaisesRegex(ValueError, "game contexts conflict"):
+                target.merge_from(source, entity_choices={
+                    entity: {"action": "keep", "target_id": entity}
+                })
+            self.assertIsNone(target.get_texture("incoming"))
+
+    def test_merge_rejects_texture_mapped_to_different_entity_game(self):
+        source_path = Path(self.temporary.name) / "source.sqlite"
+        with SQLiteCatalog(self.path) as target, SQLiteCatalog(source_path) as source:
+            target.import_records([self.record(id="target", region="PAL")])
+            source.import_records([self.record(id="incoming", region="NTSC-U")])
+            entity = source.create_entity("Tree", "Object",
+                                          game_identity=("serial", "SLUS-12345"))
+            source.associate_texture("incoming", entity)
+            with self.assertRaisesRegex(ValueError, "texture and entity game contexts conflict"):
+                target.merge_from(source, {"incoming": {"action": "skip", "target_id": "target"}})
+            self.assertIsNone(target.get_entity(entity))
+
+    def test_merge_rejects_conflicting_association_metadata_without_overwriting(self):
+        source_path = Path(self.temporary.name) / "source.sqlite"
+        with SQLiteCatalog(self.path) as target, SQLiteCatalog(source_path) as source:
+            source.import_records([self.record(id="source")])
+            entity = source.create_entity("Tree", "Object")
+            source.associate_texture("source", entity, confirmation_status="confirmed")
+            target.merge_from(source)
+            source.connection.execute(
+                "UPDATE texture_entity_associations SET confirmation_status='suggested'"
+            )
+            source.connection.commit()
+            with self.assertRaisesRegex(ValueError, "association conflict"):
+                target.merge_from(source)
+            self.assertEqual(target.connection.execute(
+                "SELECT confirmation_status FROM texture_entity_associations"
+            ).fetchone()[0], "confirmed")
 
     def test_entity_collections_categories_relationships_and_manifest_round_trip(self):
         manifest = Path(self.temporary.name) / "encyclopedia.json"

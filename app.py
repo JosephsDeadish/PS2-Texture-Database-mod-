@@ -3963,7 +3963,8 @@ class TextureDatabaseApp:
         messagebox.showinfo("Backup saved", f"Saved a backup copy to:\n{filename}", parent=self.root)
 
     def _merge_sqlite_import(
-        self, imported: SQLiteCatalog, choices: dict[str, dict[str, Any]] | None = None
+        self, imported: SQLiteCatalog, choices: dict[str, dict[str, Any]] | None = None,
+        entity_choices: dict[str, dict[str, Any]] | None = None,
     ) -> tuple[dict[str, int], Path]:
         current = self._active_sqlite_catalog()
         if current is None:
@@ -3978,7 +3979,7 @@ class TextureDatabaseApp:
             )
         current.backup_to(backup)
         self._last_merge_backup = backup
-        counts = current.merge_from(imported, choices)
+        counts = current.merge_from(imported, choices, entity_choices=entity_choices)
         self._sqlite_dirty = True
         return counts, backup
 
@@ -4013,6 +4014,44 @@ class TextureDatabaseApp:
                         "games", "textures", "folders"
                     }.issubset(tables):
                         raise ValueError("Selected SQLite file is not a supported catalog.")
+                    schema_objects = readonly.execute(
+                        "SELECT type, name, sql FROM sqlite_master "
+                        "WHERE type IN ('table', 'index', 'trigger', 'view') "
+                        "ORDER BY type, name"
+                    ).fetchall()
+                    executable_schema = [
+                        (kind, name) for kind, name, _sql in schema_objects
+                        if kind in ("trigger", "view")
+                    ]
+                    if executable_schema:
+                        names = ", ".join(
+                            f"{kind} {name!r}" for kind, name in executable_schema[:5]
+                        )
+                        if len(executable_schema) > 5:
+                            names += f", and {len(executable_schema) - 5} more"
+                        raise ValueError(
+                            "Selected SQLite catalog contains unsupported trigger/view "
+                            f"schema objects ({names}). For safety, export a portable "
+                            "metadata contribution and import that instead."
+                        )
+                    source_schema = tuple(
+                        (kind, name, sql) for kind, name, sql in schema_objects
+                        if not name.startswith("sqlite_")
+                    )
+                    trusted_schemas = TextureDatabaseApp._trusted_sqlite_schema_signatures(
+                        version,
+                        has_fts=any(
+                            kind == "table" and name == "texture_search"
+                            for kind, name, _sql in schema_objects
+                        ),
+                    )
+                    if source_schema not in trusted_schemas:
+                        raise ValueError(
+                            "Selected SQLite catalog does not match a supported, "
+                            "application-generated schema. For safety, modified schema "
+                            "definitions are not migrated; export a portable metadata "
+                            "contribution and import that instead."
+                        )
                     destination = sqlite3.connect(staged_path)
                     try:
                         readonly.backup(destination)
@@ -4032,6 +4071,49 @@ class TextureDatabaseApp:
                 yield database
             finally:
                 database.close()
+
+    @staticmethod
+    def _trusted_sqlite_schema_signatures(version: int, *, has_fts: bool) -> set[tuple]:
+        """Build positive schema signatures from app-owned schemas and migrations."""
+        migration_starts = (version,) if version < SCHEMA_VERSION else (
+            SCHEMA_VERSION, 1, 2, 3, 4,
+        )
+        signatures = set()
+        for starting_version in migration_starts:
+            with SQLiteCatalog(":memory:", enable_fts=has_fts) as canonical:
+                connection = canonical.connection
+                if starting_version < 5:
+                    connection.execute("PRAGMA foreign_keys = OFF")
+                    for table in (
+                        "entity_revisions", "entity_search_terms", "entity_categories",
+                        "texture_categories", "texture_entity_associations",
+                        "entity_relationships", "entity_games", "entity_aliases",
+                        "entities", "categories", "entity_relation_types",
+                        "texture_roles", "entity_types",
+                    ):
+                        connection.execute(f"DROP TABLE {table}")
+                if starting_version < 2:
+                    connection.execute("DROP INDEX textures_path_key_idx")
+                if starting_version < 3:
+                    connection.execute("DROP INDEX textures_replacement_target_idx")
+                if starting_version < 2:
+                    connection.execute("ALTER TABLE textures DROP COLUMN local_path_key")
+                if starting_version < 4:
+                    connection.execute(
+                        "ALTER TABLE textures DROP COLUMN pcsx2_identifier_explicit"
+                    )
+                connection.execute(f"PRAGMA user_version = {starting_version}")
+                if starting_version < version:
+                    canonical._initialize()
+                signatures.add(tuple(
+                    (row["type"], row["name"], row["sql"])
+                    for row in connection.execute(
+                        "SELECT type, name, sql FROM sqlite_master "
+                        "WHERE type IN ('table', 'index', 'trigger', 'view') "
+                        "AND substr(name, 1, 7) != 'sqlite_' ORDER BY type, name"
+                    )
+                ))
+        return signatures
 
     @staticmethod
     def _load_catalog_contribution(filename: str | Path) -> "TextureCatalog":
@@ -4395,6 +4477,16 @@ class TextureDatabaseApp:
                 finally:
                     if preview.winfo_exists():
                         preview.destroy()
+                if self._encyclopedia_review_is_incomplete(comparison):
+                    messagebox.showwarning(
+                        "Encyclopedia review is incomplete",
+                        "This comparison exceeds a backend detail or candidate limit and this "
+                        "version cannot page through every encyclopedia record or choice. No "
+                        "merge was performed. The existing catalog and selected source remain "
+                        "unchanged.",
+                        parent=self.root,
+                    )
+                    return
                 if getattr(self, "_scan_active", False):
                     messagebox.showinfo(
                         "Scan in progress", "Wait for the folder scan before merging.",
@@ -4403,16 +4495,22 @@ class TextureDatabaseApp:
                     return
                 if not messagebox.askyesno(
                     "Confirm database merge",
-                    "Merge safe additions and unchanged records, then review metadata conflicts? "
-                    "Ambiguous records will remain unresolved. The selected source will not be "
-                    "modified, and a recoverable SQLite backup will be created before changes.",
+                    "Merge safe additions and unchanged records, then review texture and "
+                    "encyclopedia conflicts? Ambiguous records remain unresolved unless you "
+                    "choose a listed identity. The selected source will not be modified, and a "
+                    "recoverable SQLite backup will be created before changes.",
                     parent=self.root,
                 ):
                     return
                 choices = self._resolve_sqlite_merge_conflicts(comparison)
                 if choices is None:
                     return
-                merge_counts, backup = self._merge_sqlite_import(imported, choices)
+                entity_choices = self._resolve_sqlite_entity_conflicts(comparison)
+                if entity_choices is None:
+                    return
+                merge_counts, backup = self._merge_sqlite_import(
+                    imported, choices, entity_choices
+                )
         except (OSError, ValueError, sqlite3.Error, json.JSONDecodeError, csv.Error, TypeError) as error:
             backup = getattr(self, "_last_merge_backup", None)
             detail = f"{error}\n\nRecoverable backup retained at:\n{backup}" if backup else str(error)
@@ -4423,6 +4521,11 @@ class TextureDatabaseApp:
         self.clear_details()
         self.folder_picker.set("")
         self.refresh()
+        if getattr(self, "_encyclopedia_window", None) is not None:
+            self._encyclopedia_search(reset=True)
+            selected_entity_id = getattr(self, "_encyclopedia_entity_id", None)
+            if selected_entity_id:
+                self._encyclopedia_open_entity(selected_entity_id, remember=False)
         explicitly_skipped = sum(
             choice.get("action") == "skip" for choice in choices.values()
         )
@@ -4498,6 +4601,8 @@ class TextureDatabaseApp:
                 f'Matching textures: {result["shared_count"]}',
                 f'Matching textures with metadata differences: {result["different_count"]}',
                 f'Ambiguous matches: {result.get("ambiguous_count", 0)}',
+                "",
+                *self._encyclopedia_comparison_lines(result.get("encyclopedia")),
                 "", "New textures:",
             )
             for entry in result["new_textures"]:
@@ -4576,6 +4681,437 @@ class TextureDatabaseApp:
             text, "#22262c" if dark else "#f2f3f5", "#30363f" if dark else "#ffffff",
             "#e7e9ec" if dark else "#202124", "#3d5874" if dark else "#c8def3",
         )
+
+    def _encyclopedia_comparison_lines(
+        self, result: dict[str, Any] | None
+    ) -> Iterable[str]:
+        if not result:
+            return
+        database = self._active_sqlite_catalog()
+        type_names = {
+            entry["id"]: entry["name"]
+            for entry in database.entity_types()
+        } if database is not None else {}
+
+        def type_label(type_id: Any) -> str:
+            return type_names.get(type_id, "Other")
+
+        def candidate_label(candidate_id: str) -> str:
+            if database is None:
+                return f"Existing entity (id: {candidate_id})"
+            entity = database.get_entity(candidate_id, include_relationships=False)
+            if entity is None:
+                return f"Existing entity (id: {candidate_id})"
+            name = entity.get("name") or "Unnamed entity"
+            entity_type = entity.get("entity_type") or "Other"
+            games = entity.get("games") or []
+            game_labels = []
+            for game in games:
+                serial = game.get("disc_serial") or ""
+                title = game.get("title") or ""
+                game_labels.append(
+                    f"{title} [{serial}]" if title and serial else title or serial
+                )
+            context = f" · {', '.join(game_labels)}" if game_labels else ""
+            return f"{name} · {entity_type}{context} (id: {candidate_id})"
+
+        yield "Encyclopedia entities:"
+        yield (
+            f'  New: {result.get("new_count", 0)} · Matching: {result.get("shared_count", 0)}'
+            f' · Different: {result.get("different_count", 0)}'
+            f' · Ambiguous: {result.get("ambiguous_count", 0)}'
+        )
+        source_metadata_counts = result.get("source_metadata_counts", {})
+        if source_metadata_counts:
+            yield "  Metadata records in selected database: " + json.dumps(
+                source_metadata_counts, ensure_ascii=False, sort_keys=True
+            )
+        yield "  New entities:"
+        for entity in result.get("new_entities", []):
+            yield (
+                f'    {entity.get("name", "(unnamed)")} · '
+                f'{type_label(entity.get("entity_type_id"))} '
+                f'(incoming id: {entity.get("incoming_id", "unavailable")})'
+            )
+        if not result.get("new_entities"):
+            yield "    (None)"
+        yield "  Entity differences:"
+        for entity in result.get("differences", []):
+            current = tuple(entity.get("current", ()) or ())
+            incoming = tuple(entity.get("incoming", ()) or ())
+            entity_name = entity.get("name") or (
+                incoming[1] if len(incoming) > 1 else "Entity"
+            )
+            yield (
+                f'    {entity_name} · '
+                f'{type_label(incoming[0] if incoming else None)} '
+                f'(incoming id: {entity.get("incoming_id", "unavailable")}; '
+                f'existing id: {entity.get("current_id", "unavailable")})'
+            )
+            fields = (
+                "type_id", "name", "description", "confirmation_status", "metadata_json"
+            )
+            current = tuple(current or ())
+            incoming = tuple(incoming or ())
+            for index, field in enumerate(fields):
+                current_value = current[index] if len(current) > index else None
+                incoming_value = incoming[index] if len(incoming) > index else None
+                if current_value != incoming_value:
+                    yield (
+                        f"      {field}: current={json.dumps(current_value, ensure_ascii=False)}; "
+                        f"incoming={json.dumps(incoming_value, ensure_ascii=False)}"
+                    )
+        if not result.get("differences"):
+            yield "    (None)"
+        yield "  Ambiguous entity matches:"
+        for entity in result.get("ambiguous", []):
+            candidates = entity.get("candidate_ids", [])
+            entity_name = entity.get("name") or "(unnamed)"
+            yield (
+                f'    {entity_name} · '
+                f'{type_label(entity.get("entity_type_id"))} '
+                f'({entity.get("candidate_count", len(candidates))} candidate(s); '
+                f'incoming id: {entity.get("incoming_id", "unavailable")})'
+            )
+            for candidate_id in candidates[:20]:
+                yield f"      Existing candidate: {candidate_label(str(candidate_id))}"
+            if entity.get("candidate_count", len(candidates)) > len(candidates):
+                yield "      Additional candidates are omitted from this preview."
+        if not result.get("ambiguous"):
+            yield "    (None)"
+        if result.get("details_truncated"):
+            yield "  Entity comparison details are capped; totals include omitted entities."
+
+    @staticmethod
+    def _encyclopedia_review_is_incomplete(comparison: dict[str, Any]) -> bool:
+        encyclopedia = comparison.get("encyclopedia") or {}
+        if encyclopedia.get("details_truncated"):
+            return True
+        return any(
+            entry.get("candidate_count", len(entry.get("candidate_ids") or []))
+            > len(entry.get("candidate_ids") or [])
+            for entry in encyclopedia.get("ambiguous", [])
+        )
+
+    def _resolve_sqlite_entity_conflicts(
+        self, comparison: dict[str, Any]
+    ) -> dict[str, dict[str, Any]] | None:
+        encyclopedia = comparison.get("encyclopedia") or {}
+        if self._encyclopedia_review_is_incomplete(comparison):
+            messagebox.showwarning(
+                "Encyclopedia review is incomplete",
+                "This comparison exceeds a backend detail or candidate limit and this "
+                "version cannot page through every choice. Cancel the merge and leave both "
+                "catalogs unchanged.",
+                parent=self.root,
+            )
+            return None
+        differences = list(encyclopedia.get("differences", []))
+        ambiguous = list(encyclopedia.get("ambiguous", []))
+        conflicts = [
+            (entry, "difference") for entry in differences
+        ] + [
+            (entry, "ambiguous") for entry in ambiguous
+        ]
+        if not conflicts:
+            return {}
+
+        window = tk.Toplevel(self.root)
+        window.title("Resolve encyclopedia entities")
+        window.geometry("1060x650")
+        window.minsize(760, 420)
+        window.transient(self.root)
+        frame = ttk.Frame(window, padding=8)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(
+            frame,
+            text=(
+                "Review every listed entity. Accepting incoming fields onto a matched entity is "
+                "not supported. Keep existing explicitly skips incoming field changes and maps "
+                "incoming links to the selected entity; Keep both imports the incoming fields as "
+                "a separate entity only when its ID is available. If neither choice is acceptable, "
+                "cancel. New, unambiguous entities are imported automatically. No source data is changed."
+            ),
+            wraplength=1020,
+            justify="left",
+        ).pack(fill="x", pady=(0, 8))
+
+        columns = ("entity", "match", "decision")
+        tree = ttk.Treeview(frame, columns=columns, show="headings", selectmode="browse")
+        for column, heading, width in (
+            ("entity", "Incoming entity", 280),
+            ("match", "Existing match", 300),
+            ("decision", "Decision", 300),
+        ):
+            tree.heading(column, text=heading)
+            tree.column(column, width=width, stretch=column == "entity")
+        tree.pack(fill="both", expand=True)
+        tree_scroll = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=tree_scroll.set)
+        tree_scroll.place(in_=tree, relx=1.0, rely=0, relheight=1.0, anchor="ne")
+        details_frame = ttk.Frame(frame)
+        details_frame.pack(fill="x", pady=(8, 0))
+        details = tk.Text(details_frame, height=9, wrap="word", undo=False)
+        details_scroll = ttk.Scrollbar(details_frame, orient="vertical", command=details.yview)
+        details.configure(yscrollcommand=details_scroll.set)
+        details.pack(side="left", fill="both", expand=True)
+        details_scroll.pack(side="right", fill="y")
+        details.configure(state="disabled")
+
+        by_row: dict[str, tuple[dict[str, Any], str]] = {}
+        decision_by_id: dict[str, dict[str, Any]] = {}
+        options_by_row: dict[str, dict[str, dict[str, Any]]] = {}
+        row_values: dict[str, tuple[str, str]] = {}
+        database = self._active_sqlite_catalog()
+        type_names = {
+            entry["id"]: entry["name"]
+            for entry in database.entity_types()
+        } if database is not None else {}
+
+        def candidate_label(candidate_id: str) -> str:
+            if database is None:
+                return f"Existing entity (id: {candidate_id})"
+            entity = database.get_entity(candidate_id, include_relationships=False)
+            if entity is None:
+                return f"Existing entity (id: {candidate_id})"
+            name = entity.get("name") or "Unnamed entity"
+            entity_type = entity.get("entity_type") or "Other"
+            games = entity.get("games") or []
+            game_labels = []
+            for game in games:
+                serial = game.get("disc_serial") or ""
+                title = game.get("title") or ""
+                game_labels.append(
+                    f"{title} [{serial}]" if title and serial else title or serial
+                )
+            context = f" · {', '.join(game_labels)}" if game_labels else ""
+            return f"{name} · {entity_type}{context} (id: {candidate_id})"
+
+        for index, (entry, kind) in enumerate(conflicts):
+            incoming_id = str(entry.get("incoming_id") or "")
+            incoming = tuple(entry.get("incoming", ()) or ())
+            label = str(
+                entry.get("name")
+                or (incoming[1] if kind == "difference" and len(incoming) > 1 else "")
+                or "(unnamed entity)"
+            )
+            type_id = entry.get("entity_type_id")
+            if kind == "difference":
+                type_id = incoming[0] if incoming else type_id
+            type_name = type_names.get(type_id, "Other")
+            incoming_context = entry.get("game_context") or entry.get("game")
+            if isinstance(incoming_context, dict):
+                incoming_context = incoming_context.get("title") or incoming_context.get(
+                    "disc_serial"
+                )
+            label = f"{label} · {type_name}"
+            if incoming_context:
+                label += f" · {incoming_context}"
+            candidate_ids = list(entry.get("candidate_ids") or [])
+            if kind == "difference":
+                candidate_ids = [entry.get("current_id")] if entry.get("current_id") else []
+            options: dict[str, dict[str, Any]] = {}
+            for candidate_id in candidate_ids:
+                if not candidate_id:
+                    continue
+                existing_label = candidate_label(candidate_id)
+                options[
+                    f"Keep existing: {existing_label} (skip incoming fields)"
+                ] = {
+                    "action": "keep", "target_id": candidate_id,
+                }
+            incoming_id_is_free = (
+                database is None
+                or database.get_entity(incoming_id, include_relationships=False) is None
+            )
+            if (
+                kind == "ambiguous"
+                and incoming_id not in candidate_ids
+                and incoming_id_is_free
+            ):
+                options[
+                    "Keep both: add incoming separately (preserves incoming fields)"
+                ] = {"action": "add"}
+            item_id = f"entity-{index}"
+            existing = "; ".join(
+                candidate_label(candidate_id) for candidate_id in candidate_ids
+            ) if candidate_ids else "No unique match"
+            by_row[item_id] = (entry, kind)
+            options_by_row[item_id] = options
+            row_values[item_id] = (label, existing)
+
+        decision = tk.StringVar(value="")
+        chooser = ttk.Combobox(
+            frame, textvariable=decision, state="readonly", width=56, values=(),
+        )
+        chooser.pack(anchor="w", pady=(8, 4))
+
+        def render_details(item_id: str) -> None:
+            entry, kind = by_row[item_id]
+            incoming_fields = tuple(entry.get("incoming", ()) or ())
+            lines = [
+                f"Incoming entity: {entry.get('name') or (incoming_fields[1] if len(incoming_fields) > 1 else '(unnamed)')}",
+                f"Incoming entity id (for disambiguation): {entry.get('incoming_id', '')}",
+                f"Comparison: {kind}",
+            ]
+            if kind == "difference":
+                current = tuple(entry.get("current", ()) or ())
+                incoming = incoming_fields
+                fields = (
+                    "type_id", "name", "description", "confirmation_status",
+                    "metadata_json",
+                )
+                lines.append(f"Existing entity ID: {entry.get('current_id', '')}")
+                for position, field in enumerate(fields):
+                    current_value = current[position] if len(current) > position else None
+                    incoming_value = incoming[position] if len(incoming) > position else None
+                    lines.append(
+                        f"{field}: current={json.dumps(current_value, ensure_ascii=False)} "
+                        f"· incoming={json.dumps(incoming_value, ensure_ascii=False)}"
+                    )
+                lines.append(
+                    "This match uses the same entity ID; adding it separately is unsafe."
+                )
+            else:
+                candidates = entry.get("candidate_ids") or []
+                lines.append(
+                    "Existing candidates: " + (
+                        "; ".join(candidate_label(str(item)) for item in candidates)
+                        if candidates else "none"
+                    )
+                )
+                lines.append(
+                    "Keep existing to skip incoming field changes and map incoming links to "
+                    "one candidate. Keep both preserves incoming fields as a separate entity "
+                    "when the source ID is free."
+                )
+            details.configure(state="normal")
+            details.delete("1.0", "end")
+            details.insert("1.0", "\n".join(lines))
+            details.configure(state="disabled")
+            chooser.configure(values=tuple(options_by_row[item_id]))
+            existing_decision = decision_by_id.get(str(entry.get("incoming_id") or ""))
+            selected_label = next(
+                (
+                    label for label, payload in options_by_row[item_id].items()
+                    if payload == existing_decision
+                ),
+                "",
+            )
+            decision.set(selected_label)
+
+        def selection_changed(_event: Any = None) -> None:
+            selected = tree.selection()
+            if selected:
+                render_details(selected[0])
+
+        tree.bind("<<TreeviewSelect>>", selection_changed)
+
+        page_size = 50
+        current_page = 0
+        page_status = tk.StringVar(value="")
+        navigation = ttk.Frame(frame)
+        navigation.pack(fill="x", pady=(6, 0))
+        previous_page = ttk.Button(navigation, text="← Previous")
+        previous_page.pack(side="left")
+        ttk.Label(navigation, textvariable=page_status).pack(side="left", padx=8)
+        next_page = ttk.Button(navigation, text="Next →")
+        next_page.pack(side="left")
+
+        def populate_page() -> None:
+            tree.delete(*tree.get_children())
+            start = current_page * page_size
+            visible_rows = list(by_row.items())[start:start + page_size]
+            for item_id, (_entry, _kind) in visible_rows:
+                label, existing = row_values[item_id]
+                incoming_id = str(_entry.get("incoming_id") or "")
+                selected_decision = decision_by_id.get(incoming_id)
+                display_decision = next(
+                    (
+                        text for text, payload in options_by_row[item_id].items()
+                        if payload == selected_decision
+                    ),
+                    "Needs a decision",
+                )
+                tree.insert(
+                    "", "end", iid=item_id,
+                    values=(label, existing, display_decision),
+                )
+            end = min(start + len(visible_rows), len(by_row))
+            page_status.set(f"Entities {start + 1}–{end} of {len(by_row)}")
+            previous_page.configure(
+                command=show_previous_page, state="normal" if current_page else "disabled"
+            )
+            next_page.configure(
+                command=show_next_page,
+                state="normal" if end < len(by_row) else "disabled",
+            )
+            if visible_rows:
+                tree.selection_set(visible_rows[0][0])
+                render_details(visible_rows[0][0])
+
+        def show_previous_page() -> None:
+            nonlocal current_page
+            if current_page:
+                current_page -= 1
+                populate_page()
+
+        def show_next_page() -> None:
+            nonlocal current_page
+            if (current_page + 1) * page_size < len(by_row):
+                current_page += 1
+                populate_page()
+
+        def apply_decision() -> None:
+            selected = tree.selection()
+            if not selected:
+                return
+            item_id = selected[0]
+            visible_choice = decision.get()
+            value = options_by_row[item_id].get(visible_choice)
+            if value is None:
+                return
+            entry, _kind = by_row[item_id]
+            incoming_id = str(entry.get("incoming_id") or "")
+            decision_by_id[incoming_id] = value.copy()
+            values = list(tree.item(item_id, "values"))
+            values[2] = visible_choice
+            tree.item(item_id, values=values)
+
+        ttk.Button(frame, text="Apply choice to selected entity", command=apply_decision).pack(
+            anchor="w", pady=(0, 8)
+        )
+        populate_page()
+
+        result_value: list[dict[str, dict[str, Any]] | None] = [None]
+
+        def accept() -> None:
+            missing = [
+                entry.get("name", entry.get("incoming_id", "entity"))
+                for entry, _kind in conflicts
+                if str(entry.get("incoming_id") or "") not in decision_by_id
+            ]
+            if missing:
+                messagebox.showinfo(
+                    "Entity decisions required",
+                    "Choose a resolution for every conflicting or ambiguous entity:\n"
+                    + "\n".join(f"• {name}" for name in missing),
+                    parent=window,
+                )
+                return
+            result_value[0] = decision_by_id.copy()
+            window.destroy()
+
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x")
+        ttk.Button(buttons, text="Continue merge", command=accept).pack(
+            side="right", padx=(4, 0)
+        )
+        ttk.Button(buttons, text="Cancel", command=window.destroy).pack(side="right")
+        window.protocol("WM_DELETE_WINDOW", window.destroy)
+        window.grab_set()
+        self.root.wait_window(window)
+        return result_value[0]
 
     def rename_serial_group(self) -> None:
         if getattr(self, "_scan_active", False):
