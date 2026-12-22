@@ -854,9 +854,12 @@ class SQLiteCatalog:
 
     @staticmethod
     def _searchable(record: dict[str, Any]) -> str:
+        metadata = record.get("metadata") or {}
+        display_name = metadata.get("display_name", "") if isinstance(metadata, dict) else ""
         return " ".join(
             [record[field] for field in SEARCH_FIELDS if isinstance(record[field], str)]
             + record["tags"]
+            + ([display_name] if isinstance(display_name, str) else [])
         )
 
     def import_records(
@@ -2078,6 +2081,242 @@ class SQLiteCatalog:
                 (texture_id, entity_id, role_id, str(usage_context).strip()),
             ).fetchone()
             return existing["id"]
+
+    def create_documentation_undo_capture(self, texture_ids: Iterable[str]) -> str:
+        """Capture bounded texture documentation and its normalized classifications."""
+        identifiers = list(dict.fromkeys(str(item) for item in texture_ids))
+        if not identifiers:
+            raise ValueError("Select at least one texture to document.")
+        if len(identifiers) > 5000:
+            raise ValueError("Quick documentation is limited to 5,000 textures at a time.")
+        token = uuid.uuid4().hex
+        self.connection.execute(
+            """CREATE TEMP TABLE IF NOT EXISTS gui_undo_documentation(
+                   action_id TEXT NOT NULL, texture_id TEXT NOT NULL,
+                   before_json TEXT NOT NULL, after_json TEXT,
+                   PRIMARY KEY(action_id,texture_id)
+               )"""
+        )
+        with self.transaction() as connection:
+            for texture_id in identifiers:
+                state = self._documentation_state(texture_id)
+                if state is None:
+                    raise ValueError("A selected texture is no longer in this catalog.")
+                connection.execute(
+                    """INSERT INTO gui_undo_documentation(
+                           action_id,texture_id,before_json
+                       ) VALUES(?,?,?)""",
+                    (token, texture_id, _json(state)),
+                )
+        return token
+
+    def _documentation_state(self, texture_id: str) -> dict[str, Any] | None:
+        texture = self._record_by_id(texture_id)
+        if texture is None:
+            return None
+        texture_values = {
+            key: texture[key] for key in ("description", "tags", "folder", "metadata")
+        }
+        categories = [
+            dict(row) for row in self.connection.execute(
+                """SELECT texture_id,category_id,confirmation_status,contributor_id
+                   FROM texture_categories WHERE texture_id=? ORDER BY category_id""",
+                (texture_id,),
+            )
+        ]
+        associations = [
+            dict(row) for row in self.connection.execute(
+                """SELECT id,texture_id,entity_id,role_id,usage_context,
+                          confirmation_status,metadata_json,contributor_id
+                   FROM texture_entity_associations WHERE texture_id=?
+                   ORDER BY entity_id,role_id,usage_context""",
+                (texture_id,),
+            )
+        ]
+        return {
+            "texture": texture_values,
+            "categories": categories,
+            "associations": associations,
+        }
+
+    def apply_documentation(
+        self,
+        texture_ids: Iterable[str],
+        *,
+        fields: dict[str, Any] | None = None,
+        category_id: str | None = None,
+        entity_id: str | None = None,
+        role: str = "Unspecified",
+        usage_context: str = "",
+        confirmation_status: str = "confirmed",
+    ) -> int:
+        """Apply shared or individual documentation without replacing existing links."""
+        identifiers = list(dict.fromkeys(str(item) for item in texture_ids))
+        if not identifiers:
+            return 0
+        if len(identifiers) > 5000:
+            raise ValueError("Quick documentation is limited to 5,000 textures at a time.")
+        if confirmation_status not in ("confirmed", "suggested", "unverified"):
+            raise ValueError("Invalid classification confirmation status.")
+        patch = dict(fields or {})
+        if set(patch) - {"description", "tags", "folder", "metadata"}:
+            raise ValueError("Quick documentation contains unsupported texture fields.")
+        if category_id and not self.connection.execute(
+            "SELECT 1 FROM categories WHERE id=?", (category_id,)
+        ).fetchone():
+            raise ValueError("The selected category no longer exists.")
+        if entity_id and not self.connection.execute(
+            "SELECT 1 FROM entities WHERE id=?", (entity_id,)
+        ).fetchone():
+            raise ValueError("The selected entity no longer exists.")
+        role_name = str(role).strip() or "Unspecified"
+        usage = str(usage_context).strip()
+        changed = 0
+        with self.transaction() as connection:
+            for texture_id in identifiers:
+                current = self._record_by_id(texture_id)
+                if current is None:
+                    raise ValueError("A selected texture is no longer in this catalog.")
+                if patch:
+                    incoming = dict(current)
+                    incoming.update(patch)
+                    normalized = _clean_record(incoming)
+                    changed += int(self._update_merged_record(
+                        connection, current, normalized,
+                        {field: "incoming" for field in patch}, None,
+                    ))
+                if category_id:
+                    changed += connection.execute(
+                        """INSERT OR IGNORE INTO texture_categories(
+                               texture_id,category_id,confirmation_status
+                           ) VALUES(?,?,?)""",
+                        (texture_id, category_id, confirmation_status),
+                    ).rowcount
+                if entity_id:
+                    texture = self._record_by_id(texture_id)
+                    entity_games = {
+                        row["game_id"] for row in connection.execute(
+                            "SELECT game_id FROM entity_games WHERE entity_id=?",
+                            (entity_id,),
+                        )
+                    }
+                    if entity_games and texture["game_id"] not in entity_games:
+                        raise ValueError(
+                            "Choose an entity associated with each selected texture's game."
+                        )
+                    role_row = connection.execute(
+                        "SELECT id FROM texture_roles WHERE name=? COLLATE NOCASE",
+                        (role_name,),
+                    ).fetchone()
+                    role_id = role_row["id"] if role_row else self.add_texture_role(role_name)
+                    association_id = uuid.uuid4().hex
+                    changed += connection.execute(
+                        """INSERT OR IGNORE INTO texture_entity_associations(
+                               id,texture_id,entity_id,role_id,usage_context,
+                               confirmation_status
+                           ) VALUES(?,?,?,?,?,?)""",
+                        (
+                            association_id, texture_id, entity_id, role_id, usage,
+                            confirmation_status,
+                        ),
+                    ).rowcount
+        return changed
+
+    def finalize_documentation_undo_capture(self, token: str) -> int:
+        rows = list(self.connection.execute(
+            "SELECT texture_id,before_json FROM gui_undo_documentation "
+            "WHERE action_id=? ORDER BY texture_id",
+            (token,),
+        ))
+        changed = 0
+        with self.transaction() as connection:
+            for row in rows:
+                current = self._documentation_state(row["texture_id"])
+                if current is None:
+                    continue
+                after_json = _json(current)
+                if row["before_json"] == after_json:
+                    connection.execute(
+                        "DELETE FROM gui_undo_documentation WHERE action_id=? AND texture_id=?",
+                        (token, row["texture_id"]),
+                    )
+                else:
+                    connection.execute(
+                        """UPDATE gui_undo_documentation SET after_json=?
+                           WHERE action_id=? AND texture_id=?""",
+                        (after_json, token, row["texture_id"]),
+                    )
+                    changed += 1
+        return changed
+
+    def apply_documentation_undo(self, token: str, *, undo: bool) -> int:
+        """Restore documentation and normalized links when no later edit diverged."""
+        rows = list(self.connection.execute(
+            """SELECT texture_id,before_json,after_json
+               FROM gui_undo_documentation WHERE action_id=? ORDER BY texture_id""",
+            (token,),
+        ))
+        if not rows or any(row["after_json"] is None for row in rows):
+            raise ValueError("The documentation undo action has no remaining changes.")
+        with self.transaction() as connection:
+            for row in rows:
+                expected = json.loads(row["after_json"] if undo else row["before_json"])
+                current = self._documentation_state(row["texture_id"])
+                if current != expected:
+                    raise ValueError(
+                        "A texture's documentation changed after this action; undo was cancelled."
+                    )
+            for row in rows:
+                target = json.loads(row["before_json"] if undo else row["after_json"])
+                current = self._record_by_id(row["texture_id"])
+                incoming = dict(current)
+                incoming.update(target["texture"])
+                normalized = _clean_record(incoming)
+                self._update_merged_record(
+                    connection, current, normalized,
+                    {field: "incoming" for field in target["texture"]}, None,
+                    record_revision=False,
+                )
+                connection.execute(
+                    "DELETE FROM texture_categories WHERE texture_id=?",
+                    (row["texture_id"],),
+                )
+                connection.executemany(
+                    """INSERT INTO texture_categories(
+                           texture_id,category_id,confirmation_status,contributor_id
+                       ) VALUES(?,?,?,?)""",
+                    (
+                        (
+                            item["texture_id"], item["category_id"],
+                            item["confirmation_status"], item["contributor_id"],
+                        )
+                        for item in target["categories"]
+                    ),
+                )
+                connection.execute(
+                    "DELETE FROM texture_entity_associations WHERE texture_id=?",
+                    (row["texture_id"],),
+                )
+                connection.executemany(
+                    """INSERT INTO texture_entity_associations(
+                           id,texture_id,entity_id,role_id,usage_context,
+                           confirmation_status,metadata_json,contributor_id
+                       ) VALUES(?,?,?,?,?,?,?,?)""",
+                    (
+                        tuple(item[key] for key in (
+                            "id", "texture_id", "entity_id", "role_id", "usage_context",
+                            "confirmation_status", "metadata_json", "contributor_id",
+                        ))
+                        for item in target["associations"]
+                    ),
+                )
+        return len(rows)
+
+    def discard_documentation_undo_capture(self, token: str) -> None:
+        self.connection.execute(
+            "DELETE FROM gui_undo_documentation WHERE action_id=?", (token,)
+        )
+        self.connection.commit()
 
     def remove_texture_entity_association(self, association_id: str) -> bool:
         with self.transaction() as connection:
