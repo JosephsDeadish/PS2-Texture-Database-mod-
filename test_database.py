@@ -80,6 +80,7 @@ class SQLiteCatalogTests(unittest.TestCase):
         with SQLiteCatalog(self.path) as catalog:
             catalog.import_records([record])
             catalog.connection.execute("DROP INDEX textures_path_key_idx")
+            catalog.connection.execute("DROP INDEX textures_replacement_target_idx")
             catalog.connection.execute("ALTER TABLE textures DROP COLUMN local_path_key")
             catalog.connection.execute("PRAGMA user_version = 1")
         with SQLiteCatalog(self.path) as migrated:
@@ -91,6 +92,20 @@ class SQLiteCatalogTests(unittest.TestCase):
                 "SELECT local_path_key FROM textures WHERE id='migration'"
             ).fetchone()[0]
             self.assertEqual(path_key, "c:/games/textures/tree.png")
+
+    def test_schema_v2_migrates_replacement_target_index(self):
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.connection.execute("DROP INDEX textures_replacement_target_idx")
+            catalog.connection.execute("PRAGMA user_version = 2")
+        with SQLiteCatalog(self.path) as migrated:
+            self.assertEqual(
+                migrated.connection.execute("PRAGMA user_version").fetchone()[0],
+                SCHEMA_VERSION,
+            )
+            indexes = {
+                row["name"] for row in migrated.connection.execute("PRAGMA index_list(textures)")
+            }
+            self.assertIn("textures_replacement_target_idx", indexes)
 
     def test_distinct_replacement_identifiers_are_never_deduplicated_by_hash(self):
         first = self.record()
@@ -108,6 +123,22 @@ class SQLiteCatalogTests(unittest.TestCase):
             self.assertEqual(catalog.connection.execute(
                 "SELECT COUNT(*) FROM texture_relationships"
             ).fetchone()[0], 0)
+
+    def test_records_without_ids_receive_deterministic_replacement_ids(self):
+        record = self.record()
+        record.pop("id")
+        with SQLiteCatalog(self.path) as catalog:
+            first = catalog.import_records([record])
+            first_id = catalog.search(limit=1)[0]["id"]
+            second_import = catalog.import_records([record])
+            self.assertEqual(second_import, 0)
+            self.assertEqual(catalog.table_count("textures"), 1)
+        second_path = Path(self.temporary.name) / "second.sqlite"
+        with SQLiteCatalog(second_path) as catalog:
+            catalog.import_records([record])
+            second_id = catalog.search(limit=1)[0]["id"]
+        self.assertEqual(first, 1)
+        self.assertEqual(first_id, second_id)
 
     def test_game_releases_and_variant_relationships_are_separate(self):
         original = self.record()
@@ -158,7 +189,8 @@ class SQLiteCatalogTests(unittest.TestCase):
             file_sha256="f" * 64,
         )
         ambiguous = self.record(
-            id="ambiguous", file_name="pal.png", pcsx2_identifier="pal-target",
+            id="ambiguous", file_name=baseline["file_name"],
+            pcsx2_identifier=baseline["pcsx2_identifier"],
             region="PAL",
         )
         with SQLiteCatalog(baseline_path) as current, SQLiteCatalog(incoming_path) as other:
@@ -180,7 +212,9 @@ class SQLiteCatalogTests(unittest.TestCase):
                 "relative [local path omitted]; relative Windows [local path omitted]; "
                 "file URI [local path omitted]",
             )
-            self.assertEqual(comparison["ambiguous"][0]["file_name"], "pal.png")
+            self.assertEqual(
+                comparison["ambiguous"][0]["file_name"], baseline["file_name"]
+            )
             self.assertEqual(comparison["ambiguous"][0]["reason"], "release_mismatch")
             self.assertEqual(comparison["ambiguous"][0]["incoming_release"]["region"], "PAL")
             self.assertEqual(current.table_count("textures"), before_count)
@@ -194,7 +228,7 @@ class SQLiteCatalogTests(unittest.TestCase):
             self.assertEqual(capped["ambiguous"], [])
             self.assertTrue(capped["details_truncated"])
 
-    def test_compare_uses_normalized_path_when_file_hash_is_missing(self):
+    def test_compare_matches_replacement_target_independently_of_local_path(self):
         baseline_path = Path(self.temporary.name) / "baseline.sqlite"
         incoming_path = Path(self.temporary.name) / "incoming.sqlite"
         entry = self.record(
@@ -245,6 +279,144 @@ class SQLiteCatalogTests(unittest.TestCase):
                 catalog.compare(object())
             with self.assertRaises(ValueError):
                 catalog.compare(catalog, detail_limit=-1)
+
+    def test_merge_adds_new_records_and_preserves_relationships(self):
+        destination = Path(self.temporary.name) / "merge-destination.sqlite"
+        source = Path(self.temporary.name) / "merge-source.sqlite"
+        first = self.record(id="source-a", file_name="a.png", pcsx2_identifier="target-a")
+        second = self.record(
+            id="source-b", file_name="b.png", pcsx2_identifier="target-b",
+            file_sha256="f" * 64, related=[{"id": "source-a", "relation": "variant_of"}],
+        )
+        with SQLiteCatalog(destination) as target, SQLiteCatalog(source) as incoming:
+            incoming.import_records([first, second], ["Other/Folder"])
+            result = target.merge_from(incoming)
+            self.assertEqual(result, {
+                "added": 2, "updated": 0, "skipped": 0, "unresolved": 0,
+            })
+            self.assertEqual(target.table_count("textures"), 2)
+            relationship = target.connection.execute(
+                "SELECT source_texture_id, target_texture_id, relation_type "
+                "FROM texture_relationships"
+            ).fetchone()
+            self.assertEqual(tuple(relationship), ("source-b", "source-a", "variant_of"))
+            self.assertIn("Other/Folder", target.folders())
+
+    def test_merge_updates_hash_and_visual_asset_indexes(self):
+        destination = Path(self.temporary.name) / "merge-destination.sqlite"
+        source = Path(self.temporary.name) / "merge-source.sqlite"
+        current = self.record(id="current")
+        incoming = self.record(
+            id="incoming", file_sha256="f" * 64, decoded_pixel_hash="1" * 64,
+        )
+        with SQLiteCatalog(destination) as target, SQLiteCatalog(source) as other:
+            target.import_records([current])
+            other.import_records([incoming])
+            result = target.merge_from(other, {
+                "incoming": {
+                    "action": "update", "target_id": "current",
+                    "fields": {
+                        "file_sha256": "incoming",
+                        "decoded_pixel_hash": "incoming",
+                    },
+                },
+            })
+            self.assertEqual(result["updated"], 1)
+            self.assertEqual(target._record_by_id("current")["file_sha256"], "f" * 64)
+            self.assertEqual(
+                target.connection.execute(
+                    "SELECT value FROM texture_hashes WHERE texture_id='current' "
+                    "AND kind='file_sha256'"
+                ).fetchone()[0],
+                "f" * 64,
+            )
+            self.assertEqual(target.table_count("visual_assets"), 1)
+            self.assertEqual(
+                target.connection.execute(
+                    "SELECT decoded_pixel_hash FROM visual_assets"
+                ).fetchone()[0],
+                "1" * 64,
+            )
+
+    def test_merge_requires_explicit_choices_for_conflicts_and_applies_fields(self):
+        destination = Path(self.temporary.name) / "merge-destination.sqlite"
+        source = Path(self.temporary.name) / "merge-source.sqlite"
+        current = self.record(id="current", description="Original")
+        incoming = self.record(id="incoming", description="Curated update")
+        with SQLiteCatalog(destination) as target, SQLiteCatalog(source) as other:
+            target.import_records([current])
+            other.import_records([incoming])
+            unresolved = target.merge_from(other)
+            self.assertEqual(unresolved["unresolved"], 1)
+            self.assertEqual(target._record_by_id("current")["description"], "Original")
+
+            applied = target.merge_from(other, {
+                "incoming": {
+                    "action": "update",
+                    "target_id": "current",
+                    "fields": {"description": "incoming", "tags": "current"},
+                },
+            })
+            self.assertEqual(applied, {
+                "added": 0, "updated": 1, "skipped": 0, "unresolved": 0,
+            })
+            self.assertEqual(target._record_by_id("current")["description"], "Curated update")
+            self.assertEqual(target.revision_history("current")[0]["moderation_status"], "unreviewed")
+            self.assertEqual(target.search("curated update")[0]["id"], "current")
+
+    def test_merge_surfaces_and_updates_metadata_only_conflicts(self):
+        destination = Path(self.temporary.name) / "merge-destination.sqlite"
+        source = Path(self.temporary.name) / "merge-source.sqlite"
+        current = self.record(id="current", metadata={"source": "scanner"})
+        incoming = self.record(id="incoming", metadata={"source": "curator"})
+        with SQLiteCatalog(destination) as target, SQLiteCatalog(source) as other:
+            target.import_records([current])
+            other.import_records([incoming])
+            comparison = target.compare(other)
+            self.assertEqual(comparison["differences"][0]["fields"], ["metadata"])
+            self.assertEqual(target.merge_from(other)["unresolved"], 1)
+            result = target.merge_from(other, {
+                "incoming": {
+                    "action": "update", "target_id": "current",
+                    "fields": {"metadata": "incoming"},
+                },
+            })
+            self.assertEqual(result["updated"], 1)
+            self.assertEqual(target._record_by_id("current")["metadata"], {"source": "curator"})
+
+    def test_merge_keeps_distinct_replacement_identifiers_with_matching_hashes(self):
+        destination = Path(self.temporary.name) / "merge-destination.sqlite"
+        source = Path(self.temporary.name) / "merge-source.sqlite"
+        first = self.record(id="first", file_name="first.png", pcsx2_identifier="replacement-1")
+        second = self.record(
+            id="second", file_name="second.png", pcsx2_identifier="replacement-2",
+        )
+        with SQLiteCatalog(destination) as target, SQLiteCatalog(source) as other:
+            target.import_records([first])
+            other.import_records([second])
+            result = target.merge_from(other)
+            self.assertEqual(result["added"], 1)
+            self.assertEqual(target.table_count("textures"), 2)
+            self.assertEqual(target.table_count("visual_assets"), 1)
+
+    def test_merge_rolls_back_all_changes_for_invalid_field_choice(self):
+        destination = Path(self.temporary.name) / "merge-destination.sqlite"
+        source = Path(self.temporary.name) / "merge-source.sqlite"
+        new_record = self.record(id="new", file_name="new.png", pcsx2_identifier="new-target")
+        current = self.record(id="current", description="Original")
+        incoming = self.record(id="incoming", description="Changed")
+        with SQLiteCatalog(destination) as target, SQLiteCatalog(source) as other:
+            target.import_records([current])
+            other.import_records([new_record, incoming])
+            with self.assertRaises(ValueError):
+                target.merge_from(other, {
+                    "incoming": {
+                        "action": "update", "target_id": "current",
+                        "fields": {"pcsx2_identifier": "incoming"},
+                    },
+                })
+            self.assertEqual(target.table_count("textures"), 1)
+            self.assertEqual(target._record_by_id("current")["description"], "Original")
 
     def test_import_legacy_json_csv_and_tsv(self):
         for suffix in (".json", ".csv", ".txt"):

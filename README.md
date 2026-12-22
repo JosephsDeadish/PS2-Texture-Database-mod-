@@ -46,7 +46,7 @@ cannot be saved, the appearance still changes for the current session.
 
 The independent `database.py` module introduces a versioned SQLite catalog
 foundation without changing the existing desktop app's `TextureCatalog` backend
-or its JSON/CSV/TXT behavior. It creates schema version 2 with transactional
+or its JSON/CSV/TXT behavior. It creates schema version 3 with transactional
 imports, SQLite WAL journaling, indexed game/hash/identifier lookups, paginated
 search, FTS5 when available, and a normalized token-index fallback. Existing
 JSON catalog objects/lists and CSV/TXT catalogs can be migrated explicitly with
@@ -54,14 +54,23 @@ JSON catalog objects/lists and CSV/TXT catalogs can be migrated explicitly with
 imports roll back. `export_legacy(...)` writes the existing JSON/CSV/TXT
 formats, and SQLite's online backup API is exposed as `backup_to(...)`.
 The read-only `SQLiteCatalog.compare(other, detail_limit=1000)` API streams
-through the incoming catalog, compares file hashes (or normalized local paths
-when hashes are missing), reports field differences and additions, and separates
+through the incoming catalog, matches by the original PCSX2 filename and
+identifier, reports field differences and additions, and separates
 release-ambiguous matches by serial/title, executable CRC, region, and revision.
-Returned detail arrays are capped while their counts remain complete, so a large
-comparison does not need to retain either catalog or every difference in memory.
-Opening a schema-v1 SQLite catalog migrates it transactionally to schema version
-2 and builds an indexed, platform-independent local-path key for hashless
-matching.
+Equal image hashes with different replacement identifiers remain separate
+records. Returned detail arrays are capped while their counts remain complete,
+so a large comparison does not need to retain either catalog or every difference
+in memory. Schema-v1 catalogs migrate transactionally through schema versions 2
+and 3; migrations add a normalized local-path key and an indexed replacement
+target lookup.
+`SQLiteCatalog.merge_from(...)` applies explicit add/skip/update choices in one
+transaction, including per-field selections for conflicts, while preserving
+replacement identifiers and relationships. New records and unchanged exact
+duplicates can be handled safely by default; unresolved differences and release
+ambiguities are reported rather than silently combined.
+ID-less legacy records receive deterministic IDs based on their game release,
+replacement target, and content hash or local path; exact repeated imports are
+idempotent while explicit-ID collisions still fail safely.
 
 Texture rows retain their own stable IDs and PCSX2 identifiers; equal file or
 decoded-pixel hashes do not deduplicate replacement targets. Game serial,
@@ -74,12 +83,12 @@ contribution manifest, including relationships; it can be imported with
 
 This is a storage foundation, not a completed application migration: the GUI
 still loads catalogs in memory, JSON import still materializes its input, and
-SQLite merge, scan caching, image-derived hashes, and GUI-to-SQLite wiring
-remain separate work. The indexed token fallback matches complete normalized
+scan caching, image-derived hashes, and GUI-to-SQLite wiring remain separate
+work. The indexed token fallback matches complete normalized
 words, whereas FTS5 also supports token-prefix search. A local synthetic 10,000
-record run on Linux, Python 3.12.3, SQLite 3.45.1 measured 4.015 s to import,
-18.734 ms for one search returning 50 rows, about 2.17 MB peak Python-traced
-allocation, and 26,836,992 SQLite page bytes. These measurements are a small
+record run on Linux, Python 3.12.3, SQLite 3.45.1 measured 3.148 s to import,
+11.929 ms for one search returning 50 rows, about 1.06 MB peak Python-traced
+allocation, and 27,344,896 SQLite page bytes. These measurements are a small
 single-run baseline, not a million-record or production performance claim.
 Run `python benchmark_sqlite.py --records 10000` to repeat it.
 

@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 MANIFEST_VERSION = 1
 HASH_FIELDS = (
     "file_sha256",
@@ -29,6 +29,7 @@ SEARCH_FIELDS = (
     "folder", "alpha_behavior", "alpha_notes", "source_kind",
 )
 TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+TEXTURE_ID_NAMESPACE = uuid.UUID("da987004-99ab-56a3-88bc-35d98d22dd55")
 WINDOWS_PATH_RE = re.compile(r"(?<![\w])(?:[A-Za-z]:[\\/]|\\\\)[^,\r\n;—–]*")
 FILE_URI_RE = re.compile(r"(?i)\bfile://[^\s,;—–]*")
 POSIX_PATH_RE = re.compile(
@@ -80,9 +81,7 @@ def _clean_record(raw: dict[str, Any]) -> dict[str, Any]:
         if not re.fullmatch(r"[A-Z]{2,5}\d{5}", normalized_serial):
             raise ValueError(f"Invalid game serial: {serial}")
         serial = f"{normalized_serial[:-5]}-{normalized_serial[-5:]}"
-    texture_id = str(raw.get("id") or uuid.uuid4()).strip()
-    if not texture_id:
-        raise ValueError("Texture id must not be blank.")
+    texture_id = str(raw.get("id") or "").strip()
     path = str(raw.get("path") or raw.get("local_path") or "").strip()
     path_name = re.split(r"[/\\]", path)[-1]
     supplied_name = str(raw.get("file_name") or raw.get("original_filename") or path_name).strip()
@@ -112,6 +111,23 @@ def _clean_record(raw: dict[str, Any]) -> dict[str, Any]:
     executable_crc = str(raw.get("executable_crc") or raw.get("crc") or "").strip().upper()
     if executable_crc and not re.fullmatch(r"[A-F0-9]{8}", executable_crc):
         raise ValueError("executable_crc must contain exactly 8 hexadecimal characters.")
+    region = str(raw.get("region") or "").strip()
+    revision = str(raw.get("revision") or "").strip()
+    pcsx2_identifier = str(
+        raw.get("pcsx2_identifier") or raw.get("texture_identifier")
+        or Path(file_name).stem
+    ).strip()
+    if not texture_id:
+        identity = (
+            serial or game.casefold(),
+            executable_crc,
+            region.casefold(),
+            revision.casefold(),
+            file_name.casefold(),
+            pcsx2_identifier.casefold(),
+            hashes["file_sha256"] or _path_key(path),
+        )
+        texture_id = uuid.uuid5(TEXTURE_ID_NAMESPACE, _json(identity)).hex
     metadata = raw.get("metadata", {})
     if not isinstance(metadata, dict):
         raise ValueError("metadata must be an object.")
@@ -120,12 +136,11 @@ def _clean_record(raw: dict[str, Any]) -> dict[str, Any]:
         "game": game,
         "game_serial": serial,
         "executable_crc": executable_crc,
-        "region": str(raw.get("region") or "").strip(),
-        "revision": str(raw.get("revision") or "").strip(),
+        "region": region,
+        "revision": revision,
         "path": path,
         "file_name": file_name,
-        "pcsx2_identifier": str(raw.get("pcsx2_identifier") or raw.get("texture_identifier")
-                                or Path(file_name).stem).strip(),
+        "pcsx2_identifier": pcsx2_identifier,
         **hashes,
         "width": width,
         "height": height,
@@ -247,6 +262,9 @@ class SQLiteCatalog:
         if version == 1:
             self._migrate_v1_to_v2()
             version = 2
+        if version == 2:
+            self._migrate_v2_to_v3()
+            version = 3
         if version == SCHEMA_VERSION:
             self._validate_schema()
             self.fts5_available = self._enable_fts and self._has_fts()
@@ -301,6 +319,8 @@ class SQLiteCatalog:
                 CREATE INDEX textures_file_hash_idx ON textures(file_sha256);
                 CREATE INDEX textures_pixel_hash_idx ON textures(decoded_pixel_hash);
                 CREATE INDEX textures_identifier_idx ON textures(pcsx2_identifier);
+                CREATE INDEX textures_replacement_target_idx
+                    ON textures(pcsx2_identifier COLLATE NOCASE, pcsx2_filename COLLATE NOCASE);
                 CREATE INDEX textures_path_idx ON textures(local_path);
                 CREATE INDEX textures_path_key_idx ON textures(local_path_key);
                 CREATE INDEX textures_dimensions_idx ON textures(width, height);
@@ -353,7 +373,7 @@ class SQLiteCatalog:
                         CHECK(moderation_status IN ('unreviewed', 'accepted', 'rejected')),
                     UNIQUE(texture_id, revision)
                 );
-                PRAGMA user_version = 2;
+                PRAGMA user_version = 3;
             """
         try:
             self.connection.executescript("BEGIN IMMEDIATE;\n" + schema + "\nCOMMIT;")
@@ -378,6 +398,19 @@ class SQLiteCatalog:
                 connection.execute("PRAGMA user_version = 2")
         except sqlite3.Error as error:
             raise ValueError("Could not migrate SQLite catalog schema version 1 to 2.") from error
+
+    def _migrate_v2_to_v3(self) -> None:
+        try:
+            self._validate_schema(schema_version=2)
+            with self.transaction() as connection:
+                connection.execute(
+                    """CREATE INDEX textures_replacement_target_idx
+                       ON textures(pcsx2_identifier COLLATE NOCASE,
+                                   pcsx2_filename COLLATE NOCASE)"""
+                )
+                connection.execute("PRAGMA user_version = 3")
+        except sqlite3.Error as error:
+            raise ValueError("Could not migrate SQLite catalog schema version 2 to 3.") from error
 
     def _validate_schema(self, schema_version: int = SCHEMA_VERSION) -> None:
         expected = {
@@ -411,6 +444,14 @@ class SQLiteCatalog:
             actual = {row["name"] for row in rows}
             if not columns.issubset(actual):
                 raise ValueError(f"SQLite catalog schema is missing required columns in {table}.")
+        if schema_version >= 2:
+            indexes = {
+                row["name"] for row in self.connection.execute("PRAGMA index_list(textures)")
+            }
+            if "textures_path_key_idx" not in indexes:
+                raise ValueError("SQLite catalog schema is missing the local path key index.")
+        if schema_version >= 3 and "textures_replacement_target_idx" not in indexes:
+            raise ValueError("SQLite catalog schema is missing the replacement target index.")
 
     def _has_fts(self) -> bool:
         row = self.connection.execute(
@@ -455,36 +496,96 @@ class SQLiteCatalog:
         self, records: Iterable[dict[str, Any]], folders: Iterable[str] = ()
     ) -> int:
         count = 0
-        seen_ids: set[str] = set()
-        relationships: list[tuple[str, str, str]] = []
         with self.transaction() as connection:
-            for folder in folders:
-                connection.execute(
-                    "INSERT OR IGNORE INTO folders(name) VALUES (?)",
-                    (_clean_folder(folder),),
-                )
-            for raw in records:
-                record = _clean_record(raw)
-                if record["id"] in seen_ids:
-                    raise ValueError("Texture record ids must be unique within an import.")
-                seen_ids.add(record["id"])
-                if record["variant_of"]:
-                    relationships.append((record["id"], record["variant_of"], "variant_of"))
-                for related in record["related"]:
-                    if not isinstance(related, dict) or not related.get("id") or not related.get("relation"):
-                        raise ValueError("Each related texture requires id and relation.")
-                    relationships.append(
-                        (record["id"], str(related["id"]), str(related["relation"]))
+            connection.execute(
+                """CREATE TEMP TABLE import_seen_records(
+                       id TEXT PRIMARY KEY, generated_id INTEGER NOT NULL,
+                       fingerprint TEXT NOT NULL
+                   )"""
+            )
+            connection.execute(
+                """CREATE TEMP TABLE import_relationships(
+                       source_id TEXT NOT NULL, target_id TEXT NOT NULL,
+                       relation_type TEXT NOT NULL,
+                       PRIMARY KEY(source_id, target_id, relation_type)
+                   )"""
+            )
+            try:
+                for folder in folders:
+                    connection.execute(
+                        "INSERT OR IGNORE INTO folders(name) VALUES (?)",
+                        (_clean_folder(folder),),
                     )
-                self._insert_record(connection, record)
-                count += 1
-            for source, target, relation in relationships:
+                for raw in records:
+                    record = _clean_record(raw)
+                    generated_id = (
+                        isinstance(raw, dict) and not str(raw.get("id") or "").strip()
+                    )
+                    fingerprint = self._import_fingerprint(record)
+                    previous = connection.execute(
+                        "SELECT generated_id, fingerprint FROM import_seen_records WHERE id=?",
+                        (record["id"],),
+                    ).fetchone()
+                    if previous is not None:
+                        if not (generated_id and previous["generated_id"]
+                                and fingerprint == previous["fingerprint"]):
+                            raise ValueError("Texture record ids must be unique within an import.")
+                        self._collect_relationships(record, connection)
+                        continue
+                    connection.execute(
+                        "INSERT INTO import_seen_records(id, generated_id, fingerprint) "
+                        "VALUES (?, ?, ?)",
+                        (record["id"], int(generated_id), fingerprint),
+                    )
+                    self._collect_relationships(record, connection)
+                    existing = self._record_by_id(record["id"])
+                    if existing is not None:
+                        if not generated_id or fingerprint != self._import_fingerprint(
+                            _clean_record(existing)
+                        ):
+                            raise sqlite3.IntegrityError(
+                                f"Texture record id already exists: {record['id']}"
+                            )
+                        continue
+                    self._insert_record(connection, record)
+                    count += 1
                 connection.execute(
-                    "INSERT INTO texture_relationships(source_texture_id, target_texture_id, relation_type) "
-                    "VALUES (?, ?, ?)",
-                    (source, target, relation),
+                    """INSERT OR IGNORE INTO texture_relationships(
+                           source_texture_id, target_texture_id, relation_type
+                       )
+                       SELECT source_id, target_id, relation_type FROM import_relationships"""
                 )
+            finally:
+                connection.execute("DROP TABLE import_relationships")
+                connection.execute("DROP TABLE import_seen_records")
         return count
+
+    @staticmethod
+    def _import_fingerprint(record: dict[str, Any]) -> str:
+        relationship_fields = {"related", "variant_of"}
+        return _json({
+            field: value for field, value in record.items()
+            if field not in relationship_fields
+        })
+
+    @staticmethod
+    def _collect_relationships(
+        record: dict[str, Any], connection: sqlite3.Connection
+    ) -> None:
+        if record["variant_of"]:
+            connection.execute(
+                "INSERT OR IGNORE INTO import_relationships(source_id, target_id, relation_type) "
+                "VALUES (?, ?, 'variant_of')",
+                (record["id"], record["variant_of"]),
+            )
+        for related in record["related"]:
+            if not isinstance(related, dict) or not related.get("id") or not related.get("relation"):
+                raise ValueError("Each related texture requires id and relation.")
+            connection.execute(
+                "INSERT OR IGNORE INTO import_relationships(source_id, target_id, relation_type) "
+                "VALUES (?, ?, ?)",
+                (record["id"], str(related["id"]), str(related["relation"])),
+            )
 
     def _insert_record(self, connection: sqlite3.Connection, record: dict[str, Any]) -> None:
         game_id = self._game_id(record)
@@ -807,33 +908,21 @@ class SQLiteCatalog:
 
     @staticmethod
     def _same_texture_key(left: dict[str, Any], right: dict[str, Any]) -> bool:
-        if left["file_sha256"] and right["file_sha256"]:
-            return left["file_sha256"].casefold() == right["file_sha256"].casefold()
-        if left["file_sha256"] or right["file_sha256"]:
-            return False
-        left_path = _path_key(left["path"])
-        right_path = _path_key(right["path"])
-        return bool(left_path) and left_path == right_path
+        return (
+            left["pcsx2_identifier"].casefold() == right["pcsx2_identifier"].casefold()
+            and left["file_name"].casefold() == right["file_name"].casefold()
+        )
 
     def _matching_records(self, record: dict[str, Any]) -> Iterator[dict[str, Any]]:
-        if record["file_sha256"]:
-            rows = self.connection.execute(
-                """SELECT t.*, g.title AS game, g.disc_serial AS game_serial,
-                          g.executable_crc, g.region, g.revision
-                   FROM textures t JOIN games g ON g.id=t.game_id
-                   WHERE t.file_sha256=? ORDER BY t.id""",
-                (record["file_sha256"],),
-            )
-        elif record["path"]:
-            rows = self.connection.execute(
-                """SELECT t.*, g.title AS game, g.disc_serial AS game_serial,
-                          g.executable_crc, g.region, g.revision
-                   FROM textures t JOIN games g ON g.id=t.game_id
-                   WHERE t.local_path_key=? AND t.file_sha256='' ORDER BY t.id""",
-                (_path_key(record["path"]),),
-            )
-        else:
-            return
+        rows = self.connection.execute(
+            """SELECT t.*, g.title AS game, g.disc_serial AS game_serial,
+                      g.executable_crc, g.region, g.revision
+               FROM textures t JOIN games g ON g.id=t.game_id
+               WHERE t.pcsx2_identifier=? COLLATE NOCASE
+                 AND t.pcsx2_filename=? COLLATE NOCASE
+               ORDER BY t.id""",
+            (record["pcsx2_identifier"], record["file_name"]),
+        )
         for row in rows:
             candidate = self._row_to_record(row)
             if self._possible_game_identity(candidate, record) and self._same_texture_key(
@@ -861,10 +950,21 @@ class SQLiteCatalog:
             ("game_serial", "game serial"),
             ("source_kind", "source folder type"),
             ("tags", "tags"),
+            ("metadata", "metadata"),
             ("folder", "folder"),
+            ("file_sha256", "file SHA-256"),
+            ("decoded_pixel_hash", "decoded pixel hash"),
+            ("rgb_hash", "RGB hash"),
+            ("alpha_hash", "alpha hash"),
+            ("perceptual_hash", "perceptual hash"),
             ("width", "width"),
             ("height", "height"),
+            ("image_format", "image format"),
             ("alpha", "alpha channel"),
+            ("transparency", "transparency"),
+            ("palette", "palette"),
+            ("mipmap_count", "mipmap count"),
+            ("file_size", "file size"),
             ("alpha_behavior", "in-game alpha behavior"),
             ("alpha_notes", "alpha notes"),
         )
@@ -991,6 +1091,334 @@ class SQLiteCatalog:
                 or nested_details_truncated
             ),
         }
+
+    def _record_by_id(self, texture_id: str) -> dict[str, Any] | None:
+        row = self.connection.execute(
+            """SELECT t.*, g.title AS game, g.disc_serial AS game_serial,
+                      g.executable_crc, g.region, g.revision
+               FROM textures t JOIN games g ON g.id=t.game_id
+               WHERE t.id=?""",
+            (texture_id,),
+        ).fetchone()
+        return self._row_to_record(row) if row is not None else None
+
+    def _update_merged_record(
+        self,
+        connection: sqlite3.Connection,
+        current: dict[str, Any],
+        incoming: dict[str, Any],
+        fields: dict[str, str],
+        contributor_id: str | None,
+    ) -> bool:
+        allowed = {
+            "description", "game", "game_serial", "source_kind", "tags", "metadata", "folder",
+            *HASH_FIELDS, "width", "height", "image_format", "alpha", "transparency",
+            "palette", "mipmap_count", "file_size", "alpha_behavior", "alpha_notes",
+        }
+        if set(fields) - allowed:
+            raise ValueError("Merge choices contain unsupported fields.")
+        if any(value not in ("current", "incoming") for value in fields.values()):
+            raise ValueError("Each field choice must be 'current' or 'incoming'.")
+        previous = _clean_record(current)
+        updated = dict(previous)
+        for field, selected in fields.items():
+            if selected == "incoming":
+                updated[field] = incoming[field]
+        updated = _clean_record(updated)
+        if updated == previous:
+            return False
+
+        old_payload = _json(previous)
+        new_payload = _json(updated)
+        game_id = self._game_id(updated)
+        connection.execute(
+            """INSERT INTO games(id, title, disc_serial, executable_crc, region, revision)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(id) DO UPDATE SET
+                 title=CASE WHEN ? THEN excluded.title ELSE games.title END,
+                 executable_crc=CASE WHEN excluded.executable_crc=''
+                                     THEN games.executable_crc ELSE excluded.executable_crc END,
+                 region=CASE WHEN excluded.region='' THEN games.region ELSE excluded.region END,
+                 revision=CASE WHEN excluded.revision='' THEN games.revision ELSE excluded.revision END""",
+            (game_id, updated["game"], updated["game_serial"], updated["executable_crc"],
+             updated["region"], updated["revision"], int("game" in fields and fields["game"] == "incoming")),
+        )
+        for title in (previous["game"], updated["game"]):
+            connection.execute(
+                "INSERT OR IGNORE INTO game_titles(game_id, title, normalized_title) VALUES (?, ?, ?)",
+                (game_id, title, title.casefold()),
+            )
+        if updated["folder"]:
+            connection.execute(
+                "INSERT OR IGNORE INTO folders(name) VALUES (?)", (updated["folder"],)
+            )
+        connection.execute(
+            """UPDATE textures SET game_id=?, file_sha256=?, decoded_pixel_hash=?,
+                      rgb_hash=?, alpha_hash=?, perceptual_hash=?, image_format=?,
+                      transparency_json=?, palette_json=?, mipmap_count=?, file_size=?,
+                      description=?, tags_json=?, metadata_json=?, source_kind=?, folder=?, width=?,
+                      height=?, alpha=?, alpha_behavior=?, alpha_notes=?
+               WHERE id=?""",
+            (game_id, *(updated[field] for field in HASH_FIELDS), updated["image_format"],
+             _json(updated["transparency"]) if updated["transparency"] is not None else None,
+             _json(updated["palette"]) if updated["palette"] is not None else None,
+             updated["mipmap_count"], updated["file_size"], updated["description"],
+             _json(updated["tags"]), _json(updated["metadata"]),
+             updated["source_kind"], updated["folder"],
+             updated["width"], updated["height"],
+             None if updated["alpha"] is None else int(updated["alpha"]),
+             updated["alpha_behavior"], updated["alpha_notes"], updated["id"]),
+        )
+        connection.execute("DELETE FROM texture_hashes WHERE texture_id=?", (updated["id"],))
+        for kind in HASH_FIELDS:
+            if updated[kind]:
+                connection.execute(
+                    "INSERT INTO texture_hashes(texture_id, kind, value) VALUES (?, ?, ?)",
+                    (updated["id"], kind, updated[kind]),
+                )
+        connection.execute(
+            "DELETE FROM visual_asset_textures WHERE texture_id=?", (updated["id"],)
+        )
+        connection.execute(
+            """DELETE FROM visual_assets WHERE id NOT IN
+               (SELECT visual_asset_id FROM visual_asset_textures)"""
+        )
+        if updated["decoded_pixel_hash"]:
+            asset_id = f"pixel:{updated['decoded_pixel_hash']}"
+            connection.execute(
+                "INSERT OR IGNORE INTO visual_assets(id, decoded_pixel_hash) VALUES (?, ?)",
+                (asset_id, updated["decoded_pixel_hash"]),
+            )
+            connection.execute(
+                "INSERT INTO visual_asset_textures(visual_asset_id, texture_id) VALUES (?, ?)",
+                (asset_id, updated["id"]),
+            )
+
+        search_record = dict(updated)
+        search_record["file_name"] = updated["file_name"]
+        search_record["game"] = updated["game"]
+        search_record["game_serial"] = updated["game_serial"]
+        content = self._searchable(search_record)
+        connection.execute("DELETE FROM search_terms WHERE texture_id=?", (updated["id"],))
+        terms = {term.casefold() for term in TOKEN_RE.findall(content)}
+        connection.executemany(
+            "INSERT OR IGNORE INTO search_terms(texture_id, term) VALUES (?, ?)",
+            ((updated["id"], term) for term in terms),
+        )
+        if self.fts5_available:
+            connection.execute(
+                "DELETE FROM texture_search WHERE texture_id=?", (updated["id"],)
+            )
+            connection.execute(
+                "INSERT INTO texture_search(texture_id, content) VALUES (?, ?)",
+                (updated["id"], content),
+            )
+
+        if contributor_id and connection.execute(
+            "SELECT 1 FROM contributors WHERE id=?", (contributor_id,)
+        ).fetchone() is None:
+            raise ValueError("Register the contributor before recording merge revisions.")
+        revision = connection.execute(
+            "SELECT COALESCE(MAX(revision), 0) + 1 FROM record_revisions WHERE texture_id=?",
+            (updated["id"],),
+        ).fetchone()[0]
+        connection.execute(
+            """INSERT INTO record_revisions(
+                   texture_id, contributor_id, revision, payload_json, moderation_status
+               ) VALUES (?, ?, ?, ?, 'unreviewed')""",
+            (updated["id"], contributor_id, revision, _json({
+                "before": json.loads(old_payload),
+                "after": json.loads(new_payload),
+                "source": "merge",
+            })),
+        )
+        return True
+
+    def merge_from(
+        self,
+        other: "SQLiteCatalog",
+        choices: dict[str, dict[str, Any]] | None = None,
+        *,
+        include_folders: bool = True,
+        contributor_id: str | None = None,
+    ) -> dict[str, int]:
+        """Apply explicit per-record merge decisions atomically.
+
+        ``choices`` optionally maps incoming texture IDs to ``{"action": "add"}``,
+        ``{"action": "skip"}``, or ``{"action": "update", "target_id": ...,
+        "fields": {field: "current"|"incoming"}}``. Missing decisions are applied
+        automatically only when safe: genuinely new IDs are added and exact,
+        unchanged duplicates are skipped. Conflicts and ambiguities count as
+        unresolved. An update target must be an exact replacement-target candidate
+        from this catalog. Distinct PCSX2 identifiers remain separate even when
+        their content hashes match.
+        """
+        if not isinstance(other, SQLiteCatalog):
+            raise TypeError("other must be an SQLiteCatalog.")
+        if other is self:
+            raise ValueError("Cannot merge a catalog into itself.")
+        try:
+            same_path = os.path.samefile(self.filename, other.filename)
+        except (FileNotFoundError, OSError):
+            same_path = os.path.normcase(os.path.realpath(self.filename)) == os.path.normcase(
+                os.path.realpath(other.filename)
+            )
+        if same_path:
+            raise ValueError("Cannot merge a catalog into itself.")
+        if choices is None:
+            choices = {}
+        if not isinstance(choices, dict):
+            raise TypeError("choices must map incoming texture IDs to decisions.")
+        for texture_id in choices:
+            if other.connection.execute(
+                "SELECT 1 FROM textures WHERE id=?", (texture_id,)
+            ).fetchone() is None:
+                raise ValueError(f"Unknown incoming texture id in merge choices: {texture_id}")
+        counts = {"added": 0, "updated": 0, "skipped": 0, "unresolved": 0}
+        with self.transaction() as connection:
+            connection.execute(
+                "CREATE TEMP TABLE merge_id_map(source_id TEXT PRIMARY KEY, target_id TEXT)"
+            )
+            try:
+                if include_folders:
+                    connection.executemany(
+                        "INSERT OR IGNORE INTO folders(name) VALUES (?)",
+                        ((folder,) for folder in other.folders()),
+                    )
+
+                for incoming in other._export_rows():
+                    choice = choices.get(incoming["id"])
+                    if choice is not None and not isinstance(choice, dict):
+                        raise ValueError(f"Invalid merge choice for {incoming['id']}.")
+                    candidates = None
+                    if choice is None:
+                        candidates = list(self._matching_records(incoming))
+                        if not candidates:
+                            if connection.execute(
+                                "SELECT 1 FROM textures WHERE id=?", (incoming["id"],)
+                            ).fetchone():
+                                counts["unresolved"] += 1
+                                connection.execute(
+                                    "INSERT INTO merge_id_map(source_id, target_id) VALUES (?, NULL)",
+                                    (incoming["id"],),
+                                )
+                                continue
+                            choice = {"action": "add"}
+                        elif (len(candidates) == 1
+                              and self._same_game_identity(candidates[0], incoming)
+                              and self._same_release(candidates[0], incoming)
+                              and not any(
+                                  (
+                                      sorted(tag.casefold() for tag in candidates[0][field])
+                                      != sorted(tag.casefold() for tag in incoming[field])
+                                  ) if field == "tags" else
+                                  candidates[0][field] != incoming[field]
+                                  for field in (
+                                      "description", "game", "game_serial", "source_kind",
+                                      "tags", "metadata", "folder", "file_sha256", "decoded_pixel_hash",
+                                      "rgb_hash", "alpha_hash", "perceptual_hash", "width",
+                                      "height", "image_format", "alpha", "transparency",
+                                      "palette", "mipmap_count", "file_size",
+                                      "alpha_behavior", "alpha_notes",
+                                  )
+                              )):
+                            choice = {
+                                "action": "skip",
+                                "target_id": candidates[0]["id"],
+                            }
+                        else:
+                            counts["unresolved"] += 1
+                            connection.execute(
+                                "INSERT INTO merge_id_map(source_id, target_id) VALUES (?, NULL)",
+                                (incoming["id"],),
+                            )
+                            continue
+                    action = choice.get("action")
+                    if action == "skip":
+                        target_id = choice.get("target_id")
+                        if target_id is not None:
+                            candidates = candidates or list(self._matching_records(incoming))
+                            if target_id not in {candidate["id"] for candidate in candidates}:
+                                raise ValueError(
+                                    f"Skip target for {incoming['id']} is not an exact candidate."
+                                )
+                        connection.execute(
+                            "INSERT INTO merge_id_map(source_id, target_id) VALUES (?, ?)",
+                            (incoming["id"], target_id),
+                        )
+                        counts["skipped"] += 1
+                        continue
+                    if action == "add":
+                        if next(self._matching_records(incoming), None) is not None:
+                            raise ValueError(
+                                f"{incoming['id']} matches an existing replacement target; "
+                                "choose an explicit update or skip."
+                            )
+                        if connection.execute(
+                            "SELECT 1 FROM textures WHERE id=?", (incoming["id"],)
+                        ).fetchone():
+                            raise ValueError(
+                                f"Incoming texture id already exists: {incoming['id']}"
+                            )
+                        record = _clean_record(incoming)
+                        self._insert_record(connection, record)
+                        connection.execute(
+                            "INSERT INTO merge_id_map(source_id, target_id) VALUES (?, ?)",
+                            (incoming["id"], incoming["id"]),
+                        )
+                        counts["added"] += 1
+                        continue
+                    if action != "update":
+                        raise ValueError(f"Unsupported merge action for {incoming['id']}.")
+
+                    target_id = choice.get("target_id")
+                    candidates = candidates or self._matching_records(incoming)
+                    if not isinstance(candidates, dict):
+                        candidates = {candidate["id"]: candidate for candidate in candidates}
+                    if not isinstance(target_id, str) or target_id not in candidates:
+                        raise ValueError(
+                            f"Merge target for {incoming['id']} is not an exact candidate."
+                        )
+                    current = candidates[target_id]
+                    fields = choice.get("fields", {})
+                    if not isinstance(fields, dict):
+                        raise ValueError(f"Field choices for {incoming['id']} must be an object.")
+                    if self._update_merged_record(
+                        connection, current, incoming, fields, contributor_id
+                    ):
+                        counts["updated"] += 1
+                    else:
+                        counts["skipped"] += 1
+                    connection.execute(
+                        "INSERT INTO merge_id_map(source_id, target_id) VALUES (?, ?)",
+                        (incoming["id"], target_id),
+                    )
+
+                for incoming in other._export_rows():
+                    source = connection.execute(
+                        "SELECT target_id FROM merge_id_map WHERE source_id=?",
+                        (incoming["id"],),
+                    ).fetchone()
+                    if source is None or source["target_id"] is None:
+                        continue
+                    for related in incoming["related"]:
+                        target = connection.execute(
+                            "SELECT target_id FROM merge_id_map WHERE source_id=?",
+                            (related["id"],),
+                        ).fetchone()
+                        if target is None or target["target_id"] is None:
+                            continue
+                        if source["target_id"] == target["target_id"]:
+                            continue
+                        connection.execute(
+                            """INSERT OR IGNORE INTO texture_relationships(
+                                   source_texture_id, target_texture_id, relation_type
+                               ) VALUES (?, ?, ?)""",
+                            (source["target_id"], target["target_id"], related["relation"]),
+                        )
+            finally:
+                connection.execute("DROP TABLE merge_id_map")
+        return counts
 
     def export_legacy(self, filename: str | Path) -> int:
         destination = Path(filename)
