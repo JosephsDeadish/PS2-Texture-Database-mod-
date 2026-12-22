@@ -221,11 +221,29 @@ class DetailScrollingTkTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "database.json"
             window.catalog.save(path)
+            window._saved_catalog_snapshot = window._catalog_snapshot()
             self.assertFalse(window.catalog.is_dirty)
             window.undo_catalog_change()
             self.assertTrue(window.catalog.is_dirty)
             self.assertEqual(window.catalog.textures[0]["description"], "")
             self.assertEqual(app.TextureCatalog.load(path).textures[0]["description"], "Changed")
+
+    def test_undo_back_to_saved_catalog_clears_dirty_indicator(self):
+        window = self.window
+        window.catalog = app.TextureCatalog([{"game": "Game", "path": "texture.png"}])
+        window._saved_catalog_snapshot = window._catalog_snapshot()
+        window.refresh()
+        window.table.selection_set(window.table.get_children()[0])
+        self.root.update()
+        window.detail_vars["description"].set("First")
+        window.save_details()
+        window._saved_catalog_snapshot = window._catalog_snapshot()
+        window.detail_vars["description"].set("Second")
+        window.save_details()
+        self.assertTrue(window.catalog.is_dirty)
+        window.undo_catalog_change()
+        self.assertFalse(window.catalog.is_dirty)
+        self.assertEqual(window.catalog.textures[0]["description"], "First")
 
     def test_opening_another_catalog_clears_undo_history(self):
         window = self.window

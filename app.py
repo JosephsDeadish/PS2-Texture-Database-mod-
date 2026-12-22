@@ -1173,6 +1173,7 @@ class TextureDatabaseApp:
                 pass
         self.catalog = TextureCatalog()
         self._undo_history: list[tuple[str, tuple[Any, Any], tuple[Any, Any]]] = []
+        self._saved_catalog_snapshot = self._catalog_snapshot()
         self._user_title_mapping: dict[str, str] = _read_saved_title_mapping()
         self.database_path: Path | None = None
         self._detail_id: str | None = None
@@ -1190,6 +1191,7 @@ class TextureDatabaseApp:
         self.sort_column = "game"
         self.sort_descending = False
         self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self._saved_catalog_snapshot = self._catalog_snapshot()
         self.refresh()
 
     def _build_ui(self) -> None:
@@ -2070,7 +2072,9 @@ class TextureDatabaseApp:
         _, before, _ = history.pop()
         self.catalog.textures, self.catalog.folders = before
         self.catalog._reindex()
-        self.catalog.mark_dirty()
+        self.catalog._dirty = (
+            self._catalog_snapshot() != getattr(self, "_saved_catalog_snapshot", None)
+        )
         self.table.selection_remove(*self.table.selection())
         self.clear_details()
         self.refresh()
@@ -2081,7 +2085,9 @@ class TextureDatabaseApp:
             return
         selected = self.folder_picker.get()
         folder = "" if selected == UNFILED_LABEL else selected
+        before = self._catalog_snapshot()
         if self.catalog.assign_folder(entry["id"], folder):
+            self._record_undo("folder assignment", before)
             self.detail_vars["folder"].set(folder)
             self._detail_id = entry["id"]
             self._detail_baseline = self._detail_values()
@@ -2176,11 +2182,13 @@ class TextureDatabaseApp:
         )
         if not filename:
             return
+        before = self._catalog_snapshot()
         try:
             entry = self.catalog.relink(entry["id"], filename)
         except (OSError, ValueError) as error:
             messagebox.showerror("Could not relink texture", str(error))
             return
+        self._record_undo("relink texture", before)
         self.refresh()
         self.table.selection_set(entry["id"])
         self._detail_id = None
@@ -2264,6 +2272,7 @@ class TextureDatabaseApp:
             return
         self.catalog = catalog
         self._undo_history = []
+        self._saved_catalog_snapshot = self._catalog_snapshot()
         self.database_path = Path(filename)
         self._detail_id = None
         self.refresh()
@@ -2285,6 +2294,7 @@ class TextureDatabaseApp:
         except OSError as error:
             messagebox.showerror("Could not save database", str(error))
             return False
+        self._saved_catalog_snapshot = self._catalog_snapshot()
         self.refresh()
         return True
 
@@ -2571,7 +2581,9 @@ class TextureDatabaseApp:
             parent=self.root,
         ):
             return
+        before = self._catalog_snapshot()
         self.catalog.rename_serial_group(game, title)
+        self._record_undo("rename serial game", before)
         _, labels = self.catalog._game_groups()
         target = next(label for label, identity in labels.items() if identity == ("serial", serial))
         self.table.selection_remove(*self.table.selection())
@@ -2790,7 +2802,11 @@ class TextureDatabaseApp:
             self.status.set(f"Could not scan folder: {error}")
             messagebox.showerror("Could not scan folder", str(error), parent=self.root)
             return
+        if not self._confirm_detail_draft():
+            self.status.set("Scan results discarded; texture detail edits were left unchanged.")
+            return
         assert scanned is not None
+        before = self._catalog_snapshot()
         added = 0
         merged = 0
         for folder in scanned.folders:
@@ -2799,6 +2815,7 @@ class TextureDatabaseApp:
             _, was_added = self.catalog.add(entry)
             added += int(was_added)
             merged += int(not was_added)
+        self._record_undo("folder scan", before)
         self.refresh()
         messagebox.showinfo(
             "Scan complete",
@@ -2823,6 +2840,7 @@ class TextureDatabaseApp:
         if not game or not game.strip():
             return
         path = Path(filename)
+        before = self._catalog_snapshot()
         try:
             stat = path.stat()
             digest = _file_sha256(path)
@@ -2837,6 +2855,7 @@ class TextureDatabaseApp:
         except OSError as error:
             messagebox.showerror("Could not read texture", str(error))
             return
+        self._record_undo("add texture", before)
         self.refresh()
         if added:
             self.table.selection_set(entry["id"])
@@ -2850,9 +2869,11 @@ class TextureDatabaseApp:
         )
         if not name:
             return
+        before = self._catalog_snapshot()
         if not self.catalog.add_folder(name):
             messagebox.showinfo("Folder already exists", "Enter a new folder name.")
             return
+        self._record_undo("create folder", before)
         self.refresh()
         messagebox.showinfo("Folder created", f'Created database folder "{name.strip()}". '
                             "Assign it to a texture using Database subfolder.")
