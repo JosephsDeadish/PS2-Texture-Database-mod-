@@ -1225,8 +1225,16 @@ class TextureDatabaseApp:
             toolbar, text="Cancel scan", command=self.cancel_scan, state="disabled"
         )
         self.cancel_scan_button.pack(side="left", padx=(6, 0))
+        self._attach_tooltip(
+            self.cancel_scan_button,
+            "Stop the active scan; partial results will not be added.",
+        )
         self.scan_progress = ttk.Progressbar(toolbar, mode="indeterminate", length=90)
         self.scan_progress.pack(side="left", padx=(8, 6))
+        self._attach_tooltip(
+            self.scan_progress,
+            "Shows activity while scanning; the status bar reports files processed.",
+        )
         ttk.Button(toolbar, text="Add texture file…", command=self.add_file).pack(side="left", padx=6)
         ttk.Button(toolbar, text="Create subfolder…", command=self.create_folder).pack(side="left")
         self.theme_button = ttk.Button(toolbar, command=self.toggle_theme)
