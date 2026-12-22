@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 MANIFEST_VERSION = 1
 HASH_FIELDS = (
     "file_sha256",
@@ -58,6 +58,8 @@ class ScanDecision:
 class ScanImportResult:
     imported: int = 0
     recognized: int = 0
+    linked: int = 0
+    versions_added: int = 0
     skipped: int = 0
     ambiguous: int = 0
     conflicts: int = 0
@@ -355,6 +357,9 @@ class SQLiteCatalog:
         if version == 6:
             self._migrate_v6_to_v7()
             version = 7
+        if version == 7:
+            self._migrate_v7_to_v8()
+            version = 8
         if version == SCHEMA_VERSION:
             self._validate_schema()
             self.fts5_available = self._enable_fts and self._has_fts()
@@ -475,6 +480,7 @@ class SQLiteCatalog:
         self._migrate_v4_to_v5()
         self._migrate_v5_to_v6()
         self._migrate_v6_to_v7()
+        self._migrate_v7_to_v8()
         self.fts5_available = self._create_fts() if self._enable_fts else False
 
     def _migrate_v1_to_v2(self) -> None:
@@ -569,6 +575,96 @@ class SQLiteCatalog:
                 connection.execute("PRAGMA user_version = 7")
         except sqlite3.Error as error:
             raise ValueError("Could not migrate SQLite catalog schema version 6 to 7.") from error
+
+    def _migrate_v7_to_v8(self) -> None:
+        try:
+            self._validate_schema(schema_version=7)
+            self.connection.executescript(
+                "BEGIN IMMEDIATE;\n"
+                + """
+                    CREATE TABLE texture_file_versions(
+                        id TEXT PRIMARY KEY,
+                        texture_id TEXT NOT NULL REFERENCES textures(id) ON DELETE CASCADE,
+                        local_path TEXT NOT NULL,
+                        local_path_key TEXT NOT NULL,
+                        file_sha256 TEXT NOT NULL DEFAULT '',
+                        decoded_pixel_hash TEXT NOT NULL DEFAULT '',
+                        rgb_hash TEXT NOT NULL DEFAULT '',
+                        alpha_hash TEXT NOT NULL DEFAULT '',
+                        perceptual_hash TEXT NOT NULL DEFAULT '',
+                        width INTEGER,
+                        height INTEGER,
+                        image_format TEXT NOT NULL DEFAULT '',
+                        alpha INTEGER CHECK(alpha IN (0, 1) OR alpha IS NULL),
+                        transparency_json TEXT,
+                        palette_json TEXT,
+                        mipmap_count INTEGER,
+                        source_kind TEXT NOT NULL DEFAULT '',
+                        classification TEXT NOT NULL DEFAULT 'unknown'
+                            CHECK(classification IN ('original', 'replacement', 'unknown')),
+                        file_size INTEGER,
+                        available INTEGER NOT NULL DEFAULT 0 CHECK(available IN (0, 1)),
+                        UNIQUE(texture_id, local_path_key, file_sha256)
+                    );
+                    CREATE INDEX texture_file_versions_texture_idx
+                        ON texture_file_versions(texture_id, id);
+                    CREATE INDEX texture_file_versions_path_idx
+                        ON texture_file_versions(local_path_key);
+                    CREATE INDEX texture_file_versions_hash_idx
+                        ON texture_file_versions(file_sha256);
+                    INSERT INTO texture_file_versions(
+                        id,texture_id,local_path,local_path_key,file_sha256,
+                        decoded_pixel_hash,rgb_hash,alpha_hash,perceptual_hash,
+                        width,height,image_format,alpha,transparency_json,palette_json,
+                        mipmap_count,source_kind,classification,file_size,available
+                    )
+                    SELECT 'legacy:' || id,id,local_path,local_path_key,file_sha256,
+                           decoded_pixel_hash,rgb_hash,alpha_hash,perceptual_hash,
+                           width,height,image_format,alpha,transparency_json,palette_json,
+                           mipmap_count,source_kind,
+                           CASE source_kind WHEN 'replacement' THEN 'replacement'
+                                WHEN 'dump' THEN 'original' ELSE 'unknown' END,
+                           file_size,catalog_file_available(local_path)
+                    FROM textures WHERE local_path<>'';
+                    CREATE TABLE scan_undo_added(
+                        action_id TEXT NOT NULL, texture_id TEXT NOT NULL,
+                        game_id TEXT NOT NULL, record_number INTEGER NOT NULL,
+                        after_json TEXT, PRIMARY KEY(action_id,texture_id)
+                    );
+                    CREATE TABLE scan_undo_paths(
+                        action_id TEXT NOT NULL, texture_id TEXT NOT NULL,
+                        before_path TEXT NOT NULL, after_path TEXT NOT NULL,
+                        PRIMARY KEY(action_id,texture_id)
+                    );
+                    CREATE TABLE scan_undo_games(
+                        action_id TEXT NOT NULL, game_id TEXT NOT NULL,
+                        PRIMARY KEY(action_id,game_id)
+                    );
+                    CREATE TABLE scan_undo_folders(
+                        action_id TEXT NOT NULL, name TEXT NOT NULL,
+                        PRIMARY KEY(action_id,name)
+                    );
+                    CREATE TABLE scan_undo_assets(
+                        action_id TEXT NOT NULL, asset_id TEXT NOT NULL,
+                        PRIMARY KEY(action_id,asset_id)
+                    );
+                    CREATE TABLE scan_undo_relationships(
+                        action_id TEXT NOT NULL, source_id TEXT NOT NULL,
+                        target_id TEXT NOT NULL, relation_type TEXT NOT NULL,
+                        PRIMARY KEY(action_id,source_id,target_id,relation_type)
+                    );
+                    CREATE TABLE scan_undo_versions(
+                        action_id TEXT NOT NULL, texture_id TEXT NOT NULL,
+                        version_id TEXT NOT NULL,
+                        PRIMARY KEY(action_id,version_id)
+                    );
+                    PRAGMA user_version=8;
+                    """
+                + "\nCOMMIT;"
+            )
+        except sqlite3.Error as error:
+            self.connection.rollback()
+            raise ValueError("Could not migrate SQLite catalog schema version 7 to 8.") from error
 
     def _set_catalog_identity(self, identity: str) -> None:
         if not isinstance(identity, str) or not re.fullmatch(
@@ -813,6 +909,29 @@ class SQLiteCatalog:
             }
         if schema_version >= 7:
             expected["catalog_metadata"] = {"key", "value"}
+        if schema_version >= 8:
+            expected.update({
+                "texture_file_versions": {
+                    "id", "texture_id", "local_path", "local_path_key", "file_sha256",
+                    "decoded_pixel_hash", "rgb_hash", "alpha_hash", "perceptual_hash",
+                    "width", "height", "image_format", "alpha", "transparency_json",
+                    "palette_json", "mipmap_count", "source_kind", "classification",
+                    "file_size", "available",
+                },
+                "scan_undo_added": {
+                    "action_id", "texture_id", "game_id", "record_number", "after_json",
+                },
+                "scan_undo_paths": {
+                    "action_id", "texture_id", "before_path", "after_path",
+                },
+                "scan_undo_games": {"action_id", "game_id"},
+                "scan_undo_folders": {"action_id", "name"},
+                "scan_undo_assets": {"action_id", "asset_id"},
+                "scan_undo_relationships": {
+                    "action_id", "source_id", "target_id", "relation_type",
+                },
+                "scan_undo_versions": {"action_id", "texture_id", "version_id"},
+            })
         if schema_version == 1:
             expected["textures"].discard("local_path_key")
         if schema_version < 4:
@@ -1020,6 +1139,8 @@ class SQLiteCatalog:
         records: Iterable[dict[str, Any]],
         *,
         cancel_check: Any = None,
+        progress_callback: Any = None,
+        review_callback: Any = None,
     ) -> ScanImportResult:
         """Recognize or add local scan entries using serial and explicit replacement identity.
 
@@ -1032,6 +1153,8 @@ class SQLiteCatalog:
         token = uuid.uuid4().hex
         retained_decisions: dict[int, ScanDecision] = {}
         decision_heap: list[tuple[int, int, int, ScanDecision]] = []
+        current_record: dict[str, Any] | None = None
+        current_evidence: list[dict[str, Any]] = []
 
         def decide(number: int, action: str, reason: str, texture_id: str | None = None) -> None:
             decision = ScanDecision(number, action, reason, texture_id)
@@ -1058,6 +1181,12 @@ class SQLiteCatalog:
                 result.conflicts += 1
             else:
                 result.skipped += 1
+            if review_callback is not None:
+                review_callback(decision, current_record or {}, list(current_evidence))
+            if progress_callback is not None and (
+                result.total_scanned % 100 == 0 or action in ("ambiguous", "conflict")
+            ):
+                progress_callback(result)
 
         def cancelled() -> None:
             if self._scan_cancelled(cancel_check):
@@ -1099,14 +1228,14 @@ class SQLiteCatalog:
                    )"""
             )
             connection.execute(
-                """CREATE TEMP TABLE IF NOT EXISTS scan_undo_paths(
+                """CREATE TABLE IF NOT EXISTS scan_undo_paths(
                        action_id TEXT NOT NULL, texture_id TEXT NOT NULL,
                        before_path TEXT NOT NULL, after_path TEXT NOT NULL,
                        PRIMARY KEY(action_id,texture_id)
                    )"""
             )
             connection.execute(
-                """CREATE TEMP TABLE IF NOT EXISTS scan_undo_added(
+                """CREATE TABLE IF NOT EXISTS scan_undo_added(
                        action_id TEXT NOT NULL, texture_id TEXT NOT NULL,
                            game_id TEXT NOT NULL, record_number INTEGER NOT NULL,
                            after_json TEXT,
@@ -1114,33 +1243,42 @@ class SQLiteCatalog:
                    )"""
             )
             connection.execute(
-                """CREATE TEMP TABLE IF NOT EXISTS scan_undo_games(
+                """CREATE TABLE IF NOT EXISTS scan_undo_games(
                        action_id TEXT NOT NULL, game_id TEXT NOT NULL,
                        PRIMARY KEY(action_id,game_id)
                    )"""
             )
             connection.execute(
-                """CREATE TEMP TABLE IF NOT EXISTS scan_undo_folders(
+                """CREATE TABLE IF NOT EXISTS scan_undo_folders(
                        action_id TEXT NOT NULL, name TEXT NOT NULL,
                        PRIMARY KEY(action_id,name)
                    )"""
             )
             connection.execute(
-                """CREATE TEMP TABLE IF NOT EXISTS scan_undo_assets(
+                """CREATE TABLE IF NOT EXISTS scan_undo_assets(
                        action_id TEXT NOT NULL, asset_id TEXT NOT NULL,
                        PRIMARY KEY(action_id,asset_id)
                    )"""
             )
             connection.execute(
-                """CREATE TEMP TABLE IF NOT EXISTS scan_undo_relationships(
+                """CREATE TABLE IF NOT EXISTS scan_undo_relationships(
                        action_id TEXT NOT NULL, source_id TEXT NOT NULL,
                        target_id TEXT NOT NULL, relation_type TEXT NOT NULL,
                        PRIMARY KEY(action_id,source_id,target_id,relation_type)
                    )"""
             )
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS scan_undo_versions(
+                       action_id TEXT NOT NULL, texture_id TEXT NOT NULL,
+                       version_id TEXT NOT NULL,
+                       PRIMARY KEY(action_id,version_id)
+                   )"""
+            )
             cancelled()
             for number, raw in enumerate(records, start=1):
                 cancelled()
+                current_record = raw if isinstance(raw, dict) else {}
+                current_evidence = []
                 if not isinstance(raw, dict):
                     decide(number, "skipped", "Scan entry is not a record object.")
                     continue
@@ -1156,6 +1294,7 @@ class SQLiteCatalog:
                     continue
                 try:
                     record = _clean_record(raw)
+                    current_record = record
                     if not record["game_serial"]:
                         raise ValueError("A game serial is required for automatic recognition.")
                     if not record["pcsx2_identifier"]:
@@ -1282,6 +1421,16 @@ class SQLiteCatalog:
                 ):
                     candidate_count += 1
                     status = self._scan_release_status(record, candidate)
+                    if len(current_evidence) < 50:
+                        current_evidence.append({
+                            "texture_id": candidate["id"],
+                            "game": candidate["title"],
+                            "game_serial": candidate["disc_serial"],
+                            "executable_crc": candidate["executable_crc"],
+                            "region": candidate["region"],
+                            "revision": candidate["revision"],
+                            "release_status": status,
+                        })
                     if status == "match":
                         matching_count += 1
                         matching_candidate = candidate
@@ -1338,6 +1487,11 @@ class SQLiteCatalog:
                             "UPDATE textures SET local_path=?,local_path_key=? WHERE id=?",
                             (new_path, _path_key(new_path), match["id"]),
                         )
+                    _version_id, version_added = self._insert_file_version(
+                        connection, record, match["id"], action_id=token,
+                    )
+                    result.linked += int(bool(new_path))
+                    result.versions_added += int(version_added)
                     reason = (
                         "Recognized by normalized game serial and exact explicit PCSX2 "
                         "replacement identity; existing metadata and hashes were preserved."
@@ -1449,6 +1603,8 @@ class SQLiteCatalog:
                         (token, game_id),
                     )
                 self._insert_record(connection, record)
+                result.linked += int(bool(record["path"]))
+                result.versions_added += int(bool(record["path"]))
                 connection.execute(
                     """INSERT INTO scan_undo_added(
                            action_id,texture_id,game_id,record_number
@@ -1557,8 +1713,9 @@ class SQLiteCatalog:
             has_undo = bool(
                 connection.execute(
                     "SELECT 1 FROM scan_undo_added WHERE action_id=? "
-                    "UNION ALL SELECT 1 FROM scan_undo_paths WHERE action_id=? LIMIT 1",
-                    (token, token),
+                    "UNION ALL SELECT 1 FROM scan_undo_paths WHERE action_id=? "
+                    "UNION ALL SELECT 1 FROM scan_undo_versions WHERE action_id=? LIMIT 1",
+                    (token, token, token),
                 ).fetchone()
             )
 
@@ -1580,8 +1737,21 @@ class SQLiteCatalog:
         path_count = self.connection.execute(
             "SELECT COUNT(*) FROM scan_undo_paths WHERE action_id=?", (token,)
         ).fetchone()[0]
-        if not added_count and not path_count:
+        version_count = self.connection.execute(
+            "SELECT COUNT(*) FROM scan_undo_versions WHERE action_id=?", (token,)
+        ).fetchone()[0]
+        if not added_count and not path_count and not version_count:
             raise ValueError("The scan undo action has no remaining changes.")
+        changed_target_count = self.connection.execute(
+            """SELECT COUNT(DISTINCT texture_id) FROM (
+                   SELECT texture_id FROM scan_undo_paths WHERE action_id=?
+                   UNION ALL
+                   SELECT texture_id FROM scan_undo_versions WHERE action_id=?
+               ) WHERE texture_id NOT IN (
+                   SELECT texture_id FROM scan_undo_added WHERE action_id=?
+               )""",
+            (token, token, token),
+        ).fetchone()[0]
         with self.transaction() as connection:
             added_cursor = connection.execute(
                 """SELECT texture_id,after_json FROM scan_undo_added
@@ -1702,12 +1872,18 @@ class SQLiteCatalog:
                    )""",
                 (token,),
             )
+            connection.execute(
+                "DELETE FROM texture_file_versions WHERE id IN "
+                "(SELECT version_id FROM scan_undo_versions WHERE action_id=?)",
+                (token,),
+            )
             for table in (
                 "scan_undo_added", "scan_undo_paths", "scan_undo_games",
                 "scan_undo_folders", "scan_undo_relationships", "scan_undo_assets",
+                "scan_undo_versions",
             ):
                 connection.execute(f"DELETE FROM {table} WHERE action_id=?", (token,))
-        return added_count + path_count
+        return added_count + changed_target_count
 
     def discard_scanned_import_undo(self, token: str) -> int:
         """Forget one scan undo action after its history entry is evicted or cleared."""
@@ -1716,6 +1892,7 @@ class SQLiteCatalog:
             for table in (
                 "scan_undo_added", "scan_undo_paths", "scan_undo_games",
                 "scan_undo_folders", "scan_undo_relationships", "scan_undo_assets",
+                "scan_undo_versions",
             ):
                 deleted += connection.execute(
                     f"DELETE FROM {table} WHERE action_id=?", (token,)
@@ -1778,6 +1955,95 @@ class SQLiteCatalog:
                 (record["id"], str(related["id"]), str(related["relation"])),
             )
 
+    def _insert_file_version(
+        self,
+        connection: sqlite3.Connection,
+        record: dict[str, Any],
+        texture_id: str,
+        *,
+        action_id: str | None = None,
+    ) -> tuple[str | None, bool]:
+        path = record["path"]
+        if not path:
+            return None, False
+        path_key = _path_key(path)
+        version_id = uuid.uuid5(
+            TEXTURE_ID_NAMESPACE,
+            _json(["local-file-version", texture_id, path_key, record["file_sha256"]]),
+        ).hex
+        source_kind = record["source_kind"]
+        classification = (
+            "replacement" if source_kind == "replacement"
+            else "original" if source_kind == "dump"
+            else "unknown"
+        )
+        values = (
+            version_id, texture_id, path, path_key,
+            *(record[field] for field in HASH_FIELDS),
+            record["width"], record["height"], record["image_format"],
+            None if record["alpha"] is None else int(record["alpha"]),
+            _json(record["transparency"]) if record["transparency"] is not None else None,
+            _json(record["palette"]) if record["palette"] is not None else None,
+            record["mipmap_count"], source_kind, classification, record["file_size"],
+            self._file_available(path),
+        )
+        cursor = connection.execute(
+            """INSERT OR IGNORE INTO texture_file_versions(
+                   id,texture_id,local_path,local_path_key,file_sha256,
+                   decoded_pixel_hash,rgb_hash,alpha_hash,perceptual_hash,
+                   width,height,image_format,alpha,transparency_json,palette_json,
+                   mipmap_count,source_kind,classification,file_size,available
+               ) VALUES(""" + ",".join("?" for _ in values) + ")",
+            values,
+        )
+        if cursor.rowcount and action_id:
+            connection.execute(
+                """INSERT OR IGNORE INTO scan_undo_versions(
+                       action_id,texture_id,version_id
+                   ) VALUES(?,?,?)""",
+                (action_id, texture_id, version_id),
+            )
+        return version_id, bool(cursor.rowcount)
+
+    def file_versions(self, texture_id: str) -> list[dict[str, Any]]:
+        """Return local file versions for a documented texture target."""
+        texture = self.connection.execute(
+            "SELECT local_path_key FROM textures WHERE id=?", (texture_id,)
+        ).fetchone()
+        if texture is None:
+            return []
+        rows = self.connection.execute(
+            """SELECT * FROM texture_file_versions WHERE texture_id=?
+               ORDER BY local_path_key, file_sha256, id""",
+            (texture_id,),
+        )
+        versions = []
+        for row in rows:
+            version = dict(row)
+            version["available"] = bool(self._file_available(version["local_path"]))
+            version["is_preferred"] = (
+                bool(version["local_path_key"])
+                and version["local_path_key"] == texture["local_path_key"]
+            )
+            versions.append(version)
+        return versions
+
+    def set_preferred_file_version(self, texture_id: str, version_id: str) -> None:
+        version = self.connection.execute(
+            """SELECT local_path FROM texture_file_versions
+               WHERE id=? AND texture_id=?""",
+            (version_id, texture_id),
+        ).fetchone()
+        if version is None:
+            raise ValueError("The selected local file version does not belong to this texture.")
+        if not self._file_available(version["local_path"]):
+            raise ValueError("The selected local file version is not available.")
+        with self.transaction() as connection:
+            connection.execute(
+                """UPDATE textures SET local_path=?,local_path_key=? WHERE id=?""",
+                (version["local_path"], _path_key(version["local_path"]), texture_id),
+            )
+
     def _insert_record(self, connection: sqlite3.Connection, record: dict[str, Any]) -> None:
         game_id = self._game_id(record)
         connection.execute(
@@ -1820,6 +2086,7 @@ class SQLiteCatalog:
             ) VALUES (""" + ",".join("?" for _ in values) + ")",
             values,
         )
+        self._insert_file_version(connection, record, record["id"])
         for kind in HASH_FIELDS:
             if record[kind]:
                 connection.execute(

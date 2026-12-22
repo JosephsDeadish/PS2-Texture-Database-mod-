@@ -88,8 +88,11 @@ class SQLiteScanRecognitionTests(unittest.TestCase):
         ])
 
         self.assertEqual(result.recognized, 1)
-        self.assertIsNone(result.undo_token)
+        self.assertIsNotNone(result.undo_token)
         self.assertEqual(self.catalog.get_texture("known-texture")["path"], original_path)
+        self.assertEqual(len(self.catalog.file_versions("known-texture")), 2)
+        self.catalog.undo_scanned_import(result.undo_token)
+        self.assertEqual(len(self.catalog.file_versions("known-texture")), 1)
 
     def test_no_hash_only_recognition_and_distinct_targets_survive_same_hash(self):
         self.catalog.import_records([self.record()])
