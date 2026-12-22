@@ -1,19 +1,25 @@
 # PS2 Texture Database
 
 A local desktop catalog for organizing and finding PlayStation 2 game textures.
-The application uses Python's standard library only; it does not need a network
-connection, package installation, or external image editor.
+Packaged releases work offline without package installation or an external image editor.
 
 ## Run
 
-Install Python 3.10 or newer with Tk support, then run:
+For development, install Python 3.10 or newer with Tk support and the bundled
+image decoder, then run:
 
 ```sh
+python -m pip install -r requirements.txt
 python app.py
 ```
 
-On some Linux distributions Tk is packaged separately from Python. The program
-itself has no third-party Python dependencies.
+On some Linux distributions Tk is packaged separately from Python. Pillow is
+included in packaged releases; no runtime download is needed.
+
+The local gallery previews PNG, GIF, JPEG, BMP, TGA, WebP and DDS files. DDS
+previews are tested with DXT1/BC1, DXT3/BC2 and DXT5/BC3 compression; unsupported
+or corrupt files show a placeholder. Source images are never modified or added
+to catalogs or contributions.
 
 ## Download a ready-to-run app
 

@@ -13,6 +13,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, mock_open, patch
 
+from PIL import Image
+
 import app
 from app import (
     MAX_GALLERY_ITEMS,
@@ -2933,6 +2935,75 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         ))
         self.window._encyclopedia_collection_page(1)
         self.assertLessEqual(len(self.window._gallery_entries["entity"]), MAX_GALLERY_ITEMS)
+
+    def test_integrated_entity_navigation_and_edit_panel(self):
+        database = self.window.sqlite_catalog
+        parent = database.create_entity("Building", "Building")
+        child = database.create_entity("Room", "Location")
+        database.add_entity_relationship(child, parent, "part of")
+        self.window.open_encyclopedia()
+        self.root.update()
+        self.assertIs(self.window._encyclopedia_window.master, self.root)
+        self.assertTrue(self.window._encyclopedia_window.winfo_ismapped())
+        self.assertFalse(self.window._encyclopedia_fields.winfo_ismapped())
+        self.window._encyclopedia_open_entity(parent)
+        self.window._encyclopedia_open_entity(child)
+        self.assertEqual(self.window._encyclopedia_navigation, [parent])
+        self.window._encyclopedia_breadcrumbs.winfo_children()[0].invoke()
+        self.assertEqual(self.window._encyclopedia_entity_id, parent)
+        self.window._encyclopedia_open_entity(child)
+        self.window._encyclopedia_go_back()
+        self.assertEqual(self.window._encyclopedia_entity_id, parent)
+        self.window._encyclopedia_toggle_edit()
+        self.root.update()
+        self.assertTrue(self.window._encyclopedia_fields.winfo_ismapped())
+        self.window._encyclopedia_toggle_edit()
+        self.window._show_texture_workspace()
+        self.root.update()
+        self.assertTrue(self.window.table.winfo_ismapped())
+        self.window.open_encyclopedia()
+        self.root.geometry("900x600")
+        self.root.update()
+        self.assertTrue(self.window._encyclopedia_window.winfo_ismapped())
+        self.assertEqual(self.window._encyclopedia_entity_id, parent)
+
+    def test_gallery_decodes_local_formats_and_dds_compression(self):
+        formats = [
+            ("png", "PNG", {}), ("gif", "GIF", {}), ("jpg", "JPEG", {}),
+            ("bmp", "BMP", {}), ("tga", "TGA", {}), ("webp", "WEBP", {}),
+            ("dds", "DDS", {"pixel_format": "DXT1"}),
+            ("dds", "DDS", {"pixel_format": "DXT3"}),
+            ("dds", "DDS", {"pixel_format": "DXT5"}),
+        ]
+        records = []
+        original_bytes = {}
+        for index, (suffix, image_format, options) in enumerate(formats):
+            path = Path(self.temporary.name) / f"preview-{index}.{suffix}"
+            mode = "RGB" if image_format == "JPEG" else "RGBA"
+            color = (230, 40, 20) if mode == "RGB" else (230, 40, 20, 0)
+            with Image.new(mode, (16, 8), color) as image:
+                image.save(path, format=image_format, **options)
+            original_bytes[path] = path.read_bytes()
+            records.append(self.record(
+                id=f"preview-{index}", path=str(path), file_name=path.name,
+                pcsx2_identifier=f"preview-{index}", related=[],
+            ))
+        self.window.sqlite_catalog.import_records(records)
+        self.window.refresh()
+        self.window._toggle_gallery_view()
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            self.root.update()
+            if not self.window._thumbnail_pending["main"]:
+                break
+            time.sleep(0.01)
+        for index in range(len(formats)):
+            card = self.window._gallery_cards[("main", f"preview-{index}")]
+            self.assertIsNotNone(card["image"], (formats[index], card["status"].cget("text")))
+            self.assertEqual((card["image"].width(), card["image"].height()), (16, 8))
+        for index in (7, 8):
+            self.assertTrue(self.window._gallery_cards[("main", f"preview-{index}")]["image"].transparency_get(0, 0))
+        self.assertEqual(original_bytes, {path: path.read_bytes() for path in original_bytes})
 
     def test_gallery_filter_changes_cancel_obsolete_thumbnail_requests(self):
         texture_ids = self._import_gallery_records(6, png_ids=set(range(6)))

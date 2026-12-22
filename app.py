@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A small, dependency-free desktop catalog for PlayStation 2 textures."""
+"""A standalone desktop catalog for PlayStation 2 textures."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import csv
 import base64
 import copy
 import hashlib
+import io
 import json
 import os
 import queue
@@ -22,6 +23,8 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterable, Iterator
+
+from PIL import Image
 
 from game_identity import (
     classify_folder, conflicting_database_titles, extract_serial, extract_serials, known_title, normalize_serial,
@@ -54,6 +57,7 @@ MAX_THUMBNAIL_PIXELS = 4_000_000
 THUMBNAIL_WORKERS = 2
 THUMBNAIL_RESULT_QUEUE_SIZE = 4
 THUMBNAIL_SIZE_OPTIONS = (96, 144, 192)
+PREVIEW_EXTENSIONS = {".png", ".gif", ".dds", ".jpg", ".jpeg", ".bmp", ".tga", ".webp"}
 CSV_FIELDS = (
     "record_type", "id", "game", "game_serial", "source_kind", "path", "file_name", "description", "tags",
     "folder", "width", "height", "alpha", "alpha_behavior", "alpha_notes",
@@ -1366,26 +1370,32 @@ class TextureDatabaseApp:
                 stat = path.stat()
                 if stat.st_size > MAX_THUMBNAIL_BYTES:
                     raise ValueError("Preview skipped (image exceeds 8 MiB).")
-                metadata = image_metadata(path)
-                width, height = metadata["width"], metadata["height"]
-                if not width or not height:
-                    raise ValueError("Preview unavailable (image dimensions could not be read).")
-                if width * height > MAX_THUMBNAIL_PIXELS:
-                    raise ValueError("Preview skipped (image dimensions are too large).")
                 with path.open("rb") as stream:
                     data = stream.read(MAX_THUMBNAIL_BYTES + 1)
                 if len(data) > MAX_THUMBNAIL_BYTES:
                     raise ValueError("Preview skipped (image exceeds 8 MiB).")
+                metadata = image_metadata(path)
+                with Image.open(io.BytesIO(data), formats=("PNG", "GIF", "DDS", "JPEG", "BMP", "TGA", "WEBP")) as source:
+                    width, height = source.size
+                    if not width or not height or width * height > MAX_THUMBNAIL_PIXELS:
+                        raise ValueError("Preview skipped (image dimensions are too large).")
+                    source.thumbnail((size, size))
+                    with source.convert("RGBA") as thumbnail:
+                        metadata["alpha"] = thumbnail.getextrema()[3][0] < 255
+                        output = io.BytesIO()
+                        thumbnail.save(output, format="PNG")
+                        encoded = base64.b64encode(output.getvalue())
                 if generation != self._thumbnail_generations.get(context):
                     continue
-                encoded = base64.b64encode(data)
                 cache_key = (str(path.resolve()), stat.st_mtime_ns, size)
                 result = (
                     context, generation, texture_id, cache_key, encoded,
                     metadata, "",
                 )
-            except (OSError, ValueError) as error:
-                result = (context, generation, texture_id, None, None, None, str(error))
+            except (OSError, ValueError, EOFError, SyntaxError, struct.error,
+                    Image.DecompressionBombError) as error:
+                result = (context, generation, texture_id, None, None, None,
+                          f"Preview unavailable: {error}")
             while (
                 not self._thumbnail_stop.is_set()
                 and generation == self._thumbnail_generations.get(context)
@@ -1491,7 +1501,7 @@ class TextureDatabaseApp:
     def _queue_gallery_thumbnail(self, context: str, texture_id: str, entry: dict[str, Any]) -> None:
         path = Path(str(entry.get("path") or ""))
         suffix = path.suffix.casefold()
-        if suffix not in (".png", ".gif"):
+        if suffix not in PREVIEW_EXTENSIONS:
             self._set_gallery_placeholder(
                 self._gallery_cards[(context, texture_id)],
                 f"Preview unavailable for {suffix or 'this file type'}.",
@@ -1985,7 +1995,7 @@ class TextureDatabaseApp:
         ttk.Button(toolbar, text="Add texture file…", command=self.add_file).pack(side="left", padx=6)
         ttk.Button(toolbar, text="Create subfolder…", command=self.create_folder).pack(side="left")
         self.encyclopedia_button = ttk.Button(
-            toolbar, text="Encyclopedia…", command=self.open_encyclopedia
+            toolbar, text="Explore game", command=self.open_encyclopedia
         )
         self.encyclopedia_button.pack(side="left", padx=(6, 0))
         self._attach_tooltip(
@@ -2337,6 +2347,7 @@ class TextureDatabaseApp:
         self.remove_texture_button.pack(anchor="w", pady=(8, 0))
         self._bind_detail_scrolling(self.detail_canvas)
 
+        self._texture_workspace_widgets = (searchbar, filters, pane)
         self.status = tk.StringVar()
         self.status_label = ttk.Label(
             self.root, textvariable=self.status, relief="sunken", anchor="w", padding=(8, 4)
@@ -2357,16 +2368,12 @@ class TextureDatabaseApp:
             return
         existing = getattr(self, "_encyclopedia_window", None)
         if existing is not None and existing.winfo_exists():
-            existing.deiconify()
-            existing.lift()
+            self._show_encyclopedia_workspace()
             return
 
-        window = tk.Toplevel(self.root)
+        window = ttk.Frame(self.root)
         self._encyclopedia_window = window
-        window.title("PS2 Texture Encyclopedia")
-        window.geometry("1060x700")
-        window.minsize(820, 540)
-        window.transient(self.root)
+        self._show_encyclopedia_workspace()
         self._encyclopedia_entity_id = None
         self._encyclopedia_entity_offset = 0
         self._encyclopedia_collection_offset = 0
@@ -2388,6 +2395,9 @@ class TextureDatabaseApp:
 
         searchbar = ttk.Frame(window, padding=8)
         searchbar.pack(fill="x")
+        ttk.Button(searchbar, text="← All textures", command=self._show_texture_workspace).pack(
+            side="left", padx=(0, 8)
+        )
         ttk.Label(searchbar, text="Search entities").pack(side="left")
         self._encyclopedia_search_var = tk.StringVar()
         search_entry = ttk.Entry(searchbar, textvariable=self._encyclopedia_search_var)
@@ -2450,7 +2460,20 @@ class TextureDatabaseApp:
             entity_paging, text="→", command=lambda: self._encyclopedia_search(page_delta=1)
         ).pack(side="right")
 
+        summary = ttk.Frame(right)
+        summary.pack(fill="x")
+        self._encyclopedia_summary = tk.StringVar(value="Select an entity to explore.")
+        ttk.Label(summary, textvariable=self._encyclopedia_summary, wraplength=500).pack(
+            side="left", fill="x", expand=True
+        )
+        self._encyclopedia_edit_button = ttk.Button(
+            summary, text="Edit entity", command=self._encyclopedia_toggle_edit
+        )
+        self._encyclopedia_edit_button.pack(side="right")
+        self._encyclopedia_editing = False
+
         fields = ttk.LabelFrame(right, text="Entity", padding=8)
+        self._encyclopedia_fields = fields
         fields.pack(fill="x")
         fields.columnconfigure(1, weight=1)
         self._encyclopedia_name = tk.StringVar()
@@ -2511,6 +2534,7 @@ class TextureDatabaseApp:
         )
 
         organization = ttk.LabelFrame(right, text="Organization and relationships", padding=8)
+        self._encyclopedia_organization = organization
         organization.pack(fill="x", pady=(8, 0))
         ttk.Label(organization, text="Category").grid(row=0, column=0, sticky="w", padx=(0, 6))
         category_labels = {
@@ -2553,6 +2577,7 @@ class TextureDatabaseApp:
         ).grid(row=2, column=0, columnspan=4, sticky="w", pady=(6, 0))
 
         navigation = ttk.Frame(right)
+        self._encyclopedia_navigation_frame = navigation
         navigation.pack(fill="x", pady=(5, 0))
         ttk.Button(navigation, text="← Back", command=self._encyclopedia_go_back).pack(side="left")
         self._encyclopedia_related_list = ttk.Combobox(navigation, state="readonly")
@@ -2575,6 +2600,8 @@ class TextureDatabaseApp:
             self._encyclopedia_related_list,
             "Choose a related location, character, or other entity to open its collection.",
         )
+        self._encyclopedia_breadcrumbs = ttk.Frame(right)
+        self._encyclopedia_breadcrumbs.pack(fill="x", pady=(4, 0))
 
         collection_frame = ttk.LabelFrame(right, text="Linked texture collection", padding=8)
         collection_frame.pack(fill="both", expand=True, pady=(8, 0))
@@ -2717,9 +2744,60 @@ class TextureDatabaseApp:
         self._attach_tooltip(usage_entry, "Optional in-game usage or location context.")
 
         window.bind("<Destroy>", self._encyclopedia_window_destroyed, add="+")
+        fields.pack_forget()
+        organization.pack_forget()
         self._encyclopedia_search(reset=True)
         if self._active_sqlite_catalog() is not None:
             self._encyclopedia_update_related_choices()
+
+    def _show_encyclopedia_workspace(self) -> None:
+        for widget in self._texture_workspace_widgets:
+            widget.pack_forget()
+        self._encyclopedia_window.pack(fill="both", expand=True, before=self.status_label)
+
+    def _show_texture_workspace(self) -> None:
+        self._encyclopedia_window.pack_forget()
+        searchbar, filters, pane = self._texture_workspace_widgets
+        searchbar.pack(fill="x", before=self.status_label)
+        filters.pack(fill="x", before=self.status_label)
+        pane.pack(fill="both", expand=True, padx=10, pady=8, before=self.status_label)
+
+    def _encyclopedia_toggle_edit(self) -> None:
+        self._encyclopedia_editing = not self._encyclopedia_editing
+        if self._encyclopedia_editing:
+            self._encyclopedia_fields.pack(fill="x", before=self._encyclopedia_navigation_frame)
+            self._encyclopedia_organization.pack(
+                fill="x", pady=(8, 0), before=self._encyclopedia_navigation_frame
+            )
+        else:
+            self._encyclopedia_fields.pack_forget()
+            self._encyclopedia_organization.pack_forget()
+        self._encyclopedia_edit_button.configure(
+            text="Done editing" if self._encyclopedia_editing else "Edit entity"
+        )
+
+    def _encyclopedia_update_breadcrumbs(self) -> None:
+        database = self._active_sqlite_catalog()
+        for child in self._encyclopedia_breadcrumbs.winfo_children():
+            child.destroy()
+        if database is None:
+            return
+        history = self._encyclopedia_navigation
+        start = max(0, len(history) - 5)
+        for index in range(start, len(history)):
+            entity = database.get_entity(history[index], include_relationships=False)
+            if entity is not None:
+                ttk.Button(
+                    self._encyclopedia_breadcrumbs, text=entity["name"],
+                    command=lambda position=index: self._encyclopedia_visit_history(position),
+                ).pack(side="left", padx=(0, 3))
+                ttk.Label(self._encyclopedia_breadcrumbs, text="›").pack(side="left")
+        ttk.Label(self._encyclopedia_breadcrumbs, text=self._encyclopedia_name.get()).pack(side="left")
+
+    def _encyclopedia_visit_history(self, index: int) -> None:
+        entity_id = self._encyclopedia_navigation[index]
+        del self._encyclopedia_navigation[index:]
+        self._encyclopedia_open_entity(entity_id, remember=False)
 
     def _encyclopedia_window_destroyed(self, event: Any) -> None:
         if event.widget is getattr(self, "_encyclopedia_window", None):
@@ -2798,6 +2876,9 @@ class TextureDatabaseApp:
         self._encyclopedia_name.set(entity["name"])
         self._encyclopedia_type.set(entity["entity_type"])
         self._encyclopedia_description.set(entity["description"])
+        self._encyclopedia_summary.set(
+            f"{entity['name']} · {entity['entity_type']}\n{entity['description']}"
+        )
         self._encyclopedia_aliases.set(", ".join(entity["aliases"]))
         self._encyclopedia_game.set("(Keep existing associations)")
         if len(entity["games"]) == 1:
@@ -2821,6 +2902,7 @@ class TextureDatabaseApp:
         self._encyclopedia_update_related_choices()
         self._encyclopedia_context.set("All uses")
         self._encyclopedia_load_collection(reset=True)
+        self._encyclopedia_update_breadcrumbs()
 
     def export_selected_entity(self) -> None:
         database = self._active_sqlite_catalog()
@@ -2931,6 +3013,9 @@ class TextureDatabaseApp:
 
     def _encyclopedia_new(self) -> None:
         self._encyclopedia_entity_id = None
+        self._encyclopedia_summary.set("New entity")
+        if not self._encyclopedia_editing:
+            self._encyclopedia_toggle_edit()
         self._encyclopedia_name.set("")
         self._encyclopedia_type.set("Other")
         self._encyclopedia_description.set("")
