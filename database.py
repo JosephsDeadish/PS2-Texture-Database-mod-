@@ -1060,8 +1060,6 @@ class SQLiteCatalog:
                 "SELECT 1 FROM textures WHERE id=?", (texture_id,)
             ).fetchone() is None:
                 raise ValueError("Cannot record a revision for an unknown texture.")
-            if not record_revision:
-                return True
             if contributor_id and connection.execute(
                 "SELECT 1 FROM contributors WHERE id=?", (contributor_id,)
             ).fetchone() is None:
@@ -1468,6 +1466,7 @@ class SQLiteCatalog:
                 offset += len(page)
                 if len(page) < limit:
                     break
+            self.connection.commit()
             return token
         for row in rows:
             record = self.get_texture(row["id"])
@@ -1477,6 +1476,7 @@ class SQLiteCatalog:
                    VALUES (?, ?, ?)""",
                 (token, row["id"], _json(values)),
             )
+        self.connection.commit()
         return token
 
     def finalize_undo_capture(self, token: str) -> int:
@@ -1517,13 +1517,12 @@ class SQLiteCatalog:
         ).fetchone():
             raise ValueError("The undo action has no remaining changes.")
         with self.transaction() as connection:
-            cursor = connection.execute(
+            check_cursor = connection.execute(
                 """SELECT texture_id, before_json, after_json
                    FROM gui_undo_changes WHERE action_id=? ORDER BY texture_id""",
                 (token,),
             )
-            count = 0
-            while rows := cursor.fetchmany(100):
+            while rows := check_cursor.fetchmany(100):
                 for row in rows:
                     expected = json.loads(row["after_json"] if undo else row["before_json"])
                     target = json.loads(row["before_json"] if undo else row["after_json"])
@@ -1534,6 +1533,48 @@ class SQLiteCatalog:
                         raise ValueError(
                             "A record changed after this action; undo/redo was cancelled."
                         )
+                    candidate = dict(current)
+                    candidate.update(target)
+                    if any(field in target for field in (
+                        "game_serial", "executable_crc", "region", "revision"
+                    )):
+                        collision = connection.execute(
+                            """SELECT 1 FROM textures source
+                               JOIN games source_game ON source_game.id=source.game_id
+                               JOIN textures other ON other.pcsx2_identifier=
+                                    source.pcsx2_identifier COLLATE NOCASE
+                                  AND other.pcsx2_filename=
+                                    source.pcsx2_filename COLLATE NOCASE
+                                  AND other.id!=source.id
+                               JOIN games other_game ON other_game.id=other.game_id
+                               WHERE source.id=? AND other_game.disc_serial=?
+                                 AND other_game.executable_crc=?
+                                 AND other_game.region=? COLLATE NOCASE
+                                 AND other_game.revision=? COLLATE NOCASE
+                                 AND other.id NOT IN (
+                                     SELECT texture_id FROM gui_undo_changes
+                                     WHERE action_id=?
+                                 ) LIMIT 1""",
+                            (
+                                row["texture_id"], candidate["game_serial"],
+                                candidate["executable_crc"], candidate["region"],
+                                candidate["revision"], token,
+                            ),
+                        ).fetchone()
+                        if collision is not None:
+                            raise ValueError(
+                                "Undo or redo would collide with another replacement target."
+                            )
+            apply_cursor = connection.execute(
+                """SELECT texture_id, before_json, after_json
+                   FROM gui_undo_changes WHERE action_id=? ORDER BY texture_id""",
+                (token,),
+            )
+            count = 0
+            while rows := apply_cursor.fetchmany(100):
+                for row in rows:
+                    target = json.loads(row["before_json"] if undo else row["after_json"])
+                    current = self.get_texture(row["texture_id"])
                     incoming = dict(current)
                     incoming.update(target)
                     normalized = _clean_record(incoming)
@@ -1549,6 +1590,7 @@ class SQLiteCatalog:
         self.connection.execute("DELETE FROM gui_undo_changes WHERE action_id=?", (token,))
         self.connection.execute("DELETE FROM gui_undo_fields WHERE action_id=?", (token,))
         self.connection.execute("DELETE FROM gui_undo_selection WHERE action_id=?", (token,))
+        self.connection.commit()
 
     def undo_capture_texture_ids(self, token: str) -> Iterable[str]:
         """Yield captured texture IDs without materializing the action in memory."""
@@ -1564,16 +1606,20 @@ class SQLiteCatalog:
         self, texture_ids: Iterable[str], fields: dict[str, Any],
         cancel_event: Any = None,
         tag_operation: tuple[str, list[str]] | None = None,
+        progress_callback: Any = None,
     ) -> int:
         """Apply one validated metadata patch to selected records in one transaction."""
         if not fields:
-            return 0
+            if tag_operation is None:
+                return 0
         count = 0
+        processed = 0
         with self.transaction() as connection:
             for item in texture_ids:
                 texture_id = str(item)
                 if cancel_event is not None and cancel_event.is_set():
                     raise InterruptedError("Bulk edit cancelled; no changes were committed.")
+                processed += 1
                 current = self._record_by_id(texture_id)
                 if current is None:
                     continue
@@ -1598,6 +1644,8 @@ class SQLiteCatalog:
                 count += int(self._update_merged_record(
                     connection, current, normalized, choices, None
                 ))
+                if progress_callback is not None and processed % 100 == 0:
+                    progress_callback(processed)
         return count
 
     def relink_texture(self, texture_id: str, filename: str | Path, metadata: dict[str, Any]) -> dict[str, Any]:
@@ -2163,6 +2211,8 @@ class SQLiteCatalog:
                 (updated["id"], content),
             )
 
+        if not record_revision:
+            return True
         if contributor_id and connection.execute(
             "SELECT 1 FROM contributors WHERE id=?", (contributor_id,)
         ).fetchone() is None:

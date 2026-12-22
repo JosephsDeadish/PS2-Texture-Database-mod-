@@ -1925,6 +1925,112 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
                 1,
             )
 
+    def test_paged_selection_and_filtered_bulk_edit_support_undo_redo(self):
+        database = self.window.sqlite_catalog
+        database.import_records([
+            self.record(id=f"bulk-{index}", file_name=f"{index}.png",
+                        pcsx2_identifier=f"bulk-target-{index}", related=[])
+            for index in range(3)
+        ])
+        self.window.page_size = 1
+        self.window.refresh()
+        self.window.select_current_page()
+        self.window.current_page = 2
+        self.window.refresh()
+        self.window.select_current_page()
+        self.assertEqual(len(self.window._selected_texture_ids), 2)
+
+        token = self.window._capture_bulk_selection(("tags",))
+        database.update_textures_fields(
+            database.undo_capture_texture_ids(token),
+            {"tags": ["selected-page"]},
+        )
+        self.window._push_sqlite_delta("Bulk tag edit", token)
+        self.assertEqual(
+            sum("selected-page" in database.get_texture(f"bulk-{index}")["tags"]
+                for index in range(3)),
+            2,
+        )
+        self.window.undo_catalog_change()
+        self.assertTrue(all(
+            "selected-page" not in database.get_texture(f"bulk-{index}")["tags"]
+            for index in range(3)
+        ))
+        with patch.object(app.messagebox, "showerror") as showerror:
+            self.window.redo_catalog_change()
+        showerror.assert_not_called()
+        self.assertEqual(
+            sum("selected-page" in database.get_texture(f"bulk-{index}")["tags"]
+                for index in range(3)),
+            2,
+        )
+
+        self.window.select_all_matching()
+        self.assertTrue(self.window._select_all_matching)
+        token = self.window._capture_bulk_selection(("description",))
+        database.update_textures_fields(
+            database.undo_capture_texture_ids(token),
+            {"description": "All matching edited"},
+        )
+        self.window._push_sqlite_delta("Bulk description edit", token)
+        self.assertEqual(
+            sum(database.get_texture(f"bulk-{index}")["description"] == "All matching edited"
+                for index in range(3)),
+            3,
+        )
+        self.assertEqual(database.table_count("textures"), 3)
+        destination = Path(self.temporary.name) / "bulk-edited.ps2tdb"
+        self.assertTrue(self.window._save_working_database(destination))
+        with app.SQLiteCatalog(destination) as reopened:
+            self.assertTrue(all(
+                reopened.get_texture(f"bulk-{index}")["description"] == "All matching edited"
+                for index in range(3)
+            ))
+
+    def test_group_correction_is_one_reversible_action_and_keeps_earlier_history(self):
+        database = self.window.sqlite_catalog
+        database.import_records([
+            self.record(id="group-a", related=[]),
+            self.record(id="group-b", file_name="group-b.png",
+                        pcsx2_identifier="group-target-b", related=[]),
+        ])
+        token = database.create_undo_capture(("description",), texture_ids=("group-a",))
+        database.update_texture_fields("group-a", {"description": "First edit"})
+        self.window._push_sqlite_delta("First edit", token)
+
+        identity = ("serial", "SLUS-12345")
+        token = database.create_undo_capture(("game",), game_identity=identity)
+        database.update_game_group(identity, {"game": "Renamed Group"})
+        self.window._push_sqlite_delta("Rename group", token)
+
+        with patch.object(app.messagebox, "showerror") as showerror:
+            self.window.undo_catalog_change()
+        showerror.assert_not_called()
+        self.assertEqual(database.get_texture("group-a")["game"], "GUI Test Game")
+        self.assertEqual(len(self.window._sqlite_undo_history), 1)
+        with patch.object(app.messagebox, "showerror") as showerror:
+            self.window.undo_catalog_change()
+        showerror.assert_not_called()
+        self.assertEqual(database.get_texture("group-a")["description"], "Original description")
+        with patch.object(app.messagebox, "showerror") as showerror:
+            self.window.redo_catalog_change()
+        showerror.assert_not_called()
+        self.assertEqual(database.get_texture("group-a")["description"], "First edit")
+        with patch.object(app.messagebox, "showerror") as showerror:
+            self.window.redo_catalog_change()
+        showerror.assert_not_called()
+        self.assertEqual(database.get_texture("group-b")["game"], "Renamed Group")
+
+        release_fields = ("region", "executable_crc", "revision")
+        token = database.create_undo_capture(release_fields, game_identity=identity)
+        database.update_game_group(identity, {"region": "NTSC-U"})
+        self.window._push_sqlite_delta("Correct release", token)
+        self.assertEqual(database.get_texture("group-a")["region"], "NTSC-U")
+        with patch.object(app.messagebox, "showerror") as showerror:
+            self.window.undo_catalog_change()
+        showerror.assert_not_called()
+        self.assertEqual(database.get_texture("group-a")["region"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

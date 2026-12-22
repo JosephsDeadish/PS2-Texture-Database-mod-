@@ -42,6 +42,7 @@ SUPPORTED_EXTENSIONS = {
 UNFILED_LABEL = "(Unfiled)"
 AUTO_DETECT_GAME = "Auto-detect from folders"
 PAGE_SIZE_OPTIONS = (25, 50, 100, 250, 500)
+MAX_MANUAL_BULK_SELECTION = 5000
 DIMENSION_FILTERS = ("All dimensions", "Square", "Landscape", "Portrait", "Unknown")
 CSV_FIELDS = (
     "record_type", "id", "game", "game_serial", "source_kind", "path", "file_name", "description", "tags",
@@ -1339,6 +1340,7 @@ class TextureDatabaseApp:
         old_catalog = getattr(self, "sqlite_catalog", None)
         old_directory = getattr(self, "_sqlite_working_directory", None)
         if old_catalog is not None:
+            self._discard_sqlite_undo_history(old_catalog)
             old_catalog.close()
         if old_directory is not None:
             old_directory.cleanup()
@@ -1346,6 +1348,7 @@ class TextureDatabaseApp:
         self._sqlite_working_directory = temporary
         self._sqlite_dirty = False
         self._sqlite_undo_history = []
+        self._sqlite_redo_history = []
         self._source_signature = self._file_signature(source) if source is not None else None
 
     def _build_ui(self) -> None:
@@ -2262,8 +2265,22 @@ class TextureDatabaseApp:
         ):
             visible = set(self.table.get_children())
             chosen = set(self.table.selection())
-            self._selected_texture_ids.difference_update(visible)
-            self._selected_texture_ids.update(chosen)
+            prospective = (self._selected_texture_ids - visible) | chosen
+            if len(prospective) > MAX_MANUAL_BULK_SELECTION:
+                messagebox.showinfo(
+                    "Selection limit",
+                    f"Manual selection is limited to {MAX_MANUAL_BULK_SELECTION:,} textures. "
+                    "Use Select all matching for larger filtered sets.",
+                    parent=self.root,
+                )
+                chosen = set(sorted(prospective)[:MAX_MANUAL_BULK_SELECTION])
+                self._refreshing_table = True
+                self.table.selection_set(*(
+                    texture_id for texture_id in chosen if self.table.exists(texture_id)
+                ))
+                self._refreshing_table = False
+                prospective = (self._selected_texture_ids - visible) | chosen
+            self._selected_texture_ids = prospective
             self._select_all_matching = False
             self._update_selection_status()
         entry = self._selected_entry()
@@ -2361,7 +2378,16 @@ class TextureDatabaseApp:
 
     def select_current_page(self) -> None:
         self._select_all_matching = False
-        self._selected_texture_ids = set(self.table.get_children())
+        page_ids = set(self.table.get_children())
+        if len(self._selected_texture_ids | page_ids) > MAX_MANUAL_BULK_SELECTION:
+            messagebox.showinfo(
+                "Selection limit",
+                f"Manual selection is limited to {MAX_MANUAL_BULK_SELECTION:,} textures. "
+                "Use Select all matching for larger filtered sets.",
+                parent=self.root,
+            )
+            return
+        self._selected_texture_ids.update(page_ids)
         self._refreshing_table = True
         self.table.selection_set(*self.table.get_children())
         self._refreshing_table = False
@@ -2426,6 +2452,18 @@ class TextureDatabaseApp:
             if old_token:
                 database.discard_undo_capture(old_token)
         self._sqlite_dirty = True
+
+    def _discard_sqlite_undo_history(self, database: SQLiteCatalog | None = None) -> None:
+        database = database or self._active_sqlite_catalog()
+        if database is not None:
+            for action in (
+                *getattr(self, "_sqlite_undo_history", []),
+                *getattr(self, "_sqlite_redo_history", []),
+            ):
+                if action[0] == "sqlite delta":
+                    database.discard_undo_capture(action[2]["token"])
+        self._sqlite_undo_history = []
+        self._sqlite_redo_history = []
 
     def bulk_edit_selected(self) -> None:
         if not self._confirm_detail_draft():
@@ -2509,6 +2547,25 @@ class TextureDatabaseApp:
                 return
             fields = tuple(patch)
             token = self._capture_bulk_selection(fields)
+            cancellation = threading.Event()
+            progress = tk.Toplevel(dialog)
+            progress.title("Applying bulk edit")
+            progress.transient(dialog)
+            progress.grab_set()
+            progress.protocol("WM_DELETE_WINDOW", cancellation.set)
+            progress_label = tk.StringVar(value=f"Processing 0 of {count:,} textures…")
+            ttk.Label(progress, textvariable=progress_label).pack(padx=16, pady=(14, 8))
+            progress_bar = ttk.Progressbar(progress, maximum=count, length=360)
+            progress_bar.pack(padx=16, pady=4)
+            ttk.Button(
+                progress, text="Cancel", command=cancellation.set
+            ).pack(anchor="e", padx=16, pady=12)
+
+            def report_progress(processed: int) -> None:
+                progress_bar["value"] = processed
+                progress_label.set(f"Processing {processed:,} of {count:,} textures…")
+                progress.update()
+
             try:
                 tag_operation = None
                 if isinstance(patch.get("tags"), tuple):
@@ -2518,12 +2575,18 @@ class TextureDatabaseApp:
                     database.update_textures_fields(
                         database.undo_capture_texture_ids(token), patch,
                         tag_operation=tag_operation,
+                        cancel_event=cancellation,
+                        progress_callback=report_progress,
                     )
                 self._push_sqlite_delta("Bulk texture edit", token)
             except (ValueError, OSError, sqlite3.Error) as error:
+                progress.destroy()
+                dialog.grab_set()
                 database.discard_undo_capture(token)
                 messagebox.showerror("Bulk edit failed", str(error), parent=dialog)
                 return
+            progress.destroy()
+            dialog.grab_set()
             dialog.destroy()
             self.refresh()
             messagebox.showinfo("Bulk edit complete", f"Updated {count:,} selected texture(s).",
@@ -3086,7 +3149,7 @@ class TextureDatabaseApp:
         self.database_path = destination
         self._source_signature = self._file_signature(destination)
         self._sqlite_dirty = False
-        self._sqlite_undo_history.clear()
+        self._discard_sqlite_undo_history()
         self._saved_catalog_snapshot = self._catalog_snapshot()
         self.refresh()
         return True

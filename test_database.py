@@ -1054,6 +1054,98 @@ class SQLiteCatalogTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 catalog.record_revision("texture-a", {}, moderation_status="pending")
 
+    def test_sqlite_undo_capture_replays_bulk_fields_without_losing_relationships(self):
+        first = self.record(
+            id="undo-first",
+            related=[{"id": "undo-second", "relation": "same_scene"}],
+        )
+        second = self.record(
+            id="undo-second", file_name="second.png", pcsx2_identifier="second-target",
+            related=[],
+        )
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([first, second])
+            catalog.register_contributor("curator", "Catalog Curator")
+            catalog.record_revision(
+                "undo-first", {"description": "Historical value"}, "curator", "accepted"
+            )
+            revision_count = len(catalog.revision_history("undo-first"))
+            relationship = [
+                tuple(row) for row in catalog.connection.execute(
+                    "SELECT source_texture_id, target_texture_id, relation_type "
+                    "FROM texture_relationships"
+                )
+            ]
+            token = catalog.create_undo_capture(
+                ("description", "tags"), texture_ids=("undo-first", "undo-second")
+            )
+            self.assertEqual(
+                catalog.update_textures_fields(
+                    catalog.undo_capture_texture_ids(token),
+                    {"description": "Bulk edited", "tags": ["bulk"]},
+                ),
+                2,
+            )
+            self.assertEqual(catalog.finalize_undo_capture(token), 2)
+
+            catalog.apply_undo_capture(token, undo=True)
+            self.assertEqual(catalog.get_texture("undo-first")["description"], first["description"])
+            self.assertEqual(catalog.get_texture("undo-first")["tags"], first["tags"])
+            self.assertEqual(catalog.get_texture("undo-second")["description"], second["description"])
+            self.assertEqual(
+                [tuple(row) for row in catalog.connection.execute(
+                    "SELECT source_texture_id, target_texture_id, relation_type "
+                    "FROM texture_relationships"
+                )],
+                relationship,
+            )
+            self.assertEqual(
+                catalog.revision_history("undo-first")[0]["contributor_id"], "curator"
+            )
+            self.assertGreaterEqual(
+                len(catalog.revision_history("undo-first")), revision_count
+            )
+
+            catalog.apply_undo_capture(token, undo=False)
+            self.assertEqual(catalog.get_texture("undo-first")["description"], "Bulk edited")
+            self.assertEqual(catalog.get_texture("undo-second")["tags"], ["bulk"])
+
+    def test_bulk_update_cancellation_rolls_back_every_record(self):
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([
+                self.record(id="cancel-a"),
+                self.record(id="cancel-b", file_name="b.png", pcsx2_identifier="target-b"),
+            ])
+            class CancelAfterFirstRecord:
+                checks = 0
+
+                def is_set(self):
+                    self.checks += 1
+                    return self.checks > 1
+
+            cancellation = CancelAfterFirstRecord()
+            with self.assertRaises(InterruptedError):
+                catalog.update_textures_fields(
+                    ("cancel-a", "cancel-b"), {"description": "Cancelled"},
+                    cancel_event=cancellation,
+                )
+            self.assertEqual(catalog.get_texture("cancel-a")["description"],
+                             "A test tree texture")
+            self.assertEqual(catalog.get_texture("cancel-b")["description"],
+                             "A test tree texture")
+
+    def test_bulk_tag_append_and_remove_are_case_insensitive_and_transactional(self):
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([self.record(id="tag-edit", tags=["Tree", "green"])])
+            catalog.update_textures_fields(
+                ("tag-edit",), {}, tag_operation=("Append", ["green", "forest"])
+            )
+            self.assertEqual(catalog.get_texture("tag-edit")["tags"], ["Tree", "green", "forest"])
+            catalog.update_textures_fields(
+                ("tag-edit",), {}, tag_operation=("Remove", ["TREE"])
+            )
+            self.assertEqual(catalog.get_texture("tag-edit")["tags"], ["green", "forest"])
+
     def test_ten_thousand_rows_remain_paginated_and_searchable(self):
         with SQLiteCatalog(self.path) as catalog:
             records = (
