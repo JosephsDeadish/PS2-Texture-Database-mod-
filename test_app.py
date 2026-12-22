@@ -1014,10 +1014,47 @@ class BackgroundScanTests(unittest.TestCase):
         }])
         self.window.root = Mock()
         self.window.scan_button = Mock()
+        self.window.cancel_scan_button = Mock()
+        self.window.scan_progress = Mock()
         self.window.status = Mock()
         self.window.refresh = Mock()
         self.window._scan_active = True
         self.window._scan_results = app.queue.Queue()
+        self.window._scan_progress = app.queue.Queue()
+        self.window._scan_cancel_event = app.threading.Event()
+
+    def test_catalog_scan_reports_progress_for_supported_files(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "texture.png").write_bytes(b"texture data")
+            (root / "notes.txt").write_text("not a supported texture", encoding="utf-8")
+            progress = []
+
+            scanned = TextureCatalog()
+            added, skipped = scanned.scan(
+                root, "Game", progress_callback=progress.append
+            )
+
+        self.assertEqual((added, skipped), (1, 0))
+        self.assertEqual(progress, [1])
+
+    def test_catalog_scan_observes_cancellation_before_import(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "texture.png").write_bytes(b"texture data")
+            cancel_event = app.threading.Event()
+            cancel_event.set()
+            progress = []
+
+            scanned = TextureCatalog()
+            added, skipped = scanned.scan(
+                root, "Game", progress_callback=progress.append,
+                cancel_event=cancel_event,
+            )
+
+        self.assertEqual((added, skipped), (0, 0))
+        self.assertEqual(progress, [])
+        self.assertEqual(scanned.textures, [])
 
     def test_scan_results_preserve_curated_descriptions(self):
         scanned = TextureCatalog([{
@@ -1040,6 +1077,8 @@ class BackgroundScanTests(unittest.TestCase):
         self.assertEqual(self.window.catalog.folders, ["World"])
         self.assertFalse(self.window._scan_active)
         self.window.scan_button.configure.assert_called_once_with(state="normal")
+        self.window.cancel_scan_button.configure.assert_called_once_with(state="disabled")
+        self.window.scan_progress.stop.assert_called_once_with()
         self.window.refresh.assert_called_once_with()
         self.assertIn(
             "Added 1 new textures; updated 1 matching records",
@@ -1055,8 +1094,40 @@ class BackgroundScanTests(unittest.TestCase):
 
         self.assertFalse(self.window._scan_active)
         self.window.scan_button.configure.assert_called_once_with(state="normal")
+        self.window.cancel_scan_button.configure.assert_called_once_with(state="disabled")
+        self.window.scan_progress.stop.assert_called_once_with()
         self.window.status.set.assert_called_once_with("Could not scan folder: folder unavailable")
         dialog.showerror.assert_called_once()
+
+    def test_cancelled_scan_discards_partial_results(self):
+        scanned = TextureCatalog([{
+            "game": "Game", "path": "/new/partial.png", "sha256": "partial",
+        }])
+        self.window._scan_cancel_event.set()
+        self.window._scan_results.put((scanned, 0, None))
+        original = [row.copy() for row in self.window.catalog.textures]
+
+        self.window._poll_scan_result()
+
+        self.assertEqual(self.window.catalog.textures, original)
+        self.assertFalse(self.window.catalog.is_dirty)
+        self.assertFalse(self.window._scan_active)
+        self.window.refresh.assert_not_called()
+        self.window.scan_button.configure.assert_called_once_with(state="normal")
+        self.window.cancel_scan_button.configure.assert_called_once_with(state="disabled")
+        self.window.scan_progress.stop.assert_called_once_with()
+        self.window.status.set.assert_called_once_with(
+            "Scan canceled. No scan results were added to the database."
+        )
+
+    def test_cancel_scan_sets_cooperative_event(self):
+        self.window.cancel_scan()
+
+        self.assertTrue(self.window._scan_cancel_event.is_set())
+        self.window.cancel_scan_button.configure.assert_called_once_with(state="disabled")
+        self.window.status.set.assert_called_once_with(
+            "Canceling scan… The current file operation will finish first."
+        )
 
     def test_database_replacement_is_blocked_until_scan_finishes(self):
         dialogs = SimpleNamespace(askopenfilename=Mock())
@@ -1095,6 +1166,8 @@ class BackgroundScanTests(unittest.TestCase):
         self.window.root.after.assert_called_once_with(100, self.window._poll_scan_result)
         self.assertTrue(self.window._scan_active)
         self.window.scan_button.configure.assert_called_once_with(state="disabled")
+        self.window.cancel_scan_button.configure.assert_called_once_with(state="normal")
+        self.window.scan_progress.start.assert_called_once_with(12)
 
 
 if __name__ == "__main__":

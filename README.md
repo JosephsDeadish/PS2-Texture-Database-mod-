@@ -44,7 +44,10 @@ cannot be saved, the appearance still changes for the current session.
 
 ## Use
 
-- **Scan folder** recursively finds common image formats and PS2 `.tm2` / `.tex`
+- **Scan folder** runs in the background with an activity indicator and a count
+  of supported files processed. Use **Cancel scan** to stop; any partial scan
+  results are discarded, and the file operation already underway is allowed to
+  finish. It recursively finds common image formats and PS2 `.tm2` / `.tex`
   files, guesses a description from each filename and its parent folders, and
   records the file path, size, hash, and available width, height, and alpha
   metadata. Unknown format metadata is left as `Unknown`.

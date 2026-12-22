@@ -766,6 +766,8 @@ class TextureCatalog:
         self, root: str | Path, game: str, include_replacements: bool = False,
         title_suggestions: dict[str, str] | None = None,
         dumps_only: bool = False,
+        progress_callback: Any | None = None,
+        cancel_event: Any | None = None,
     ) -> tuple[int, int]:
         root_path = Path(root).expanduser().resolve()
         if not root_path.is_dir():
@@ -773,9 +775,15 @@ class TextureCatalog:
         catalog_titles = (self.serial_title_suggestions() if title_suggestions is None
                           else dict(title_suggestions))
         added = skipped = 0
+        processed = 0
         for path in root_path.rglob("*"):
+            if cancel_event is not None and cancel_event.is_set():
+                break
             if not path.is_file() or path.suffix.lower() not in SUPPORTED_EXTENSIONS:
                 continue
+            processed += 1
+            if progress_callback is not None:
+                progress_callback(processed)
             try:
                 source_kind = classify_folder(path.parent) or ""
                 if ((dumps_only and source_kind != "dump")
@@ -1170,6 +1178,8 @@ class TextureDatabaseApp:
         self._view_state: tuple[Any, ...] | None = None
         self._scan_active = False
         self._scan_results: queue.Queue[tuple[TextureCatalog | None, int, Exception | None]] = queue.Queue()
+        self._scan_progress: queue.Queue[int] = queue.Queue()
+        self._scan_cancel_event = threading.Event()
         self._comparison_texts: set[Any] = set()
         self.page_size = 100
         self.current_page = 1
@@ -1211,6 +1221,12 @@ class TextureDatabaseApp:
         toolbar.pack(fill="x")
         self.scan_button = ttk.Button(toolbar, text="Scan folder…", command=self.scan_folder)
         self.scan_button.pack(side="left")
+        self.cancel_scan_button = ttk.Button(
+            toolbar, text="Cancel scan", command=self.cancel_scan, state="disabled"
+        )
+        self.cancel_scan_button.pack(side="left", padx=(6, 0))
+        self.scan_progress = ttk.Progressbar(toolbar, mode="indeterminate", length=90)
+        self.scan_progress.pack(side="left", padx=(8, 6))
         ttk.Button(toolbar, text="Add texture file…", command=self.add_file).pack(side="left", padx=6)
         ttk.Button(toolbar, text="Create subfolder…", command=self.create_folder).pack(side="left")
         self.theme_button = ttk.Button(toolbar, command=self.toggle_theme)
@@ -2629,7 +2645,13 @@ class TextureDatabaseApp:
         )
         self._scan_dumps_only = self.dumps_only.get() if hasattr(self, "dumps_only") else False
         self._scan_active = True
+        self._scan_cancel_event = threading.Event()
+        self._scan_progress = queue.Queue()
         self.scan_button.configure(state="disabled")
+        if hasattr(self, "cancel_scan_button"):
+            self.cancel_scan_button.configure(state="normal")
+        if hasattr(self, "scan_progress"):
+            self.scan_progress.start(12)
         self.status.set(f"Scanning {folder}… The app remains available while files are read.")
         worker = threading.Thread(
             target=self._scan_folder_worker,
@@ -2641,9 +2663,21 @@ class TextureDatabaseApp:
         except RuntimeError as error:
             self._scan_active = False
             self.scan_button.configure(state="normal")
+            if hasattr(self, "cancel_scan_button"):
+                self.cancel_scan_button.configure(state="disabled")
+            if hasattr(self, "scan_progress"):
+                self.scan_progress.stop()
             messagebox.showerror("Could not start folder scan", str(error), parent=self.root)
             return
         self.root.after(100, self._poll_scan_result)
+
+    def cancel_scan(self) -> None:
+        if not self._scan_active:
+            return
+        self._scan_cancel_event.set()
+        if hasattr(self, "cancel_scan_button"):
+            self.cancel_scan_button.configure(state="disabled")
+        self.status.set("Canceling scan… The current file operation will finish first.")
 
     def _scan_folder_worker(self, folder: str, game: str) -> None:
         try:
@@ -2652,6 +2686,8 @@ class TextureDatabaseApp:
                 folder, game, include_replacements=getattr(self, "_scan_include_replacements", False),
                 title_suggestions=getattr(self, "_scan_title_suggestions", {}),
                 dumps_only=getattr(self, "_scan_dumps_only", False),
+                progress_callback=self._scan_progress.put,
+                cancel_event=self._scan_cancel_event,
             )
         except Exception as error:
             self._scan_results.put((None, 0, error))
@@ -2659,14 +2695,29 @@ class TextureDatabaseApp:
         self._scan_results.put((scanned, skipped, None))
 
     def _poll_scan_result(self) -> None:
+        processed = 0
+        while True:
+            try:
+                processed = self._scan_progress.get_nowait()
+            except queue.Empty:
+                break
+        if processed and not self._scan_cancel_event.is_set():
+            self.status.set(f"Scanning… processed {processed} supported files.")
         try:
             scanned, skipped, error = self._scan_results.get_nowait()
         except queue.Empty:
             self.root.after(100, self._poll_scan_result)
             return
+        if hasattr(self, "scan_progress"):
+            self.scan_progress.stop()
+        if hasattr(self, "cancel_scan_button"):
+            self.cancel_scan_button.configure(state="disabled")
+        self.scan_button.configure(state="normal")
+        self._scan_active = False
+        if self._scan_cancel_event.is_set():
+            self.status.set("Scan canceled. No scan results were added to the database.")
+            return
         if error is not None:
-            self._scan_active = False
-            self.scan_button.configure(state="normal")
             self.status.set(f"Could not scan folder: {error}")
             messagebox.showerror("Could not scan folder", str(error), parent=self.root)
             return
@@ -2679,8 +2730,6 @@ class TextureDatabaseApp:
             _, was_added = self.catalog.add(entry)
             added += int(was_added)
             merged += int(not was_added)
-        self._scan_active = False
-        self.scan_button.configure(state="normal")
         self.refresh()
         messagebox.showinfo(
             "Scan complete",
