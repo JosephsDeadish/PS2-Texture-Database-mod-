@@ -1101,17 +1101,127 @@ class SQLiteCatalog:
         ]
 
     def collection_choices(self) -> list[dict[str, Any]]:
-        return [
+        choices = [
             dict(row) for row in self.connection.execute(
-                """SELECT f.name AS folder,f.name AS label,COUNT(t.id) AS texture_count
+                """SELECT 'folder' AS kind,f.name AS value,f.name AS folder,
+                          f.name AS label,COUNT(t.id) AS texture_count
                    FROM folders f LEFT JOIN textures t ON t.folder=f.name
                    GROUP BY f.name
                    UNION ALL
-                   SELECT '','(Unfiled)',COUNT(*) FROM textures WHERE folder=''
-                   HAVING COUNT(*)>0
+                   SELECT 'folder','','','(Unfiled)',COUNT(*)
+                   FROM textures WHERE folder='' HAVING COUNT(*)>0
                    ORDER BY label COLLATE NOCASE"""
             )
         ]
+        choices.extend(
+            dict(row) for row in self.connection.execute(
+                """SELECT 'category' AS kind,c.id AS value,'' AS folder,
+                          CASE WHEN p.name IS NULL THEN c.name ELSE p.name||' / '||c.name END AS label,
+                          COUNT(DISTINCT tc.texture_id) AS texture_count
+                   FROM categories c LEFT JOIN categories p ON p.id=c.parent_id
+                   LEFT JOIN texture_categories tc ON tc.category_id=c.id
+                   GROUP BY c.id
+                   HAVING COUNT(DISTINCT tc.texture_id)>0
+                   ORDER BY label COLLATE NOCASE LIMIT 500"""
+            )
+        )
+        choices.extend(
+            dict(row) for row in self.connection.execute(
+                """SELECT 'entity' AS kind,e.id AS value,'' AS folder,
+                          e.name AS label,COUNT(DISTINCT a.texture_id) AS texture_count
+                   FROM entities e JOIN texture_entity_associations a ON a.entity_id=e.id
+                   GROUP BY e.id ORDER BY e.name COLLATE NOCASE LIMIT 500"""
+            )
+        )
+        choices.extend(
+            dict(row) for row in self.connection.execute(
+                """SELECT 'role' AS kind,r.id AS value,'' AS folder,
+                          r.name AS label,COUNT(DISTINCT a.texture_id) AS texture_count
+                   FROM texture_roles r JOIN texture_entity_associations a ON a.role_id=r.id
+                   GROUP BY r.id ORDER BY r.name COLLATE NOCASE LIMIT 500"""
+            )
+        )
+        choices.extend(
+            dict(row) for row in self.connection.execute(
+                """SELECT 'usage' AS kind,a.usage_context AS value,'' AS folder,
+                          a.usage_context AS label,COUNT(DISTINCT a.texture_id) AS texture_count
+                   FROM texture_entity_associations a
+                   WHERE a.usage_context!=''
+                   GROUP BY a.usage_context COLLATE NOCASE
+                   ORDER BY a.usage_context COLLATE NOCASE LIMIT 500"""
+            )
+        )
+        choices.extend(
+            dict(row) for row in self.connection.execute(
+                """SELECT 'tag' AS kind,j.value AS value,'' AS folder,
+                          j.value AS label,COUNT(DISTINCT t.id) AS texture_count
+                   FROM textures t,json_each(t.tags_json) j
+                   WHERE j.type='text' AND j.value!=''
+                   GROUP BY j.value COLLATE NOCASE
+                   ORDER BY COUNT(DISTINCT t.id) DESC,j.value COLLATE NOCASE LIMIT 500"""
+            )
+        )
+        return choices
+
+    def documentation_presets(self) -> dict[str, dict[str, Any]]:
+        row = self.connection.execute(
+            "SELECT value FROM catalog_metadata WHERE key='documentation_presets'"
+        ).fetchone()
+        if row is None:
+            return {}
+        try:
+            presets = json.loads(row["value"])
+        except (TypeError, json.JSONDecodeError):
+            return {}
+        return presets if isinstance(presets, dict) else {}
+
+    def save_documentation_preset(self, name: str, values: dict[str, Any]) -> None:
+        clean_name = str(name).strip()
+        if not clean_name or not isinstance(values, dict):
+            raise ValueError("A preset needs a name and a set of values.")
+        presets = self.documentation_presets()
+        presets[clean_name] = _portable(values)
+        with self.transaction() as connection:
+            connection.execute(
+                """INSERT INTO catalog_metadata(key,value)
+                   VALUES('documentation_presets',?)
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+                (_json(presets),),
+            )
+
+    def recent_documentation_values(self) -> dict[str, list[str]]:
+        row = self.connection.execute(
+            "SELECT value FROM catalog_metadata WHERE key='documentation_recent_values'"
+        ).fetchone()
+        if row is None:
+            return {}
+        try:
+            values = json.loads(row["value"])
+        except (TypeError, json.JSONDecodeError):
+            return {}
+        return {
+            key: [item for item in items if isinstance(item, str)]
+            for key, items in values.items()
+            if isinstance(key, str) and isinstance(items, list)
+        } if isinstance(values, dict) else {}
+
+    def remember_documentation_values(self, values: dict[str, str]) -> None:
+        recent = self.recent_documentation_values()
+        for key, raw_value in values.items():
+            value = str(raw_value).strip()
+            if not key or not value:
+                continue
+            previous = recent.get(key, [])
+            recent[key] = [value, *(
+                item for item in previous if item.casefold() != value.casefold()
+            )][:12]
+        with self.transaction() as connection:
+            connection.execute(
+                """INSERT INTO catalog_metadata(key,value)
+                   VALUES('documentation_recent_values',?)
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+                (_json(recent),),
+            )
 
     def add_folder(self, name: str) -> bool:
         folder = _clean_folder(name)
@@ -2159,7 +2269,9 @@ class SQLiteCatalog:
         if confirmation_status not in ("confirmed", "suggested", "unverified"):
             raise ValueError("Invalid classification confirmation status.")
         patch = dict(fields or {})
-        if set(patch) - {"description", "tags", "folder", "metadata"}:
+        if set(patch) - {
+            "description", "tags", "folder", "metadata", "display_name", "tags_add"
+        }:
             raise ValueError("Quick documentation contains unsupported texture fields.")
         if category_id and not self.connection.execute(
             "SELECT 1 FROM categories WHERE id=?", (category_id,)
@@ -2177,19 +2289,37 @@ class SQLiteCatalog:
                 current = self._record_by_id(texture_id)
                 if current is None:
                     raise ValueError("A selected texture is no longer in this catalog.")
-                if patch:
+                record_patch = {
+                    field: value for field, value in patch.items()
+                    if field not in ("display_name", "tags_add")
+                }
+                if "display_name" in patch:
+                    metadata = dict(current.get("metadata") or {})
+                    metadata["display_name"] = str(patch["display_name"])
+                    record_patch["metadata"] = metadata
+                if "tags_add" in patch:
+                    tags = list(current["tags"])
+                    known = {tag.casefold() for tag in tags}
+                    for tag in patch["tags_add"]:
+                        if tag.casefold() not in known:
+                            tags.append(tag)
+                            known.add(tag.casefold())
+                    record_patch["tags"] = tags
+                if record_patch:
                     incoming = dict(current)
-                    incoming.update(patch)
+                    incoming.update(record_patch)
                     normalized = _clean_record(incoming)
                     changed += int(self._update_merged_record(
                         connection, current, normalized,
-                        {field: "incoming" for field in patch}, None,
+                        {field: "incoming" for field in record_patch}, None,
                     ))
                 if category_id:
                     changed += connection.execute(
                         """INSERT OR IGNORE INTO texture_categories(
                                texture_id,category_id,confirmation_status
-                           ) VALUES(?,?,?)""",
+                           ) VALUES(?,?,?)
+                           ON CONFLICT(texture_id,category_id) DO UPDATE SET
+                             confirmation_status=excluded.confirmation_status""",
                         (texture_id, category_id, confirmation_status),
                     ).rowcount
                 if entity_id:
@@ -2211,10 +2341,13 @@ class SQLiteCatalog:
                     role_id = role_row["id"] if role_row else self.add_texture_role(role_name)
                     association_id = uuid.uuid4().hex
                     changed += connection.execute(
-                        """INSERT OR IGNORE INTO texture_entity_associations(
+                        """INSERT INTO texture_entity_associations(
                                id,texture_id,entity_id,role_id,usage_context,
                                confirmation_status
-                           ) VALUES(?,?,?,?,?,?)""",
+                           ) VALUES(?,?,?,?,?,?)
+                           ON CONFLICT(texture_id,entity_id,role_id,usage_context)
+                           DO UPDATE SET
+                             confirmation_status=excluded.confirmation_status""",
                         (
                             association_id, texture_id, entity_id, role_id, usage,
                             confirmation_status,
@@ -3256,6 +3389,8 @@ class SQLiteCatalog:
         dimensions: str = "All dimensions",
         missing_serial_only: bool = False,
         unclassified_only: bool = False,
+        review_missing: Iterable[str] = (),
+        virtual_collection: tuple[str, str] | None = None,
         sort_column: str = "game",
         descending: bool = False,
         limit: int = 100,
@@ -3300,6 +3435,56 @@ class SQLiteCatalog:
         if release_id:
             clauses.append("g.id=?")
             params.append(release_id)
+        if virtual_collection:
+            collection_kind, collection_value = virtual_collection
+            if collection_kind == "folder":
+                clauses.append("t.folder=?")
+            elif collection_kind == "category":
+                clauses.append(
+                    """EXISTS(
+                         WITH RECURSIVE category_tree(id) AS (
+                           SELECT id FROM categories WHERE id=?
+                           UNION ALL
+                           SELECT c.id FROM categories c JOIN category_tree p
+                             ON c.parent_id=p.id
+                         )
+                         SELECT 1 FROM texture_categories tc
+                         JOIN category_tree ct ON ct.id=tc.category_id
+                         WHERE tc.texture_id=t.id)"""
+                )
+            elif collection_kind == "entity":
+                clauses.append(
+                    """EXISTS(
+                         WITH RECURSIVE entity_tree(id) AS (
+                           SELECT ?
+                           UNION
+                           SELECT r.source_entity_id FROM entity_relationships r
+                           JOIN entity_tree p ON r.target_entity_id=p.id
+                           JOIN entity_relation_types rt ON rt.name=r.relation_type
+                           WHERE rt.hierarchical=1
+                         )
+                         SELECT 1 FROM texture_entity_associations a
+                         JOIN entity_tree et ON et.id=a.entity_id
+                         WHERE a.texture_id=t.id)"""
+                )
+            elif collection_kind == "role":
+                clauses.append(
+                    "EXISTS(SELECT 1 FROM texture_entity_associations a "
+                    "WHERE a.texture_id=t.id AND a.role_id=?)"
+                )
+            elif collection_kind == "usage":
+                clauses.append(
+                    "EXISTS(SELECT 1 FROM texture_entity_associations a "
+                    "WHERE a.texture_id=t.id AND a.usage_context=? COLLATE NOCASE)"
+                )
+            elif collection_kind == "tag":
+                clauses.append(
+                    "EXISTS(SELECT 1 FROM json_each(t.tags_json) j "
+                    "WHERE j.type='text' AND j.value=? COLLATE NOCASE)"
+                )
+            else:
+                raise ValueError(f"Unknown virtual collection type: {collection_kind}")
+            params.append(collection_value)
         if folder != "All folders":
             clauses.append("t.folder=?")
             params.append("" if folder == unfiled_label else folder)
@@ -3321,6 +3506,42 @@ class SQLiteCatalog:
                 "NOT EXISTS(SELECT 1 FROM texture_categories tc WHERE tc.texture_id=t.id)",
                 "NOT EXISTS(SELECT 1 FROM texture_entity_associations a WHERE a.texture_id=t.id)",
             ))
+        review_checks = {
+            "name": (
+                "COALESCE(json_extract(t.metadata_json,'$.display_name'),'')=''"
+            ),
+            "description": "TRIM(t.description)=''",
+            "category": (
+                "NOT EXISTS(SELECT 1 FROM texture_categories tc "
+                "WHERE tc.texture_id=t.id)"
+            ),
+            "entity": (
+                "NOT EXISTS(SELECT 1 FROM texture_entity_associations a "
+                "WHERE a.texture_id=t.id)"
+            ),
+            "role": (
+                "NOT EXISTS(SELECT 1 FROM texture_entity_associations a "
+                "JOIN texture_roles r ON r.id=a.role_id "
+                "WHERE a.texture_id=t.id AND r.name!='Unspecified' COLLATE NOCASE)"
+            ),
+            "local_image": "catalog_file_available(t.local_path)=0",
+            "confirmation": (
+                "EXISTS(SELECT 1 FROM texture_categories tc "
+                "WHERE tc.texture_id=t.id AND tc.confirmation_status!='confirmed') "
+                "OR EXISTS(SELECT 1 FROM texture_entity_associations a "
+                "WHERE a.texture_id=t.id AND a.confirmation_status!='confirmed')"
+            ),
+        }
+        selected_review_checks = []
+        for key in dict.fromkeys(review_missing):
+            try:
+                selected_review_checks.append(review_checks[key])
+            except KeyError as error:
+                raise ValueError(f"Unknown documentation review filter: {key}") from error
+        if selected_review_checks:
+            clauses.append("(" + " OR ".join(
+                f"({check})" for check in selected_review_checks
+            ) + ")")
         where = " WHERE " + " AND ".join(f"({clause})" for clause in clauses) if clauses else ""
         total = self.connection.execute(
             f"SELECT COUNT(*) {from_sql}{where}", params
@@ -3409,6 +3630,8 @@ class SQLiteCatalog:
         folder: str = "All folders",
         dimensions: str = "All dimensions",
         missing_serial_only: bool = False,
+        review_missing: Iterable[str] = (),
+        virtual_collection: tuple[str, str] | None = None,
         sort_column: str = "game",
         descending: bool = False,
         limit: int = 500,
@@ -3461,6 +3684,8 @@ class SQLiteCatalog:
                     query=query, folder=folder, dimensions=dimensions,
                     game_identity=query_game_identity,
                     missing_serial_only=missing_serial_only,
+                    review_missing=review_missing,
+                    virtual_collection=virtual_collection,
                     sort_column=sort_column, descending=descending,
                     limit=limit, offset=offset,
                 )

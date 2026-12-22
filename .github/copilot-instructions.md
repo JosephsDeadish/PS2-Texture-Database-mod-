@@ -21,6 +21,10 @@ Keep the core independent of the GUI, preserve distinct PCSX2 replacement
 identifiers even when visual hashes match, and do not silently overwrite
 conflicting catalog metadata.
 
+This application focuses on texture documentation, identification, browsing,
+and organization. Mod installation and management belong to the separate PS2
+Mod Manager and are outside this application's scope.
+
 The SQLite catalog is authoritative for encyclopedia entities, categories,
 texture roles, typed relationships, and texture associations. Keep entity
 search and texture collections paginated in SQLite rather than materializing

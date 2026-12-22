@@ -77,6 +77,13 @@ ALPHA_BEHAVIOR_OPTIONS = (
 )
 
 
+def _texture_display_title(record: dict[str, Any]) -> str:
+    metadata = record.get("metadata")
+    display_name = metadata.get("display_name", "") if isinstance(metadata, dict) else ""
+    return str(display_name or record.get("description") or record.get("file_name")
+               or "Unnamed texture").strip()
+
+
 def _png_metadata(data: bytes) -> tuple[int | None, int | None, bool | None]:
     if len(data) < 26 or data[:8] != b"\x89PNG\r\n\x1a\n":
         return None, None, None
@@ -1326,6 +1333,8 @@ class TextureDatabaseApp:
         self._sqlite_game_filters: dict[str, tuple[str, str]] = {}
         self._sqlite_release_filters: dict[str, str] = {}
         self._unclassified_only = False
+        self._review_missing_filters: tuple[str, ...] = ()
+        self._virtual_collection_filter: tuple[str, str] | None = None
         self._source_signature: tuple[str, str] | None = None
         self._undo_history: list[tuple[str, tuple[Any, Any], tuple[Any, Any]]] = []
         self._saved_catalog_snapshot = self._catalog_snapshot()
@@ -1347,6 +1356,8 @@ class TextureDatabaseApp:
         self.sort_descending = False
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.bind("<Destroy>", self._cleanup_working_database_on_destroy, add="+")
+        self.root.bind_all("<Control-d>", self.open_quick_documentation)
+        self.root.bind_all("<Command-d>", self.open_quick_documentation)
         self._saved_catalog_snapshot = self._catalog_snapshot()
         self.refresh()
 
@@ -1791,7 +1802,7 @@ class TextureDatabaseApp:
                 "status": None, "image": None, "index": index,
             }
             self._draw_gallery_checkerboard(card)
-            title = str(row.get("description") or "").strip() or str(row.get("file_name") or "Unnamed texture")
+            title = _texture_display_title(row)
             name_label = ttk.Label(
                 frame, text=title, width=max(16, (size + 32) // 7),
                 anchor="center", justify="center", wraplength=size + 32,
@@ -2193,7 +2204,7 @@ class TextureDatabaseApp:
         browse_menu.add_command(label="Explore game", command=self.open_encyclopedia)
         browse_menu.add_command(label="All textures", command=self._show_texture_workspace)
         browse_menu.add_command(label="Collections", command=self.open_collections)
-        browse_menu.add_command(label="Unclassified textures", command=self.open_unclassified)
+        browse_menu.add_command(label="Documentation review queue", command=self.open_unclassified)
         browse_menu.add_separator()
         browse_menu.add_command(
             label="Community databases", command=self.open_community_databases
@@ -2202,6 +2213,14 @@ class TextureDatabaseApp:
         browse_button.pack(side="left", padx=(6, 0))
         self._attach_tooltip(
             browse_button, "Open the game library, texture collections, and community tools."
+        )
+        self.quick_document_button = ttk.Button(
+            toolbar, text="Quick document…", command=self.open_quick_documentation
+        )
+        self.quick_document_button.pack(side="left", padx=(6, 0))
+        self._attach_tooltip(
+            self.quick_document_button,
+            "Document the selected texture(s): name, description, categories, entities, roles, tags and folders. Ctrl+D.",
         )
         self.gallery_button = ttk.Button(
             toolbar, text="Gallery view", command=self._toggle_gallery_view
@@ -2875,7 +2894,7 @@ class TextureDatabaseApp:
                     ))
                     details = row["file_name"] + (f" · {roles}" if roles else "")
                 result_label = (
-                    row.get("description") or row["file_name"]
+                    _texture_display_title(row)
                     if kind == "Textures" else row["name"] if kind == "Entities"
                     else row["title"]
                 )
@@ -2947,6 +2966,14 @@ class TextureDatabaseApp:
             self._encyclopedia_open_entity(record["id"])
         elif kind == "Textures":
             self.open_texture_by_id(record["id"])
+        elif kind == "Collections":
+            collection = record.get("collection", record)
+            if collection.get("kind") == "folder":
+                self.open_collection(collection.get("folder", ""), collection["label"])
+            else:
+                self.open_virtual_collection(
+                    collection["kind"], collection["value"], collection["label"]
+                )
         else:
             self.open_collection(record["folder"], record["label"])
 
@@ -3018,6 +3045,8 @@ class TextureDatabaseApp:
             self.dimension_filter.set(DIMENSION_FILTERS[0])
             self.missing_serial_only.set(False)
             self._unclassified_only = False
+            self._review_missing_filters = ()
+            self._virtual_collection_filter = None
         finally:
             self._suppress_search_refresh = False
         self.current_page = 1
@@ -3055,6 +3084,8 @@ class TextureDatabaseApp:
             self.dimension_filter.set(DIMENSION_FILTERS[0])
             self.missing_serial_only.set(False)
             self._unclassified_only = False
+            self._review_missing_filters = ()
+            self._virtual_collection_filter = None
             self.release_filter.set("All releases")
         finally:
             self._suppress_search_refresh = False
@@ -3092,14 +3123,16 @@ class TextureDatabaseApp:
         for index, collection in enumerate(choices):
             iid = f"collection:{index}"
             self._universal_result_rows[iid] = {
-                "type": "Collections", "record": collection,
+                "type": "Collections", "record": {"collection": collection},
             }
             self._universal_results.insert(
                 "", "end", iid=iid,
-                values=("Collection", collection["label"], "—", "—",
+                values=(collection["kind"].title(), collection["label"], "—", "—",
                         f"{collection['texture_count']:,} textures"),
             )
-        self._universal_page_status.set(f"{len(choices):,} collections and virtual folders")
+        self._universal_page_status.set(
+            f"{len(choices):,} folders and metadata-based virtual collections"
+        )
         self._universal_previous.configure(state="disabled")
         self._universal_next.configure(state="disabled")
         self._update_universal_result_actions()
@@ -3118,18 +3151,18 @@ class TextureDatabaseApp:
         finally:
             self._suppress_search_refresh = False
         self._unclassified_only = False
+        self._review_missing_filters = ()
+        self._virtual_collection_filter = None
         self.folder_filter.set(
             label or (UNFILED_LABEL if folder == "" else folder)
         )
         self.current_page = 1
         self.refresh()
 
-    def open_unclassified(self) -> None:
-        if self._active_sqlite_catalog() is None:
-            return
+    def open_virtual_collection(self, kind: str, value: str, label: str) -> None:
         if not self._confirm_detail_draft():
             return
-        self._unclassified_only = True
+        self._show_texture_workspace()
         self._suppress_search_refresh = True
         try:
             self.search_var.set("")
@@ -3140,9 +3173,79 @@ class TextureDatabaseApp:
             self.missing_serial_only.set(False)
         finally:
             self._suppress_search_refresh = False
-        self._show_texture_workspace()
+        self._unclassified_only = False
+        self._review_missing_filters = ()
+        self._virtual_collection_filter = (kind, value)
         self.current_page = 1
         self.refresh()
+        self.status.set(f"Virtual collection · {label}")
+
+    def open_unclassified(self) -> None:
+        if self._active_sqlite_catalog() is None:
+            return
+        if not self._confirm_detail_draft():
+            return
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Documentation review queue")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        body = ttk.Frame(dialog, padding=14)
+        body.pack(fill="both", expand=True)
+        ttk.Label(
+            body,
+            text="Show textures missing any selected documentation. Game and release filters remain available in the workspace.",
+            wraplength=420,
+        ).pack(anchor="w", pady=(0, 8))
+        options = {
+            "name": "Display name",
+            "description": "Description",
+            "category": "Category",
+            "entity": "Entity association",
+            "role": "Texture role",
+            "local_image": "Available local image",
+            "confirmation": "Confirmed classification",
+        }
+        selected = {
+            name: tk.BooleanVar(value=True) for name in options
+        }
+        for key, label in options.items():
+            ttk.Checkbutton(body, text=label, variable=selected[key]).pack(anchor="w")
+        ttk.Label(
+            body, text="Review progress and previous/next navigation appear in the main texture workspace."
+        ).pack(anchor="w", pady=8)
+
+        def start_review() -> None:
+            filters = tuple(key for key, variable in selected.items() if variable.get())
+            if not filters:
+                messagebox.showinfo(
+                    "Choose review criteria", "Select at least one missing field.",
+                    parent=dialog,
+                )
+                return
+            self._unclassified_only = False
+            self._review_missing_filters = filters
+            self._virtual_collection_filter = None
+            self._suppress_search_refresh = True
+            try:
+                self.search_var.set("")
+                self.game_filter.set("All games")
+                self.release_filter.set("All releases")
+                self.folder_filter.set("All folders")
+                self.dimension_filter.set(DIMENSION_FILTERS[0])
+                self.missing_serial_only.set(False)
+            finally:
+                self._suppress_search_refresh = False
+            self._show_texture_workspace()
+            self.current_page = 1
+            self.refresh()
+            dialog.destroy()
+
+        controls = ttk.Frame(body)
+        controls.pack(fill="x", pady=(8, 0))
+        ttk.Button(controls, text="Cancel", command=dialog.destroy).pack(side="right")
+        ttk.Button(controls, text="Review matching textures", command=start_review).pack(
+            side="right", padx=6
+        )
 
     def open_community_databases(self) -> None:
         window = tk.Toplevel(self.root)
@@ -4164,7 +4267,7 @@ class TextureDatabaseApp:
                 "", "end", iid=row["id"],
                 values=(
                     row["game"],
-                    row["description"] or row["file_name"],
+                    _texture_display_title(row),
                     " · ".join(filter(None, (row["texture_roles"], row["usage_contexts"]))),
                     "Direct" if row["direct_association"] else "Nested",
                 ),
@@ -4243,6 +4346,8 @@ class TextureDatabaseApp:
                 self.dimension_filter.set(DIMENSION_FILTERS[0])
                 self.missing_serial_only.set(False)
                 self._unclassified_only = False
+                self._review_missing_filters = ()
+                self._virtual_collection_filter = None
             finally:
                 self._suppress_search_refresh = False
             self.sort_column = "file"
@@ -4547,6 +4652,8 @@ class TextureDatabaseApp:
                     dimensions=self.dimension_filter.get(),
                     missing_serial_only=self.missing_serial_only.get(),
                     unclassified_only=self._unclassified_only,
+                    review_missing=self._review_missing_filters,
+                    virtual_collection=self._virtual_collection_filter,
                     sort_column=self.sort_column,
                     descending=self.sort_descending,
                     limit=view_page_size,
@@ -4595,6 +4702,8 @@ class TextureDatabaseApp:
                 dimensions=self.dimension_filter.get(),
                 missing_serial_only=self.missing_serial_only.get(),
                 unclassified_only=self._unclassified_only,
+                review_missing=self._review_missing_filters,
+                virtual_collection=self._virtual_collection_filter,
                 sort_column=self.sort_column,
                 descending=self.sort_descending,
                 limit=view_page_size,
@@ -4613,6 +4722,8 @@ class TextureDatabaseApp:
                     dimensions=self.dimension_filter.get(),
                     missing_serial_only=self.missing_serial_only.get(),
                     unclassified_only=self._unclassified_only,
+                    review_missing=self._review_missing_filters,
+                    virtual_collection=self._virtual_collection_filter,
                     sort_column=self.sort_column,
                     descending=self.sort_descending,
                     limit=view_page_size,
@@ -4683,7 +4794,8 @@ class TextureDatabaseApp:
                 self.search_var.get(), self.game_filter.get(), self.folder_filter.get(),
                 self.release_filter.get() if hasattr(self, "release_filter") else "All releases",
                 self.dimension_filter.get(), self.missing_serial_only.get(),
-                getattr(self, "_unclassified_only", False),
+                getattr(self, "_unclassified_only", False), self._review_missing_filters,
+                self._virtual_collection_filter,
                 self.current_page, self.page_size,
             )
             self._refreshing_table = False
@@ -4799,7 +4911,8 @@ class TextureDatabaseApp:
             self.search_var.get(), self.game_filter.get(), self.folder_filter.get(),
             self.release_filter.get() if hasattr(self, "release_filter") else "All releases",
             self.dimension_filter.get(), self.missing_serial_only.get(),
-            getattr(self, "_unclassified_only", False),
+            getattr(self, "_unclassified_only", False), self._review_missing_filters,
+            self._virtual_collection_filter,
             self.current_page, self.page_size,
         )
 
@@ -4841,8 +4954,11 @@ class TextureDatabaseApp:
             return
         self._suppress_search_refresh = True
         try:
-            (search, game, folder, release, dimensions, missing_serial, unclassified,
-             self.current_page, self.page_size) = state
+            (
+                search, game, folder, release, dimensions, missing_serial,
+                unclassified, review_missing, virtual_collection,
+                self.current_page, self.page_size,
+            ) = state
             self.search_var.set(search)
             self.game_filter.set(game)
             self.folder_filter.set(folder)
@@ -4851,6 +4967,8 @@ class TextureDatabaseApp:
             self.dimension_filter.set(dimensions)
             self.missing_serial_only.set(missing_serial)
             self._unclassified_only = unclassified
+            self._review_missing_filters = review_missing
+            self._virtual_collection_filter = virtual_collection
             self.page_size_picker.set(str(self.page_size))
         finally:
             self._suppress_search_refresh = False
@@ -4892,6 +5010,8 @@ class TextureDatabaseApp:
             self.dimension_filter.set(DIMENSION_FILTERS[0])
             self.missing_serial_only.set(False)
             self._unclassified_only = False
+            self._review_missing_filters = ()
+            self._virtual_collection_filter = None
             self.search_var.set("")
         finally:
             self._suppress_search_refresh = False
@@ -5109,6 +5229,8 @@ class TextureDatabaseApp:
             dimensions=self.dimension_filter.get(),
             missing_serial_only=self.missing_serial_only.get(),
             unclassified_only=self._unclassified_only,
+            review_missing=self._review_missing_filters,
+            virtual_collection=self._virtual_collection_filter,
             sort_column=self.sort_column,
             descending=self.sort_descending,
             limit=1,
@@ -5177,6 +5299,8 @@ class TextureDatabaseApp:
                 folder=self.folder_filter.get(),
                 dimensions=self.dimension_filter.get(),
                 missing_serial_only=self.missing_serial_only.get(),
+                review_missing=self._review_missing_filters,
+                virtual_collection=self._virtual_collection_filter,
                 sort_column=self.sort_column,
                 descending=self.sort_descending,
                 limit=500,
@@ -5194,13 +5318,39 @@ class TextureDatabaseApp:
             database.discard_undo_capture(token)
             return
         self._sqlite_undo_history.append(("sqlite delta", label, {"token": token}, {}))
+        for action in self._sqlite_redo_history:
+            self._discard_sqlite_history_action(database, action)
         self._sqlite_redo_history.clear()
         while len(self._sqlite_undo_history) > 50:
-            _kind, _label, before, _after = self._sqlite_undo_history.pop(0)
-            old_token = before.get("token")
-            if old_token:
-                database.discard_undo_capture(old_token)
+            self._discard_sqlite_history_action(database, self._sqlite_undo_history.pop(0))
         self._sqlite_dirty = True
+
+    @staticmethod
+    def _discard_sqlite_history_action(database: SQLiteCatalog, action: tuple[Any, ...]) -> None:
+        if action[0] == "sqlite delta":
+            database.discard_undo_capture(action[2]["token"])
+        elif action[0] == "sqlite documentation":
+            database.discard_documentation_undo_capture(action[2]["token"])
+
+    def _push_sqlite_documentation_delta(self, token: str) -> bool:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            return False
+        if not database.finalize_documentation_undo_capture(token):
+            database.discard_documentation_undo_capture(token)
+            return False
+        self._sqlite_undo_history.append(
+            ("sqlite documentation", "Quick documentation", {"token": token}, {})
+        )
+        for action in self._sqlite_redo_history:
+            self._discard_sqlite_history_action(database, action)
+        self._sqlite_redo_history.clear()
+        while len(self._sqlite_undo_history) > 50:
+            self._discard_sqlite_history_action(
+                database, self._sqlite_undo_history.pop(0)
+            )
+        self._sqlite_dirty = True
+        return True
 
     def _discard_sqlite_undo_history(self, database: SQLiteCatalog | None = None) -> None:
         database = database or self._active_sqlite_catalog()
@@ -5209,10 +5359,469 @@ class TextureDatabaseApp:
                 *getattr(self, "_sqlite_undo_history", []),
                 *getattr(self, "_sqlite_redo_history", []),
             ):
-                if action[0] == "sqlite delta":
-                    database.discard_undo_capture(action[2]["token"])
+                self._discard_sqlite_history_action(database, action)
         self._sqlite_undo_history = []
         self._sqlite_redo_history = []
+
+    def open_quick_documentation(self, _event: Any = None) -> str | None:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            messagebox.showinfo(
+                "SQLite catalog required",
+                "Quick documentation is available for SQLite catalogs.",
+                parent=self.root,
+            )
+            return "break"
+        if not self._confirm_detail_draft():
+            return "break"
+        chosen = list(dict.fromkeys(
+            texture_id for texture_id in self._selected_texture_ids
+            if database.get_texture(texture_id) is not None
+        ))
+        if not chosen:
+            chosen = self._current_main_selection()
+        if not chosen:
+            messagebox.showinfo(
+                "Select textures", "Select one or more textures to document.",
+                parent=self.root,
+            )
+            return "break"
+        if len(chosen) > MAX_MANUAL_BULK_SELECTION:
+            messagebox.showinfo(
+                "Selection limit",
+                f"Quick documentation is limited to {MAX_MANUAL_BULK_SELECTION:,} selected textures.",
+                parent=self.root,
+            )
+            return "break"
+        visible_order = self._current_main_visible_ids()
+        ordered_ids = [
+            texture_id for texture_id in visible_order if texture_id in set(chosen)
+        ]
+        ordered_ids.extend(texture_id for texture_id in chosen if texture_id not in ordered_ids)
+
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Quick documentation")
+        dialog.transient(self.root)
+        dialog.geometry("620x610")
+        dialog.grab_set()
+        current_index = 0
+        category_choices = database.categories()
+        entity_choices, _ = database.search_entities(limit=100)
+        role_choices = database.texture_roles()
+        recent_values = database.recent_documentation_values()
+        categories_by_label: dict[str, str] = {}
+        entities_by_label: dict[str, str] = {}
+
+        def category_label(item: dict[str, Any]) -> str:
+            name = item["name"]
+            return f"{item['parent_name']} / {name}" if item.get("parent_name") else name
+
+        def entity_label(item: dict[str, Any]) -> str:
+            label = f"{item['name']} · {item['entity_type']}"
+            return label if label not in entities_by_label else f"{label} [{item['id'][:6]}]"
+
+        def refresh_category_choices() -> list[str]:
+            categories_by_label.clear()
+            labels = []
+            for item in category_choices:
+                label = category_label(item)
+                if label in categories_by_label:
+                    label = f"{label} [{item['id'][:6]}]"
+                categories_by_label[label] = item["id"]
+                labels.append(label)
+            return labels
+
+        def refresh_entity_choices(items: Iterable[dict[str, Any]]) -> list[str]:
+            entities_by_label.clear()
+            labels = []
+            for item in items:
+                label = entity_label(item)
+                entities_by_label[label] = item["id"]
+                labels.append(label)
+            return labels
+
+        wrapper = ttk.Frame(dialog, padding=12)
+        wrapper.pack(fill="both", expand=True)
+        header = tk.StringVar()
+        ttk.Label(wrapper, textvariable=header, font=("TkDefaultFont", 11, "bold")).grid(
+            row=0, column=0, columnspan=3, sticky="w", pady=(0, 8)
+        )
+        ttk.Label(
+            wrapper,
+            text="Blank/unchanged fields are preserved. Classifications are additive; physical filenames never change.",
+            wraplength=570,
+        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(0, 10))
+
+        display_name = tk.StringVar()
+        description = tk.StringVar()
+        tags = tk.StringVar()
+        folder = tk.StringVar()
+        category = tk.StringVar()
+        entity = tk.StringVar()
+        role = tk.StringVar(value="Unspecified")
+        usage = tk.StringVar()
+        status = tk.StringVar(value="confirmed")
+        preset = tk.StringVar()
+        operations: dict[str, tk.StringVar] = {}
+        value_vars = {
+            "display_name": display_name,
+            "description": description,
+            "tags": tags,
+            "folder": folder,
+        }
+        operation_options = {
+            "display_name": ("Keep existing", "Replace", "Clear"),
+            "description": ("Keep existing", "Replace", "Clear"),
+            "tags": ("Keep existing", "Replace", "Add"),
+            "folder": ("Keep existing", "Replace", "Clear"),
+        }
+        labels = {
+            "display_name": "Display name",
+            "description": "Description",
+            "tags": "Tags (comma-separated)",
+            "folder": "Virtual folder",
+        }
+        for row, field in enumerate(value_vars, start=2):
+            ttk.Label(wrapper, text=labels[field]).grid(
+                row=row, column=0, sticky="w", pady=3
+            )
+            ttk.Entry(wrapper, textvariable=value_vars[field]).grid(
+                row=row, column=1, sticky="ew", padx=6, pady=3
+            )
+            operation = tk.StringVar(value="Keep existing")
+            ttk.Combobox(
+                wrapper, textvariable=operation,
+                values=operation_options[field], state="readonly", width=15,
+            ).grid(row=row, column=2, sticky="ew", pady=3)
+            operations[field] = operation
+
+        row = 6
+        ttk.Label(wrapper, text="Category").grid(row=row, column=0, sticky="w", pady=3)
+        category_labels = refresh_category_choices()
+        category_labels_by_id = {value: key for key, value in categories_by_label.items()}
+        category_picker = ttk.Combobox(
+            wrapper, textvariable=category,
+            values=[
+                *[category_labels_by_id[value] for value in recent_values.get("category", [])
+                  if value in category_labels_by_id],
+                *[value for value in category_labels
+                  if value not in {
+                      category_labels_by_id.get(item)
+                      for item in recent_values.get("category", [])
+                  }],
+            ],
+            width=35,
+        )
+        category_picker.grid(row=row, column=1, sticky="ew", padx=6, pady=3)
+        ttk.Button(
+            wrapper, text="Create…",
+            command=lambda: self._quick_document_create_category(
+                database, category_choices, category, category_picker,
+                categories_by_label, category_label,
+            ),
+        ).grid(row=row, column=2, sticky="ew", pady=3)
+
+        row += 1
+        ttk.Label(wrapper, text="Entity").grid(row=row, column=0, sticky="w", pady=3)
+        entity_labels = refresh_entity_choices(entity_choices)
+        for recent_entity_id in recent_values.get("entity", []):
+            recent_entity = database.get_entity(recent_entity_id)
+            if recent_entity is not None and recent_entity_id not in entities_by_label.values():
+                label = f"{recent_entity['name']} · {recent_entity['entity_type']}"
+                if label in entities_by_label:
+                    label = f"{label} [{recent_entity_id[:6]}]"
+                entities_by_label[label] = recent_entity_id
+                entity_labels.insert(0, label)
+        entity_picker = ttk.Combobox(
+            wrapper, textvariable=entity,
+            values=entity_labels, width=35,
+        )
+        entity_picker.grid(row=row, column=1, sticky="ew", padx=6, pady=3)
+        ttk.Button(
+            wrapper, text="Create…",
+            command=lambda: self._quick_document_create_entity(
+                database, entity, entity_picker, entities_by_label,
+            ),
+        ).grid(row=row, column=2, sticky="ew", pady=3)
+
+        def search_entity_choices(_event: Any = None) -> None:
+            query = entity.get().strip()
+            matches, _count = database.search_entities(query, limit=30)
+            entity_picker.configure(values=refresh_entity_choices(matches))
+
+        entity_picker.bind("<KeyRelease>", search_entity_choices)
+        entity_picker.bind("<<ComboboxSelected>>", search_entity_choices)
+
+        row += 1
+        ttk.Label(wrapper, text="Texture role").grid(row=row, column=0, sticky="w", pady=3)
+        role_picker = ttk.Combobox(
+            wrapper, textvariable=role,
+            values=[
+                *recent_values.get("role", []),
+                *[item["name"] for item in role_choices
+                  if item["name"] not in recent_values.get("role", [])],
+            ], width=35,
+        )
+        role_picker.grid(row=row, column=1, columnspan=2, sticky="ew", padx=6, pady=3)
+
+        row += 1
+        ttk.Label(wrapper, text="Usage context").grid(row=row, column=0, sticky="w", pady=3)
+        usage_picker = ttk.Combobox(
+            wrapper, textvariable=usage,
+            values=[
+                *recent_values.get("usage", []),
+                *[item for item in ("Interior", "Exterior", "Character", "Environment")
+                  if item not in recent_values.get("usage", [])],
+            ],
+            width=35,
+        )
+        usage_picker.grid(row=row, column=1, columnspan=2, sticky="ew", padx=6, pady=3)
+
+        row += 1
+        ttk.Label(wrapper, text="Classification status").grid(
+            row=row, column=0, sticky="w", pady=3
+        )
+        ttk.Combobox(
+            wrapper, textvariable=status,
+            values=["confirmed", "suggested", "unverified"],
+            state="readonly", width=18,
+        ).grid(row=row, column=1, sticky="w", padx=6, pady=3)
+
+        row += 1
+        ttk.Label(wrapper, text="Preset").grid(row=row, column=0, sticky="w", pady=3)
+        preset_names = sorted(database.documentation_presets(), key=str.casefold)
+        preset_picker = ttk.Combobox(
+            wrapper, textvariable=preset, values=preset_names, state="readonly", width=35,
+        )
+        preset_picker.grid(row=row, column=1, sticky="ew", padx=6, pady=3)
+
+        def load_preset(_event: Any = None) -> None:
+            values = database.documentation_presets().get(preset.get(), {})
+            for key, variable in value_vars.items():
+                variable.set(values.get(key, ""))
+                operations[key].set(values.get(f"{key}_operation", "Keep existing"))
+            category.set(values.get("category", ""))
+            entity.set(values.get("entity", ""))
+            role.set(values.get("role", "Unspecified"))
+            usage.set(values.get("usage", ""))
+            status.set(values.get("status", "confirmed"))
+
+        preset_picker.bind("<<ComboboxSelected>>", load_preset)
+
+        def values_for_preset() -> dict[str, Any]:
+            values = {key: variable.get() for key, variable in value_vars.items()}
+            values.update({
+                f"{key}_operation": operations[key].get() for key in value_vars
+            })
+            values.update({
+                "category": category.get(), "entity": entity.get(), "role": role.get(),
+                "usage": usage.get(), "status": status.get(),
+            })
+            return values
+
+        def save_preset() -> None:
+            name = simpledialog.askstring("Save preset", "Preset name:", parent=dialog)
+            if not name or not name.strip():
+                return
+            try:
+                database.save_documentation_preset(name, values_for_preset())
+            except (ValueError, sqlite3.Error) as error:
+                messagebox.showerror("Could not save preset", str(error), parent=dialog)
+                return
+            names = sorted(database.documentation_presets(), key=str.casefold)
+            preset_picker.configure(values=names)
+            preset.set(name.strip())
+            self._sqlite_dirty = True
+
+        ttk.Button(wrapper, text="Save preset…", command=save_preset).grid(
+            row=row, column=2, sticky="ew", pady=3
+        )
+
+        def load_texture(index: int) -> None:
+            nonlocal current_index
+            current_index = index
+            texture_id = ordered_ids[index]
+            record = database.get_texture(texture_id)
+            if record is None:
+                header.set(f"Texture {index + 1} of {len(ordered_ids)} — unavailable")
+                return
+            header.set(
+                f"Texture {index + 1} of {len(ordered_ids)} · {record['game']} · "
+                f"{record['file_name']}"
+            )
+            display_name.set((record.get("metadata") or {}).get("display_name", ""))
+            description.set(record["description"])
+            tags.set(", ".join(record["tags"]))
+            folder.set(record["folder"])
+            for operation in operations.values():
+                operation.set("Keep existing")
+            category.set("")
+            entity.set("")
+            role.set("Unspecified")
+            usage.set("")
+            status.set("confirmed")
+
+        def build_patch(*, include_text: bool) -> dict[str, Any]:
+            patch: dict[str, Any] = {}
+            for key, variable in value_vars.items():
+                if not include_text:
+                    continue
+                operation = operations[key].get()
+                value = variable.get().strip()
+                if operation == "Keep existing":
+                    continue
+                if key == "tags":
+                    parsed = list(dict.fromkeys(
+                        item.strip() for item in re.split(r"[,;]", value) if item.strip()
+                    ))
+                    if operation == "Add":
+                        if parsed:
+                            patch["tags_add"] = parsed
+                    elif operation == "Replace":
+                        patch["tags"] = parsed
+                    continue
+                patch[key] = "" if operation == "Clear" else value
+            return patch
+
+        def selected_classification() -> tuple[str | None, str | None]:
+            category_id = categories_by_label.get(category.get().strip())
+            entity_id = entities_by_label.get(entity.get().strip())
+            if category.get().strip() and category_id is None:
+                raise ValueError("Choose a category from the list or create it first.")
+            if entity.get().strip() and entity_id is None:
+                raise ValueError("Choose an entity from the suggestions or create it first.")
+            return category_id, entity_id
+
+        def apply_to(ids: Iterable[str], *, include_text: bool) -> bool:
+            try:
+                category_id, entity_id = selected_classification()
+                fields = build_patch(include_text=include_text)
+                token = database.create_documentation_undo_capture(ids)
+                try:
+                    database.apply_documentation(
+                        ids, fields=fields, category_id=category_id, entity_id=entity_id,
+                        role=role.get(), usage_context=usage.get(),
+                        confirmation_status=status.get(),
+                    )
+                    if category_id or entity_id:
+                        database.remember_documentation_values({
+                            "category": category_id or "",
+                            "entity": entity_id or "",
+                            "role": role.get() if entity_id else "",
+                            "usage": usage.get() if entity_id else "",
+                        })
+                except (ValueError, sqlite3.Error):
+                    database.discard_documentation_undo_capture(token)
+                    raise
+                history_added = self._push_sqlite_documentation_delta(token)
+                if category_id or entity_id:
+                    self._sqlite_dirty = True
+                self.refresh()
+                return history_added or bool(category_id or entity_id)
+            except (ValueError, sqlite3.Error) as error:
+                messagebox.showerror("Could not save documentation", str(error), parent=dialog)
+                return False
+
+        buttons = ttk.Frame(wrapper)
+        buttons.grid(row=row + 1, column=0, columnspan=3, sticky="ew", pady=(14, 0))
+        ttk.Button(
+            buttons, text="Apply shared classifications",
+            command=lambda: apply_to(ordered_ids, include_text=False),
+        ).pack(side="left")
+        ttk.Button(
+            buttons, text="Apply all fields to selected…",
+            command=lambda: self._quick_document_apply_all(
+                dialog, ordered_ids, apply_to,
+            ),
+        ).pack(side="left", padx=6)
+        ttk.Button(
+            buttons, text="Save this texture",
+            command=lambda: apply_to((ordered_ids[current_index],), include_text=True),
+        ).pack(side="right")
+
+        def save_and_next() -> None:
+            if not apply_to((ordered_ids[current_index],), include_text=True):
+                return
+            if current_index + 1 < len(ordered_ids):
+                load_texture(current_index + 1)
+            else:
+                dialog.destroy()
+
+        ttk.Button(buttons, text="Save and next →", command=save_and_next).pack(
+            side="right", padx=6
+        )
+        ttk.Button(buttons, text="Close", command=dialog.destroy).pack(side="right")
+        wrapper.columnconfigure(1, weight=1)
+        load_texture(0)
+        display_name_entry = wrapper.grid_slaves(row=2, column=1)
+        if display_name_entry:
+            display_name_entry[0].focus_set()
+        dialog.bind("<Control-Return>", lambda _event: save_and_next())
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        return "break"
+
+    def _quick_document_create_category(
+        self, database: SQLiteCatalog, category_choices: list[dict[str, Any]],
+        category: tk.StringVar, picker: Any, by_label: dict[str, str], labeler: Any,
+    ) -> None:
+        name = simpledialog.askstring("Create category", "Category name:", parent=self.root)
+        if not name or not name.strip():
+            return
+        try:
+            identifier = database.add_category(
+                name.strip(), parent_id=by_label.get(category.get().strip())
+            )
+            category_choices[:] = database.categories()
+            by_label.clear()
+            labels = []
+            for item in category_choices:
+                label = labeler(item)
+                if label in by_label:
+                    label = f"{label} [{item['id'][:6]}]"
+                by_label[label] = item["id"]
+                labels.append(label)
+            picker.configure(values=labels)
+            category.set(next(label for label, item_id in by_label.items() if item_id == identifier))
+            self._sqlite_dirty = True
+        except (ValueError, sqlite3.Error) as error:
+            messagebox.showerror("Could not create category", str(error), parent=self.root)
+
+    def _quick_document_create_entity(
+        self, database: SQLiteCatalog, entity: tk.StringVar,
+        picker: Any, by_label: dict[str, str],
+    ) -> None:
+        name = simpledialog.askstring("Create entity", "Entity name:", parent=self.root)
+        if not name or not name.strip():
+            return
+        try:
+            identifier = database.create_entity(
+                name.strip(), "Building", confirmation_status="confirmed"
+            )
+            choices, _ = database.search_entities(name.strip(), limit=30)
+            by_label.clear()
+            labels = []
+            for item in choices:
+                label = f"{item['name']} · {item['entity_type']}"
+                if label in by_label:
+                    label = f"{label} [{item['id'][:6]}]"
+                by_label[label] = item["id"]
+                labels.append(label)
+            picker.configure(values=labels)
+            entity.set(next(label for label, item_id in by_label.items() if item_id == identifier))
+            self._sqlite_dirty = True
+        except (ValueError, sqlite3.Error) as error:
+            messagebox.showerror("Could not create entity", str(error), parent=self.root)
+
+    def _quick_document_apply_all(
+        self, dialog: Any, texture_ids: list[str], callback: Any,
+    ) -> None:
+        if not messagebox.askyesno(
+            "Apply documentation to selected textures",
+            f"Apply the chosen documentation fields to all {len(texture_ids):,} selected textures?",
+            parent=dialog,
+        ):
+            return
+        callback(texture_ids, include_text=True)
 
     def bulk_edit_selected(self) -> None:
         if not self._confirm_detail_draft():
@@ -5408,6 +6017,21 @@ class TextureDatabaseApp:
                 self.clear_details()
                 self.refresh()
                 return
+            if _action == "sqlite documentation":
+                token = before["token"]
+                try:
+                    database.apply_documentation_undo(token, undo=True)
+                except (ValueError, sqlite3.Error) as error:
+                    history.append((_action, texture_id, before, after))
+                    messagebox.showerror(
+                        "Could not undo documentation", str(error), parent=self.root
+                    )
+                    return
+                self._sqlite_redo_history.append((_action, texture_id, before, after))
+                self._sqlite_dirty = True
+                self.clear_details()
+                self.refresh()
+                return
             if _action == "add texture":
                 database.delete_texture(texture_id)
                 self._sqlite_dirty = bool(history)
@@ -5497,7 +6121,10 @@ class TextureDatabaseApp:
             return
         action = history.pop()
         try:
-            database.apply_undo_capture(action[2]["token"], undo=False)
+            if action[0] == "sqlite documentation":
+                database.apply_documentation_undo(action[2]["token"], undo=False)
+            else:
+                database.apply_undo_capture(action[2]["token"], undo=False)
         except (ValueError, sqlite3.Error) as error:
             history.append(action)
             messagebox.showerror("Could not redo catalog change", str(error), parent=self.root)

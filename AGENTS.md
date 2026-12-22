@@ -14,6 +14,7 @@
 
 ## Development
 
+- This application is for texture documentation, identification, browsing, and organization. Mod installation and management belong to the separate PS2 Mod Manager; do not add those workflows here.
 - Keep core catalog behavior independent from the GUI.
 - Preserve distinct PCSX2 replacement identifiers even when image hashes match.
 - Do not silently overwrite conflicting metadata or game identity.

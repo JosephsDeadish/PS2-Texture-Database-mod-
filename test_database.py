@@ -732,7 +732,10 @@ class SQLiteCatalogTests(unittest.TestCase):
             self.assertEqual(unclassified_rows[0]["id"], "other-roof")
             collections = catalog.collection_choices()
             self.assertEqual(
-                {row["label"]: row["texture_count"] for row in collections},
+                {
+                    row["label"]: row["texture_count"] for row in collections
+                    if row["kind"] == "folder"
+                },
                 {"World/Trees": 1, "(Unfiled)": 1},
             )
 
@@ -2029,6 +2032,98 @@ class SQLiteCatalogTests(unittest.TestCase):
             for index, row in enumerate(rows):
                 self.assertEqual(catalog.texture_file_order_offset(row["id"]), index)
             self.assertIsNone(catalog.texture_file_order_offset("missing"))
+
+    def test_quick_documentation_is_searchable_undoable_and_virtual(self):
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([
+                self.record(id="doc-a", file_name="a.png", pcsx2_identifier="doc-a",
+                            metadata={"scanner": "first"}),
+                self.record(id="doc-b", file_name="b.png", pcsx2_identifier="doc-b",
+                            metadata={"scanner": "second"}),
+            ])
+            category_id = catalog.add_category("Buildings")
+            entity_id = catalog.create_entity("Farm", "Building")
+            token = catalog.create_documentation_undo_capture(("doc-a", "doc-b"))
+
+            catalog.apply_documentation(
+                ("doc-a", "doc-b"),
+                fields={
+                    "display_name": "Farmhouse wall",
+                    "description": "Exterior timber",
+                    "tags_add": ["farm", "wood"],
+                    "folder": "Places/Farm",
+                },
+                category_id=category_id,
+                entity_id=entity_id,
+                role="Wall",
+                usage_context="Exterior",
+                confirmation_status="confirmed",
+            )
+            self.assertEqual(catalog.finalize_documentation_undo_capture(token), 2)
+
+            texture = catalog.get_texture("doc-a")
+            self.assertEqual(texture["metadata"], {
+                "scanner": "first", "display_name": "Farmhouse wall",
+            })
+            self.assertEqual(texture["description"], "Exterior timber")
+            self.assertEqual(texture["tags"], ["tree", "green", "farm", "wood"])
+            self.assertEqual(catalog.texture_entities("doc-a")[0]["role"], "Wall")
+            self.assertEqual(catalog.texture_entities("doc-a")[0]["usage_context"], "Exterior")
+            self.assertEqual(catalog.search("Farmhouse wall", limit=10)[0]["id"], "doc-a")
+            self.assertEqual(
+                catalog.query_page(
+                    virtual_collection=("category", category_id), limit=10
+                )[1],
+                2,
+            )
+            self.assertEqual(
+                catalog.query_page(
+                    virtual_collection=("entity", entity_id), limit=10
+                )[1],
+                2,
+            )
+            self.assertEqual(
+                catalog.query_page(
+                    virtual_collection=("tag", "farm"), limit=10
+                )[1],
+                2,
+            )
+            self.assertEqual(
+                catalog.query_page(review_missing=("name",), limit=10)[1],
+                0,
+            )
+            self.assertEqual(
+                catalog.query_page(review_missing=("local_image",), limit=10)[1],
+                2,
+            )
+            catalog.save_documentation_preset(
+                "Exterior wall", {"role": "Wall", "usage": "Exterior"}
+            )
+            catalog.remember_documentation_values({
+                "category": category_id, "entity": entity_id,
+                "role": "Wall", "usage": "Exterior",
+            })
+            self.assertEqual(
+                catalog.documentation_presets()["Exterior wall"]["role"], "Wall"
+            )
+            self.assertEqual(
+                catalog.recent_documentation_values()["usage"], ["Exterior"]
+            )
+
+            self.assertEqual(catalog.apply_documentation_undo(token, undo=True), 2)
+            self.assertNotIn("display_name", catalog.get_texture("doc-a")["metadata"])
+            self.assertEqual(
+                catalog.connection.execute(
+                    "SELECT COUNT(*) FROM texture_categories WHERE texture_id='doc-a'"
+                ).fetchone()[0],
+                0,
+            )
+            self.assertEqual(catalog.texture_entities("doc-a"), [])
+            catalog.apply_documentation_undo(token, undo=False)
+            self.assertEqual(
+                catalog.get_texture("doc-b")["metadata"]["display_name"],
+                "Farmhouse wall",
+            )
 
 
 if __name__ == "__main__":

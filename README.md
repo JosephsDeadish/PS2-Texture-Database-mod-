@@ -119,6 +119,23 @@ measurements, not a million-record or production performance claim. Run
 
 ## Use
 
+- **Quick document** (or **Ctrl+D**) edits the selected texture, or lets you
+  apply shared classifications to a multi-selection and then document each
+  texture individually. Display names are stored separately from descriptions
+  and physical filenames. Categories, entities, roles, usage contexts, tags,
+  virtual folders, and confirmation status are written to SQLite; names,
+  descriptions, tags, and folders change only when their operation is chosen.
+  Categories and entities can be created inline. Type into the entity selector
+  to search its paginated catalog choices. Save and next advances through the
+  current selection. Presets are stored with the local catalog.
+- **Browse → Collections** includes folders and metadata-based collections for
+  categories (including subcategories), entities and their hierarchical
+  descendants, texture roles, usage contexts, and tags. These views filter
+  existing records and never duplicate textures or alter source files.
+- **Browse → Documentation review queue** filters textures missing selected
+  names, descriptions, categories, entities, roles, local images, or confirmed
+  classifications. The main game and release filters, pagination, and gallery
+  or table views remain available while reviewing.
 - **Scan folder** runs in the background with an activity indicator and a count
   of supported files processed. Use **Cancel scan** to stop; any partial scan
   results are discarded, and the file operation already underway is allowed to

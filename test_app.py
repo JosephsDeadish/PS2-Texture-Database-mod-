@@ -3192,15 +3192,47 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.window.open_collections()
         collection_iid = next(
             iid for iid, result in self.window._universal_result_rows.items()
-            if result["record"]["folder"] == "Loose"
+            if result["record"]["collection"]["folder"] == "Loose"
         )
         self.window._universal_results.selection_set(collection_iid)
         self.window.open_universal_result()
         self.assertEqual(self.window.folder_filter.get(), "Loose")
         self.assertEqual(self.window.table.get_children(), ("unclassified",))
 
+        category_id = database.add_category("Buildings")
+        database.set_texture_category("classified", category_id)
+        self.window.open_collections()
+        category_iid = next(
+            iid for iid, result in self.window._universal_result_rows.items()
+            if result["record"]["collection"]["kind"] == "category"
+            and result["record"]["collection"]["value"] == category_id
+        )
+        self.window._universal_results.selection_set(category_iid)
+        self.window.open_universal_result()
+        self.assertEqual(self.window._virtual_collection_filter, ("category", category_id))
+        self.assertEqual(self.window.table.get_children(), ("classified",))
+
         self.window.open_unclassified()
-        self.assertTrue(self.window._unclassified_only)
+        dialog = next(
+            widget for widget in self.root.winfo_children()
+            if isinstance(widget, app.tk.Toplevel)
+            and widget.title() == "Documentation review queue"
+        )
+        def all_widgets(parent):
+            for child in parent.winfo_children():
+                yield child
+                yield from all_widgets(child)
+
+        review_widgets = list(all_widgets(dialog))
+        for widget in review_widgets:
+            if (isinstance(widget, app.ttk.Checkbutton)
+                    and widget.cget("text") != "Entity association"):
+                widget.invoke()
+        next(widget for widget in review_widgets
+             if isinstance(widget, app.ttk.Button)
+             and widget.cget("text") == "Review matching textures").invoke()
+        self.assertFalse(self.window._unclassified_only)
+        self.assertEqual(self.window._review_missing_filters, ("entity",))
         self.assertEqual(self.window.table.get_children(), ("unclassified",))
         self.window.open_community_databases()
         dialogs = [
@@ -3210,6 +3242,102 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.assertTrue(any("Community databases" in dialog.title() for dialog in dialogs))
         for dialog in dialogs:
             dialog.destroy()
+
+    def test_quick_documentation_dialog_applies_shared_and_individual_fields(self):
+        first_path = Path(self.temporary.name) / "textures" / "a.png"
+        second_path = Path(self.temporary.name) / "textures" / "b.png"
+        first_path.parent.mkdir(parents=True)
+        write_test_png(first_path)
+        write_test_png(second_path)
+        original_files = (first_path.read_bytes(), second_path.read_bytes())
+        database = self.window.sqlite_catalog
+        database.import_records([
+            self.record(id="gui-texture-a", path=str(first_path), related=[]),
+            self.record(
+                id="gui-texture-b", path=str(second_path), file_name="b.png",
+                pcsx2_identifier="replacement-b", related=[],
+            ),
+        ])
+        category_id = database.add_category("Buildings")
+        entity_id = database.create_entity("Farm", "Building")
+        self.window._selected_texture_ids = {"gui-texture-a", "gui-texture-b"}
+        self.window.refresh()
+        self.window.open_quick_documentation()
+        dialog = next(
+            widget for widget in self.root.winfo_children()
+            if isinstance(widget, app.tk.Toplevel)
+            and widget.title() == "Quick documentation"
+        )
+
+        def all_widgets(parent):
+            for child in parent.winfo_children():
+                yield child
+                yield from all_widgets(child)
+
+        widgets = list(all_widgets(dialog))
+        category_picker = next(
+            widget for widget in widgets
+            if isinstance(widget, app.ttk.Combobox)
+            and widget.grid_info().get("row") == 6
+        )
+        entity_picker = next(
+            widget for widget in widgets
+            if isinstance(widget, app.ttk.Combobox)
+            and widget.grid_info().get("row") == 7
+        )
+        category_picker.set("Buildings")
+        entity_picker.set("Farm · Building")
+        buttons = {
+            widget.cget("text"): widget for widget in widgets
+            if isinstance(widget, app.ttk.Button)
+        }
+        buttons["Apply shared classifications"].invoke()
+        self.assertEqual(
+            {item["entity_id"] for item in database.texture_entities("gui-texture-a")},
+            {entity_id},
+        )
+        self.assertEqual(
+            database.connection.execute(
+                "SELECT COUNT(*) FROM texture_categories WHERE category_id=?",
+                (category_id,),
+            ).fetchone()[0],
+            2,
+        )
+
+        entries = [
+            widget for widget in widgets if isinstance(widget, app.ttk.Entry)
+        ]
+        operations = [
+            widget for widget in widgets
+            if isinstance(widget, app.ttk.Combobox)
+            and widget.grid_info().get("column") == 2
+        ]
+        entries[0].insert(0, "Farmhouse exterior")
+        operations[0].set("Replace")
+        buttons["Save and next →"].invoke()
+        self.assertEqual(
+            database.get_texture("gui-texture-a")["metadata"]["display_name"],
+            "Farmhouse exterior",
+        )
+        entries[0].insert(0, "Farm roof")
+        operations[0].set("Replace")
+        buttons["Save this texture"].invoke()
+        self.assertEqual(
+            database.get_texture("gui-texture-b")["metadata"]["display_name"],
+            "Farm roof",
+        )
+        self.assertEqual((first_path.read_bytes(), second_path.read_bytes()), original_files)
+        for _ in range(3):
+            self.window.undo_catalog_change()
+        self.assertNotIn("display_name", database.get_texture("gui-texture-a")["metadata"])
+        self.assertNotIn("display_name", database.get_texture("gui-texture-b")["metadata"])
+        self.assertEqual(
+            database.connection.execute(
+                "SELECT COUNT(*) FROM texture_categories WHERE category_id=?",
+                (category_id,),
+            ).fetchone()[0],
+            0,
+        )
 
     def test_inspector_and_entity_preview_share_bounded_background_decoder(self):
         path = Path(self.temporary.name) / "shared-preview.dds"
