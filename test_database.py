@@ -1195,7 +1195,8 @@ class SQLiteCatalogTests(unittest.TestCase):
         with SQLiteCatalog(imported_path) as imported:
             self.assertEqual(imported.import_manifest(manifest), 1)
             self.assertEqual(imported.import_manifest(manifest), 0)
-            entity = imported.search_entities("Ancient Tree", limit=1)[0][0]
+            entity_id = imported.search_entities("Ancient Tree", limit=1)[0][0]["id"]
+            entity = imported.get_entity(entity_id)
             self.assertEqual(entity["categories"][0]["id"], "builtin:environment.vegetation")
             self.assertEqual(imported.texture_entities("encyclopedia-texture")[0]["role"], "Bark")
             parent_entity = imported.search_entities("Forest", limit=1)[0][0]
