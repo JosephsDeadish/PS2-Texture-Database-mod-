@@ -54,7 +54,7 @@ The application can open and save standalone SQLite `.ps2tdb` catalogs while
 retaining JSON/CSV/TXT import and export compatibility. Opening an existing
 JSON/CSV/TXT catalog automatically creates an adjacent SQLite database and a
 SHA-256-verified `.bak` copy of the original; it never deletes or overwrites
-that legacy source. `SQLiteCatalog` provides schema version 7, transactional
+That legacy source. `SQLiteCatalog` provides schema version 11, transactional
 imports, SQLite WAL journaling, indexed lookups, paginated search, FTS5 when
 available, and a normalized token-index fallback. `export_legacy(...)` writes
 the existing JSON/CSV/TXT formats, and SQLite's online backup API is exposed as
@@ -69,7 +69,8 @@ so a large comparison does not need to retain either catalog or every difference
 in memory. Schema-v1 catalogs migrate transactionally through schema versions 2
 through 7; migrations add a normalized local-path key, indexed replacement
 target lookup, explicit-vs-derived replacement identifier provenance, and
-source-scoped persistent entity identity mappings.
+source-scoped persistent entity identity mappings, local image-version
+fingerprints, and file-change signatures.
 Older schemas and legacy formats did not retain identifier provenance. To apply
 one consistent compatibility rule, a supplied identifier without an explicit
 provenance flag is treated as explicit, and schema-v3 rows are migrated as
@@ -102,8 +103,7 @@ collections, unclassified textures, and paginated universal search across games,
 entities, and textures. The GUI also supports game-library navigation, entity
 browsing, local previews, and per-field merge conflict choices. The
 `TextureCatalog` adapter remains for legacy compatibility. JSON import still
-materializes its input, as do several legacy export and comparison paths. Scan
-caching and image-derived hashes remain future work. The indexed token fallback
+materializes its input, as do several legacy export and comparison paths. Incremental scan caching remains future work. The indexed token fallback
 matches complete normalized words, whereas FTS5 also supports token-prefix
 search. Three consecutive
 synthetic 10,000-record runs on Linux (Python 3.12.3, SQLite 3.45.1) measured a
@@ -116,6 +116,46 @@ has no repeated measurements, so the cause of the difference is undetermined
 and should not be attributed to an application change. These are small-catalog
 measurements, not a million-record or production performance claim. Run
 `python benchmark_sqlite.py --records 10000` to repeat the benchmark.
+
+## Local image fingerprints and reverse search
+
+Use **Browse → Generate missing fingerprints** to index selected textures, a
+game serial, a folder/collection path, or all locally available image versions.
+Generation runs in cancellable background batches, skips files whose stored
+size/mtime/ctime/inode signature is unchanged, and checks file SHA-256 if that
+signature changes before decoding again. Changed content creates a distinct
+local image version; older version fingerprints remain associated with that
+version and are marked unavailable rather than being reassigned.
+
+Use **Browse → Reverse image search** to choose a local reference image or use
+the selected texture's available local version. Search filters include game
+serial, region, release revision, original/replacement role, and a perceptual
+distance threshold. Results are paginated, show exact or perceptual match
+evidence, and show side-by-side previews only when local images are available.
+Imported fingerprints remain searchable without their source image files.
+Similarity is evidence for manual review only: it never changes replacement
+identity, transfers classifications, or merges records.
+
+Fingerprint algorithm version 1 uses the bundled Pillow decoder. It selects
+frame zero, applies EXIF orientation, converts to RGBA, and ignores embedded
+ICC profiles (no color-profile conversion). Exact RGBA, RGB, and alpha hashes
+are SHA-256 over the ASCII domain string
+`ps2tdb:<algorithm>:v1` plus a NUL byte, unsigned big-endian width and height,
+and the normalized channel bytes. RGB fingerprints include RGB values even
+under transparent pixels. Exact file SHA-256 remains a hash of the original
+encoded bytes.
+
+Perceptual fingerprints composite RGBA over opaque black for the visual hash,
+convert to grayscale, resize to 32×32 using Lanczos, compute the low-frequency
+8×8 two-dimensional DCT, and threshold its 64 coefficients against the median
+of the 63 non-DC coefficients. The transparency perceptual hash applies the
+same DCT procedure to the alpha channel. Both are stored as 64-bit lowercase
+hex values and compared by Hamming distance. Fingerprints also retain original
+dimensions and alpha min/max plus transparent, partially transparent, and
+opaque pixel counts. Versioned values and these characteristics are metadata
+only; image data, thumbnail data, and local paths are never included in
+portable contributions. Imported legacy hash fields retain version zero
+because their historical normalization cannot be established.
 
 ## Use
 

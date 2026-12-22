@@ -1,0 +1,291 @@
+import json
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+
+from PIL import Image, ImageDraw
+
+from database import SQLiteCatalog
+from image_fingerprints import fingerprint_bytes, fingerprint_file, hamming_distance
+
+
+def image_bytes(image, image_format="PNG"):
+    from io import BytesIO
+
+    output = BytesIO()
+    image.save(output, format=image_format)
+    return output.getvalue()
+
+
+class ImageFingerprintTests(unittest.TestCase):
+    def test_lossless_formats_share_decoded_hashes_but_not_file_hashes(self):
+        image = Image.new("RGB", (24, 16), (40, 100, 170))
+        png = fingerprint_bytes(image_bytes(image, "PNG"))
+        bmp = fingerprint_bytes(image_bytes(image, "BMP"))
+        png_hashes = {item["algorithm"]: item["digest"] for item in png["fingerprints"]}
+        bmp_hashes = {item["algorithm"]: item["digest"] for item in bmp["fingerprints"]}
+
+        self.assertNotEqual(png_hashes["file_sha256"], bmp_hashes["file_sha256"])
+        for algorithm in (
+            "rgba_sha256", "rgb_sha256", "alpha_sha256", "phash64", "alpha_phash64",
+        ):
+            self.assertEqual(png_hashes[algorithm], bmp_hashes[algorithm])
+
+    def test_rgb_alpha_and_rgba_fingerprints_are_distinct_signals(self):
+        opaque = Image.new("RGBA", (16, 16), (220, 30, 80, 255))
+        transparent = Image.new("RGBA", (16, 16), (220, 30, 80, 0))
+        opaque_result = fingerprint_bytes(image_bytes(opaque))
+        transparent_result = fingerprint_bytes(image_bytes(transparent))
+        opaque_hashes = {item["algorithm"]: item["digest"] for item in opaque_result["fingerprints"]}
+        transparent_hashes = {
+            item["algorithm"]: item["digest"] for item in transparent_result["fingerprints"]
+        }
+
+        self.assertEqual(opaque_hashes["rgb_sha256"], transparent_hashes["rgb_sha256"])
+        self.assertNotEqual(opaque_hashes["rgba_sha256"], transparent_hashes["rgba_sha256"])
+        self.assertNotEqual(opaque_hashes["alpha_sha256"], transparent_hashes["alpha_sha256"])
+        self.assertNotEqual(opaque_hashes["alpha_phash64"], transparent_hashes["alpha_phash64"])
+        self.assertEqual(
+            transparent_result["characteristics"]["transparent_pixels"], 256
+        )
+
+    def test_resized_visual_pattern_has_small_perceptual_distance(self):
+        image = Image.new("RGB", (48, 48), "black")
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((8, 8, 23, 39), fill="white")
+        draw.ellipse((26, 10, 42, 26), fill=(120, 120, 120))
+        resized = image.resize((96, 96), Image.Resampling.NEAREST)
+        left = fingerprint_bytes(image_bytes(image))
+        right = fingerprint_bytes(image_bytes(resized))
+        left_hash = next(item["digest"] for item in left["fingerprints"]
+                         if item["algorithm"] == "phash64")
+        right_hash = next(item["digest"] for item in right["fingerprints"]
+                          if item["algorithm"] == "phash64")
+        self.assertLessEqual(hamming_distance(left_hash, right_hash), 14)
+
+    def test_corrupt_and_oversized_images_are_rejected(self):
+        with self.assertRaisesRegex(ValueError, "corrupt|Unsupported"):
+            fingerprint_bytes(b"not an image")
+        with self.assertRaisesRegex(ValueError, "64 MiB"):
+            fingerprint_bytes(b"x" * (64 * 1024 * 1024 + 1))
+
+
+class SQLiteImageFingerprintTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.database_path = self.root / "catalog.ps2tdb"
+        self.catalog = SQLiteCatalog(self.database_path)
+        self.addCleanup(self.catalog.close)
+
+    def add_texture(self, texture_id, path, *, serial="SLUS-12345", target=None,
+                    source_kind="replacement", game="Example Game"):
+        self.catalog.import_records([{
+            "id": texture_id,
+            "game": game,
+            "game_serial": serial,
+            "file_name": f"{target or texture_id}.png",
+            "pcsx2_identifier": target or texture_id,
+            "pcsx2_identifier_explicit": True,
+            "source_kind": source_kind,
+            "path": str(path),
+            "folder": "organized/dumps",
+            "description": "Manual documentation",
+            "tags": ["confirmed"],
+        }])
+
+    def test_generation_is_idempotent_and_preserves_distinct_replacement_targets(self):
+        source = self.root / "reference.png"
+        duplicate = self.root / "duplicate.png"
+        replacement = Image.new("RGBA", (20, 20), (20, 90, 150, 255))
+        replacement.save(source)
+        replacement.save(duplicate)
+        self.add_texture("reference", source, target="replacement-A")
+        self.add_texture(
+            "other-game-target", duplicate, serial="SLES-54321",
+            target="replacement-B", game="Another Game",
+        )
+
+        first = self.catalog.generate_missing_fingerprints()
+        second = self.catalog.generate_missing_fingerprints()
+
+        self.assertEqual(first["fingerprinted"], 2)
+        self.assertEqual(second["fingerprinted"], 0)
+        self.assertEqual(second["unchanged"], 2)
+        self.assertEqual(self.catalog.table_count("textures"), 2)
+        self.assertEqual(len(self.catalog.image_fingerprints("reference")), 6)
+        self.assertEqual(
+            self.catalog.get_texture("other-game-target")["pcsx2_identifier"],
+            "replacement-B",
+        )
+        matches = self.catalog.search_similar_textures(
+            fingerprint_file(source), exclude_texture_id="reference",
+        )["results"]
+        self.assertEqual([item["texture_id"] for item in matches], ["other-game-target"])
+        self.assertEqual(matches[0]["image_role"], "replacement")
+        self.assertIn("Exact file SHA-256", matches[0]["evidence"])
+
+    def test_search_filters_by_game_release_role_and_paginates(self):
+        paths = []
+        for index in range(3):
+            path = self.root / f"version-{index}.png"
+            Image.new("RGBA", (16, 16), (80, 80, 80, 255)).save(path)
+            paths.append(path)
+            self.add_texture(
+                f"target-{index}", path, serial="SLUS-12345" if index < 2 else "SLES-54321",
+                target=f"target-{index}",
+                source_kind="dump" if index == 1 else "replacement",
+            )
+        self.catalog.generate_missing_fingerprints()
+
+        query = fingerprint_file(paths[0])
+        first = self.catalog.search_similar_textures(
+            query, game_serial="SLUS 12345", image_role="replacement", limit=1,
+        )
+        next_page = self.catalog.search_similar_textures(
+            query, game_serial="SLUS 12345", image_role="replacement", limit=1, offset=1,
+        )
+        originals = self.catalog.search_similar_textures(
+            query, image_role="original",
+        )
+
+        self.assertEqual(first["total"], 1)
+        self.assertEqual(first["results"][0]["texture_id"], "target-0")
+        self.assertEqual(next_page["results"], [])
+        self.assertEqual(originals["total"], 1)
+        self.assertEqual(originals["results"][0]["texture_id"], "target-1")
+
+    def test_perceptual_and_transparency_matches_are_evidence_not_identity(self):
+        reference = Image.new("RGB", (48, 48), "black")
+        draw = ImageDraw.Draw(reference)
+        draw.rectangle((8, 8, 23, 39), fill="white")
+        draw.ellipse((26, 10, 42, 26), fill=(120, 120, 120))
+        resized = reference.resize((96, 96), Image.Resampling.NEAREST)
+        reference_path = self.root / "visual-reference.png"
+        resized_path = self.root / "visually-similar.png"
+        reference.save(reference_path)
+        resized.save(resized_path)
+        self.add_texture("visual-reference", reference_path)
+        self.add_texture("visual-resized", resized_path)
+
+        visual_result = self.catalog.generate_missing_fingerprints()
+        visual_matches = self.catalog.search_similar_textures(
+            fingerprint_file(reference_path),
+            exclude_texture_id="visual-reference",
+            max_hamming=14,
+        )["results"]
+
+        self.assertEqual(visual_result["fingerprinted"], 2)
+        self.assertEqual([item["texture_id"] for item in visual_matches], ["visual-resized"])
+        self.assertTrue(any("Perceptual image pattern distance" in evidence
+                            for evidence in visual_matches[0]["evidence"]))
+
+        alpha_a = Image.new("RGBA", (16, 16), (230, 20, 20, 255))
+        alpha_b = Image.new("RGBA", (16, 16), (20, 20, 230, 255))
+        for image in (alpha_a, alpha_b):
+            ImageDraw.Draw(image).rectangle((4, 4, 11, 11), fill=(0, 0, 0, 0))
+        alpha_reference = self.root / "alpha-reference.png"
+        alpha_match = self.root / "alpha-match.png"
+        alpha_a.save(alpha_reference)
+        alpha_b.save(alpha_match)
+        self.add_texture("alpha-reference", alpha_reference)
+        self.add_texture("alpha-match", alpha_match)
+        self.catalog.generate_missing_fingerprints()
+        alpha_matches = self.catalog.search_similar_textures(
+            fingerprint_file(alpha_reference),
+            exclude_texture_id="alpha-reference",
+            max_hamming=0,
+        )["results"]
+        self.assertTrue(any(item["texture_id"] == "alpha-match" for item in alpha_matches))
+        self.assertTrue(any("Transparency pattern distance 0/64" in evidence
+                            for item in alpha_matches if item["texture_id"] == "alpha-match"
+                            for evidence in item["evidence"]))
+
+    def test_changed_local_image_creates_a_new_version_and_keeps_old_evidence(self):
+        path = self.root / "change.png"
+        Image.new("RGBA", (16, 16), (10, 20, 30, 255)).save(path)
+        self.add_texture("changing", path)
+        original_query = fingerprint_file(path)
+        self.catalog.generate_missing_fingerprints()
+
+        Image.new("RGBA", (16, 16), (200, 30, 40, 255)).save(path)
+        changed_query = fingerprint_file(path)
+        result = self.catalog.generate_missing_fingerprints()
+
+        versions = self.catalog.file_versions("changing")
+        self.assertEqual(result["fingerprinted"], 1)
+        self.assertEqual(len(versions), 3)
+        self.assertEqual(sum(item["available"] for item in versions), 1)
+        old_match = self.catalog.search_similar_textures(
+            original_query, exclude_texture_id="not-the-source",
+        )["results"]
+        new_match = self.catalog.search_similar_textures(changed_query)["results"]
+        self.assertFalse(old_match[0]["local_image_available"])
+        self.assertTrue(new_match[0]["local_image_available"])
+
+    def test_cancel_keeps_completed_batches_and_reports_cancellation(self):
+        for index in range(2):
+            path = self.root / f"cancel-{index}.png"
+            Image.new("RGB", (8, 8), (index * 40, 50, 60)).save(path)
+            self.add_texture(f"cancel-{index}", path)
+        cancellation = threading.Event()
+
+        def cancel_after_one(processed, _fingerprinted, _skipped):
+            if processed == 1:
+                cancellation.set()
+
+        result = self.catalog.generate_missing_fingerprints(
+            progress=cancel_after_one, cancel_check=cancellation,
+        )
+        self.assertTrue(result["cancelled"])
+        self.assertEqual(result["fingerprinted"], 1)
+        stored = self.catalog.connection.execute(
+            """SELECT COUNT(DISTINCT texture_id) FROM image_fingerprints
+               WHERE algorithm_version=1"""
+        ).fetchone()[0]
+        self.assertEqual(stored, 1)
+
+    def test_corrupt_local_images_are_skipped_without_affecting_other_records(self):
+        invalid = self.root / "broken.png"
+        valid = self.root / "valid.png"
+        invalid.write_bytes(b"broken")
+        Image.new("RGB", (8, 8), "blue").save(valid)
+        self.add_texture("broken", invalid)
+        self.add_texture("valid", valid)
+
+        result = self.catalog.generate_missing_fingerprints()
+
+        self.assertEqual(result["fingerprinted"], 1)
+        self.assertEqual(result["skipped"], 1)
+        self.assertEqual(result["errors"][0]["texture_id"], "broken")
+        self.assertEqual(len(self.catalog.image_fingerprints("valid")), 6)
+
+    def test_portable_round_trip_keeps_fingerprints_but_omits_local_paths(self):
+        path = self.root / "portable.png"
+        Image.new("RGBA", (12, 12), (35, 60, 90, 200)).save(path)
+        self.add_texture("portable", path)
+        self.catalog.generate_missing_fingerprints()
+        manifest_path = self.root / "portable.ps2tdb.json"
+        self.catalog.export_manifest(manifest_path)
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        recipient_path = self.root / "recipient.ps2tdb"
+        with SQLiteCatalog(recipient_path) as recipient:
+            recipient.import_manifest(manifest_path)
+            self.assertEqual(recipient.import_manifest(manifest_path), 0)
+            record = recipient.get_texture("portable")
+            self.assertEqual(len(record["fingerprints"]), 6)
+            self.assertEqual(record["path"], "")
+            self.assertEqual(
+                recipient.search_similar_textures(
+                    fingerprint_file(path),
+                )["total"],
+                1,
+            )
+            match = recipient.search_similar_textures(
+                fingerprint_file(path),
+            )["results"][0]
+            self.assertFalse(match["local_image_available"])
+        exported = manifest_path.read_text(encoding="utf-8")
+        self.assertNotIn(str(path), exported)

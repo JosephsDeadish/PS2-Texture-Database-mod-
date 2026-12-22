@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import json
 import queue
+import resource
 import threading
 import tempfile
 import time
@@ -15,6 +17,18 @@ from pathlib import Path
 
 from database import SQLiteCatalog
 from PIL import Image
+
+try:
+    import resource
+except ImportError:
+    resource = None
+
+
+def process_peak_rss_bytes() -> int | None:
+    if resource is None:
+        return None
+    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return int(rss * (1024 if rss < 10**9 else 1))
 
 
 def synthetic_records(count: int):
@@ -148,6 +162,117 @@ def run_file_scan(count: int) -> dict[str, int | float | str]:
         }
 
 
+def run_fingerprint_generation(count: int = 100) -> dict[str, int | float | str]:
+    """Measure actual local image decoding and fingerprint persistence."""
+    if count < 1:
+        raise ValueError("count must be positive")
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        images = root / "images"
+        images.mkdir()
+        image_buffer = io.BytesIO()
+        Image.new("RGBA", (16, 16), (90, 40, 170, 192)).save(image_buffer, format="PNG")
+        image_bytes = image_buffer.getvalue()
+        records = []
+        for index in range(count):
+            image_path = images / f"texture-{index:08d}.png"
+            image_path.write_bytes(image_bytes)
+            records.append({
+                "id": f"fingerprint-{index:08d}",
+                "game": "Fingerprint benchmark",
+                "game_serial": "SLUS-12345",
+                "file_name": image_path.name,
+                "pcsx2_identifier": f"target-{index:08d}",
+                "path": str(image_path),
+            })
+        with SQLiteCatalog(root / "generation.ps2tdb") as catalog:
+            catalog.import_records(records)
+            tracemalloc.start()
+            started = time.perf_counter()
+            result = catalog.generate_missing_fingerprints()
+            generation_seconds = time.perf_counter() - started
+            _current, peak = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+            database_bytes = sum(
+                path.stat().st_size for path in root.glob("generation.ps2tdb*")
+            )
+            return {
+                "measurement": "actual local decoded image fingerprint generation",
+                "image_records": result["processed"],
+                "fingerprinted": result["fingerprinted"],
+                "generation_seconds": round(generation_seconds, 3),
+                "images_per_second": round(
+                    result["fingerprinted"] / max(generation_seconds, 1e-9), 2
+                ),
+                "unchanged": result["unchanged"],
+                "skipped": result["skipped"],
+                "python_tracemalloc_peak_bytes": peak,
+                "process_peak_rss_bytes": process_peak_rss_bytes(),
+                "sqlite_catalog_bytes": database_bytes,
+            }
+
+
+def run_fingerprint_search(count: int) -> dict[str, int | float | str | bool | None]:
+    """Measure indexed perceptual search against synthetic fingerprint records."""
+    if count < 1:
+        raise ValueError("count must be positive")
+    with tempfile.TemporaryDirectory() as temporary:
+        database_path = Path(temporary) / "fingerprints.ps2tdb"
+        with SQLiteCatalog(database_path) as catalog:
+            started = time.perf_counter()
+            imported = catalog.import_records(
+                _recognition_record(index) for index in range(count)
+            )
+            import_seconds = time.perf_counter() - started
+            started = time.perf_counter()
+            with catalog.transaction() as connection:
+                for index in range(count):
+                    digest = hashlib.sha256(
+                        f"benchmark-image-{index}".encode("ascii")
+                    ).hexdigest()[:16]
+                    catalog._insert_image_fingerprint(
+                        connection,
+                        f"benchmark-{index:08d}",
+                        {
+                            "algorithm": "phash64",
+                            "version": 1,
+                            "digest": digest,
+                            "image_role": "replacement",
+                            "width": 32,
+                            "height": 32,
+                        },
+                    )
+            index_seconds = time.perf_counter() - started
+            query_digest = hashlib.sha256(b"benchmark-image-0").hexdigest()[:16]
+            tracemalloc.start()
+            started = time.perf_counter()
+            result = catalog.search_similar_textures(
+                [{"algorithm": "phash64", "version": 1, "digest": query_digest}],
+                max_hamming=14,
+                candidate_limit=5000,
+            )
+            search_ms = (time.perf_counter() - started) * 1000
+            _current, peak = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+            rss_bytes = process_peak_rss_bytes()
+            catalog_bytes = sum(
+                path.stat().st_size for path in Path(temporary).glob("fingerprints.ps2tdb*")
+            )
+            return {
+                "measurement": "indexed synthetic perceptual fingerprint search",
+                "records": imported,
+                "fingerprint_index_build_seconds": round(index_seconds, 3),
+                "search_ms": round(search_ms, 3),
+                "candidate_count": result["candidate_count"],
+                "candidates_truncated": result["candidates_truncated"],
+                "results_returned": len(result["results"]),
+                "python_tracemalloc_search_peak_bytes": peak,
+                "process_peak_rss_bytes": rss_bytes,
+                "sqlite_catalog_bytes": catalog_bytes,
+                "catalog_import_seconds": round(import_seconds, 3),
+            }
+
+
 def run_gui_responsiveness(count: int) -> dict[str, int | float | str]:
     """Measure Tk timer responsiveness while SQLite integration runs in its worker."""
     import app
@@ -242,6 +367,8 @@ if __name__ == "__main__":
     parser.add_argument("--recognition-records", type=int, default=0)
     parser.add_argument("--scan-files", type=int, default=0)
     parser.add_argument("--gui-records", type=int, default=0)
+    parser.add_argument("--fingerprint-records", type=int, default=0)
+    parser.add_argument("--fingerprint-generation-sample", type=int, default=0)
     arguments = parser.parse_args()
     result: dict[str, object] = {"import_and_search": run(arguments.records)}
     if arguments.recognition_records:
@@ -250,4 +377,10 @@ if __name__ == "__main__":
         result["file_scan"] = run_file_scan(arguments.scan_files)
     if arguments.gui_records:
         result["gui_responsiveness"] = run_gui_responsiveness(arguments.gui_records)
+    if arguments.fingerprint_records:
+        result["fingerprint_search"] = run_fingerprint_search(arguments.fingerprint_records)
+    if arguments.fingerprint_generation_sample:
+        result["fingerprint_generation"] = run_fingerprint_generation(
+            arguments.fingerprint_generation_sample
+        )
     print(json.dumps(result, indent=2))

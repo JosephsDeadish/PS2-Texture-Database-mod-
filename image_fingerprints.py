@@ -35,7 +35,7 @@ def _pixel_digest(algorithm: str, width: int, height: int, pixels: bytes) -> str
 
 def _dct_hash(image: Image.Image) -> str:
     resized = image.resize((32, 32), Image.Resampling.LANCZOS)
-    values = list(resized.getdata())
+    values = list(resized.get_flattened_data())
     coefficients: list[float] = []
     for vertical in range(8):
         cv = 1 / math.sqrt(2) if vertical == 0 else 1.0
@@ -89,11 +89,11 @@ def fingerprint_bytes(data: bytes) -> dict[str, Any]:
             red, green, blue, alpha = rgba.split()
             rgb_bytes = Image.merge("RGB", (red, green, blue)).tobytes()
             alpha_bytes = alpha.tobytes()
-            alpha_values = alpha.tobytes()
             alpha_min, alpha_max = alpha.getextrema()
-            transparent = alpha_values.count(0)
-            partial = sum(1 for value in alpha_values if 0 < value < 255)
-            opaque = len(alpha_values) - transparent - partial
+            alpha_histogram = alpha.histogram()
+            transparent = alpha_histogram[0]
+            partial = sum(alpha_histogram[1:255])
+            opaque = alpha_histogram[255]
             black = Image.new("RGBA", rgba.size, (0, 0, 0, 255))
             composited = Image.alpha_composite(black, rgba).convert("L")
             perceptual = _dct_hash(composited)
@@ -153,7 +153,37 @@ def fingerprint_file(path: str | Path) -> dict[str, Any]:
     result = fingerprint_bytes(data)
     result["file_size"] = len(data)
     result["mtime_ns"] = after.st_mtime_ns
+    result["ctime_ns"] = after.st_ctime_ns
+    result["inode"] = after.st_ino
     return result
+
+
+def file_content_signature(path: str | Path) -> dict[str, int | str]:
+    image_path = Path(path)
+    try:
+        before = image_path.stat()
+        if before.st_size > MAX_FINGERPRINT_FILE_BYTES:
+            raise ValueError("The image exceeds the 64 MiB fingerprinting limit.")
+        digest = hashlib.sha256()
+        size = 0
+        with image_path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                size += len(block)
+                if size > MAX_FINGERPRINT_FILE_BYTES:
+                    raise ValueError("The image exceeds the 64 MiB fingerprinting limit.")
+                digest.update(block)
+        after = image_path.stat()
+    except OSError as error:
+        raise ValueError(f"The local image is unavailable: {error}") from error
+    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+        raise ValueError("The image changed while its file signature was being checked.")
+    return {
+        "file_sha256": digest.hexdigest(),
+        "file_size": size,
+        "mtime_ns": after.st_mtime_ns,
+        "ctime_ns": after.st_ctime_ns,
+        "inode": after.st_ino,
+    }
 
 
 def hamming_distance(left: str, right: str) -> int:
@@ -165,7 +195,7 @@ def hamming_distance(left: str, right: str) -> int:
         return max(len(left), len(right)) * 4
 
 
-def fingerprint_bands(value: str, band_count: int = 4) -> tuple[str, ...]:
+def fingerprint_bands(value: str, band_count: int = 8) -> tuple[str, ...]:
     if band_count < 1 or len(value) % band_count:
         raise ValueError("Fingerprint band count must evenly divide the digest.")
     width = len(value) // band_count

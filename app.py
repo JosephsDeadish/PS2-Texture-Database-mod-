@@ -32,6 +32,7 @@ from game_identity import (
     title_from_serial_folder,
 )
 from database import SCHEMA_VERSION, SQLiteCatalog, migrate_legacy_catalog
+from image_fingerprints import fingerprint_file
 
 try:
     import tkinter as tk
@@ -2240,6 +2241,14 @@ class TextureDatabaseApp:
         browse_menu.add_command(label="Documentation review queue", command=self.open_unclassified)
         browse_menu.add_separator()
         browse_menu.add_command(
+            label="Reverse image search…", command=self.open_reverse_image_search
+        )
+        browse_menu.add_command(
+            label="Generate missing fingerprints…",
+            command=self.generate_missing_fingerprints,
+        )
+        browse_menu.add_separator()
+        browse_menu.add_command(
             label="Community databases", command=self.open_community_databases
         )
         browse_button = ttk.Menubutton(toolbar, text="Browse ▾", menu=browse_menu)
@@ -4108,6 +4117,554 @@ class TextureDatabaseApp:
             "Exported metadata only; local paths and image files are not included.",
             parent=parent,
         )
+
+    def generate_missing_fingerprints(self) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            messagebox.showerror(
+                "Fingerprints unavailable",
+                "Fingerprint generation requires the SQLite working catalog.",
+                parent=self.root,
+            )
+            return
+        visible_ids = list(dict.fromkeys(self._current_main_visible_ids()))
+        selected_ids = list(dict.fromkeys(
+            list(getattr(self, "_selected_texture_ids", set()))
+            + list(getattr(self, "_gallery_selection", set()))
+        ))
+        selected_record = database.get_texture(
+            next(iter(selected_ids), next(iter(visible_ids), ""))
+        ) if selected_ids or visible_ids else None
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Generate image fingerprints")
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        dialog.columnconfigure(0, weight=1)
+        ttk.Label(
+            dialog,
+            text="Generate versioned fingerprints from available local images.",
+            padding=(12, 12, 12, 6),
+        ).grid(row=0, column=0, sticky="w")
+        scope = tk.StringVar(
+            value="selected" if selected_ids else "page" if visible_ids else "all"
+        )
+        choices = (
+            ("selected", f"Selected textures ({len(selected_ids)})", bool(selected_ids)),
+            ("page", f"Current page ({len(visible_ids)})", bool(visible_ids)),
+            ("game", "All local versions for game serial", True),
+            ("folder", "All local versions in folder/collection", True),
+            ("all", "All available local catalog images", True),
+        )
+        for index, (value, label, enabled) in enumerate(choices, start=1):
+            control = ttk.Radiobutton(dialog, text=label, variable=scope, value=value)
+            control.grid(row=index, column=0, sticky="w", padx=12, pady=2)
+            if not enabled:
+                control.configure(state="disabled")
+        game_serial = tk.StringVar(
+            value=(selected_record or {}).get("game_serial", "")
+        )
+        folder_name = tk.StringVar(value=(selected_record or {}).get("folder", ""))
+        ttk.Label(dialog, text="Game serial").grid(
+            row=6, column=0, sticky="w", padx=12, pady=(8, 0)
+        )
+        game_entry = ttk.Entry(dialog, textvariable=game_serial, width=34)
+        game_entry.grid(row=7, column=0, sticky="ew", padx=12)
+        ttk.Label(dialog, text="Folder or collection path").grid(
+            row=8, column=0, sticky="w", padx=12, pady=(8, 0)
+        )
+        folder_entry = ttk.Entry(dialog, textvariable=folder_name, width=34)
+        folder_entry.grid(row=9, column=0, sticky="ew", padx=12)
+        status = ttk.Label(dialog, text="Unchanged image fingerprints are skipped.")
+        status.grid(row=10, column=0, sticky="w", padx=12, pady=(8, 4))
+        buttons = ttk.Frame(dialog, padding=12)
+        buttons.grid(row=11, column=0, sticky="e")
+        progress_queue: queue.Queue[tuple[Any, ...]] = queue.Queue(maxsize=1)
+        cancel_event = threading.Event()
+        active = {"running": False}
+
+        def finish_dialog() -> None:
+            if active["running"]:
+                cancel_event.set()
+                status.configure(text="Canceling after the current image…")
+                return
+            dialog.destroy()
+
+        def start_generation() -> None:
+            if active["running"]:
+                return
+            selected_scope = scope.get()
+            ids: list[str] | None = None
+            serial = ""
+            folder = ""
+            if selected_scope == "selected":
+                ids = selected_ids
+            elif selected_scope == "page":
+                ids = visible_ids
+            elif selected_scope == "game":
+                serial = game_serial.get().strip()
+                if not serial:
+                    messagebox.showerror(
+                        "Game serial required", "Enter a game serial.", parent=dialog
+                    )
+                    return
+            elif selected_scope == "folder":
+                folder = folder_name.get().strip()
+                if not folder:
+                    messagebox.showerror(
+                        "Folder required", "Enter a folder or collection path.",
+                        parent=dialog,
+                    )
+                    return
+            active["running"] = True
+            cancel_event.clear()
+            dialog.protocol("WM_DELETE_WINDOW", finish_dialog)
+            status.configure(text="Starting background fingerprint generation…")
+
+            def progress(processed: int, fingerprinted: int, skipped: int) -> None:
+                try:
+                    progress_queue.put_nowait((processed, fingerprinted, skipped))
+                except queue.Full:
+                    try:
+                        progress_queue.get_nowait()
+                    except queue.Empty:
+                        pass
+                    try:
+                        progress_queue.put_nowait((processed, fingerprinted, skipped))
+                    except queue.Full:
+                        pass
+
+            def worker() -> None:
+                try:
+                    with SQLiteCatalog(database.filename) as worker_catalog:
+                        result = worker_catalog.generate_missing_fingerprints(
+                            ids,
+                            game_serial=serial,
+                            folder=folder,
+                            progress=progress,
+                            cancel_check=cancel_event,
+                        )
+                    progress_queue.put(("done", result))
+                except Exception as error:
+                    progress_queue.put(("error", error))
+
+            threading.Thread(
+                target=worker, name="texture-fingerprint-generation", daemon=True,
+            ).start()
+
+            def poll() -> None:
+                if not dialog.winfo_exists():
+                    return
+                try:
+                    update = progress_queue.get_nowait()
+                except queue.Empty:
+                    dialog.after(100, poll)
+                    return
+                if len(update) == 3 and isinstance(update[0], int):
+                    processed, fingerprinted, skipped = update
+                    status.configure(
+                        text=f"Processed {processed} · fingerprinted {fingerprinted} · "
+                             f"skipped {skipped}"
+                    )
+                    dialog.after(100, poll)
+                    return
+                active["running"] = False
+                if update[0] == "error":
+                    messagebox.showerror(
+                        "Fingerprint generation failed", str(update[1]), parent=dialog
+                    )
+                    status.configure(text="Generation failed.")
+                    return
+                result = update[1]
+                status.configure(
+                    text=f"Done · fingerprinted {result['fingerprinted']} · "
+                         f"unchanged {result['unchanged']} · skipped {result['skipped']}"
+                         + (" · canceled; completed work was kept." if result["cancelled"] else "")
+                )
+                self.status.set(
+                    f"Image fingerprinting complete: {result['fingerprinted']} updated, "
+                    f"{result['unchanged']} unchanged, {result['skipped']} skipped."
+                )
+                if hasattr(self, "refresh"):
+                    self.refresh()
+                buttons.children["close"].configure(text="Close")
+
+            dialog.after(100, poll)
+
+        ttk.Button(buttons, text="Generate", command=start_generation).pack(side="left")
+        ttk.Button(buttons, text="Cancel / close", name="close", command=finish_dialog).pack(
+            side="left", padx=(8, 0)
+        )
+        dialog.bind("<Escape>", lambda _event: finish_dialog())
+        dialog.grab_set()
+
+    def open_reverse_image_search(self) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            messagebox.showerror(
+                "Image search unavailable",
+                "Reverse image search requires the SQLite working catalog.",
+                parent=self.root,
+            )
+            return
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Local reverse image search")
+        dialog.geometry("1020x690")
+        dialog.minsize(800, 560)
+        dialog.transient(self.root)
+        dialog.columnconfigure(0, weight=1)
+        dialog.rowconfigure(3, weight=1)
+        path_var = tk.StringVar()
+        state = {"reference_id": None, "selected_path": ""}
+        reference_fingerprints: dict[str, Any] | None = None
+        reference_preview: bytes | None = None
+        query_offset = 0
+        query_total = 0
+        result_map: dict[str, dict[str, Any]] = {}
+        photo_refs: dict[str, Any] = {"reference": None, "match": None}
+        job_queue: queue.Queue[tuple[Any, ...]] = queue.Queue()
+        worker_active = {"value": False}
+
+        path_row = ttk.Frame(dialog, padding=10)
+        path_row.grid(row=0, column=0, sticky="ew")
+        path_row.columnconfigure(0, weight=1)
+        path_entry = ttk.Entry(path_row, textvariable=path_var)
+        path_entry.grid(row=0, column=0, sticky="ew")
+
+        def browse_reference() -> None:
+            filename = filedialog.askopenfilename(
+                title="Choose local reference image",
+                filetypes=(("Supported images", "*.png *.gif *.dds *.jpg *.jpeg *.bmp *.tga *.webp *.tif *.tiff"),
+                           ("All files", "*.*")),
+                parent=dialog,
+            )
+            if filename:
+                state["selected_path"] = ""
+                path_var.set(filename)
+                state["reference_id"] = None
+
+        def selected_reference() -> tuple[str | None, str | None]:
+            ids = list(dict.fromkeys(
+                list(getattr(self, "_selected_texture_ids", set()))
+                + list(getattr(self, "_gallery_selection", set()))
+            ))
+            if not ids and getattr(self, "_detail_id", None):
+                ids = [self._detail_id]
+            if not ids:
+                return None, None
+            record = database.get_texture(ids[0])
+            if record is None:
+                return None, None
+            candidates = [record.get("path", "")]
+            candidates.extend(
+                item["local_path"] for item in database.file_versions(ids[0])
+                if item["available"]
+            )
+            path = next((candidate for candidate in candidates if candidate and Path(candidate).is_file()), "")
+            return ids[0], path
+
+        def use_selected_reference() -> None:
+            texture_id, path = selected_reference()
+            if not path:
+                messagebox.showinfo(
+                    "No local image", "Select a texture with an available local image.",
+                    parent=dialog,
+                )
+                return
+            state["selected_path"] = path
+            path_var.set(path)
+            state["reference_id"] = texture_id
+
+        path_var.trace_add(
+            "write",
+            lambda *_args: state.update(reference_id=None)
+            if path_var.get() != state["selected_path"] else None,
+        )
+        ttk.Button(path_row, text="Choose image…", command=browse_reference).grid(
+            row=0, column=1, padx=(8, 0)
+        )
+        ttk.Button(path_row, text="Use selected texture", command=use_selected_reference).grid(
+            row=0, column=2, padx=(8, 0)
+        )
+        self._attach_tooltip(
+            path_entry,
+            "Choose a local image, or use the selected texture's available local version.",
+        )
+        filters = ttk.Frame(dialog, padding=(10, 0, 10, 8))
+        filters.grid(row=1, column=0, sticky="ew")
+        filters.columnconfigure(1, weight=1)
+        ttk.Label(filters, text="Game serial").grid(row=0, column=0, sticky="w")
+        serial_var = tk.StringVar()
+        ttk.Entry(filters, textvariable=serial_var, width=14).grid(
+            row=0, column=1, sticky="w", padx=(5, 10)
+        )
+        ttk.Label(filters, text="Region").grid(row=0, column=2, sticky="w")
+        region_var = tk.StringVar()
+        ttk.Entry(filters, textvariable=region_var, width=12).grid(
+            row=0, column=3, sticky="w", padx=(5, 10)
+        )
+        ttk.Label(filters, text="Revision").grid(row=0, column=4, sticky="w")
+        revision_var = tk.StringVar()
+        ttk.Entry(filters, textvariable=revision_var, width=10).grid(
+            row=0, column=5, sticky="w", padx=(5, 10)
+        )
+        ttk.Label(filters, text="Image").grid(row=0, column=6, sticky="w")
+        role_var = tk.StringVar(value="any")
+        role_picker = ttk.Combobox(
+            filters, textvariable=role_var, state="readonly", width=12,
+            values=("any", "original", "replacement"),
+        )
+        role_picker.grid(row=0, column=7, sticky="w", padx=(5, 10))
+        ttk.Label(filters, text="Max visual distance").grid(row=0, column=8, sticky="w")
+        distance_var = tk.StringVar(value="14")
+        ttk.Spinbox(
+            filters, from_=0, to=64, textvariable=distance_var, width=4,
+        ).grid(row=0, column=9, sticky="w", padx=(5, 0))
+        self._attach_tooltip(
+            role_picker, "Filter candidate fingerprints by original or replacement image role."
+        )
+
+        status_var = tk.StringVar(value="Search uses local fingerprints only.")
+        ttk.Label(dialog, textvariable=status_var, padding=(10, 0, 10, 6)).grid(
+            row=2, column=0, sticky="w"
+        )
+        results_frame = ttk.Frame(dialog, padding=(10, 0, 10, 6))
+        results_frame.grid(row=3, column=0, sticky="nsew")
+        results_frame.columnconfigure(0, weight=1)
+        results_frame.rowconfigure(0, weight=1)
+        columns = ("similarity", "game", "release", "target", "image_role", "evidence")
+        table = ttk.Treeview(results_frame, columns=columns, show="headings", height=11)
+        headings = {
+            "similarity": ("Similarity", 90),
+            "game": ("Game", 175),
+            "release": ("Release", 120),
+            "target": ("Replacement target / filename", 240),
+            "image_role": ("Image", 90),
+            "evidence": ("Match evidence", 285),
+        }
+        for column, (heading, width) in headings.items():
+            table.heading(column, text=heading)
+            table.column(column, width=width, minwidth=70, stretch=column in ("game", "target", "evidence"))
+        table.grid(row=0, column=0, sticky="nsew")
+        scrollbar = ttk.Scrollbar(results_frame, orient="vertical", command=table.yview)
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        table.configure(yscrollcommand=scrollbar.set)
+
+        preview_frame = ttk.Frame(dialog, padding=(10, 4, 10, 8))
+        preview_frame.grid(row=4, column=0, sticky="ew")
+        for index in range(2):
+            preview_frame.columnconfigure(index, weight=1)
+        ttk.Label(preview_frame, text="Reference image").grid(row=0, column=0)
+        ttk.Label(preview_frame, text="Selected match").grid(row=0, column=1)
+        reference_preview_label = ttk.Label(
+            preview_frame, text="Choose an image to begin", anchor="center",
+            relief="groove", width=42,
+        )
+        reference_preview_label.grid(row=1, column=0, sticky="ew", padx=(0, 6))
+        match_preview_label = ttk.Label(
+            preview_frame, text="No local match image", anchor="center",
+            relief="groove", width=42,
+        )
+        match_preview_label.grid(row=1, column=1, sticky="ew", padx=(6, 0))
+        evidence_var = tk.StringVar(value="Similarity is evidence only; it never merges records.")
+        ttk.Label(dialog, textvariable=evidence_var, padding=(10, 0, 10, 4)).grid(
+            row=5, column=0, sticky="ew"
+        )
+        footer = ttk.Frame(dialog, padding=10)
+        footer.grid(row=6, column=0, sticky="ew")
+        footer.columnconfigure(0, weight=1)
+        footer_status = ttk.Label(footer, text="")
+        footer_status.grid(row=0, column=0, sticky="w")
+        buttons = ttk.Frame(footer)
+        buttons.grid(row=0, column=1, sticky="e")
+        search_button = ttk.Button(buttons, text="Search", command=lambda: start_search(0, True))
+        search_button.pack(side="left")
+        previous_button = ttk.Button(buttons, text="← Previous", state="disabled",
+                                     command=lambda: start_search(max(0, query_offset - 25), False))
+        previous_button.pack(side="left", padx=(8, 0))
+        next_button = ttk.Button(buttons, text="Next →", state="disabled",
+                                 command=lambda: start_search(query_offset + 25, False))
+        next_button.pack(side="left", padx=(8, 0))
+        ttk.Button(buttons, text="Close", command=dialog.destroy).pack(
+            side="left", padx=(8, 0)
+        )
+
+        def set_image_preview(
+            label: Any, encoded: bytes | None, empty_text: str, preview_key: str,
+        ) -> None:
+            photo_refs[preview_key] = None
+            if encoded is None:
+                label.configure(image="", text=empty_text)
+                return
+            try:
+                image = tk.PhotoImage(data=encoded)
+            except (OSError, tk.TclError):
+                label.configure(image="", text="Preview unavailable")
+                return
+            photo_refs[preview_key] = image
+            label.configure(image=image, text="")
+
+        def selected_result(_event: Any = None) -> None:
+            selection = table.selection()
+            if not selection:
+                return
+            item = result_map.get(selection[0])
+            if item is None:
+                return
+            set_image_preview(
+                match_preview_label, item.get("preview"),
+                "Matching record has no local image", "match",
+            )
+            evidence_var.set(
+                f"{item['record']['game']} · {item['record']['file_name']} · "
+                f"{'; '.join(item['evidence'])}. Visual similarity does not prove identity."
+            )
+
+        table.bind("<<TreeviewSelect>>", selected_result)
+
+        def start_search(offset: int, compute_reference: bool) -> None:
+            nonlocal reference_fingerprints, reference_preview, query_offset, query_total
+            if worker_active["value"]:
+                return
+            path = path_var.get().strip()
+            if not path or not Path(path).is_file():
+                messagebox.showerror(
+                    "Reference image required",
+                    "Choose an image file or use a selected texture with a local image.",
+                    parent=dialog,
+                )
+                return
+            try:
+                max_distance = int(distance_var.get())
+                if not 0 <= max_distance <= 64:
+                    raise ValueError
+            except ValueError:
+                messagebox.showerror(
+                    "Invalid threshold", "Visual distance must be between 0 and 64.",
+                    parent=dialog,
+                )
+                return
+            if compute_reference:
+                reference_fingerprints = None
+            worker_active["value"] = True
+            search_button.configure(state="disabled")
+            previous_button.configure(state="disabled")
+            next_button.configure(state="disabled")
+            status_var.set("Fingerprinting the reference and searching SQLite…")
+            filters_value = {
+                "game_serial": serial_var.get().strip(),
+                "region": region_var.get().strip(),
+                "revision": revision_var.get().strip(),
+                "image_role": role_var.get(),
+                "max_hamming": max_distance,
+                "offset": offset,
+                "exclude_texture_id": state["reference_id"] or "",
+            }
+
+            def worker() -> None:
+                try:
+                    local_reference = fingerprint_file(path) if compute_reference else reference_fingerprints
+                    local_preview = None
+                    try:
+                        stat = Path(path).stat()
+                        if stat.st_size <= MAX_THUMBNAIL_BYTES:
+                            data = Path(path).read_bytes()
+                            if len(data) <= MAX_THUMBNAIL_BYTES:
+                                local_preview, _metadata = _decode_preview_bytes(data, 160)
+                    except (OSError, ValueError, EOFError, SyntaxError, NotImplementedError,
+                            struct.error, Image.DecompressionBombError):
+                        pass
+                    with SQLiteCatalog(database.filename) as worker_catalog:
+                        search_results = worker_catalog.search_similar_textures(
+                            local_reference, limit=25, **filters_value
+                        )
+                    for item in search_results["results"]:
+                        item["preview"] = None
+                        local_path = item.get("local_path", "")
+                        if item.get("local_image_available") and local_path:
+                            try:
+                                stat = Path(local_path).stat()
+                                if stat.st_size <= MAX_THUMBNAIL_BYTES:
+                                    data = Path(local_path).read_bytes()
+                                    if len(data) <= MAX_THUMBNAIL_BYTES:
+                                        item["preview"], _metadata = _decode_preview_bytes(data, 160)
+                            except (OSError, ValueError, EOFError, SyntaxError, NotImplementedError,
+                                    struct.error, Image.DecompressionBombError):
+                                pass
+                    job_queue.put(
+                        ("done", path, local_reference, local_preview, offset, search_results)
+                    )
+                except Exception as error:
+                    job_queue.put(("error", error))
+
+            threading.Thread(
+                target=worker, name="local-reverse-image-search", daemon=True,
+            ).start()
+
+            def poll() -> None:
+                nonlocal reference_fingerprints, reference_preview, query_offset, query_total
+                if not dialog.winfo_exists():
+                    return
+                try:
+                    item = job_queue.get_nowait()
+                except queue.Empty:
+                    dialog.after(100, poll)
+                    return
+                worker_active["value"] = False
+                search_button.configure(state="normal")
+                if item[0] == "error":
+                    status_var.set("Search could not be completed.")
+                    messagebox.showerror(
+                        "Reverse image search failed", str(item[1]), parent=dialog
+                    )
+                    return
+                _kind, _path, reference_fingerprints, reference_preview, query_offset, results = item
+                query_total = results["total"]
+                for row_id in table.get_children():
+                    table.delete(row_id)
+                result_map.clear()
+                for index, result in enumerate(results["results"]):
+                    record = result["record"]
+                    release = " · ".join(
+                        part for part in (record["region"], record["revision"]) if part
+                    )
+                    role = result["image_role"]
+                    item_id = f"result-{index}"
+                    table.insert(
+                        "", "end", iid=item_id,
+                        values=(
+                            f"{result['similarity']:.1f}%", record["game"], release,
+                            f"{record['pcsx2_identifier']} · {record['file_name']}",
+                            role, "; ".join(result["evidence"]),
+                        ),
+                    )
+                    result_map[item_id] = result
+                set_image_preview(
+                    reference_preview_label, reference_preview,
+                    "Reference preview unavailable", "reference",
+                )
+                status_var.set(
+                    f"{results['total']} matches · page {query_offset // 25 + 1} · "
+                    f"{results['candidate_count']} indexed candidates"
+                    + (" · candidate limit reached; narrow filters or threshold."
+                       if results["candidates_truncated"] else "")
+                )
+                previous_button.configure(state="normal" if query_offset > 0 else "disabled")
+                next_button.configure(
+                    state="normal" if query_offset + 25 < query_total else "disabled"
+                )
+                table.selection_set(table.get_children()[0]) if table.get_children() else None
+                if not table.get_children():
+                    set_image_preview(
+                        match_preview_label, None, "No matching records", "match"
+                    )
+                    evidence_var.set(
+                        "No match exceeded the selected threshold. Try a higher distance."
+                    )
+
+            dialog.after(100, poll)
+
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        dialog.grab_set()
 
     @staticmethod
     def support_creator() -> None:
