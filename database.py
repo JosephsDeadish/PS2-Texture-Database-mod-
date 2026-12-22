@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 MANIFEST_VERSION = 1
 HASH_FIELDS = (
     "file_sha256",
@@ -312,6 +312,9 @@ class SQLiteCatalog:
         if version == 4:
             self._migrate_v4_to_v5()
             version = 5
+        if version == 5:
+            self._migrate_v5_to_v6()
+            version = 6
         if version == SCHEMA_VERSION:
             self._validate_schema()
             self.fts5_available = self._enable_fts and self._has_fts()
@@ -485,6 +488,27 @@ class SQLiteCatalog:
                 connection.execute("PRAGMA user_version = 5")
         except sqlite3.Error as error:
             raise ValueError("Could not migrate SQLite catalog schema version 4 to 5.") from error
+
+    def _migrate_v5_to_v6(self) -> None:
+        try:
+            self._validate_schema(schema_version=5)
+            with self.transaction() as connection:
+                connection.execute(
+                    """CREATE TABLE entity_identity_mappings(
+                           source_entity_id TEXT PRIMARY KEY,
+                           target_entity_id TEXT NOT NULL
+                             REFERENCES entities(id) ON DELETE CASCADE,
+                           source_type_id TEXT NOT NULL,
+                           mapped_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                       )"""
+                )
+                connection.execute(
+                    "CREATE INDEX entity_identity_target_idx "
+                    "ON entity_identity_mappings(target_entity_id)"
+                )
+                connection.execute("PRAGMA user_version = 6")
+        except sqlite3.Error as error:
+            raise ValueError("Could not migrate SQLite catalog schema version 5 to 6.") from error
 
     @staticmethod
     def _create_entity_schema(connection: sqlite3.Connection) -> None:
@@ -703,6 +727,10 @@ class SQLiteCatalog:
                     "payload_json", "confirmation_status",
                 },
             })
+        if schema_version >= 6:
+            expected["entity_identity_mappings"] = {
+                "source_entity_id", "target_entity_id", "source_type_id", "mapped_at",
+            }
         if schema_version == 1:
             expected["textures"].discard("local_path_key")
         if schema_version < 4:
@@ -738,6 +766,14 @@ class SQLiteCatalog:
             }
             if not required_indexes.issubset(existing_indexes):
                 raise ValueError("SQLite catalog schema is missing encyclopedia search indexes.")
+        if schema_version >= 6:
+            existing_indexes = {
+                row["name"] for row in self.connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index'"
+                )
+            }
+            if "entity_identity_target_idx" not in existing_indexes:
+                raise ValueError("SQLite catalog schema is missing entity identity mapping index.")
 
     def _has_fts(self) -> bool:
         row = self.connection.execute(
@@ -3271,7 +3307,7 @@ class SQLiteCatalog:
         }
 
     def compare(
-        self, other: "SQLiteCatalog", detail_limit: int = 1000
+        self, other: "SQLiteCatalog", detail_limit: int = 1000, *, detail_offset: int = 0
     ) -> dict[str, Any]:
         """Compare two catalogs without changing them or materializing either catalog.
 
@@ -3283,8 +3319,8 @@ class SQLiteCatalog:
         if not isinstance(other, SQLiteCatalog):
             raise TypeError("other must be an SQLiteCatalog.")
         self._validate_merge_source(other)
-        if detail_limit < 0:
-            raise ValueError("detail_limit must be non-negative.")
+        if detail_limit < 0 or detail_offset < 0:
+            raise ValueError("Comparison detail limit and offset must be non-negative.")
         fields = (
             ("description", "description"),
             ("game", "game name"),
@@ -3440,7 +3476,7 @@ class SQLiteCatalog:
                         },
                     })
 
-        encyclopedia = self._compare_encyclopedia(other, detail_limit)
+        encyclopedia = self._compare_encyclopedia(other, detail_limit, detail_offset)
         return {
             "new_count": new_count,
             "shared_count": shared_count,
@@ -3526,7 +3562,9 @@ class SQLiteCatalog:
             if tuple(current) != tuple(incoming):
                 return False
 
-    def _compare_encyclopedia(self, other: "SQLiteCatalog", limit: int) -> dict[str, Any]:
+    def _compare_encyclopedia(
+        self, other: "SQLiteCatalog", limit: int, offset: int = 0
+    ) -> dict[str, Any]:
         result: dict[str, Any] = {
             "new_count": 0, "shared_count": 0, "different_count": 0,
             "ambiguous_count": 0, "new_entities": [], "differences": [],
@@ -3556,7 +3594,25 @@ class SQLiteCatalog:
                     ) or type_id
                 except ValueError:
                     pass  # The merge will reject the conflicting vocabulary definition.
-            candidate_count, candidates = self._entity_merge_candidates(entity, type_id=type_id)
+            saved_mapping = self.connection.execute(
+                """SELECT m.target_entity_id,m.source_type_id,e.entity_type_id
+                   FROM entity_identity_mappings m
+                   JOIN entities e ON e.id=m.target_entity_id
+                   WHERE m.source_entity_id=?""",
+                (entity["id"],),
+            ).fetchone()
+            if saved_mapping is not None:
+                if (saved_mapping["source_type_id"] != entity["entity_type_id"]
+                        or saved_mapping["entity_type_id"] != type_id):
+                    raise ValueError(
+                        f"Saved entity identity mapping conflicts with incoming type: {entity['id']}."
+                    )
+                candidates = list(self.connection.execute(
+                    "SELECT * FROM entities WHERE id=?", (saved_mapping["target_entity_id"],)
+                ))
+                candidate_count = len(candidates)
+            else:
+                candidate_count, candidates = self._entity_merge_candidates(entity, type_id=type_id)
             detail = {"incoming_id": entity["id"], "name": _portable(entity["name"]),
                       "entity_type_id": entity["entity_type_id"]}
             if not candidate_count:
@@ -3591,10 +3647,16 @@ class SQLiteCatalog:
                 result["shared_count"] += 1
                 continue
             result[count] += 1
-            if len(result[key]) < limit:
+            if result[count] > offset and len(result[key]) < limit:
                 result[key].append(detail)
-            else:
+            if result[count] > offset + limit:
                 result["details_truncated"] = True
+        result["detail_offset"] = offset
+        result["detail_limit"] = limit
+        result["has_more_conflicts"] = (
+            result["different_count"] > offset + len(result["differences"])
+            or result["ambiguous_count"] > offset + len(result["ambiguous"])
+        )
         return result
 
     def _record_by_id(self, texture_id: str) -> dict[str, Any] | None:
@@ -3904,6 +3966,20 @@ class SQLiteCatalog:
             type_id = vocabulary_maps["entity_types"][row["entity_type_id"]]
             candidate_count, candidates = self._entity_merge_candidates(row, type_id=type_id)
             choice = choices.get(row["id"])
+            saved_mapping = connection.execute(
+                """SELECT m.target_entity_id,m.source_type_id,e.entity_type_id
+                   FROM entity_identity_mappings m
+                   JOIN entities e ON e.id=m.target_entity_id
+                   WHERE m.source_entity_id=?""",
+                (row["id"],),
+            ).fetchone()
+            if choice is None and saved_mapping is not None:
+                if (saved_mapping["source_type_id"] != row["entity_type_id"]
+                        or saved_mapping["entity_type_id"] != type_id):
+                    raise ValueError(
+                        f"Saved entity identity mapping conflicts with incoming type: {row['id']}."
+                    )
+                choice = {"action": "keep", "target_id": saved_mapping["target_entity_id"]}
             values = (*self._portable_entity_values(row, type_id=type_id),
                       contributor(row["contributor_id"]),
                       row["created_at"])
@@ -3931,6 +4007,18 @@ class SQLiteCatalog:
                     "VALUES(?,?,?,?,?,?,?,?)", (row["id"], *values),
                 )
                 entity_map[row["id"]] = row["id"]
+                connection.execute(
+                    """INSERT INTO entity_identity_mappings(
+                           source_entity_id,target_entity_id,source_type_id
+                       ) VALUES(?,?,?)
+                       ON CONFLICT(source_entity_id) DO UPDATE SET
+                           target_entity_id=excluded.target_entity_id,
+                           source_type_id=excluded.source_type_id,
+                           mapped_at=CURRENT_TIMESTAMP""",
+                    (row["id"], row["id"], row["entity_type_id"]),
+                )
+            elif action == "skip":
+                continue
             elif action == "keep":
                 target = choice.get("target_id")
                 if not isinstance(target, str) or not connection.execute(
@@ -3950,6 +4038,111 @@ class SQLiteCatalog:
                 ):
                     raise ValueError("Encyclopedia entity game contexts conflict.")
                 entity_map[row["id"]] = target
+                connection.execute(
+                    """INSERT INTO entity_identity_mappings(
+                           source_entity_id,target_entity_id,source_type_id
+                       ) VALUES(?,?,?)
+                       ON CONFLICT(source_entity_id) DO UPDATE SET
+                           target_entity_id=excluded.target_entity_id,
+                           source_type_id=excluded.source_type_id,
+                           mapped_at=CURRENT_TIMESTAMP""",
+                    (row["id"], target, row["entity_type_id"]),
+                )
+            elif action == "update":
+                target = choice.get("target_id")
+                if not isinstance(target, str) or not connection.execute(
+                    """SELECT 1 FROM entities WHERE id=? AND
+                       (id=? OR (name=? COLLATE NOCASE AND entity_type_id=?))""",
+                    (target, row["id"], _portable(row["name"]), type_id),
+                ).fetchone():
+                    raise ValueError(f"Invalid encyclopedia entity target: {row['id']}.")
+                fields = choice.get("fields", {})
+                if not isinstance(fields, dict):
+                    raise ValueError(f"Invalid encyclopedia entity fields: {row['id']}.")
+                allowed = {"entity_type_id", "name", "description", "confirmation_status",
+                           "metadata_json"}
+                if set(fields) - allowed:
+                    raise ValueError(f"Unsupported encyclopedia fields: {row['id']}.")
+                existing = connection.execute(
+                    "SELECT * FROM entities WHERE id=?", (target,)
+                ).fetchone()
+                updated_values = {
+                    "entity_type_id": existing["entity_type_id"],
+                    "name": existing["name"],
+                    "description": existing["description"],
+                    "confirmation_status": existing["confirmation_status"],
+                    "metadata_json": existing["metadata_json"],
+                }
+                incoming_values = {
+                    "entity_type_id": type_id,
+                    "name": _portable(row["name"]),
+                    "description": _portable(row["description"]),
+                    "confirmation_status": row["confirmation_status"],
+                    "metadata_json": portable_json(row["metadata_json"]),
+                }
+                for field, selected in fields.items():
+                    if selected == "incoming":
+                        updated_values[field] = incoming_values[field]
+                    elif selected == "combine" and field == "description":
+                        parts = list(dict.fromkeys(
+                            part for part in (
+                                updated_values[field].strip(),
+                                incoming_values[field].strip(),
+                            ) if part
+                        ))
+                        updated_values[field] = "\n\n".join(parts)
+                    elif selected == "combine" and field == "metadata_json":
+                        current_metadata = json.loads(updated_values[field])
+                        incoming_metadata = json.loads(incoming_values[field])
+                        collisions = {
+                            key for key in current_metadata.keys() & incoming_metadata.keys()
+                            if current_metadata[key] != incoming_metadata[key]
+                        }
+                        if collisions:
+                            raise ValueError(
+                                f"Conflicting encyclopedia metadata keys for {row['id']}: "
+                                + ", ".join(sorted(collisions))
+                            )
+                        updated_values[field] = _json({
+                            **current_metadata, **incoming_metadata,
+                        })
+                    elif selected not in ("current", "combine"):
+                        raise ValueError(f"Invalid encyclopedia field choice for {row['id']}.")
+                if updated_values["confirmation_status"] not in (
+                    "confirmed", "suggested", "unverified"
+                ):
+                    raise ValueError("Invalid encyclopedia confirmation status.")
+                if updated_values != {
+                    field: existing[field] for field in allowed
+                }:
+                    connection.execute(
+                        """UPDATE entities SET entity_type_id=?,name=?,description=?,
+                               confirmation_status=?,metadata_json=? WHERE id=?""",
+                        tuple(updated_values[field] for field in (
+                            "entity_type_id", "name", "description",
+                            "confirmation_status", "metadata_json",
+                        )) + (target,),
+                    )
+                    self._refresh_entity_search(connection, target)
+                    self._record_entity_revision(
+                        connection, target, {
+                            "source": "community_merge",
+                            "before": {field: existing[field] for field in allowed},
+                            "after": updated_values,
+                        }, contributor(row["contributor_id"]),
+                        updated_values["confirmation_status"],
+                    )
+                entity_map[row["id"]] = target
+                connection.execute(
+                    """INSERT INTO entity_identity_mappings(
+                           source_entity_id,target_entity_id,source_type_id
+                       ) VALUES(?,?,?)
+                       ON CONFLICT(source_entity_id) DO UPDATE SET
+                           target_entity_id=excluded.target_entity_id,
+                           source_type_id=excluded.source_type_id,
+                           mapped_at=CURRENT_TIMESTAMP""",
+                    (row["id"], target, row["entity_type_id"]),
+                )
             else:
                 raise ValueError(f"Unsupported encyclopedia entity action: {row['id']}.")
 
@@ -3962,7 +4155,10 @@ class SQLiteCatalog:
             return mapped["target_id"]
 
         for row in other.connection.execute("SELECT * FROM entity_aliases"):
-            entity_id, alias = entity_map[row["entity_id"]], _portable(row["alias"])
+            entity_id = entity_map.get(row["entity_id"])
+            if entity_id is None:
+                continue
+            alias = _portable(row["alias"])
             normalized = alias.casefold()
             existing = connection.execute(
                 "SELECT alias FROM entity_aliases WHERE entity_id=? AND normalized_alias=?",
@@ -3978,6 +4174,8 @@ class SQLiteCatalog:
             """SELECT eg.entity_id,g.* FROM entity_games eg
                JOIN games g ON g.id=eg.game_id ORDER BY eg.entity_id,g.id"""
         ):
+            if row["entity_id"] not in entity_map:
+                continue
             game = connection.execute("SELECT * FROM games WHERE id=?", (row["id"],)).fetchone()
             if game:
                 if any(game[key] != row[key] for key in
@@ -4007,10 +4205,15 @@ class SQLiteCatalog:
                                (entity_map[row["entity_id"]], row["id"]))
 
         for row in other.connection.execute("SELECT * FROM entity_categories"):
+            if row["entity_id"] not in entity_map:
+                continue
             connection.execute("INSERT OR IGNORE INTO entity_categories VALUES(?,?)",
                                (entity_map[row["entity_id"]], category_map[row["category_id"]]))
 
         for row in other.connection.execute("SELECT * FROM entity_relationships"):
+            if (row["source_entity_id"] not in entity_map
+                    or row["target_entity_id"] not in entity_map):
+                continue
             source, target = entity_map[row["source_entity_id"]], entity_map[row["target_entity_id"]]
             if source == target:
                 raise ValueError("Encyclopedia relationship would become self-referential.")
@@ -4056,6 +4259,8 @@ class SQLiteCatalog:
                 connection.execute("INSERT INTO texture_categories VALUES(?,?,?,?)", values)
 
         for row in other.connection.execute("SELECT * FROM texture_entity_associations"):
+            if row["entity_id"] not in entity_map:
+                continue
             values = (row["id"], texture(row["texture_id"]), entity_map[row["entity_id"]],
                       vocabulary_maps["texture_roles"][row["role_id"]],
                       _portable(row["usage_context"]), row["confirmation_status"],
