@@ -1,6 +1,7 @@
 import copy
 import errno
 import os
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -205,51 +206,45 @@ class TextureCatalogTests(unittest.TestCase):
     def test_sqlite_gui_merge_uses_transactional_merge_and_preserves_backup(self):
         with tempfile.TemporaryDirectory() as temporary:
             destination = Path(temporary) / "catalog.ps2tdb"
-            current = TextureCatalog([{
-                "id": "current",
-                "game": "Game",
-                "game_serial": "SLUS-12345",
-                "file_name": "same.png",
-                "pcsx2_identifier": "same-target",
-                "path": "old.png",
-                "description": "Original",
+            source = Path(temporary) / "incoming.ps2tdb"
+            current = app.SQLiteCatalog(destination)
+            imported = app.SQLiteCatalog(source)
+            current.import_records([{
+                "id": "current", "game": "Game", "game_serial": "SLUS-12345",
+                "file_name": "same.png", "pcsx2_identifier": "same-target",
+                "path": "old.png", "description": "Original",
             }])
-            current.save(destination)
-            imported = TextureCatalog([
+            imported.import_records([
                 {
-                    "id": "incoming-conflict",
-                    "game": "Game",
-                    "game_serial": "SLUS-12345",
-                    "file_name": "same.png",
-                    "pcsx2_identifier": "same-target",
-                    "path": "new.png",
-                    "description": "Incoming",
+                    "id": "incoming-conflict", "game": "Game", "game_serial": "SLUS-12345",
+                    "file_name": "same.png", "pcsx2_identifier": "same-target",
+                    "path": "new.png", "description": "Incoming",
                 },
                 {
-                    "id": "new-record",
-                    "game": "Other",
-                    "file_name": "new.png",
-                    "pcsx2_identifier": "new-target",
-                    "path": "new2.png",
+                    "id": "new-record", "game": "Other", "file_name": "new.png",
+                    "pcsx2_identifier": "new-target", "path": "private/new2.png",
                 },
             ])
             window = app.TextureDatabaseApp.__new__(app.TextureDatabaseApp)
-            window.catalog = current
+            window.sqlite_catalog = current
+            window._sqlite_compat_override = False
             window.database_path = destination
-            merged, counts = window._merge_sqlite_import(imported)
+            with (
+                patch.object(TextureCatalog, "load", side_effect=AssertionError("full load used")),
+                patch.object(TextureCatalog, "save", side_effect=AssertionError("catalog rebuild used")),
+            ):
+                counts, backup_path = window._merge_sqlite_import(imported)
             self.assertEqual(counts["added"], 1)
             self.assertEqual(counts["unresolved"], 1)
-            self.assertEqual(merged._index[app._entry_key(current.textures[0])]["description"],
-                             "Original")
-            backups = list(Path(temporary).glob("catalog.ps2tdb.pre-merge-*.bak"))
-            self.assertEqual(len(backups), 1)
-            with app.SQLiteCatalog(backups[0]) as backup:
+            self.assertEqual(current.get_texture("current")["description"], "Original")
+            self.assertEqual(current.get_texture("new-record")["path"], "")
+            self.assertTrue(backup_path.is_file())
+            with app.SQLiteCatalog(backup_path) as backup:
                 self.assertEqual(backup.table_count("textures"), 1)
-                self.assertEqual(
-                    backup.search(limit=1)[0]["description"], "Original"
-                )
-            with app.SQLiteCatalog(destination) as database:
-                self.assertEqual(database.table_count("textures"), 2)
+                self.assertEqual(backup.get_texture("current")["description"], "Original")
+            self.assertEqual(current.table_count("textures"), 2)
+            imported.close()
+            current.close()
 
     def test_portable_contribution_export_omits_local_paths_and_can_be_reimported(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1457,19 +1452,224 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             "SELECT name FROM folders WHERE name='New Folder'"
         ).fetchone())
 
-    def test_merge_is_blocked_in_sqlite_mode_instead_of_rebuilding_catalog(self):
-        self.window.sqlite_catalog.import_records([self.record(related=[])])
+    def test_compare_and_merge_use_sqlite_and_keep_source_unchanged(self):
+        source = Path(self.temporary.name) / "incoming.ps2tdb"
+        current_record = self.record(related=[])
+        incoming_conflict = self.record(
+            id="incoming-a", description="Incoming description", path="/other/user/a.png",
+            related=[],
+        )
+        incoming_new = self.record(
+            id="incoming-b", file_name="b.png", pcsx2_identifier="replacement-b",
+            file_sha256="f" * 64, path="/other/user/b.png",
+            related=[{"id": "incoming-a", "relation": "same_scene"}],
+        )
+        with app.SQLiteCatalog(source) as incoming:
+            incoming.import_records([incoming_conflict, incoming_new])
+            incoming.register_contributor("community", "Community Curator")
+            incoming.record_revision(
+                "incoming-a", {"description": "Historical incoming description"},
+                "community", "accepted",
+            )
+        source_before = source.read_bytes()
+        self.window.sqlite_catalog.import_records([current_record])
         with (
-            patch.object(app.messagebox, "showinfo") as showinfo,
-            patch.object(app.filedialog, "askopenfilename") as choose_file,
+            patch.object(app.filedialog, "askopenfilename", return_value=str(source)),
+            patch.object(self.window, "_show_database_comparison") as show_comparison,
+        ):
+            self.window.compare_database()
+        comparison = show_comparison.call_args.args[0]
+        self.assertEqual(comparison["new_count"], 1)
+        self.assertEqual(comparison["different_count"], 1)
+        self.assertEqual(self.window.sqlite_catalog.table_count("textures"), 1)
+
+        preview = Mock()
+        preview.winfo_exists.return_value = False
+        conflict = comparison["differences"][0]
+        choices = {
+            conflict["incoming_id"]: {
+                "action": "update", "target_id": conflict["current_id"],
+                "fields": {"description": "incoming"},
+            },
+        }
+        with (
+            patch.object(app.filedialog, "askopenfilename", return_value=str(source)),
+            patch.object(self.window, "_show_database_comparison", return_value=preview),
+            patch.object(self.window, "_resolve_sqlite_merge_conflicts", return_value=choices),
+            patch.object(self.window.root, "wait_window"),
+            patch.object(app.messagebox, "askyesno", return_value=True),
+            patch.object(app.messagebox, "showinfo"),
+            patch.object(TextureCatalog, "load", side_effect=AssertionError("full load used")),
+            patch.object(TextureCatalog, "save", side_effect=AssertionError("catalog rebuild used")),
         ):
             self.window.merge_database()
-        choose_file.assert_not_called()
-        showinfo.assert_called_once()
-        self.assertEqual(self.window.sqlite_catalog.table_count("textures"), 1)
+        self.assertEqual(self.window.sqlite_catalog.table_count("textures"), 2)
         self.assertEqual(
             self.window.sqlite_catalog.get_texture("gui-texture-a")["description"],
-            "Original description",
+            "Incoming description",
+        )
+        self.assertEqual(self.window.sqlite_catalog.get_texture("incoming-b")["path"], "")
+        history = self.window.sqlite_catalog.revision_history("gui-texture-a")
+        self.assertTrue(any(row["contributor_id"] == "community" for row in history))
+        self.assertTrue(any(row["moderation_status"] == "accepted" for row in history))
+        self.assertEqual(
+            self.window.sqlite_catalog.connection.execute(
+                "SELECT relation_type FROM texture_relationships"
+            ).fetchone()["relation_type"],
+            "same_scene",
+        )
+        self.assertEqual(source.read_bytes(), source_before)
+        self.assertTrue(list(
+            Path(self.window._sqlite_working_directory.name).glob("pre-merge-*.ps2tdb")
+        ))
+
+        destination = Path(self.temporary.name) / "merged.ps2tdb"
+        self.window.database_path = destination
+        self.assertTrue(self.window._save_working_database(destination))
+        with app.SQLiteCatalog(destination) as reopened:
+            self.assertEqual(reopened.table_count("textures"), 2)
+            self.assertEqual(reopened.get_texture("incoming-b")["path"], "")
+            self.assertEqual(reopened.revision_history("gui-texture-a")[0]["contributor_id"],
+                             "community")
+            self.assertEqual(
+                reopened.connection.execute(
+                    "SELECT relation_type FROM texture_relationships"
+                ).fetchone()["relation_type"],
+                "same_scene",
+            )
+
+        preview.winfo_exists.return_value = False
+        with (
+            patch.object(app.filedialog, "askopenfilename", return_value=str(source)),
+            patch.object(self.window, "_show_database_comparison", return_value=preview),
+            patch.object(self.window, "_resolve_sqlite_merge_conflicts", return_value={}),
+            patch.object(self.window.root, "wait_window"),
+            patch.object(app.messagebox, "askyesno", return_value=True),
+            patch.object(app.messagebox, "showinfo"),
+        ):
+            self.window.merge_database()
+        self.assertEqual(self.window.sqlite_catalog.table_count("textures"), 2)
+
+    def test_merge_legacy_catalog_and_manifest_without_mutating_sources(self):
+        legacy = Path(self.temporary.name) / "legacy.json"
+        manifest = Path(self.temporary.name) / "community.ps2tdb.json"
+        TextureCatalog([self.record(
+            id="legacy-texture", file_name="legacy.png",
+            pcsx2_identifier="legacy-target", path="/private/legacy.png", related=[],
+        )]).save(legacy)
+        with app.SQLiteCatalog(Path(self.temporary.name) / "manifest-source.ps2tdb") as source:
+            source.import_records([self.record(
+                id="manifest-texture", file_name="manifest.png",
+                pcsx2_identifier="manifest-target", path="/private/manifest.png", related=[],
+            )])
+            source.export_manifest(manifest)
+        source_snapshots = {path: path.read_bytes() for path in (legacy, manifest)}
+
+        for selected in (legacy, manifest):
+            preview = Mock()
+            preview.winfo_exists.return_value = False
+            with (
+                patch.object(app.filedialog, "askopenfilename", return_value=str(selected)),
+                patch.object(self.window, "_show_database_comparison", return_value=preview),
+                patch.object(self.window.root, "wait_window"),
+                patch.object(self.window, "_resolve_sqlite_merge_conflicts", return_value={}),
+                patch.object(app.messagebox, "askyesno", return_value=True),
+                patch.object(app.messagebox, "showinfo"),
+            ):
+                self.window.merge_database()
+
+        self.assertEqual(self.window.sqlite_catalog.table_count("textures"), 2)
+        self.assertEqual(self.window.sqlite_catalog.get_texture("legacy-texture")["path"], "")
+        self.assertEqual(self.window.sqlite_catalog.get_texture("manifest-texture")["path"], "")
+        self.assertEqual({path: path.read_bytes() for path in source_snapshots}, source_snapshots)
+
+    def test_cancelled_merge_keeps_working_database_unchanged(self):
+        source = Path(self.temporary.name) / "cancel-source.ps2tdb"
+        with app.SQLiteCatalog(source) as incoming:
+            incoming.import_records([self.record(
+                id="cancel-incoming", file_name="new.png", pcsx2_identifier="new-target",
+                related=[],
+            )])
+        before = self.window.sqlite_catalog.table_count("textures")
+        preview = Mock()
+        preview.winfo_exists.return_value = False
+        with (
+            patch.object(app.filedialog, "askopenfilename", return_value=str(source)),
+            patch.object(self.window, "_show_database_comparison", return_value=preview),
+            patch.object(self.window.root, "wait_window"),
+            patch.object(app.messagebox, "askyesno", return_value=False),
+            patch.object(self.window, "_merge_sqlite_import") as merge,
+        ):
+            self.window.merge_database()
+        merge.assert_not_called()
+        self.assertEqual(self.window.sqlite_catalog.table_count("textures"), before)
+
+    def test_sqlite_merge_rolls_back_after_injected_insert_failure(self):
+        source = Path(self.temporary.name) / "rollback-source.ps2tdb"
+        with app.SQLiteCatalog(source) as incoming:
+            incoming.import_records([self.record(
+                id="rollback-incoming", file_name="new.png",
+                pcsx2_identifier="new-target", related=[],
+            )])
+        database = self.window.sqlite_catalog
+        before = database.table_count("textures")
+        insert_record = database._insert_record
+
+        def insert_then_fail(*args, **kwargs):
+            insert_record(*args, **kwargs)
+            raise sqlite3.IntegrityError("injected failure")
+
+        with (
+            app.TextureDatabaseApp._staged_sqlite_catalog(source) as incoming,
+            patch.object(database, "_insert_record", side_effect=insert_then_fail),
+            self.assertRaises(sqlite3.IntegrityError),
+        ):
+            self.window._merge_sqlite_import(incoming)
+        self.assertEqual(database.table_count("textures"), before)
+
+    def test_conflict_dialog_applies_per_field_and_combine_tags(self):
+        result = {
+            "details_truncated": False, "ambiguous_count": 0,
+            "differences": [{
+                "incoming_id": "incoming", "current_id": "current",
+                "file_name": "tree.png", "fields": ["description", "tags"],
+                "field_keys": ["description", "tags"],
+                "field_values": {
+                    "description": {"current": "Existing note", "selected": "Incoming note"},
+                    "tags": {"current": ["Tree"], "selected": ["Nature"]},
+                },
+            }],
+        }
+
+        def all_widgets(widget):
+            found = [widget]
+            for child in widget.winfo_children():
+                found.extend(all_widgets(child))
+            return found
+
+        def resolve_dialog():
+            window = next(
+                child for child in self.root.winfo_children()
+                if isinstance(child, app.tk.Toplevel)
+            )
+            widgets = all_widgets(window)
+            tree = next(widget for widget in widgets if isinstance(widget, app.ttk.Treeview))
+            chooser = next(widget for widget in widgets if isinstance(widget, app.ttk.Combobox))
+            buttons = {widget.cget("text"): widget for widget in widgets
+                       if isinstance(widget, app.ttk.Button)}
+            for iid, decision in (("conflict-0-0", "incoming"), ("conflict-0-1", "combine")):
+                tree.selection_set(iid)
+                chooser.set(decision)
+                buttons["Apply to selected"].invoke()
+            buttons["Merge selected resolutions"].invoke()
+
+        self.root.after(50, resolve_dialog)
+        decisions = self.window._resolve_sqlite_merge_conflicts(result)
+        self.assertEqual(decisions["incoming"]["action"], "update")
+        self.assertEqual(decisions["incoming"]["target_id"], "current")
+        self.assertEqual(
+            decisions["incoming"]["fields"],
+            {"description": "incoming", "tags": "combine"},
         )
 
     def test_open_edit_save_reopen_preserves_unrelated_sqlite_metadata(self):

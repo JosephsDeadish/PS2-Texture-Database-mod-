@@ -1269,8 +1269,11 @@ class SQLiteCatalog:
             candidate_count = 0
             identity_ambiguous_count = 0
             current_releases: list[dict[str, str]] = []
+            candidate_ids: list[str] = []
             for candidate in self._matching_records(incoming):
                 candidate_count += 1
+                if len(candidate_ids) < release_detail_limit:
+                    candidate_ids.append(candidate["id"])
                 if not self._same_game_identity(candidate, incoming):
                     identity_ambiguous_count += 1
                     if len(current_releases) < release_detail_limit:
@@ -1300,6 +1303,7 @@ class SQLiteCatalog:
                 new_count += 1
                 if len(new_textures) < detail_limit:
                     new_textures.append({
+                        "incoming_id": incoming["id"],
                         "game": incoming["game"],
                         "file_name": incoming["file_name"],
                     })
@@ -1310,6 +1314,8 @@ class SQLiteCatalog:
                     if len(current_releases) < candidate_count:
                         nested_details_truncated = True
                     ambiguous.append({
+                        "incoming_id": incoming["id"],
+                        "candidate_ids": candidate_ids,
                         "game": incoming["game"],
                         "file_name": incoming["file_name"],
                         "game_serial": incoming["game_serial"],
@@ -1347,9 +1353,12 @@ class SQLiteCatalog:
                 different_count += 1
                 if len(differences) < detail_limit:
                     differences.append({
+                        "incoming_id": incoming["id"],
+                        "current_id": current["id"],
                         "game": incoming["game"],
                         "file_name": incoming["file_name"],
                         "fields": [label for _, label in changed],
+                        "field_keys": [field for field, _ in changed],
                         "current_game": current["game"],
                         "incoming_game": incoming["game"],
                         "game_serial": incoming["game_serial"] or current["game_serial"],
@@ -1405,13 +1414,27 @@ class SQLiteCatalog:
         }
         if set(fields) - allowed:
             raise ValueError("Merge choices contain unsupported fields.")
-        if any(value not in ("current", "incoming") for value in fields.values()):
-            raise ValueError("Each field choice must be 'current' or 'incoming'.")
+        if any(
+            value not in ("current", "incoming")
+            and not (field == "tags" and value == "combine")
+            for field, value in fields.items()
+        ):
+            raise ValueError("Field choices must be current, incoming, or combine tags.")
         previous = _clean_record(current)
         updated = dict(previous)
         for field, selected in fields.items():
             if selected == "incoming":
                 updated[field] = incoming[field]
+            elif selected == "combine" and field == "tags":
+                merged_tags = list(previous["tags"])
+                known_tags = {tag.casefold() for tag in merged_tags}
+                for tag in incoming["tags"]:
+                    if tag.casefold() not in known_tags:
+                        merged_tags.append(tag)
+                        known_tags.add(tag.casefold())
+                updated[field] = merged_tags
+            elif selected not in ("current", "combine"):
+                raise ValueError(f"Unsupported field choice for {field}.")
         updated = _clean_record(updated)
         if updated == previous:
             return False
@@ -1572,6 +1595,29 @@ class SQLiteCatalog:
                 "CREATE TEMP TABLE merge_id_map(source_id TEXT PRIMARY KEY, target_id TEXT)"
             )
             try:
+                contributor_map: dict[str, str] = {}
+                for contributor in other.connection.execute(
+                    "SELECT id, display_name FROM contributors ORDER BY id"
+                ):
+                    contributor_id = contributor["id"]
+                    display_name = contributor["display_name"]
+                    existing = connection.execute(
+                        "SELECT display_name FROM contributors WHERE id=?", (contributor_id,)
+                    ).fetchone()
+                    if existing is not None and existing["display_name"] != display_name:
+                        suffix = hashlib.sha256(display_name.encode("utf-8")).hexdigest()[:12]
+                        contributor_id = f"{contributor_id}:{suffix}"
+                        collision = connection.execute(
+                            "SELECT display_name FROM contributors WHERE id=?", (contributor_id,)
+                        ).fetchone()
+                        if collision is not None and collision["display_name"] != display_name:
+                            raise ValueError("Contributor identity collision during merge.")
+                    connection.execute(
+                        "INSERT OR IGNORE INTO contributors(id, display_name) VALUES (?, ?)",
+                        (contributor_id, display_name),
+                    )
+                    contributor_map[contributor["id"]] = contributor_id
+
                 if include_folders:
                     connection.executemany(
                         "INSERT OR IGNORE INTO folders(name) VALUES (?)",
@@ -1579,6 +1625,11 @@ class SQLiteCatalog:
                     )
 
                 for incoming in other._export_rows():
+                    incoming = {
+                        **incoming,
+                        "path": "",
+                        "metadata": _portable(incoming["metadata"]),
+                    }
                     choice = choices.get(incoming["id"])
                     if choice is not None and not isinstance(choice, dict):
                         raise ValueError(f"Invalid merge choice for {incoming['id']}.")
@@ -1708,6 +1759,90 @@ class SQLiteCatalog:
                                ) VALUES (?, ?, ?)""",
                             (source["target_id"], target["target_id"], related["relation"]),
                         )
+
+                for incoming in other.connection.execute(
+                    "SELECT id FROM textures ORDER BY id"
+                ):
+                    mapping = connection.execute(
+                        "SELECT target_id FROM merge_id_map WHERE source_id=?",
+                        (incoming["id"],),
+                    ).fetchone()
+                    if mapping is None or mapping["target_id"] is None:
+                        continue
+                    target_id = mapping["target_id"]
+                    for revision in other.connection.execute(
+                        """SELECT contributor_id, revision, created_at, payload_json,
+                                  moderation_status
+                           FROM record_revisions WHERE texture_id=? ORDER BY revision, id""",
+                        (incoming["id"],),
+                    ):
+                        contributor_id = (
+                            contributor_map.get(revision["contributor_id"])
+                            if revision["contributor_id"] else None
+                        )
+                        payload = _json(_portable(json.loads(revision["payload_json"])))
+                        duplicate = connection.execute(
+                            """SELECT 1 FROM record_revisions
+                               WHERE texture_id=? AND contributor_id IS ?
+                                 AND created_at=? AND payload_json=? AND moderation_status=?
+                               LIMIT 1""",
+                            (target_id, contributor_id, revision["created_at"], payload,
+                             revision["moderation_status"]),
+                        ).fetchone()
+                        if duplicate is not None:
+                            continue
+                        requested_revision = revision["revision"]
+                        occupied = connection.execute(
+                            "SELECT 1 FROM record_revisions WHERE texture_id=? AND revision=?",
+                            (target_id, requested_revision),
+                        ).fetchone()
+                        if occupied is not None:
+                            requested_revision = connection.execute(
+                                "SELECT COALESCE(MAX(revision), 0) + 1 FROM record_revisions "
+                                "WHERE texture_id=?", (target_id,)
+                            ).fetchone()[0]
+                        connection.execute(
+                            """INSERT INTO record_revisions(
+                                   texture_id, contributor_id, revision, created_at,
+                                   payload_json, moderation_status
+                               ) VALUES (?, ?, ?, ?, ?, ?)""",
+                            (target_id, contributor_id, requested_revision,
+                             revision["created_at"], payload, revision["moderation_status"]),
+                        )
+
+                for asset in other.connection.execute(
+                    """SELECT va.decoded_pixel_hash, va.metadata_json, vat.texture_id
+                       FROM visual_assets va
+                       JOIN visual_asset_textures vat ON vat.visual_asset_id=va.id
+                       ORDER BY va.id, vat.texture_id"""
+                ):
+                    mapping = connection.execute(
+                        "SELECT target_id FROM merge_id_map WHERE source_id=?",
+                        (asset["texture_id"],),
+                    ).fetchone()
+                    if mapping is None or mapping["target_id"] is None:
+                        continue
+                    target_asset = connection.execute(
+                        "SELECT id, metadata_json FROM visual_assets "
+                        "WHERE decoded_pixel_hash=?",
+                        (asset["decoded_pixel_hash"],),
+                    ).fetchone()
+                    if target_asset is None:
+                        continue
+                    asset_metadata = _json(
+                        _portable(json.loads(asset["metadata_json"]))
+                    )
+                    if target_asset["metadata_json"] == "{}" and asset_metadata != "{}":
+                        connection.execute(
+                            "UPDATE visual_assets SET metadata_json=? WHERE id=?",
+                            (asset_metadata, target_asset["id"]),
+                        )
+                    connection.execute(
+                        """INSERT OR IGNORE INTO visual_asset_textures(
+                               visual_asset_id, texture_id
+                           ) VALUES (?, ?)""",
+                        (target_asset["id"], mapping["target_id"]),
+                    )
             finally:
                 connection.execute("DROP TABLE merge_id_map")
         return counts

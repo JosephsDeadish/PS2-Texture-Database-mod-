@@ -372,6 +372,61 @@ class SQLiteCatalogTests(unittest.TestCase):
             self.assertEqual(tuple(relationship), ("source-b", "source-a", "variant_of"))
             self.assertIn("Other/Folder", target.folders())
 
+    def test_merge_preserves_contributors_revisions_relationships_and_redacts_paths(self):
+        destination = Path(self.temporary.name) / "merge-destination.sqlite"
+        source = Path(self.temporary.name) / "merge-source.sqlite"
+        first = self.record(
+            id="source-a", path="/private/contributor/tree.png", file_name="tree.png",
+            pcsx2_identifier="tree-target",
+        )
+        second = self.record(
+            id="source-b", path="/private/contributor/variant.png", file_name="variant.png",
+            pcsx2_identifier="variant-target", file_sha256="f" * 64,
+            decoded_pixel_hash="1" * 64,
+            related=[{"id": "source-a", "relation": "same_scene"}],
+        )
+        with SQLiteCatalog(destination) as target, SQLiteCatalog(source) as incoming:
+            incoming.import_records([first, second])
+            incoming.register_contributor("community-id", "Community Curator")
+            incoming.record_revision(
+                "source-a", {"description": "Contributed metadata"},
+                "community-id", "accepted",
+            )
+            incoming.record_revision(
+                "source-b", {"description": "Related texture"}, "community-id", "unreviewed",
+            )
+            result = target.merge_from(incoming)
+            self.assertEqual(result["added"], 2)
+            self.assertEqual(target.get_texture("source-a")["path"], "")
+            self.assertEqual(target.get_texture("source-b")["path"], "")
+            self.assertEqual(
+                target.connection.execute(
+                    "SELECT COUNT(*) FROM visual_asset_textures"
+                ).fetchone()[0],
+                2,
+            )
+            self.assertEqual(
+                target.connection.execute(
+                    "SELECT relation_type FROM texture_relationships"
+                ).fetchone()[0],
+                "same_scene",
+            )
+            self.assertEqual(
+                target.revision_history("source-a")[0]["contributor_id"], "community-id"
+            )
+            self.assertEqual(target.revision_history("source-a")[0]["moderation_status"],
+                             "accepted")
+            second_result = target.merge_from(incoming)
+            self.assertEqual(second_result["added"], 0)
+            self.assertEqual(
+                target.connection.execute("SELECT COUNT(*) FROM record_revisions").fetchone()[0],
+                2,
+            )
+            self.assertEqual(
+                target.connection.execute("SELECT COUNT(*) FROM contributors").fetchone()[0],
+                1,
+            )
+
     def test_merge_updates_hash_and_visual_asset_indexes(self):
         destination = Path(self.temporary.name) / "merge-destination.sqlite"
         source = Path(self.temporary.name) / "merge-source.sqlite"
@@ -433,6 +488,22 @@ class SQLiteCatalogTests(unittest.TestCase):
             self.assertEqual(target._record_by_id("current")["description"], "Curated update")
             self.assertEqual(target.revision_history("current")[0]["moderation_status"], "unreviewed")
             self.assertEqual(target.search("curated update")[0]["id"], "current")
+
+    def test_merge_can_combine_tags_without_replacing_existing_order(self):
+        destination = Path(self.temporary.name) / "merge-destination.sqlite"
+        source = Path(self.temporary.name) / "merge-source.sqlite"
+        current = self.record(id="current", tags=["Tree", "World"])
+        incoming = self.record(id="incoming", tags=["tree", "Nature"])
+        with SQLiteCatalog(destination) as target, SQLiteCatalog(source) as other:
+            target.import_records([current])
+            other.import_records([incoming])
+            target.merge_from(other, {
+                "incoming": {
+                    "action": "update", "target_id": "current",
+                    "fields": {"tags": "combine"},
+                },
+            })
+            self.assertEqual(target.get_texture("current")["tags"], ["Tree", "World", "Nature"])
 
     def test_merge_surfaces_and_updates_metadata_only_conflicts(self):
         destination = Path(self.temporary.name) / "merge-destination.sqlite"

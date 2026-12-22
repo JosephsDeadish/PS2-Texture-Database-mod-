@@ -16,14 +16,15 @@ import sys
 import tempfile
 import threading
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 from game_identity import (
     classify_folder, conflicting_database_titles, extract_serial, extract_serials, known_title, normalize_serial,
     title_from_serial_folder,
 )
-from database import SQLiteCatalog, migrate_legacy_catalog
+from database import SCHEMA_VERSION, SQLiteCatalog, migrate_legacy_catalog
 
 try:
     import tkinter as tk
@@ -2838,38 +2839,84 @@ class TextureDatabaseApp:
             return
         messagebox.showinfo("Backup saved", f"Saved a backup copy to:\n{filename}", parent=self.root)
 
-    def _merge_sqlite_import(self, imported: "TextureCatalog") -> tuple["TextureCatalog", dict[str, int]]:
+    def _merge_sqlite_import(
+        self, imported: SQLiteCatalog, choices: dict[str, dict[str, Any]] | None = None
+    ) -> tuple[dict[str, int], Path]:
+        current = self._active_sqlite_catalog()
+        if current is None:
+            raise ValueError("SQLite merging requires the authoritative SQLite working catalog.")
         if self.database_path is None:
-            raise ValueError("A saved SQLite database is required for transactional merging.")
-        destination = self.database_path
-        with tempfile.TemporaryDirectory(prefix="ps2tdb-merge-") as temporary:
-            temporary_path = Path(temporary)
-            current_source = temporary_path / "current.ps2tdb"
-            incoming_source = temporary_path / "incoming.ps2tdb"
-            self.catalog.save(current_source)
-            imported.save(incoming_source)
-            with SQLiteCatalog(current_source) as current, SQLiteCatalog(incoming_source) as source:
-                counts = current.merge_from(source)
-                backup = destination.with_name(
-                    f"{destination.name}.pre-merge-{uuid.uuid4().hex[:12]}.bak"
-                )
-                if destination.exists():
-                    with SQLiteCatalog(destination) as existing:
-                        existing.backup_to(backup)
-                current.backup_to(destination)
-            merged = TextureCatalog.load(destination)
-        return merged, counts
+            backup = Path(current.filename).with_name(
+                f"pre-merge-{uuid.uuid4().hex[:12]}.ps2tdb"
+            )
+        else:
+            backup = self.database_path.with_name(
+                f"{self.database_path.name}.pre-merge-{uuid.uuid4().hex[:12]}.bak"
+            )
+        current.backup_to(backup)
+        counts = current.merge_from(imported, choices)
+        self._sqlite_dirty = True
+        return counts, backup
+
+    @staticmethod
+    @contextmanager
+    def _staged_sqlite_catalog(filename: str | Path) -> Iterator[SQLiteCatalog]:
+        """Validate and stage an import without changing its source or using TextureCatalog."""
+        source = Path(filename).expanduser().resolve()
+        if not source.is_file():
+            raise FileNotFoundError(source)
+        with tempfile.TemporaryDirectory(prefix="ps2tdb-import-") as temporary:
+            staged_path = Path(temporary) / "incoming.ps2tdb"
+            if source.name.casefold().endswith((".ps2tdb.json", ".manifest.json")):
+                database = SQLiteCatalog(staged_path)
+                try:
+                    database.import_manifest(source)
+                    yield database
+                finally:
+                    database.close()
+                return
+
+            if source.suffix.lower() in (".ps2tdb", ".sqlite", ".db"):
+                readonly = sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)
+                try:
+                    version = readonly.execute("PRAGMA user_version").fetchone()[0]
+                    tables = {
+                        row[0] for row in readonly.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table'"
+                        )
+                    }
+                    if not 1 <= version <= SCHEMA_VERSION or not {
+                        "games", "textures", "folders"
+                    }.issubset(tables):
+                        raise ValueError("Selected SQLite file is not a supported catalog.")
+                    destination = sqlite3.connect(staged_path)
+                    try:
+                        readonly.backup(destination)
+                    finally:
+                        destination.close()
+                finally:
+                    readonly.close()
+                database = SQLiteCatalog(staged_path)
+            else:
+                database = SQLiteCatalog(staged_path)
+                try:
+                    database.import_legacy(source)
+                except BaseException:
+                    database.close()
+                    raise
+            try:
+                yield database
+            finally:
+                database.close()
 
     @staticmethod
     def _load_catalog_contribution(filename: str | Path) -> "TextureCatalog":
+        """Compatibility loader for callers outside SQLite-backed GUI workflows."""
         path = Path(filename)
         if not path.name.casefold().endswith((".ps2tdb.json", ".manifest.json")):
             return TextureCatalog.load(str(path))
-        with tempfile.TemporaryDirectory(prefix="ps2tdb-contribution-") as temporary:
-            database_path = Path(temporary) / "contribution.ps2tdb"
-            with SQLiteCatalog(database_path) as database:
-                database.import_manifest(path)
-                return TextureCatalog(database._export_rows(), database.folders())
+        with TextureDatabaseApp._staged_sqlite_catalog(path) as database:
+            return TextureCatalog(database._export_rows(), database.folders())
 
     def export_contribution(self) -> None:
         if not self._confirm_detail_draft():
@@ -2945,6 +2992,153 @@ class TextureDatabaseApp:
                 temporary.cleanup()
             self.root.destroy()
 
+    def _resolve_sqlite_merge_conflicts(
+        self, result: dict[str, Any]
+    ) -> dict[str, dict[str, Any]] | None:
+        conflicts = result.get("differences", [])
+        if not conflicts:
+            return {}
+        window = tk.Toplevel(self.root)
+        window.title("Resolve database conflicts")
+        window.geometry("1050x600")
+        window.transient(self.root)
+        frame = ttk.Frame(window, padding=8)
+        frame.pack(fill="both", expand=True)
+        warning = (
+            "Choose a value for each field. Ambiguous identities and details omitted by "
+            "the comparison limit will remain unresolved."
+            if result.get("details_truncated") or result.get("ambiguous_count")
+            else "Choose a value for each conflicting field. Tags may also be combined."
+        )
+        ttk.Label(frame, text=warning, wraplength=1000).pack(fill="x", pady=(0, 8))
+        columns = ("record", "field", "current", "incoming", "choice")
+        tree = ttk.Treeview(frame, columns=columns, show="headings", selectmode="extended")
+        for column, heading, width in (
+            ("record", "Incoming texture", 190), ("field", "Field", 145),
+            ("current", "Existing value", 270), ("incoming", "Incoming value", 270),
+            ("choice", "Resolution", 120),
+        ):
+            tree.heading(column, text=heading)
+            tree.column(column, width=width, stretch=column in ("current", "incoming"))
+        tree.pack(fill="both", expand=True)
+        vertical = ttk.Scrollbar(tree, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=vertical.set)
+        vertical.pack(side="right", fill="y")
+        rows: dict[str, tuple[str, str, str]] = {}
+        resolution_by_row: dict[str, str] = {}
+        skipped_ids: set[str] = set()
+        for conflict_index, conflict in enumerate(conflicts):
+            incoming_id = conflict.get("incoming_id")
+            current_id = conflict.get("current_id")
+            if not incoming_id or not current_id:
+                continue
+            for field_index, (field, label) in enumerate(
+                zip(conflict.get("field_keys", ()), conflict.get("fields", ()))
+            ):
+                values = conflict.get("field_values", {}).get(label, {})
+                iid = f"conflict-{conflict_index}-{field_index}"
+                current_value = json.dumps(values.get("current"), ensure_ascii=False)
+                incoming_value = json.dumps(values.get("selected"), ensure_ascii=False)
+                tree.insert("", "end", iid=iid, values=(
+                    conflict.get("file_name", incoming_id), label,
+                    current_value[:240], incoming_value[:240], "Keep existing",
+                ))
+                rows[iid] = (incoming_id, current_id, field)
+                resolution_by_row[iid] = "current"
+
+        selection_frame = ttk.Frame(frame)
+        selection_frame.pack(fill="x", pady=8)
+        ttk.Label(selection_frame, text="Resolution for selected field:").pack(side="left")
+        choice = tk.StringVar(value="current")
+        chooser = ttk.Combobox(
+            selection_frame, textvariable=choice, state="readonly",
+            values=("current", "incoming", "combine"),
+            width=14,
+        )
+        chooser.pack(side="left", padx=6)
+        choice_labels = {
+            "current": "Keep existing", "incoming": "Accept incoming", "combine": "Combine tags"
+        }
+
+        def apply_choice(all_same_field: bool = False) -> None:
+            selected = tree.selection()
+            if not selected:
+                return
+            value = choice.get()
+            if value == "combine" and rows[selected[0]][2] != "tags":
+                messagebox.showinfo(
+                    "Tags only", "Combining is available only for the tags field.", parent=window
+                )
+                return
+            targets = selected
+            if all_same_field:
+                field = rows[selected[0]][2]
+                targets = tuple(iid for iid, row in rows.items() if row[2] == field)
+            for iid in targets:
+                if value == "combine" and rows[iid][2] != "tags":
+                    continue
+                resolution_by_row[iid] = value
+                values = list(tree.item(iid, "values"))
+                values[4] = choice_labels[value]
+                tree.item(iid, values=values)
+
+        def skip_selected_record() -> None:
+            selected = tree.selection()
+            if not selected:
+                return
+            incoming_id = rows[selected[0]][0]
+            skipped_ids.add(incoming_id)
+            for iid, row in rows.items():
+                if row[0] == incoming_id:
+                    values = list(tree.item(iid, "values"))
+                    values[4] = "Skip record"
+                    tree.item(iid, values=values)
+
+        ttk.Button(
+            selection_frame, text="Apply to selected", command=apply_choice
+        ).pack(side="left", padx=4)
+        ttk.Button(
+            selection_frame, text="Apply to all same field",
+            command=lambda: apply_choice(all_same_field=True),
+        ).pack(side="left", padx=4)
+        ttk.Button(
+            selection_frame, text="Skip selected record", command=skip_selected_record
+        ).pack(side="left", padx=4)
+
+        result_value: list[dict[str, dict[str, Any]] | None] = [None]
+
+        def accept() -> None:
+            decisions: dict[str, dict[str, Any]] = {}
+            for conflict in conflicts:
+                incoming_id = conflict.get("incoming_id")
+                current_id = conflict.get("current_id")
+                if not incoming_id or not current_id:
+                    continue
+                if incoming_id in skipped_ids:
+                    decisions[incoming_id] = {"action": "skip", "target_id": current_id}
+                    continue
+                fields = {
+                    field: resolution_by_row[iid]
+                    for iid, (source_id, _target_id, field) in rows.items()
+                    if source_id == incoming_id
+                }
+                decisions[incoming_id] = {
+                    "action": "update", "target_id": current_id, "fields": fields,
+                }
+            result_value[0] = decisions
+            window.destroy()
+
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x")
+        ttk.Button(buttons, text="Merge selected resolutions", command=accept).pack(
+            side="right", padx=(4, 0)
+        )
+        ttk.Button(buttons, text="Cancel", command=window.destroy).pack(side="right")
+        window.protocol("WM_DELETE_WINDOW", window.destroy)
+        window.grab_set()
+        self.root.wait_window(window)
+        return result_value[0]
+
     def merge_database(self) -> None:
         if getattr(self, "_scan_active", False):
             messagebox.showinfo(
@@ -2954,12 +3148,7 @@ class TextureDatabaseApp:
             )
             return
         if self._active_sqlite_catalog() is not None:
-            messagebox.showinfo(
-                "Merge unavailable",
-                "Database merging is not yet connected to the SQLite working catalog. "
-                "No catalog data was changed.",
-                parent=self.root,
-            )
+            self._merge_sqlite_database()
             return
         if not self._confirm_detail_draft():
             return
@@ -3017,15 +3206,7 @@ class TextureDatabaseApp:
         before = self._catalog_snapshot()
         merge_counts: dict[str, int] | None = None
         try:
-            database_path = getattr(self, "database_path", None)
-            if database_path and database_path.suffix.lower() in (
-                ".ps2tdb", ".sqlite", ".db"
-            ):
-                self.catalog, merge_counts = self._merge_sqlite_import(imported)
-                added = merge_counts["added"]
-                merged = merge_counts["updated"] + merge_counts["skipped"]
-            else:
-                added, merged = self.catalog.merge(imported)
+            added, merged = self.catalog.merge(imported)
         except (OSError, ValueError, sqlite3.Error) as error:
             messagebox.showerror("Could not merge database", str(error), parent=self.root)
             return
@@ -3042,6 +3223,75 @@ class TextureDatabaseApp:
             )
         messagebox.showinfo("Merge complete", summary, parent=self.root)
 
+    def _merge_sqlite_database(self) -> None:
+        if not self._confirm_detail_draft():
+            return
+        filename = filedialog.askopenfilename(
+            title="Choose a database to merge",
+            filetypes=(("Database files", "*.ps2tdb *.sqlite *.db *.json *.csv *.txt *.ps2tdb.json"),
+                       ("All files", "*.*")),
+        )
+        if not filename:
+            return
+        try:
+            with self._staged_sqlite_catalog(filename) as imported:
+                current = self._active_sqlite_catalog()
+                if current is None:
+                    return
+                comparison = current.compare(imported)
+                preview = self._show_database_comparison(comparison)
+                try:
+                    preview.transient(self.root)
+                    preview.wait_visibility()
+                    preview.grab_set()
+                    self.root.wait_window(preview)
+                finally:
+                    if preview.winfo_exists():
+                        preview.destroy()
+                if getattr(self, "_scan_active", False):
+                    messagebox.showinfo(
+                        "Scan in progress", "Wait for the folder scan before merging.",
+                        parent=self.root,
+                    )
+                    return
+                if not messagebox.askyesno(
+                    "Confirm database merge",
+                    "Merge safe additions and unchanged records, then review metadata conflicts? "
+                    "Ambiguous records will remain unresolved. The selected source will not be "
+                    "modified, and a recoverable SQLite backup will be created before changes.",
+                    parent=self.root,
+                ):
+                    return
+                choices = self._resolve_sqlite_merge_conflicts(comparison)
+                if choices is None:
+                    return
+                merge_counts, backup = self._merge_sqlite_import(imported, choices)
+        except (OSError, ValueError, sqlite3.Error, json.JSONDecodeError, csv.Error, TypeError) as error:
+            messagebox.showerror("Could not merge database", str(error), parent=self.root)
+            return
+
+        self.table.selection_remove(*self.table.selection())
+        self.clear_details()
+        self.folder_picker.set("")
+        self.refresh()
+        explicitly_skipped = sum(
+            choice.get("action") == "skip" for choice in choices.values()
+        )
+        unchanged = max(0, merge_counts["skipped"] - explicitly_skipped)
+        skipped = explicitly_skipped + comparison.get("ambiguous_count", 0)
+        messagebox.showinfo(
+            "Merge complete",
+            f"Added: {merge_counts['added']}\n"
+            f"Updated: {merge_counts['updated']}\n"
+            f"Unchanged: {unchanged}\n"
+            f"Skipped: {skipped}\n"
+            f"Conflicting records reviewed: {comparison.get('different_count', 0)}\n"
+            f"Unresolved: {merge_counts['unresolved']}\n"
+            "Rejected: 0\n\n"
+            f"Backup: {backup}",
+            parent=self.root,
+        )
+
     def compare_database(self) -> None:
         filename = filedialog.askopenfilename(
             title="Choose a database to compare",
@@ -3049,6 +3299,15 @@ class TextureDatabaseApp:
                        ("All files", "*.*")),
         )
         if not filename:
+            return
+        if self._active_sqlite_catalog() is not None:
+            try:
+                with self._staged_sqlite_catalog(filename) as other:
+                    result = self.sqlite_catalog.compare(other)
+            except (OSError, ValueError, sqlite3.Error, json.JSONDecodeError, csv.Error) as error:
+                messagebox.showerror("Could not compare database", str(error))
+                return
+            self._show_database_comparison(result)
             return
         try:
             other = self._load_catalog_contribution(filename)
@@ -3089,6 +3348,7 @@ class TextureDatabaseApp:
                 f'Textures only in the selected database: {result["new_count"]}',
                 f'Matching textures: {result["shared_count"]}',
                 f'Matching textures with metadata differences: {result["different_count"]}',
+                f'Ambiguous matches: {result.get("ambiguous_count", 0)}',
                 "", "New textures:",
             )
             for entry in result["new_textures"]:
@@ -3122,6 +3382,28 @@ class TextureDatabaseApp:
                             yield f"      {label}: {value}"
             if not result["differences"]:
                 yield "  (None)"
+            yield ""
+            yield "Ambiguous or unresolved matches:"
+            for entry in result.get("ambiguous", []):
+                yield (
+                    f'  {entry.get("game", "")}: {entry.get("file_name", "")} — '
+                    f'{entry.get("reason", "unresolved")}'
+                )
+                incoming_release = entry.get("incoming_release", {})
+                current_releases = entry.get("current_releases", [])
+                if current_releases:
+                    yield f"    Existing release candidates: {len(current_releases)}"
+                    for release in current_releases:
+                        yield "      " + json.dumps(release, ensure_ascii=False)
+                if incoming_release:
+                    yield "    Incoming release: " + json.dumps(
+                        incoming_release, ensure_ascii=False
+                    )
+            if not result.get("ambiguous"):
+                yield "  (None)"
+            if result.get("details_truncated"):
+                yield ""
+                yield "Details are capped; counts above include records not listed here."
 
         text.insert("1.0", "\n".join(lines()))
         text.configure(state="disabled")
