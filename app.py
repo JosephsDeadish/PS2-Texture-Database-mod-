@@ -3610,6 +3610,7 @@ class TextureDatabaseApp:
         fields.pack_forget()
         organization.pack_forget()
         self._encyclopedia_search(reset=True)
+        self._encyclopedia_clean_editor_state = self._encyclopedia_editor_state()
         if self._active_sqlite_catalog() is not None:
             self._encyclopedia_update_related_choices()
 
@@ -3673,8 +3674,12 @@ class TextureDatabaseApp:
 
     def _encyclopedia_visit_history(self, index: int) -> None:
         entity_id = self._encyclopedia_navigation[index]
+        if not self._encyclopedia_confirm_editor_changes():
+            return
         del self._encyclopedia_navigation[index:]
-        self._encyclopedia_open_entity(entity_id, remember=False)
+        self._encyclopedia_open_entity(
+            entity_id, remember=False, confirm_editor_changes=False,
+        )
 
     def _encyclopedia_window_destroyed(self, event: Any) -> None:
         if event.widget is getattr(self, "_encyclopedia_window", None):
@@ -3767,7 +3772,37 @@ class TextureDatabaseApp:
             return
         self._encyclopedia_open_entity(self._encyclopedia_entities[selection[0]]["id"])
 
-    def _encyclopedia_open_entity(self, entity_id: str, *, remember: bool = True) -> None:
+    def _encyclopedia_editor_state(self) -> tuple[str, ...]:
+        return tuple(
+            variable.get() for variable in (
+                self._encyclopedia_name,
+                self._encyclopedia_type,
+                self._encyclopedia_description,
+                self._encyclopedia_aliases,
+                self._encyclopedia_game,
+            )
+        )
+
+    def _encyclopedia_editor_dirty(self) -> bool:
+        clean_state = getattr(self, "_encyclopedia_clean_editor_state", None)
+        return clean_state is not None and self._encyclopedia_editor_state() != clean_state
+
+    def _encyclopedia_confirm_editor_changes(self) -> bool:
+        if not self._encyclopedia_editor_dirty():
+            return True
+        choice = messagebox.askyesnocancel(
+            "Unsaved entity changes",
+            "Save changes to this entity before navigating?",
+            parent=self.root,
+        )
+        if choice is None:
+            return False
+        return self._encyclopedia_save() if choice else True
+
+    def _encyclopedia_open_entity(
+        self, entity_id: str, *, remember: bool = True,
+        confirm_editor_changes: bool = True,
+    ) -> None:
         database = self._active_sqlite_catalog()
         if database is None:
             return
@@ -3775,6 +3810,17 @@ class TextureDatabaseApp:
         if entity is None:
             return
         previous = self._encyclopedia_entity_id
+        if confirm_editor_changes and not self._encyclopedia_confirm_editor_changes():
+            if previous is not None:
+                index = next(
+                    (i for i, item in enumerate(self._encyclopedia_entities)
+                     if item["id"] == previous),
+                    None,
+                )
+                if index is not None:
+                    self._encyclopedia_list.selection_clear(0, "end")
+                    self._encyclopedia_list.selection_set(index)
+            return
         if remember and previous is not None and previous != entity_id:
             self._encyclopedia_navigation.append(previous)
             del self._encyclopedia_navigation[:-100]
@@ -3809,6 +3855,7 @@ class TextureDatabaseApp:
         self._encyclopedia_context.set("All uses")
         self._encyclopedia_load_collection(reset=True)
         self._encyclopedia_update_breadcrumbs()
+        self._encyclopedia_clean_editor_state = self._encyclopedia_editor_state()
 
     def export_selected_entity(self) -> None:
         database = self._active_sqlite_catalog()
@@ -3915,9 +3962,16 @@ class TextureDatabaseApp:
 
     def _encyclopedia_go_back(self) -> None:
         if self._encyclopedia_navigation:
-            self._encyclopedia_open_entity(self._encyclopedia_navigation.pop(), remember=False)
+            if not self._encyclopedia_confirm_editor_changes():
+                return
+            entity_id = self._encyclopedia_navigation.pop()
+            self._encyclopedia_open_entity(
+                entity_id, remember=False, confirm_editor_changes=False,
+            )
 
     def _encyclopedia_new(self) -> None:
+        if not self._encyclopedia_confirm_editor_changes():
+            return
         self._encyclopedia_entity_id = None
         self._encyclopedia_summary.set("New entity")
         if not self._encyclopedia_editing:
@@ -3944,6 +3998,7 @@ class TextureDatabaseApp:
         self._set_preview_canvas_text(
             self._encyclopedia_preview, "Select a linked texture."
         )
+        self._encyclopedia_clean_editor_state = self._encyclopedia_editor_state()
 
     def _encyclopedia_selected_game_identity(self) -> tuple[str, str] | None:
         choice = self._encyclopedia_game.get()
@@ -3951,10 +4006,10 @@ class TextureDatabaseApp:
             return None
         return self._encyclopedia_game_identities.get(choice)
 
-    def _encyclopedia_save(self) -> None:
+    def _encyclopedia_save(self) -> bool:
         database = self._active_sqlite_catalog()
         if database is None:
-            return
+            return False
         name = self._encyclopedia_name.get().strip()
         entity_type = self._encyclopedia_type.get().strip() or "Other"
         aliases = self._encyclopedia_aliases.get().split(",")
@@ -3985,8 +4040,11 @@ class TextureDatabaseApp:
             )
             self._encyclopedia_load_collection(reset=True)
             self.refresh()
+            self._encyclopedia_clean_editor_state = self._encyclopedia_editor_state()
+            return True
         except (ValueError, sqlite3.Error) as error:
             messagebox.showerror("Could not save entity", str(error), parent=self.root)
+            return False
 
     def _encyclopedia_assign_category(self) -> None:
         database = self._active_sqlite_catalog()

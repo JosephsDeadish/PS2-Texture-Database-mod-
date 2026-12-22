@@ -2704,6 +2704,41 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.assertEqual(self.window.detail_vars["description"].get(), "Unsaved edit")
         self.assertEqual(database.get_texture("first")["description"], "Original description")
 
+    def test_entity_navigation_preserves_or_resolves_unsaved_entity_edits(self):
+        database = self.window.sqlite_catalog
+        first = database.create_entity("First place", "Location")
+        second = database.create_entity("Second place", "Location")
+        self.window.open_encyclopedia()
+        self.window._encyclopedia_open_entity(first)
+
+        self.window._encyclopedia_description.set("Pending description")
+        with patch.object(app.messagebox, "askyesnocancel", return_value=None):
+            self.window._encyclopedia_open_entity(second)
+        self.assertEqual(self.window._encyclopedia_entity_id, first)
+        self.assertEqual(self.window._encyclopedia_description.get(), "Pending description")
+        self.assertEqual(database.get_entity(first)["description"], "")
+
+        with patch.object(app.messagebox, "askyesnocancel", return_value=True):
+            self.window._encyclopedia_open_entity(second)
+        self.assertEqual(self.window._encyclopedia_entity_id, second)
+        self.assertEqual(database.get_entity(first)["description"], "Pending description")
+
+        self.window._encyclopedia_name.set("Unsaved replacement name")
+        with patch.object(app.messagebox, "askyesnocancel", return_value=False):
+            self.window._encyclopedia_open_entity(first)
+        self.assertEqual(self.window._encyclopedia_entity_id, first)
+        self.assertEqual(database.get_entity(second)["name"], "Second place")
+
+        self.window._encyclopedia_new()
+        self.window._encyclopedia_name.set("Unsaved new place")
+        with patch.object(app.messagebox, "askyesnocancel", return_value=None):
+            self.window._encyclopedia_open_entity(second)
+        self.assertIsNone(self.window._encyclopedia_entity_id)
+        with patch.object(app.messagebox, "askyesnocancel", return_value=False):
+            self.window._encyclopedia_open_entity(second)
+        self.assertEqual(self.window._encyclopedia_entity_id, second)
+        self.assertEqual(database.search_entities("Unsaved new place")[1], 0)
+
     def test_related_navigation_distinguishes_duplicate_entity_names(self):
         database = self.window.sqlite_catalog
         parent = database.create_entity("Region", "Location")
