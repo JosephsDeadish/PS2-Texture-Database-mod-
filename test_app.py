@@ -161,6 +161,89 @@ class ReadableReportTests(unittest.TestCase):
 
 
 class TextureCatalogTests(unittest.TestCase):
+    def test_open_database_migrates_existing_legacy_file_without_tk(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "legacy.json"
+            original = TextureCatalog([{
+                "game": "Game",
+                "path": "texture.png",
+                "pcsx2_identifier": "preserved-target",
+                "description": "Original",
+            }])
+            original.save(source)
+            original_bytes = source.read_bytes()
+
+            window = app.TextureDatabaseApp.__new__(app.TextureDatabaseApp)
+            window._scan_active = False
+            window.catalog = TextureCatalog()
+            window._confirm_detail_draft = Mock(return_value=True)
+            window.confirm_replace_catalog = Mock(return_value=True)
+            window.root = Mock()
+            window._catalog_snapshot = Mock(return_value=([], []))
+            window.refresh = Mock()
+            window._undo_history = []
+            window._detail_id = None
+            dialogs = SimpleNamespace(askopenfilename=Mock(return_value=str(source)))
+            messages = SimpleNamespace(showinfo=Mock(), showerror=Mock())
+            with patch.object(app, "filedialog", dialogs), patch.object(app, "messagebox", messages):
+                window.open_database()
+
+            self.assertEqual(window.database_path, source.with_suffix(".ps2tdb"))
+            self.assertEqual(source.read_bytes(), original_bytes)
+            self.assertEqual(source.with_suffix(".json.bak").read_bytes(), original_bytes)
+            self.assertEqual(window.catalog.textures[0]["pcsx2_identifier"], "preserved-target")
+            messages.showerror.assert_not_called()
+            messages.showinfo.assert_called_once()
+
+    def test_sqlite_gui_merge_uses_transactional_merge_and_preserves_backup(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            destination = Path(temporary) / "catalog.ps2tdb"
+            current = TextureCatalog([{
+                "id": "current",
+                "game": "Game",
+                "game_serial": "SLUS-12345",
+                "file_name": "same.png",
+                "pcsx2_identifier": "same-target",
+                "path": "old.png",
+                "description": "Original",
+            }])
+            current.save(destination)
+            imported = TextureCatalog([
+                {
+                    "id": "incoming-conflict",
+                    "game": "Game",
+                    "game_serial": "SLUS-12345",
+                    "file_name": "same.png",
+                    "pcsx2_identifier": "same-target",
+                    "path": "new.png",
+                    "description": "Incoming",
+                },
+                {
+                    "id": "new-record",
+                    "game": "Other",
+                    "file_name": "new.png",
+                    "pcsx2_identifier": "new-target",
+                    "path": "new2.png",
+                },
+            ])
+            window = app.TextureDatabaseApp.__new__(app.TextureDatabaseApp)
+            window.catalog = current
+            window.database_path = destination
+            merged, counts = window._merge_sqlite_import(imported)
+            self.assertEqual(counts["added"], 1)
+            self.assertEqual(counts["unresolved"], 1)
+            self.assertEqual(merged._index[app._entry_key(current.textures[0])]["description"],
+                             "Original")
+            backups = list(Path(temporary).glob("catalog.ps2tdb.pre-merge-*.bak"))
+            self.assertEqual(len(backups), 1)
+            with app.SQLiteCatalog(backups[0]) as backup:
+                self.assertEqual(backup.table_count("textures"), 1)
+                self.assertEqual(
+                    backup.search(limit=1)[0]["description"], "Original"
+                )
+            with app.SQLiteCatalog(destination) as database:
+                self.assertEqual(database.table_count("textures"), 2)
+
     def test_sqlite_catalog_save_and_load_round_trip(self):
         catalog = TextureCatalog([{
             "id": "sqlite-roundtrip",

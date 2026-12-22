@@ -2416,6 +2416,28 @@ class TextureDatabaseApp:
             return
         messagebox.showinfo("Backup saved", f"Saved a backup copy to:\n{filename}", parent=self.root)
 
+    def _merge_sqlite_import(self, imported: "TextureCatalog") -> tuple["TextureCatalog", dict[str, int]]:
+        if self.database_path is None:
+            raise ValueError("A saved SQLite database is required for transactional merging.")
+        destination = self.database_path
+        with tempfile.TemporaryDirectory(prefix="ps2tdb-merge-") as temporary:
+            temporary_path = Path(temporary)
+            current_source = temporary_path / "current.ps2tdb"
+            incoming_source = temporary_path / "incoming.ps2tdb"
+            self.catalog.save(current_source)
+            imported.save(incoming_source)
+            with SQLiteCatalog(current_source) as current, SQLiteCatalog(incoming_source) as source:
+                counts = current.merge_from(source)
+                backup = destination.with_name(
+                    f"{destination.name}.pre-merge-{uuid.uuid4().hex[:12]}.bak"
+                )
+                if destination.exists():
+                    with SQLiteCatalog(destination) as existing:
+                        existing.backup_to(backup)
+                current.backup_to(destination)
+            merged = TextureCatalog.load(destination)
+        return merged, counts
+
     def confirm_replace_catalog(self) -> bool:
         if not self._confirm_detail_draft():
             return False
@@ -2504,16 +2526,31 @@ class TextureDatabaseApp:
             )
             return
         before = self._catalog_snapshot()
-        added, merged = self.catalog.merge(imported)
+        merge_counts: dict[str, int] | None = None
+        try:
+            if self.database_path and self.database_path.suffix.lower() in (
+                ".ps2tdb", ".sqlite", ".db"
+            ):
+                self.catalog, merge_counts = self._merge_sqlite_import(imported)
+                added = merge_counts["added"]
+                merged = merge_counts["updated"] + merge_counts["skipped"]
+            else:
+                added, merged = self.catalog.merge(imported)
+        except (OSError, ValueError, sqlite3.Error) as error:
+            messagebox.showerror("Could not merge database", str(error), parent=self.root)
+            return
         self._record_undo("merge database", before)
         self.table.selection_remove(*self.table.selection())
         self.clear_details()
         self.folder_picker.set("")
         self.refresh()
-        messagebox.showinfo(
-            "Merge complete",
-            f"Added {added} textures; combined details for {merged} matching textures.",
-        )
+        summary = f"Added {added} textures; applied or skipped {merged} matching records."
+        if merge_counts is not None:
+            summary += (
+                f"\nUnresolved conflicts or ambiguities: {merge_counts['unresolved']}."
+                "\nExisting SQLite catalog was backed up before replacement."
+            )
+        messagebox.showinfo("Merge complete", summary, parent=self.root)
 
     def compare_database(self) -> None:
         filename = filedialog.askopenfilename(
