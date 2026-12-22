@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 MANIFEST_VERSION = 1
 HASH_FIELDS = (
     "file_sha256",
@@ -263,14 +263,25 @@ class SQLiteCatalog:
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
-        self.connection.execute("BEGIN IMMEDIATE")
+        savepoint = f"catalog_{uuid.uuid4().hex}"
+        nested = self.connection.in_transaction
+        self.connection.execute(
+            f"SAVEPOINT {savepoint}" if nested else "BEGIN IMMEDIATE"
+        )
         try:
             yield self.connection
         except BaseException:
-            self.connection.rollback()
+            if nested:
+                self.connection.execute(f"ROLLBACK TO {savepoint}")
+                self.connection.execute(f"RELEASE {savepoint}")
+            else:
+                self.connection.rollback()
             raise
         else:
-            self.connection.commit()
+            if nested:
+                self.connection.execute(f"RELEASE {savepoint}")
+            else:
+                self.connection.commit()
 
     def _initialize(self) -> None:
         version = self.connection.execute("PRAGMA user_version").fetchone()[0]
@@ -285,6 +296,9 @@ class SQLiteCatalog:
         if version == 3:
             self._migrate_v3_to_v4()
             version = 4
+        if version == 4:
+            self._migrate_v4_to_v5()
+            version = 5
         if version == SCHEMA_VERSION:
             self._validate_schema()
             self.fts5_available = self._enable_fts and self._has_fts()
@@ -402,6 +416,7 @@ class SQLiteCatalog:
         except sqlite3.Error:
             self.connection.rollback()
             raise
+        self._migrate_v4_to_v5()
         self.fts5_available = self._create_fts() if self._enable_fts else False
 
     def _migrate_v1_to_v2(self) -> None:
@@ -449,6 +464,177 @@ class SQLiteCatalog:
         except sqlite3.Error as error:
             raise ValueError("Could not migrate SQLite catalog schema version 3 to 4.") from error
 
+    def _migrate_v4_to_v5(self) -> None:
+        try:
+            self._validate_schema(schema_version=4)
+            with self.transaction() as connection:
+                self._create_entity_schema(connection)
+                connection.execute("PRAGMA user_version = 5")
+        except sqlite3.Error as error:
+            raise ValueError("Could not migrate SQLite catalog schema version 4 to 5.") from error
+
+    @staticmethod
+    def _create_entity_schema(connection: sqlite3.Connection) -> None:
+        statements = (
+            """CREATE TABLE entity_types(
+                   id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                   description TEXT NOT NULL DEFAULT '', is_custom INTEGER NOT NULL DEFAULT 1
+                     CHECK(is_custom IN (0,1)))""",
+            """CREATE TABLE texture_roles(
+                   id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                   description TEXT NOT NULL DEFAULT '', is_custom INTEGER NOT NULL DEFAULT 1
+                     CHECK(is_custom IN (0,1)))""",
+            """CREATE TABLE categories(
+                   id TEXT PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE,
+                   parent_id TEXT REFERENCES categories(id) ON DELETE RESTRICT,
+                   description TEXT NOT NULL DEFAULT '', is_custom INTEGER NOT NULL DEFAULT 1
+                     CHECK(is_custom IN (0,1)),
+                   UNIQUE(name, parent_id))""",
+            """CREATE INDEX categories_parent_idx ON categories(parent_id, name COLLATE NOCASE)""",
+            """CREATE TABLE entities(
+                   id TEXT PRIMARY KEY,
+                   entity_type_id TEXT NOT NULL REFERENCES entity_types(id),
+                   name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+                   confirmation_status TEXT NOT NULL DEFAULT 'unverified'
+                     CHECK(confirmation_status IN ('confirmed','suggested','unverified')),
+                   metadata_json TEXT NOT NULL DEFAULT '{}',
+                   contributor_id TEXT REFERENCES contributors(id) ON DELETE SET NULL,
+                   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""",
+            """CREATE INDEX entities_name_idx ON entities(name COLLATE NOCASE, id)""",
+            """CREATE TABLE entity_aliases(
+                   entity_id TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+                   alias TEXT NOT NULL, normalized_alias TEXT NOT NULL,
+                   PRIMARY KEY(entity_id, normalized_alias))""",
+            """CREATE INDEX entity_aliases_name_idx ON entity_aliases(normalized_alias, entity_id)""",
+            """CREATE TABLE entity_games(
+                   entity_id TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+                   game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE,
+                   PRIMARY KEY(entity_id, game_id))""",
+            """CREATE INDEX entity_games_game_idx ON entity_games(game_id, entity_id)""",
+            """CREATE TABLE entity_relation_types(
+                   name TEXT PRIMARY KEY COLLATE NOCASE, hierarchical INTEGER NOT NULL DEFAULT 0
+                     CHECK(hierarchical IN (0,1)),
+                   is_custom INTEGER NOT NULL DEFAULT 1 CHECK(is_custom IN (0,1)))""",
+            """CREATE TABLE entity_relationships(
+                   source_entity_id TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+                   target_entity_id TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+                   relation_type TEXT NOT NULL COLLATE NOCASE
+                     REFERENCES entity_relation_types(name),
+                   metadata_json TEXT NOT NULL DEFAULT '{}',
+                   PRIMARY KEY(source_entity_id, target_entity_id, relation_type),
+                   CHECK(source_entity_id != target_entity_id))""",
+            """CREATE INDEX entity_relationships_target_idx
+                   ON entity_relationships(target_entity_id, relation_type)""",
+            """CREATE TABLE texture_entity_associations(
+                   id TEXT PRIMARY KEY,
+                   texture_id TEXT NOT NULL REFERENCES textures(id) ON DELETE CASCADE,
+                   entity_id TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+                   role_id TEXT NOT NULL REFERENCES texture_roles(id),
+                   usage_context TEXT NOT NULL DEFAULT '',
+                   confirmation_status TEXT NOT NULL DEFAULT 'unverified'
+                     CHECK(confirmation_status IN ('confirmed','suggested','unverified')),
+                   metadata_json TEXT NOT NULL DEFAULT '{}',
+                   contributor_id TEXT REFERENCES contributors(id) ON DELETE SET NULL,
+                   UNIQUE(texture_id, entity_id, role_id, usage_context))""",
+            """CREATE INDEX texture_entity_entity_idx
+                   ON texture_entity_associations(entity_id, texture_id)""",
+            """CREATE INDEX texture_entity_role_idx
+                   ON texture_entity_associations(role_id, usage_context, texture_id)""",
+            """CREATE TABLE texture_categories(
+                   texture_id TEXT NOT NULL REFERENCES textures(id) ON DELETE CASCADE,
+                   category_id TEXT NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
+                   confirmation_status TEXT NOT NULL DEFAULT 'unverified'
+                     CHECK(confirmation_status IN ('confirmed','suggested','unverified')),
+                   contributor_id TEXT REFERENCES contributors(id) ON DELETE SET NULL,
+                   PRIMARY KEY(texture_id, category_id))""",
+            """CREATE INDEX texture_categories_category_idx
+                   ON texture_categories(category_id, texture_id)""",
+            """CREATE TABLE entity_categories(
+                   entity_id TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+                   category_id TEXT NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
+                   PRIMARY KEY(entity_id, category_id))""",
+            """CREATE TABLE entity_search_terms(
+                   entity_id TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+                   term TEXT NOT NULL, PRIMARY KEY(entity_id, term))""",
+            """CREATE INDEX entity_search_terms_term_idx ON entity_search_terms(term, entity_id)""",
+            """CREATE TABLE entity_revisions(
+                   id INTEGER PRIMARY KEY,
+                   entity_id TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+                   contributor_id TEXT REFERENCES contributors(id) ON DELETE SET NULL,
+                   revision INTEGER NOT NULL,
+                   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                   payload_json TEXT NOT NULL,
+                   confirmation_status TEXT NOT NULL DEFAULT 'unverified',
+                   UNIQUE(entity_id, revision))""",
+        )
+        for statement in statements:
+            connection.execute(statement)
+
+        for name in (
+            "Location", "Character", "Building", "Object", "Creature", "Terrain",
+            "Vegetation", "Effect", "Interface", "Collection", "Other",
+        ):
+            connection.execute(
+                "INSERT INTO entity_types(id,name,is_custom) VALUES(?,?,0)",
+                ("builtin:" + name.casefold(), name),
+            )
+        for name in (
+            "Unspecified", "Full body atlas", "Head", "Face", "Eyes", "Hair", "Limbs",
+            "Wings", "Tail", "Clothing", "Object atlas", "Environment atlas", "Sprite atlas",
+            "Roof", "Wall", "Floor", "Ceiling", "Door", "Window", "Furniture", "Ground",
+            "Surface detail", "Alpha mask", "Transparency mask", "Lightmap", "Shadow",
+            "Reflection", "Highlight", "Decal", "Detail overlay", "Animation frame", "Unknown",
+        ):
+            connection.execute(
+                "INSERT INTO texture_roles(id,name,is_custom) VALUES(?,?,0)",
+                ("builtin:" + name.casefold().replace(" ", "-"), name),
+            )
+        categories = (
+            ("locations", "Locations", None),
+            ("location.regions", "Regions", "locations"),
+            ("location.worlds", "Worlds", "locations"),
+            ("location.levels", "Levels", "locations"),
+            ("location.towns", "Towns", "locations"),
+            ("location.rooms", "Rooms", "locations"),
+            ("characters", "Characters", None),
+            ("character.playable", "Playable characters", "characters"),
+            ("character.npc", "NPCs", "characters"),
+            ("character.enemies", "Enemies", "characters"),
+            ("buildings", "Buildings", None),
+            ("building.houses", "Houses", "buildings"),
+            ("building.interior", "Interiors", "buildings"),
+            ("building.exterior", "Exteriors", "buildings"),
+            ("architecture", "Architecture", None),
+            ("environment", "Environment", None),
+            ("environment.terrain", "Terrain", "environment"),
+            ("environment.vegetation", "Vegetation", "environment"),
+            ("objects", "Objects and props", None),
+            ("equipment", "Equipment", None),
+            ("effects", "Effects", None),
+            ("interface", "User interface", None),
+            ("lighting", "Lighting and special-purpose", None),
+            ("animation", "Animation and cinematics", None),
+            ("misc", "Miscellaneous", None),
+            ("misc.unknown", "Unknown / unclassified", "misc"),
+        )
+        category_ids = {key: f"builtin:{key}" for key, _, _ in categories}
+        for key, name, parent in categories:
+            connection.execute(
+                "INSERT INTO categories(id,name,parent_id,is_custom) VALUES(?,?,?,0)",
+                (category_ids[key], name, category_ids.get(parent)),
+            )
+        relation_types = (
+            ("located within", 1), ("part of", 1), ("contains", 1),
+            ("interior of", 1), ("exterior of", 1), ("used in", 0),
+            ("associated with", 0), ("owned by", 0), ("shared with", 0),
+            ("variant of", 0), ("replacement for", 0),
+            ("animation frame of", 0), ("related to", 0),
+        )
+        connection.executemany(
+            "INSERT INTO entity_relation_types(name,hierarchical,is_custom) VALUES(?,?,0)",
+            relation_types,
+        )
+
     def _validate_schema(self, schema_version: int = SCHEMA_VERSION) -> None:
         expected = {
             "games": {"id", "title", "disc_serial", "executable_crc", "region", "revision"},
@@ -475,6 +661,35 @@ class SQLiteCatalog:
                 "payload_json", "moderation_status",
             },
         }
+        if schema_version >= 5:
+            expected.update({
+                "entity_types": {"id", "name", "description", "is_custom"},
+                "texture_roles": {"id", "name", "description", "is_custom"},
+                "categories": {"id", "name", "parent_id", "description", "is_custom"},
+                "entities": {
+                    "id", "entity_type_id", "name", "description", "confirmation_status",
+                    "metadata_json", "contributor_id", "created_at",
+                },
+                "entity_aliases": {"entity_id", "alias", "normalized_alias"},
+                "entity_games": {"entity_id", "game_id"},
+                "entity_relation_types": {"name", "hierarchical", "is_custom"},
+                "entity_relationships": {
+                    "source_entity_id", "target_entity_id", "relation_type", "metadata_json",
+                },
+                "texture_entity_associations": {
+                    "id", "texture_id", "entity_id", "role_id", "usage_context",
+                    "confirmation_status", "metadata_json", "contributor_id",
+                },
+                "texture_categories": {
+                    "texture_id", "category_id", "confirmation_status", "contributor_id",
+                },
+                "entity_categories": {"entity_id", "category_id"},
+                "entity_search_terms": {"entity_id", "term"},
+                "entity_revisions": {
+                    "id", "entity_id", "contributor_id", "revision", "created_at",
+                    "payload_json", "confirmation_status",
+                },
+            })
         if schema_version == 1:
             expected["textures"].discard("local_path_key")
         if schema_version < 4:
@@ -492,6 +707,24 @@ class SQLiteCatalog:
                 raise ValueError("SQLite catalog schema is missing the local path key index.")
         if schema_version >= 3 and "textures_replacement_target_idx" not in indexes:
             raise ValueError("SQLite catalog schema is missing the replacement target index.")
+        if schema_version >= 5:
+            required_indexes = {
+                "categories_parent_idx",
+                "entity_aliases_name_idx",
+                "entity_games_game_idx",
+                "entity_relationships_target_idx",
+                "texture_entity_entity_idx",
+                "texture_entity_role_idx",
+                "texture_categories_category_idx",
+                "entity_search_terms_term_idx",
+            }
+            existing_indexes = {
+                row["name"] for row in self.connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index'"
+                )
+            }
+            if not required_indexes.issubset(existing_indexes):
+                raise ValueError("SQLite catalog schema is missing encyclopedia search indexes.")
 
     def _has_fts(self) -> bool:
         row = self.connection.execute(
@@ -786,6 +1019,676 @@ class SQLiteCatalog:
                 (name, name),
             )
             return cursor.rowcount > 0
+
+    def entity_types(self) -> list[dict[str, Any]]:
+        return [
+            dict(row) for row in self.connection.execute(
+                "SELECT id,name,description,is_custom FROM entity_types "
+                "ORDER BY name COLLATE NOCASE"
+            )
+        ]
+
+    def add_entity_type(self, name: str, description: str = "") -> str:
+        clean_name = str(name).strip()
+        if not clean_name:
+            raise ValueError("Entity type names must not be blank.")
+        existing = self.connection.execute(
+            "SELECT id FROM entity_types WHERE name=? COLLATE NOCASE", (clean_name,)
+        ).fetchone()
+        if existing:
+            return existing["id"]
+        identifier = uuid.uuid4().hex
+        with self.transaction() as connection:
+            connection.execute(
+                "INSERT INTO entity_types(id,name,description,is_custom) VALUES(?,?,?,1)",
+                (identifier, clean_name, str(description).strip()),
+            )
+        return identifier
+
+    def texture_roles(self) -> list[dict[str, Any]]:
+        return [
+            dict(row) for row in self.connection.execute(
+                "SELECT id,name,description,is_custom FROM texture_roles "
+                "ORDER BY name COLLATE NOCASE"
+            )
+        ]
+
+    def add_texture_role(self, name: str, description: str = "") -> str:
+        clean_name = str(name).strip()
+        if not clean_name:
+            raise ValueError("Texture role names must not be blank.")
+        existing = self.connection.execute(
+            "SELECT id FROM texture_roles WHERE name=? COLLATE NOCASE", (clean_name,)
+        ).fetchone()
+        if existing:
+            return existing["id"]
+        identifier = uuid.uuid4().hex
+        with self.transaction() as connection:
+            connection.execute(
+                "INSERT INTO texture_roles(id,name,description,is_custom) VALUES(?,?,?,1)",
+                (identifier, clean_name, str(description).strip()),
+            )
+        return identifier
+
+    def categories(self) -> list[dict[str, Any]]:
+        return [
+            dict(row) for row in self.connection.execute(
+                """SELECT c.id,c.name,c.parent_id,c.description,c.is_custom,
+                          p.name AS parent_name
+                   FROM categories c LEFT JOIN categories p ON p.id=c.parent_id
+                   ORDER BY COALESCE(p.name,'' ) COLLATE NOCASE, c.name COLLATE NOCASE"""
+            )
+        ]
+
+    def add_category(
+        self, name: str, parent_id: str | None = None, description: str = ""
+    ) -> str:
+        clean_name = str(name).strip()
+        if not clean_name:
+            raise ValueError("Category names must not be blank.")
+        if parent_id and not self.connection.execute(
+            "SELECT 1 FROM categories WHERE id=?", (parent_id,)
+        ).fetchone():
+            raise ValueError("The parent category no longer exists.")
+        existing = self.connection.execute(
+            "SELECT id FROM categories WHERE name=? COLLATE NOCASE "
+            "AND parent_id IS ?",
+            (clean_name, parent_id),
+        ).fetchone()
+        if existing:
+            return existing["id"]
+        identifier = uuid.uuid4().hex
+        with self.transaction() as connection:
+            connection.execute(
+                "INSERT INTO categories(id,name,parent_id,description,is_custom) "
+                "VALUES(?,?,?,?,1)",
+                (identifier, clean_name, parent_id, str(description).strip()),
+            )
+        return identifier
+
+    def rename_category(self, category_id: str, name: str) -> bool:
+        clean_name = str(name).strip()
+        if not clean_name:
+            raise ValueError("Category names must not be blank.")
+        with self.transaction() as connection:
+            row = connection.execute(
+                "SELECT parent_id,name FROM categories WHERE id=?", (category_id,)
+            ).fetchone()
+            if row is None:
+                raise ValueError("The category no longer exists.")
+            if row["name"] == clean_name:
+                return False
+            collision = connection.execute(
+                "SELECT 1 FROM categories WHERE name=? COLLATE NOCASE "
+                "AND parent_id IS ? AND id!=?",
+                (clean_name, row["parent_id"], category_id),
+            ).fetchone()
+            if collision:
+                raise ValueError("A sibling category already has that name.")
+            connection.execute(
+                "UPDATE categories SET name=? WHERE id=?", (clean_name, category_id)
+            )
+            return True
+
+    def merge_categories(self, source_id: str, target_id: str) -> int:
+        if source_id == target_id:
+            return 0
+        with self.transaction() as connection:
+            if not connection.execute(
+                "SELECT 1 FROM categories WHERE id=?", (target_id,)
+            ).fetchone():
+                raise ValueError("The destination category no longer exists.")
+            source = connection.execute(
+                "SELECT id,parent_id FROM categories WHERE id=?", (source_id,)
+            ).fetchone()
+            if source is None:
+                raise ValueError("The source category no longer exists.")
+            descendants = connection.execute(
+                """WITH RECURSIVE tree(id) AS (
+                       SELECT id FROM categories WHERE id=?
+                       UNION
+                       SELECT c.id FROM categories c JOIN tree t ON c.parent_id=t.id
+                   ) SELECT 1 FROM tree WHERE id=? LIMIT 1""",
+                (source_id, target_id),
+            ).fetchone()
+            if descendants:
+                raise ValueError("A category cannot be merged into its own descendant.")
+            connection.execute(
+                """INSERT OR IGNORE INTO texture_categories(
+                       texture_id,category_id,confirmation_status,contributor_id
+                   ) SELECT texture_id,?,confirmation_status,contributor_id
+                     FROM texture_categories WHERE category_id=?""",
+                (target_id, source_id),
+            )
+            connection.execute(
+                "INSERT OR IGNORE INTO entity_categories(entity_id,category_id) "
+                "SELECT entity_id,? FROM entity_categories WHERE category_id=?",
+                (target_id, source_id),
+            )
+            connection.execute(
+                "UPDATE categories SET parent_id=? WHERE parent_id=?",
+                (target_id, source_id),
+            )
+            connection.execute("DELETE FROM categories WHERE id=?", (source_id,))
+            return 1
+
+    def set_texture_category(
+        self, texture_id: str, category_id: str, *,
+        confirmation_status: str = "confirmed",
+        contributor_id: str | None = None,
+    ) -> bool:
+        if confirmation_status not in ("confirmed", "suggested", "unverified"):
+            raise ValueError("Invalid classification confirmation status.")
+        with self.transaction() as connection:
+            if not connection.execute(
+                "SELECT 1 FROM textures WHERE id=?", (texture_id,)
+            ).fetchone():
+                raise ValueError("The selected texture no longer exists.")
+            if not connection.execute(
+                "SELECT 1 FROM categories WHERE id=?", (category_id,)
+            ).fetchone():
+                raise ValueError("The selected category no longer exists.")
+            cursor = connection.execute(
+                """INSERT INTO texture_categories(
+                       texture_id,category_id,confirmation_status,contributor_id
+                   ) VALUES(?,?,?,?)
+                   ON CONFLICT(texture_id,category_id) DO UPDATE SET
+                     confirmation_status=excluded.confirmation_status,
+                     contributor_id=COALESCE(excluded.contributor_id,
+                                              texture_categories.contributor_id)""",
+                (texture_id, category_id, confirmation_status, contributor_id),
+            )
+            return cursor.rowcount > 0
+
+    def remove_texture_category(self, texture_id: str, category_id: str) -> bool:
+        with self.transaction() as connection:
+            return connection.execute(
+                "DELETE FROM texture_categories WHERE texture_id=? AND category_id=?",
+                (texture_id, category_id),
+            ).rowcount > 0
+
+    def _refresh_entity_search(self, connection: sqlite3.Connection, entity_id: str) -> None:
+        entity = connection.execute(
+            """SELECT e.name,e.description,t.name AS type_name
+               FROM entities e JOIN entity_types t ON t.id=e.entity_type_id
+               WHERE e.id=?""",
+            (entity_id,),
+        ).fetchone()
+        if entity is None:
+            return
+        aliases = [
+            row["alias"] for row in connection.execute(
+                "SELECT alias FROM entity_aliases WHERE entity_id=?", (entity_id,)
+            )
+        ]
+        game_terms = [
+            f"{row['title']} {row['disc_serial']} {row['region']}"
+            for row in connection.execute(
+                """SELECT g.title,g.disc_serial,g.region FROM entity_games eg
+                   JOIN games g ON g.id=eg.game_id WHERE eg.entity_id=?""",
+                (entity_id,),
+            )
+        ]
+        terms = {
+            term.casefold() for term in TOKEN_RE.findall(
+                " ".join((entity["name"], entity["description"], entity["type_name"],
+                          *aliases, *game_terms))
+            )
+        }
+        connection.execute("DELETE FROM entity_search_terms WHERE entity_id=?", (entity_id,))
+        connection.executemany(
+            "INSERT INTO entity_search_terms(entity_id,term) VALUES(?,?)",
+            ((entity_id, term) for term in terms),
+        )
+
+    def create_entity(
+        self,
+        name: str,
+        entity_type: str = "Other",
+        *,
+        description: str = "",
+        aliases: Iterable[str] = (),
+        game_identity: tuple[str, str] | None = None,
+        confirmation_status: str = "unverified",
+        contributor_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> str:
+        clean_name = str(name).strip()
+        clean_type = str(entity_type).strip()
+        if not clean_name or not clean_type:
+            raise ValueError("Entity names and types must not be blank.")
+        if confirmation_status not in ("confirmed", "suggested", "unverified"):
+            raise ValueError("Invalid entity confirmation status.")
+        if metadata is not None and not isinstance(metadata, dict):
+            raise ValueError("Entity metadata must be an object.")
+        alias_values = list(dict.fromkeys(
+            str(alias).strip() for alias in aliases if str(alias).strip()
+        ))
+        type_row = self.connection.execute(
+            "SELECT id FROM entity_types WHERE name=? COLLATE NOCASE", (clean_type,)
+        ).fetchone()
+        if type_row is None:
+            type_id = self.add_entity_type(clean_type)
+        else:
+            type_id = type_row["id"]
+        game_ids: list[str] = []
+        if game_identity is not None:
+            clause, parameters = self._game_identity_where(game_identity)
+            game_ids = [
+                row["id"] for row in self.connection.execute(
+                    f"SELECT g.id FROM games g WHERE {clause} ORDER BY g.id", parameters
+                )
+            ]
+            if not game_ids:
+                raise ValueError("The selected game is no longer in this catalog.")
+        if contributor_id and not self.connection.execute(
+            "SELECT 1 FROM contributors WHERE id=?", (contributor_id,)
+        ).fetchone():
+            raise ValueError("Register the contributor before creating an entity.")
+        entity_id = uuid.uuid4().hex
+        with self.transaction() as connection:
+            connection.execute(
+                """INSERT INTO entities(
+                       id,entity_type_id,name,description,confirmation_status,
+                       metadata_json,contributor_id
+                   ) VALUES(?,?,?,?,?,?,?)""",
+                (
+                    entity_id, type_id, clean_name, str(description).strip(),
+                    confirmation_status, _json(_portable(metadata or {})), contributor_id,
+                ),
+            )
+            connection.executemany(
+                "INSERT INTO entity_aliases(entity_id,alias,normalized_alias) VALUES(?,?,?)",
+                ((entity_id, alias, alias.casefold()) for alias in alias_values),
+            )
+            connection.executemany(
+                "INSERT INTO entity_games(entity_id,game_id) VALUES(?,?)",
+                ((entity_id, game_id) for game_id in game_ids),
+            )
+            self._refresh_entity_search(connection, entity_id)
+            self._record_entity_revision(
+                connection, entity_id, {
+                    "created": True, "name": clean_name, "entity_type": clean_type,
+                    "description": str(description).strip(), "aliases": alias_values,
+                }, contributor_id, confirmation_status,
+            )
+        return entity_id
+
+    @staticmethod
+    def _record_entity_revision(
+        connection: sqlite3.Connection, entity_id: str, payload: dict[str, Any],
+        contributor_id: str | None, confirmation_status: str,
+    ) -> None:
+        revision = connection.execute(
+            "SELECT COALESCE(MAX(revision),0)+1 FROM entity_revisions WHERE entity_id=?",
+            (entity_id,),
+        ).fetchone()[0]
+        connection.execute(
+            """INSERT INTO entity_revisions(
+                   entity_id,contributor_id,revision,payload_json,confirmation_status
+               ) VALUES(?,?,?,?,?)""",
+            (entity_id, contributor_id, revision, _json(_portable(payload)), confirmation_status),
+        )
+
+    def update_entity(
+        self, entity_id: str, *, name: str | None = None,
+        description: str | None = None, aliases: Iterable[str] | None = None,
+        entity_type: str | None = None, confirmation_status: str | None = None,
+        contributor_id: str | None = None,
+    ) -> bool:
+        current = self.get_entity(entity_id)
+        if current is None:
+            raise ValueError("The selected entity no longer exists.")
+        updated = {
+            "name": current["name"] if name is None else str(name).strip(),
+            "description": current["description"] if description is None
+                else str(description).strip(),
+            "aliases": current["aliases"] if aliases is None else list(dict.fromkeys(
+                str(alias).strip() for alias in aliases if str(alias).strip()
+            )),
+            "entity_type": current["entity_type"] if entity_type is None
+                else str(entity_type).strip(),
+            "confirmation_status": current["confirmation_status"]
+                if confirmation_status is None else confirmation_status,
+        }
+        if not updated["name"] or not updated["entity_type"]:
+            raise ValueError("Entity names and types must not be blank.")
+        if updated["confirmation_status"] not in ("confirmed", "suggested", "unverified"):
+            raise ValueError("Invalid entity confirmation status.")
+        if contributor_id and not self.connection.execute(
+            "SELECT 1 FROM contributors WHERE id=?", (contributor_id,)
+        ).fetchone():
+            raise ValueError("Register the contributor before editing an entity.")
+        if all(updated[key] == current[key] for key in updated):
+            return False
+        type_row = self.connection.execute(
+            "SELECT id FROM entity_types WHERE name=? COLLATE NOCASE",
+            (updated["entity_type"],),
+        ).fetchone()
+        if type_row is None:
+            type_id = self.add_entity_type(updated["entity_type"])
+        else:
+            type_id = type_row["id"]
+        with self.transaction() as connection:
+            connection.execute(
+                """UPDATE entities SET name=?,description=?,entity_type_id=?,
+                       confirmation_status=? WHERE id=?""",
+                (updated["name"], updated["description"], type_id,
+                 updated["confirmation_status"], entity_id),
+            )
+            connection.execute("DELETE FROM entity_aliases WHERE entity_id=?", (entity_id,))
+            connection.executemany(
+                "INSERT INTO entity_aliases(entity_id,alias,normalized_alias) VALUES(?,?,?)",
+                ((entity_id, alias, alias.casefold()) for alias in updated["aliases"]),
+            )
+            self._refresh_entity_search(connection, entity_id)
+            self._record_entity_revision(
+                connection, entity_id,
+                {"before": {key: current[key] for key in updated}, "after": updated},
+                contributor_id, updated["confirmation_status"],
+            )
+        return True
+
+    def get_entity(self, entity_id: str) -> dict[str, Any] | None:
+        row = self.connection.execute(
+            """SELECT e.*,t.name AS entity_type,t.description AS entity_type_description
+               FROM entities e JOIN entity_types t ON t.id=e.entity_type_id WHERE e.id=?""",
+            (entity_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        result = dict(row)
+        result["metadata"] = json.loads(result.pop("metadata_json"))
+        result["aliases"] = [
+            item["alias"] for item in self.connection.execute(
+                "SELECT alias FROM entity_aliases WHERE entity_id=? "
+                "ORDER BY normalized_alias", (entity_id,)
+            )
+        ]
+        result["games"] = [
+            dict(item) for item in self.connection.execute(
+                """SELECT g.id,g.title,g.disc_serial,g.executable_crc,g.region,g.revision
+                   FROM entity_games eg JOIN games g ON g.id=eg.game_id
+                   WHERE eg.entity_id=? ORDER BY g.title COLLATE NOCASE,g.region""",
+                (entity_id,),
+            )
+        ]
+        result["categories"] = [
+            dict(item) for item in self.connection.execute(
+                """SELECT c.id,c.name,c.parent_id,ec.entity_id
+                   FROM entity_categories ec JOIN categories c ON c.id=ec.category_id
+                   WHERE ec.entity_id=? ORDER BY c.name COLLATE NOCASE""",
+                (entity_id,),
+            )
+        ]
+        result["relationships"] = [
+            dict(item) for item in self.connection.execute(
+                """SELECT * FROM (
+                       SELECT r.target_entity_id AS entity_id,r.relation_type,e.name,
+                              t.hierarchical
+                       FROM entity_relationships r JOIN entities e ON e.id=r.target_entity_id
+                       JOIN entity_relation_types t ON t.name=r.relation_type
+                       WHERE r.source_entity_id=?
+                       UNION ALL
+                       SELECT r.source_entity_id AS entity_id,r.relation_type,e.name,
+                              t.hierarchical
+                       FROM entity_relationships r JOIN entities e ON e.id=r.source_entity_id
+                       JOIN entity_relation_types t ON t.name=r.relation_type
+                       WHERE r.target_entity_id=?
+                   ) ORDER BY name COLLATE NOCASE""",
+                (entity_id, entity_id),
+            )
+        ]
+        return result
+
+    def search_entities(
+        self, query: str = "", *, game_identity: tuple[str, str] | None = None,
+        entity_type: str | None = None, limit: int = 100, offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        if limit < 1 or offset < 0:
+            raise ValueError("limit must be positive and offset must be non-negative.")
+        clauses: list[str] = []
+        parameters: list[Any] = []
+        terms = list(dict.fromkeys(
+            term.casefold() for term in TOKEN_RE.findall(str(query))
+        ))
+        if terms:
+            placeholders = ",".join("?" for _ in terms)
+            clauses.append(
+                f"""e.id IN (
+                       SELECT entity_id FROM entity_search_terms
+                       WHERE term IN ({placeholders})
+                       GROUP BY entity_id HAVING COUNT(DISTINCT term)=?
+                   )"""
+            )
+            parameters.extend((*terms, len(terms)))
+        if entity_type:
+            clauses.append("et.name=? COLLATE NOCASE")
+            parameters.append(entity_type)
+        if game_identity:
+            game_clause, game_parameters = self._game_identity_where(game_identity)
+            clauses.append(
+                f"""EXISTS(SELECT 1 FROM entity_games eg JOIN games g ON g.id=eg.game_id
+                           WHERE eg.entity_id=e.id AND {game_clause})"""
+            )
+            parameters.extend(game_parameters)
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        total = self.connection.execute(
+            f"""SELECT COUNT(*) FROM entities e
+                JOIN entity_types et ON et.id=e.entity_type_id{where}""",
+            parameters,
+        ).fetchone()[0]
+        rows = self.connection.execute(
+            f"""SELECT e.id,e.name,e.description,e.confirmation_status,
+                       et.name AS entity_type
+                FROM entities e JOIN entity_types et ON et.id=e.entity_type_id{where}
+                ORDER BY CASE WHEN lower(e.name)=lower(?) THEN 0
+                              WHEN EXISTS(SELECT 1 FROM entity_aliases a
+                                          WHERE a.entity_id=e.id
+                                            AND a.normalized_alias=lower(?)) THEN 1 ELSE 2 END,
+                         e.name COLLATE NOCASE,e.id
+                LIMIT ? OFFSET ?""",
+            [*parameters, query.strip(), query.strip().casefold(), limit, offset],
+        )
+        results = []
+        for row in rows:
+            result = dict(row)
+            result["aliases"] = [
+                item["alias"] for item in self.connection.execute(
+                    "SELECT alias FROM entity_aliases WHERE entity_id=? "
+                    "ORDER BY normalized_alias", (result["id"],)
+                )
+            ]
+            result["texture_count"] = self.connection.execute(
+                "SELECT COUNT(DISTINCT texture_id) FROM texture_entity_associations "
+                "WHERE entity_id=?", (result["id"],)
+            ).fetchone()[0]
+            results.append(result)
+        return results, total
+
+    def add_entity_relationship(
+        self, source_entity_id: str, target_entity_id: str,
+        relation_type: str, *, metadata: dict[str, Any] | None = None,
+    ) -> bool:
+        relation = str(relation_type).strip()
+        if not relation or source_entity_id == target_entity_id:
+            raise ValueError("Choose two different entities and a relationship type.")
+        if metadata is not None and not isinstance(metadata, dict):
+            raise ValueError("Relationship metadata must be an object.")
+        type_row = self.connection.execute(
+            "SELECT hierarchical FROM entity_relation_types WHERE name=? COLLATE NOCASE",
+            (relation,),
+        ).fetchone()
+        if type_row is None:
+            with self.transaction() as connection:
+                connection.execute(
+                    "INSERT INTO entity_relation_types(name,hierarchical,is_custom) "
+                    "VALUES(?,0,1)", (relation,),
+                )
+            hierarchical = False
+        else:
+            hierarchical = bool(type_row["hierarchical"])
+            relation = self.connection.execute(
+                "SELECT name FROM entity_relation_types WHERE name=? COLLATE NOCASE",
+                (relation,),
+            ).fetchone()["name"]
+        with self.transaction() as connection:
+            for identifier in (source_entity_id, target_entity_id):
+                if not connection.execute(
+                    "SELECT 1 FROM entities WHERE id=?", (identifier,)
+                ).fetchone():
+                    raise ValueError("A selected entity no longer exists.")
+            if hierarchical:
+                cycle = connection.execute(
+                    """WITH RECURSIVE ancestors(id) AS (
+                           SELECT target_entity_id FROM entity_relationships
+                            WHERE source_entity_id=? AND
+                                  relation_type IN (SELECT name FROM entity_relation_types
+                                                    WHERE hierarchical=1)
+                           UNION
+                           SELECT r.target_entity_id FROM entity_relationships r
+                           JOIN ancestors a ON r.source_entity_id=a.id
+                           JOIN entity_relation_types rt ON rt.name=r.relation_type
+                           WHERE rt.hierarchical=1
+                       ) SELECT 1 FROM ancestors WHERE id=? LIMIT 1""",
+                    (target_entity_id, source_entity_id),
+                ).fetchone()
+                if cycle:
+                    raise ValueError("That relationship would create a hierarchy cycle.")
+            cursor = connection.execute(
+                """INSERT OR IGNORE INTO entity_relationships(
+                       source_entity_id,target_entity_id,relation_type,metadata_json
+                   ) VALUES(?,?,?,?)""",
+                (source_entity_id, target_entity_id, relation, _json(_portable(metadata or {}))),
+            )
+            return cursor.rowcount > 0
+
+    def associate_texture(
+        self, texture_id: str, entity_id: str, *, role: str = "Unspecified",
+        usage_context: str = "", confirmation_status: str = "unverified",
+        metadata: dict[str, Any] | None = None, contributor_id: str | None = None,
+    ) -> str:
+        if confirmation_status not in ("confirmed", "suggested", "unverified"):
+            raise ValueError("Invalid association confirmation status.")
+        role_row = self.connection.execute(
+            "SELECT id FROM texture_roles WHERE name=? COLLATE NOCASE", (role.strip(),)
+        ).fetchone()
+        if role_row is None:
+            role_id = self.add_texture_role(role)
+        else:
+            role_id = role_row["id"]
+        if metadata is not None and not isinstance(metadata, dict):
+            raise ValueError("Association metadata must be an object.")
+        texture = self._record_by_id(texture_id)
+        entity = self.get_entity(entity_id)
+        if texture is None or entity is None:
+            raise ValueError("The selected texture or entity no longer exists.")
+        entity_game_ids = {game["id"] for game in entity["games"]}
+        if entity_game_ids and texture["game_id"] not in entity_game_ids:
+            raise ValueError("Choose an entity associated with the texture's game.")
+        if contributor_id and not self.connection.execute(
+            "SELECT 1 FROM contributors WHERE id=?", (contributor_id,)
+        ).fetchone():
+            raise ValueError("Register the contributor before creating an association.")
+        association_id = uuid.uuid4().hex
+        with self.transaction() as connection:
+            connection.execute(
+                """INSERT INTO texture_entity_associations(
+                       id,texture_id,entity_id,role_id,usage_context,
+                       confirmation_status,metadata_json,contributor_id
+                   ) VALUES(?,?,?,?,?,?,?,?)
+                   ON CONFLICT(texture_id,entity_id,role_id,usage_context) DO UPDATE SET
+                     confirmation_status=excluded.confirmation_status,
+                     metadata_json=excluded.metadata_json,
+                     contributor_id=COALESCE(excluded.contributor_id,
+                                              texture_entity_associations.contributor_id)""",
+                (
+                    association_id, texture_id, entity_id, role_id,
+                    str(usage_context).strip(), confirmation_status,
+                    _json(_portable(metadata or {})), contributor_id,
+                ),
+            )
+            existing = connection.execute(
+                """SELECT id FROM texture_entity_associations
+                   WHERE texture_id=? AND entity_id=? AND role_id=? AND usage_context=?""",
+                (texture_id, entity_id, role_id, str(usage_context).strip()),
+            ).fetchone()
+            return existing["id"]
+
+    def remove_texture_entity_association(self, association_id: str) -> bool:
+        with self.transaction() as connection:
+            return connection.execute(
+                "DELETE FROM texture_entity_associations WHERE id=?", (association_id,)
+            ).rowcount > 0
+
+    def texture_entities(self, texture_id: str) -> list[dict[str, Any]]:
+        return [
+            dict(row) for row in self.connection.execute(
+                """SELECT a.id AS association_id,a.entity_id,e.name,e.description,
+                          et.name AS entity_type,r.name AS role,a.usage_context,
+                          a.confirmation_status,e.confirmation_status AS entity_status
+                   FROM texture_entity_associations a
+                   JOIN entities e ON e.id=a.entity_id
+                   JOIN entity_types et ON et.id=e.entity_type_id
+                   JOIN texture_roles r ON r.id=a.role_id
+                   WHERE a.texture_id=?
+                   ORDER BY e.name COLLATE NOCASE,r.name COLLATE NOCASE""",
+                (texture_id,),
+            )
+        ]
+
+    def query_entity_textures(
+        self, entity_id: str, *, include_nested: bool = False,
+        usage_context: str | None = None, limit: int = 100, offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        if limit < 1 or offset < 0:
+            raise ValueError("limit must be positive and offset must be non-negative.")
+        recursive = (
+            """WITH RECURSIVE collection_entities(id) AS (
+                   SELECT ?
+                   UNION
+                   SELECT r.source_entity_id FROM entity_relationships r
+                   JOIN collection_entities parent ON parent.id=r.target_entity_id
+                   JOIN entity_relation_types rt ON rt.name=r.relation_type
+                   WHERE rt.hierarchical=1
+               )"""
+            if include_nested else
+            "WITH collection_entities(id) AS (SELECT ?)"
+        )
+        context_clause = " AND (? IS NULL OR a.usage_context=? )"
+        count = self.connection.execute(
+            recursive + f""" SELECT COUNT(DISTINCT a.texture_id)
+                FROM texture_entity_associations a
+                JOIN collection_entities ce ON ce.id=a.entity_id
+                WHERE 1=1{context_clause}""",
+            (entity_id, usage_context, usage_context),
+        ).fetchone()[0]
+        rows = self.connection.execute(
+            recursive + f""" SELECT t.*,g.title AS game,g.disc_serial AS game_serial,
+                       g.executable_crc,g.region,g.revision,
+                       GROUP_CONCAT(DISTINCT r.name) AS texture_roles,
+                       GROUP_CONCAT(DISTINCT NULLIF(a.usage_context,'')) AS usage_contexts,
+                       MAX(CASE WHEN a.entity_id=? THEN 1 ELSE 0 END) AS direct_association
+                FROM texture_entity_associations a
+                JOIN collection_entities ce ON ce.id=a.entity_id
+                JOIN textures t ON t.id=a.texture_id
+                JOIN games g ON g.id=t.game_id
+                JOIN texture_roles r ON r.id=a.role_id
+                WHERE 1=1{context_clause}
+                GROUP BY t.id
+                ORDER BY t.description COLLATE NOCASE,t.pcsx2_filename COLLATE NOCASE,t.id
+                LIMIT ? OFFSET ?""",
+            (entity_id, entity_id, usage_context, usage_context, limit, offset),
+        )
+        return [
+            {
+                **self._row_to_record(row),
+                "texture_roles": row["texture_roles"] or "",
+                "usage_contexts": row["usage_contexts"] or "",
+                "direct_association": bool(row["direct_association"]),
+            }
+            for row in rows
+        ], count
 
     def find_duplicate(self, raw: dict[str, Any]) -> dict[str, Any] | None:
         record = _clean_record(raw)
@@ -1107,12 +2010,19 @@ class SQLiteCatalog:
     def import_manifest(self, filename: str | Path) -> int:
         with Path(filename).open(encoding="utf-8") as stream:
             data = json.load(stream)
+        encyclopedia_fields = (
+            "entity_types", "roles", "categories", "entity_relation_types", "entities",
+            "entity_aliases", "entity_games", "entity_relationships", "entity_categories",
+            "texture_categories", "texture_entity_associations", "entity_revisions",
+        )
         if (not isinstance(data, dict) or type(data.get("manifest_version")) is not int
                 or data["manifest_version"] != MANIFEST_VERSION
                 or not isinstance(data.get("textures"), list)
                 or not isinstance(data.get("folders", []), list)
                 or not isinstance(data.get("contributors", []), list)
-                or not isinstance(data.get("revisions", []), list)):
+                or not isinstance(data.get("revisions", []), list)
+                or any(not isinstance(data.get(field, []), list)
+                       for field in encyclopedia_fields)):
             raise ValueError("Unsupported or malformed contribution manifest.")
         raw_records = data["textures"]
         if any(not isinstance(raw, dict) for raw in raw_records):
@@ -1201,8 +2111,8 @@ class SQLiteCatalog:
                     )
                 continue
             records.append(record)
-        count = self.import_records(records, data.get("folders", []))
         with self.transaction() as connection:
+            count = self.import_records(records, data.get("folders", []))
             for contributor in data.get("contributors", []):
                 connection.execute(
                     "INSERT OR IGNORE INTO contributors(id,display_name) VALUES (?,?)",
@@ -1210,7 +2120,6 @@ class SQLiteCatalog:
                 )
             for revision in data.get("revisions", []):
                 texture_id = revision["texture_id"]
-                contributor_id = revision.get("contributor_id")
                 values = revisions_by_key[(texture_id, revision["revision"])]
                 existing = connection.execute(
                     """SELECT contributor_id, created_at, payload_json, moderation_status
@@ -1226,7 +2135,350 @@ class SQLiteCatalog:
                        ) VALUES (?, ?, ?, ?, ?, ?)""",
                     (texture_id, values[0], revision["revision"], *values[1:]),
                 )
+            self._import_entity_metadata(data)
         return count
+
+    def _import_entity_metadata(self, data: dict[str, Any]) -> None:
+        """Validate and idempotently import portable entity and classification metadata."""
+        for field in (
+            "entity_types", "roles", "categories", "entity_relation_types", "entities",
+            "entity_aliases", "entity_games", "entity_relationships", "entity_categories",
+            "texture_categories", "texture_entity_associations", "entity_revisions",
+        ):
+            if any(not isinstance(item, dict) for item in data.get(field, [])):
+                raise ValueError(f"Malformed {field} entry in contribution manifest.")
+
+        type_ids: dict[str, str] = {}
+        role_ids: dict[str, str] = {}
+        category_ids: dict[str, str] = {}
+        entity_ids: dict[str, str] = {}
+        valid_statuses = {"confirmed", "suggested", "unverified"}
+
+        for item in data.get("entity_types", []):
+            source_id, name = item.get("id"), item.get("name")
+            if not isinstance(source_id, str) or not source_id or not isinstance(name, str) or not name.strip():
+                raise ValueError("Malformed entity type in contribution manifest.")
+            existing = self.connection.execute(
+                "SELECT id,name FROM entity_types WHERE id=? OR name=? COLLATE NOCASE",
+                (source_id, name.strip()),
+            ).fetchall()
+            match = next((row for row in existing if row["name"].casefold() == name.strip().casefold()), None)
+            if match:
+                type_ids[source_id] = match["id"]
+                continue
+            if existing:
+                raise ValueError("Entity type identity conflicts with existing metadata.")
+            self.connection.execute(
+                "INSERT INTO entity_types(id,name,description,is_custom) VALUES(?,?,?,?)",
+                (source_id, name.strip(), str(item.get("description") or "").strip(),
+                 int(bool(item.get("is_custom", True)))),
+            )
+            type_ids[source_id] = source_id
+
+        for item in data.get("roles", []):
+            source_id, name = item.get("id"), item.get("name")
+            if not isinstance(source_id, str) or not source_id or not isinstance(name, str) or not name.strip():
+                raise ValueError("Malformed texture role in contribution manifest.")
+            existing = self.connection.execute(
+                "SELECT id,name FROM texture_roles WHERE id=? OR name=? COLLATE NOCASE",
+                (source_id, name.strip()),
+            ).fetchall()
+            match = next((row for row in existing if row["name"].casefold() == name.strip().casefold()), None)
+            if match:
+                role_ids[source_id] = match["id"]
+                continue
+            if existing:
+                raise ValueError("Texture role identity conflicts with existing metadata.")
+            self.connection.execute(
+                "INSERT INTO texture_roles(id,name,description,is_custom) VALUES(?,?,?,?)",
+                (source_id, name.strip(), str(item.get("description") or "").strip(),
+                 int(bool(item.get("is_custom", True)))),
+            )
+            role_ids[source_id] = source_id
+
+        pending = list(data.get("categories", []))
+        while pending:
+            remaining = []
+            progressed = False
+            for item in pending:
+                source_id, name = item.get("id"), item.get("name")
+                parent_source = item.get("parent_id")
+                if (not isinstance(source_id, str) or not source_id
+                        or not isinstance(name, str) or not name.strip()
+                        or (parent_source is not None and not isinstance(parent_source, str))):
+                    raise ValueError("Malformed category in contribution manifest.")
+                if parent_source is not None and parent_source not in category_ids:
+                    if not self.connection.execute(
+                        "SELECT 1 FROM categories WHERE id=?", (parent_source,)
+                    ).fetchone():
+                        remaining.append(item)
+                        continue
+                parent_id = category_ids.get(parent_source, parent_source)
+                existing = self.connection.execute(
+                    "SELECT id,name,parent_id FROM categories WHERE id=?",
+                    (source_id,),
+                ).fetchone()
+                if existing:
+                    if (existing["name"].casefold() != name.strip().casefold()
+                            or existing["parent_id"] != parent_id):
+                        raise ValueError("Category identity conflicts with existing metadata.")
+                    category_ids[source_id] = source_id
+                else:
+                    match = self.connection.execute(
+                        "SELECT id FROM categories WHERE name=? COLLATE NOCASE "
+                        "AND parent_id IS ?",
+                        (name.strip(), parent_id),
+                    ).fetchone()
+                    if match:
+                        category_ids[source_id] = match["id"]
+                    else:
+                        self.connection.execute(
+                            """INSERT INTO categories(id,name,parent_id,description,is_custom)
+                               VALUES(?,?,?,?,?)""",
+                            (source_id, name.strip(), parent_id,
+                             str(item.get("description") or "").strip(),
+                             int(bool(item.get("is_custom", True)))),
+                        )
+                        category_ids[source_id] = source_id
+                progressed = True
+            if not progressed:
+                raise ValueError("Category hierarchy contains missing parents or a cycle.")
+            pending = remaining
+
+        for item in data.get("entity_relation_types", []):
+            name = item.get("name")
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("Malformed entity relationship type.")
+            hierarchical = bool(item.get("hierarchical", False))
+            existing = self.connection.execute(
+                "SELECT hierarchical FROM entity_relation_types WHERE name=? COLLATE NOCASE",
+                (name.strip(),),
+            ).fetchone()
+            if existing:
+                if bool(existing["hierarchical"]) != hierarchical:
+                    raise ValueError("Entity relationship type conflicts with existing metadata.")
+                continue
+            self.connection.execute(
+                "INSERT INTO entity_relation_types(name,hierarchical,is_custom) VALUES(?,?,?)",
+                (name.strip(), int(hierarchical), int(bool(item.get("is_custom", True)))),
+            )
+
+        for item in data.get("entity_games", []):
+            source_id = item.get("entity_id")
+            title = item.get("title")
+            if (not isinstance(source_id, str) or not source_id
+                    or not isinstance(title, str) or not title.strip()):
+                raise ValueError("Malformed entity game association.")
+            raw_game = _clean_record({
+                "game": title, "game_serial": item.get("disc_serial", ""),
+                "executable_crc": item.get("executable_crc", ""),
+                "region": item.get("region", ""), "revision": item.get("revision", ""),
+                "file_name": "entity-context.png",
+            })
+            game_id = self._game_id(raw_game)
+            self.connection.execute(
+                """INSERT OR IGNORE INTO games(
+                       id,title,disc_serial,executable_crc,region,revision
+                   ) VALUES(?,?,?,?,?,?)""",
+                (game_id, raw_game["game"], raw_game["game_serial"],
+                 raw_game["executable_crc"], raw_game["region"], raw_game["revision"]),
+            )
+            self.connection.execute(
+                "INSERT OR IGNORE INTO game_titles(game_id,title,normalized_title) VALUES(?,?,?)",
+                (game_id, raw_game["game"], raw_game["game"].casefold()),
+            )
+            item["_resolved_game_id"] = game_id
+
+        for item in data.get("entities", []):
+            source_id, name, entity_type = item.get("id"), item.get("name"), item.get("entity_type")
+            if (not isinstance(source_id, str) or not source_id
+                    or not isinstance(name, str) or not name.strip()
+                    or not isinstance(entity_type, str) or not entity_type.strip()
+                    or item.get("confirmation_status", "unverified") not in valid_statuses
+                    or not isinstance(item.get("metadata", {}), dict)):
+                raise ValueError("Malformed entity in contribution manifest.")
+            type_row = self.connection.execute(
+                "SELECT id FROM entity_types WHERE name=? COLLATE NOCASE",
+                (entity_type.strip(),),
+            ).fetchone()
+            if type_row is None:
+                type_id = self.add_entity_type(entity_type.strip())
+            else:
+                type_id = type_row["id"]
+            values = (
+                type_id, name.strip(), str(item.get("description") or "").strip(),
+                item.get("confirmation_status", "unverified"),
+                _json(_portable(item.get("metadata", {}))),
+                item.get("contributor_id"), item.get("created_at") or "",
+            )
+            existing = self.connection.execute(
+                """SELECT entity_type_id,name,description,confirmation_status,
+                          metadata_json,contributor_id,created_at
+                   FROM entities WHERE id=?""",
+                (source_id,),
+            ).fetchone()
+            if existing:
+                existing_values = (
+                    existing["entity_type_id"], existing["name"], existing["description"],
+                    existing["confirmation_status"], existing["metadata_json"],
+                    existing["contributor_id"], existing["created_at"],
+                )
+                if existing_values != values:
+                    raise ValueError("Entity identity conflicts with existing metadata.")
+            else:
+                self.connection.execute(
+                    """INSERT INTO entities(
+                           id,entity_type_id,name,description,confirmation_status,
+                           metadata_json,contributor_id,created_at
+                       ) VALUES(?,?,?,?,?,?,?,COALESCE(NULLIF(?,''),CURRENT_TIMESTAMP))""",
+                    (source_id, *values),
+                )
+            entity_ids[source_id] = source_id
+
+        for item in data.get("entity_aliases", []):
+            source_id, alias = item.get("entity_id"), item.get("alias")
+            if (not isinstance(source_id, str) or not isinstance(alias, str)
+                    or not alias.strip() or source_id not in entity_ids
+                    and not self.connection.execute(
+                        "SELECT 1 FROM entities WHERE id=?", (source_id,)
+                    ).fetchone()):
+                raise ValueError("Malformed entity alias.")
+            self.connection.execute(
+                "INSERT OR IGNORE INTO entity_aliases(entity_id,alias,normalized_alias) "
+                "VALUES(?,?,?)",
+                (entity_ids.get(source_id, source_id), alias.strip(), alias.strip().casefold()),
+            )
+
+        for item in data.get("entity_games", []):
+            if not self.connection.execute(
+                "SELECT 1 FROM entities WHERE id=?", (item["entity_id"],)
+            ).fetchone():
+                raise ValueError("Entity game association refers to an unknown entity.")
+            self.connection.execute(
+                "INSERT OR IGNORE INTO entity_games(entity_id,game_id) VALUES(?,?)",
+                (item["entity_id"], item["_resolved_game_id"]),
+            )
+
+        for item in data.get("entity_categories", []):
+            entity_id = item.get("entity_id")
+            category_id = category_ids.get(item.get("category_id"), item.get("category_id"))
+            if (not self.connection.execute(
+                    "SELECT 1 FROM entities WHERE id=?", (entity_id,)
+                ).fetchone()
+                    or not self.connection.execute(
+                        "SELECT 1 FROM categories WHERE id=?", (category_id,)
+                    ).fetchone()):
+                raise ValueError("Entity category association refers to missing metadata.")
+            self.connection.execute(
+                "INSERT OR IGNORE INTO entity_categories(entity_id,category_id) VALUES(?,?)",
+                (entity_id, category_id),
+            )
+
+        for item in data.get("entity_relationships", []):
+            self.add_entity_relationship(
+                item.get("source_entity_id", ""),
+                item.get("target_entity_id", ""),
+                item.get("relation_type", ""),
+                metadata=item.get("metadata", {}),
+            )
+
+        for item in data.get("texture_categories", []):
+            category_id = category_ids.get(item.get("category_id"), item.get("category_id"))
+            if item.get("confirmation_status", "unverified") not in valid_statuses:
+                raise ValueError("Invalid texture category confirmation status.")
+            self.set_texture_category(
+                item.get("texture_id", ""), category_id,
+                confirmation_status=item.get("confirmation_status", "unverified"),
+                contributor_id=item.get("contributor_id"),
+            )
+
+        for item in data.get("texture_entity_associations", []):
+            association_id = item.get("id")
+            texture_id = item.get("texture_id")
+            entity_id = item.get("entity_id")
+            role_id = role_ids.get(item.get("role_id"), item.get("role_id"))
+            role_row = self.connection.execute(
+                "SELECT id FROM texture_roles WHERE id=?", (role_id,)
+            ).fetchone()
+            if (not isinstance(association_id, str) or not association_id
+                    or item.get("confirmation_status", "unverified") not in valid_statuses
+                    or not role_row
+                    or not self.connection.execute(
+                        "SELECT 1 FROM textures WHERE id=?", (texture_id,)
+                    ).fetchone()
+                    or not self.connection.execute(
+                        "SELECT 1 FROM entities WHERE id=?", (entity_id,)
+                    ).fetchone()):
+                raise ValueError("Malformed texture-to-entity association.")
+            values = (
+                texture_id, entity_id, role_id, str(item.get("usage_context") or ""),
+                item.get("confirmation_status", "unverified"),
+                _json(_portable(item.get("metadata", {}))), item.get("contributor_id"),
+            )
+            existing = self.connection.execute(
+                """SELECT texture_id,entity_id,role_id,usage_context,confirmation_status,
+                          metadata_json,contributor_id
+                   FROM texture_entity_associations WHERE id=?""",
+                (association_id,),
+            ).fetchone()
+            if existing:
+                if tuple(existing) != values:
+                    raise ValueError("Texture-to-entity association conflicts with existing data.")
+                continue
+            unique_existing = self.connection.execute(
+                """SELECT id,confirmation_status,metadata_json,contributor_id
+                   FROM texture_entity_associations
+                   WHERE texture_id=? AND entity_id=? AND role_id=? AND usage_context=?""",
+                values[:4],
+            ).fetchone()
+            if unique_existing:
+                if tuple(unique_existing)[1:] != values[4:]:
+                    raise ValueError("Texture-to-entity usage conflicts with existing data.")
+                continue
+            self.connection.execute(
+                """INSERT INTO texture_entity_associations(
+                       id,texture_id,entity_id,role_id,usage_context,confirmation_status,
+                       metadata_json,contributor_id
+                   ) VALUES(?,?,?,?,?,?,?,?)""",
+                (association_id, *values),
+            )
+
+        for item in data.get("entity_revisions", []):
+            entity_id = item.get("entity_id")
+            revision = item.get("revision")
+            contributor_id = item.get("contributor_id")
+            payload = item.get("payload")
+            if (not isinstance(entity_id, str) or type(revision) is not int or revision < 1
+                    or not isinstance(payload, dict)
+                    or item.get("confirmation_status", "unverified") not in valid_statuses
+                    or not self.connection.execute(
+                        "SELECT 1 FROM entities WHERE id=?", (entity_id,)
+                    ).fetchone()):
+                raise ValueError("Malformed entity revision.")
+            existing = self.connection.execute(
+                """SELECT contributor_id,created_at,payload_json,confirmation_status
+                   FROM entity_revisions WHERE entity_id=? AND revision=?""",
+                (entity_id, revision),
+            ).fetchone()
+            values = (
+                contributor_id, item.get("created_at", ""),
+                _json(_portable(payload)), item.get("confirmation_status", "unverified"),
+            )
+            if existing:
+                if tuple(existing) != values:
+                    raise ValueError("Entity revision conflicts with existing metadata.")
+                continue
+            self.connection.execute(
+                """INSERT INTO entity_revisions(
+                       entity_id,contributor_id,revision,created_at,payload_json,
+                       confirmation_status
+                   ) VALUES(?,?,?,COALESCE(NULLIF(?,''),CURRENT_TIMESTAMP),?,?)""",
+                (entity_id, contributor_id, revision,
+                 values[1], values[2], values[3]),
+            )
+
+        for entity in self.connection.execute("SELECT id FROM entities"):
+            self._refresh_entity_search(self.connection, entity["id"])
 
     def _search_sql(self, query: str) -> tuple[str, list[Any]]:
         terms = list(dict.fromkeys(term.casefold() for term in TOKEN_RE.findall(query)))
@@ -2963,10 +4215,14 @@ class SQLiteCatalog:
                     count += 1
                 stream.write('], "contributors": [')
                 contributors = self.connection.execute(
-                    """SELECT DISTINCT c.id,c.display_name
-                       FROM contributors c JOIN record_revisions r
-                         ON r.contributor_id=c.id
-                       ORDER BY c.id"""
+                    """SELECT id,display_name FROM contributors
+                       WHERE id IN (
+                           SELECT contributor_id FROM record_revisions
+                           UNION SELECT contributor_id FROM entity_revisions
+                           UNION SELECT contributor_id FROM entities
+                           UNION SELECT contributor_id FROM texture_entity_associations
+                           UNION SELECT contributor_id FROM texture_categories
+                       ) ORDER BY id"""
                 )
                 for index, contributor in enumerate(contributors):
                     if index:
@@ -2984,6 +4240,95 @@ class SQLiteCatalog:
                     item = dict(revision)
                     item["payload"] = _portable(json.loads(item.pop("payload_json")))
                     json.dump(_portable(item), stream, ensure_ascii=False, separators=(",", ":"))
+                stream.write('], "entity_types": [')
+                self._write_manifest_rows(
+                    stream, "entity_types",
+                    "SELECT id,name,description,is_custom FROM entity_types ORDER BY id",
+                )
+                stream.write('], "roles": [')
+                self._write_manifest_rows(
+                    stream, "roles",
+                    "SELECT id,name,description,is_custom FROM texture_roles ORDER BY id",
+                )
+                stream.write('], "categories": [')
+                self._write_manifest_rows(
+                    stream,
+                    "categories",
+                    "SELECT id,name,parent_id,description,is_custom FROM categories "
+                    "ORDER BY parent_id,name COLLATE NOCASE",
+                )
+                stream.write('], "entity_relation_types": [')
+                self._write_manifest_rows(
+                    stream, "entity_relation_types",
+                    "SELECT name,hierarchical,is_custom FROM entity_relation_types "
+                    "ORDER BY name COLLATE NOCASE",
+                )
+                stream.write('], "entities": [')
+                self._write_manifest_rows(
+                    stream,
+                    "entities",
+                    """SELECT e.id,t.name AS entity_type,e.name,e.description,
+                              e.confirmation_status,e.metadata_json,e.contributor_id,e.created_at
+                       FROM entities e JOIN entity_types t ON t.id=e.entity_type_id
+                       ORDER BY e.id""",
+                    json_fields=("metadata_json",),
+                )
+                stream.write('], "entity_aliases": [')
+                self._write_manifest_rows(
+                    stream, "entity_aliases",
+                    "SELECT entity_id,alias FROM entity_aliases "
+                    "ORDER BY entity_id,normalized_alias",
+                )
+                stream.write('], "entity_games": [')
+                self._write_manifest_rows(
+                    stream,
+                    "entity_games",
+                    """SELECT eg.entity_id,g.title,g.disc_serial,g.executable_crc,
+                              g.region,g.revision
+                       FROM entity_games eg JOIN games g ON g.id=eg.game_id
+                       ORDER BY eg.entity_id,g.id""",
+                )
+                stream.write('], "entity_relationships": [')
+                self._write_manifest_rows(
+                    stream,
+                    "entity_relationships",
+                    """SELECT source_entity_id,target_entity_id,relation_type,metadata_json
+                       FROM entity_relationships
+                       ORDER BY source_entity_id,target_entity_id,relation_type""",
+                    json_fields=("metadata_json",),
+                )
+                stream.write('], "entity_categories": [')
+                self._write_manifest_rows(
+                    stream, "entity_categories",
+                    "SELECT entity_id,category_id FROM entity_categories "
+                    "ORDER BY entity_id,category_id",
+                )
+                stream.write('], "texture_categories": [')
+                self._write_manifest_rows(
+                    stream, "texture_categories",
+                    """SELECT texture_id,category_id,confirmation_status,contributor_id
+                       FROM texture_categories ORDER BY texture_id,category_id""",
+                )
+                stream.write('], "texture_entity_associations": [')
+                self._write_manifest_rows(
+                    stream,
+                    "texture_entity_associations",
+                    """SELECT a.id,a.texture_id,a.entity_id,a.role_id,a.usage_context,
+                              a.confirmation_status,a.metadata_json,a.contributor_id
+                       FROM texture_entity_associations a
+                       ORDER BY a.texture_id,a.entity_id,a.role_id,a.usage_context""",
+                    json_fields=("metadata_json",),
+                )
+                stream.write('], "entity_revisions": [')
+                self._write_manifest_rows(
+                    stream,
+                    "entity_revisions",
+                    """SELECT entity_id,contributor_id,revision,created_at,
+                              payload_json,confirmation_status
+                       FROM entity_revisions ORDER BY entity_id,revision""",
+                    json_fields=("payload_json",),
+                    renamed_json_fields={"payload_json": "payload"},
+                )
                 stream.write("]}\n")
                 stream.flush()
                 os.fsync(stream.fileno())
@@ -2992,6 +4337,23 @@ class SQLiteCatalog:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
         return count
+
+    def _write_manifest_rows(
+        self, stream: Any, _name: str, query: str, *,
+        json_fields: tuple[str, ...] = (),
+        renamed_json_fields: dict[str, str] | None = None,
+    ) -> None:
+        renamed_json_fields = renamed_json_fields or {}
+        for index, row in enumerate(self.connection.execute(query)):
+            if index:
+                stream.write(",")
+            item = dict(row)
+            for field in json_fields:
+                value = item.pop(field)
+                item[renamed_json_fields.get(field, field.removesuffix("_json"))] = (
+                    json.loads(value) if value is not None else {}
+                )
+            json.dump(_portable(item), stream, ensure_ascii=False, separators=(",", ":"))
 
     def table_count(self, table: str) -> int:
         allowed = {"games", "textures", "texture_hashes", "visual_assets", "texture_relationships"}
