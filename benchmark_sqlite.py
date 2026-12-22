@@ -8,7 +8,6 @@ import hashlib
 import io
 import json
 import queue
-import resource
 import threading
 import tempfile
 import time
@@ -184,9 +183,15 @@ def run_fingerprint_generation(count: int = 100) -> dict[str, int | float | str]
                 "file_name": image_path.name,
                 "pcsx2_identifier": f"target-{index:08d}",
                 "path": str(image_path),
+                "file_sha256": hashlib.sha256(image_bytes).hexdigest(),
+                "file_size": len(image_bytes),
             })
         with SQLiteCatalog(root / "generation.ps2tdb") as catalog:
             catalog.import_records(records)
+            page_size = catalog.connection.execute("PRAGMA page_size").fetchone()[0]
+            base_database_bytes = (
+                catalog.connection.execute("PRAGMA page_count").fetchone()[0] * page_size
+            )
             tracemalloc.start()
             started = time.perf_counter()
             result = catalog.generate_missing_fingerprints()
@@ -195,6 +200,9 @@ def run_fingerprint_generation(count: int = 100) -> dict[str, int | float | str]
             tracemalloc.stop()
             database_bytes = sum(
                 path.stat().st_size for path in root.glob("generation.ps2tdb*")
+            )
+            fingerprint_database_bytes = (
+                catalog.connection.execute("PRAGMA page_count").fetchone()[0] * page_size
             )
             return {
                 "measurement": "actual local decoded image fingerprint generation",
@@ -209,6 +217,9 @@ def run_fingerprint_generation(count: int = 100) -> dict[str, int | float | str]
                 "python_tracemalloc_peak_bytes": peak,
                 "process_peak_rss_bytes": process_peak_rss_bytes(),
                 "sqlite_catalog_bytes": database_bytes,
+                "fingerprint_storage_overhead_bytes": (
+                    fingerprint_database_bytes - base_database_bytes
+                ),
             }
 
 
@@ -224,6 +235,10 @@ def run_fingerprint_search(count: int) -> dict[str, int | float | str | bool | N
                 _recognition_record(index) for index in range(count)
             )
             import_seconds = time.perf_counter() - started
+            page_size = catalog.connection.execute("PRAGMA page_size").fetchone()[0]
+            base_database_bytes = (
+                catalog.connection.execute("PRAGMA page_count").fetchone()[0] * page_size
+            )
             started = time.perf_counter()
             with catalog.transaction() as connection:
                 for index in range(count):
@@ -258,6 +273,9 @@ def run_fingerprint_search(count: int) -> dict[str, int | float | str | bool | N
             catalog_bytes = sum(
                 path.stat().st_size for path in Path(temporary).glob("fingerprints.ps2tdb*")
             )
+            fingerprint_database_bytes = (
+                catalog.connection.execute("PRAGMA page_count").fetchone()[0] * page_size
+            )
             return {
                 "measurement": "indexed synthetic perceptual fingerprint search",
                 "records": imported,
@@ -269,6 +287,9 @@ def run_fingerprint_search(count: int) -> dict[str, int | float | str | bool | N
                 "python_tracemalloc_search_peak_bytes": peak,
                 "process_peak_rss_bytes": rss_bytes,
                 "sqlite_catalog_bytes": catalog_bytes,
+                "fingerprint_storage_overhead_bytes": (
+                    fingerprint_database_bytes - base_database_bytes
+                ),
                 "catalog_import_seconds": round(import_seconds, 3),
             }
 
