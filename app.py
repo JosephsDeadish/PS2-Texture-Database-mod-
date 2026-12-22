@@ -2065,10 +2065,15 @@ class TextureDatabaseApp:
     def _encyclopedia_update_related_choices(self) -> None:
         if not hasattr(self, "_encyclopedia_related_picker"):
             return
-        mapping = {
-            entity["name"]: entity["id"]
-            for entity in getattr(self, "_encyclopedia_entities", [])
+        entities = [
+            entity for entity in getattr(self, "_encyclopedia_entities", [])
             if entity["id"] != getattr(self, "_encyclopedia_entity_id", None)
+        ]
+        names = [entity["name"] for entity in entities]
+        mapping = {
+            (f"{entity['name']} [{entity['id']}]"
+             if names.count(entity["name"]) > 1 else entity["name"]): entity["id"]
+            for entity in entities
         }
         self._encyclopedia_related_ids = mapping
         self._encyclopedia_related_picker["values"] = list(mapping)
@@ -2129,10 +2134,14 @@ class TextureDatabaseApp:
             entity_id, limit=50, offset=self._encyclopedia_related_offset,
         )
         self._encyclopedia_related_rows = rows
-        self._encyclopedia_related_list["values"] = [
+        labels = [
             f"{row['name']} · {row['relation_type']} "
             f"({'to' if row['direction'] == 'outgoing' else 'from'})"
             for row in rows
+        ]
+        self._encyclopedia_related_list["values"] = [
+            f"{label} [{row['entity_id']}]" if labels.count(label) > 1 else label
+            for label, row in zip(labels, rows)
         ]
         self._encyclopedia_related_list.set("")
         start = self._encyclopedia_related_offset + 1 if total else 0

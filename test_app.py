@@ -2190,6 +2190,27 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.assertEqual(self.window.detail_vars["description"].get(), "Unsaved edit")
         self.assertEqual(database.get_texture("first")["description"], "Original description")
 
+    def test_related_navigation_distinguishes_duplicate_entity_names(self):
+        database = self.window.sqlite_catalog
+        parent = database.create_entity("Region", "Location")
+        first = database.create_entity("House", "Building")
+        second = database.create_entity("House", "Building")
+        database.add_entity_relationship(first, parent, "located within")
+        database.add_entity_relationship(second, parent, "located within")
+        self.window.open_encyclopedia()
+        self.window._encyclopedia_open_entity(parent)
+        self.assertIn(first, self.window._encyclopedia_related_ids.values())
+        self.assertIn(second, self.window._encyclopedia_related_ids.values())
+        values = self.window._encyclopedia_related_list["values"]
+        self.assertEqual(len(values), len(set(values)))
+        index = next(
+            i for i, row in enumerate(self.window._encyclopedia_related_rows)
+            if row["entity_id"] == second
+        )
+        self.window._encyclopedia_related_list.current(index)
+        self.window._encyclopedia_open_related()
+        self.assertEqual(self.window._encyclopedia_entity_id, second)
+
     def test_scoped_encyclopedia_export_preserves_attribution_and_blocks_lossy_gui_merge(self):
         source = self.window.sqlite_catalog
         source.import_records([self.record(id="shared", related=[])])
