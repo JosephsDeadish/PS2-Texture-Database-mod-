@@ -2557,7 +2557,8 @@ class TextureDatabaseApp:
                 "Cancel: do not merge.\n\n"
                 "Matching metadata will be combined; conflicts may be reported. "
                 "Source files will not be changed.\n\n"
-                "Unsaved texture detail edits will be discarded if you proceed.",
+                "Any unsaved texture detail edits are handled by the preceding prompt. "
+                "Other current catalog changes will be included in the merge.",
                 parent=self.root,
             )
             if answer is None:

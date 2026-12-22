@@ -26,6 +26,7 @@ class SQLiteCatalogTests(unittest.TestCase):
             "path": str(Path(self.temporary.name) / "local" / "texture.png"),
             "file_name": "000000000000ABCD.png",
             "pcsx2_identifier": "000000000000ABCD",
+            "pcsx2_identifier_explicit": True,
             "file_sha256": "a" * 64,
             "decoded_pixel_hash": "b" * 64,
             "rgb_hash": "c" * 64,
@@ -51,7 +52,7 @@ class SQLiteCatalogTests(unittest.TestCase):
         return result
 
     def test_schema_version_and_identity_fields_round_trip(self):
-        record = self.record()
+        record = self.record(pcsx2_identifier="different-replacement-target")
         with SQLiteCatalog(self.path) as catalog:
             self.assertEqual(catalog.connection.execute("PRAGMA user_version").fetchone()[0],
                              SCHEMA_VERSION)
@@ -59,6 +60,7 @@ class SQLiteCatalogTests(unittest.TestCase):
             stored = catalog.search(limit=10)[0]
             for field in (
                 "game_serial", "executable_crc", "region", "revision", "pcsx2_identifier",
+                "pcsx2_identifier_explicit",
                 "file_sha256", "decoded_pixel_hash", "rgb_hash", "alpha_hash",
                 "perceptual_hash", "width", "height", "image_format", "alpha",
                 "transparency", "palette", "mipmap_count", "tags",
@@ -82,6 +84,9 @@ class SQLiteCatalogTests(unittest.TestCase):
             catalog.connection.execute("DROP INDEX textures_path_key_idx")
             catalog.connection.execute("DROP INDEX textures_replacement_target_idx")
             catalog.connection.execute("ALTER TABLE textures DROP COLUMN local_path_key")
+            catalog.connection.execute(
+                "ALTER TABLE textures DROP COLUMN pcsx2_identifier_explicit"
+            )
             catalog.connection.execute("PRAGMA user_version = 1")
         with SQLiteCatalog(self.path) as migrated:
             self.assertEqual(
@@ -96,6 +101,9 @@ class SQLiteCatalogTests(unittest.TestCase):
     def test_schema_v2_migrates_replacement_target_index(self):
         with SQLiteCatalog(self.path) as catalog:
             catalog.connection.execute("DROP INDEX textures_replacement_target_idx")
+            catalog.connection.execute(
+                "ALTER TABLE textures DROP COLUMN pcsx2_identifier_explicit"
+            )
             catalog.connection.execute("PRAGMA user_version = 2")
         with SQLiteCatalog(self.path) as migrated:
             self.assertEqual(
@@ -106,6 +114,30 @@ class SQLiteCatalogTests(unittest.TestCase):
                 row["name"] for row in migrated.connection.execute("PRAGMA index_list(textures)")
             }
             self.assertIn("textures_replacement_target_idx", indexes)
+
+    def test_schema_v3_migrates_and_infers_explicit_replacement_identifiers(self):
+        record = self.record(pcsx2_identifier="different-replacement-target")
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([record])
+            catalog.connection.execute(
+                "ALTER TABLE textures DROP COLUMN pcsx2_identifier_explicit"
+            )
+            catalog.connection.execute("PRAGMA user_version = 3")
+        with SQLiteCatalog(self.path) as migrated:
+            self.assertEqual(
+                migrated.connection.execute("PRAGMA user_version").fetchone()[0],
+                SCHEMA_VERSION,
+            )
+            self.assertTrue(migrated.search(limit=1)[0]["pcsx2_identifier_explicit"])
+
+    def test_derived_replacement_identifier_remains_implicit_after_round_trip(self):
+        record = self.record(
+            id="derived-id", file_name="derived.png", pcsx2_identifier="derived",
+            pcsx2_identifier_explicit=False,
+        )
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([record])
+            self.assertFalse(catalog.search(limit=1)[0]["pcsx2_identifier_explicit"])
 
     def test_distinct_replacement_identifiers_are_never_deduplicated_by_hash(self):
         first = self.record()

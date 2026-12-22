@@ -297,6 +297,7 @@ class TextureCatalogTests(unittest.TestCase):
         self.assertEqual(len(loaded.textures), 1)
         self.assertEqual(loaded.textures[0]["id"], "sqlite-roundtrip")
         self.assertEqual(loaded.textures[0]["pcsx2_identifier"], "replacement-target")
+        self.assertTrue(loaded.textures[0]["pcsx2_identifier_explicit"])
         self.assertEqual(loaded.textures[0]["tags"], ["tree", "green"])
         self.assertEqual(loaded.folders, ["Empty", "World/Trees"])
 

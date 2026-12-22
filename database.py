@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 MANIFEST_VERSION = 1
 HASH_FIELDS = (
     "file_sha256",
@@ -119,6 +119,12 @@ def _clean_record(raw: dict[str, Any]) -> dict[str, Any]:
         raw.get("pcsx2_identifier") or raw.get("texture_identifier")
         or Path(file_name).stem
     ).strip()
+    if "pcsx2_identifier_explicit" in raw:
+        pcsx2_identifier_explicit = _optional_bool(raw["pcsx2_identifier_explicit"]) is True
+    else:
+        pcsx2_identifier_explicit = bool(
+            raw.get("pcsx2_identifier") or raw.get("texture_identifier")
+        )
     if not texture_id:
         identity = (
             serial or game.casefold(),
@@ -143,6 +149,7 @@ def _clean_record(raw: dict[str, Any]) -> dict[str, Any]:
         "path": path,
         "file_name": file_name,
         "pcsx2_identifier": pcsx2_identifier,
+        "pcsx2_identifier_explicit": pcsx2_identifier_explicit,
         **hashes,
         "width": width,
         "height": height,
@@ -267,6 +274,9 @@ class SQLiteCatalog:
         if version == 2:
             self._migrate_v2_to_v3()
             version = 3
+        if version == 3:
+            self._migrate_v3_to_v4()
+            version = 4
         if version == SCHEMA_VERSION:
             self._validate_schema()
             self.fts5_available = self._enable_fts and self._has_fts()
@@ -294,6 +304,8 @@ class SQLiteCatalog:
                     game_id TEXT NOT NULL REFERENCES games(id),
                     pcsx2_filename TEXT NOT NULL,
                     pcsx2_identifier TEXT NOT NULL,
+                    pcsx2_identifier_explicit INTEGER NOT NULL DEFAULT 0
+                        CHECK(pcsx2_identifier_explicit IN (0, 1)),
                     local_path TEXT NOT NULL DEFAULT '',
                     local_path_key TEXT NOT NULL DEFAULT '',
                     file_sha256 TEXT NOT NULL DEFAULT '',
@@ -375,7 +387,7 @@ class SQLiteCatalog:
                         CHECK(moderation_status IN ('unreviewed', 'accepted', 'rejected')),
                     UNIQUE(texture_id, revision)
                 );
-                PRAGMA user_version = 3;
+                PRAGMA user_version = 4;
             """
         try:
             self.connection.executescript("BEGIN IMMEDIATE;\n" + schema + "\nCOMMIT;")
@@ -414,12 +426,38 @@ class SQLiteCatalog:
         except sqlite3.Error as error:
             raise ValueError("Could not migrate SQLite catalog schema version 2 to 3.") from error
 
+    def _migrate_v3_to_v4(self) -> None:
+        try:
+            self._validate_schema(schema_version=3)
+            with self.transaction() as connection:
+                connection.execute(
+                    """ALTER TABLE textures ADD COLUMN pcsx2_identifier_explicit
+                       INTEGER NOT NULL DEFAULT 0 CHECK(pcsx2_identifier_explicit IN (0, 1))"""
+                )
+                rows = connection.execute(
+                    "SELECT id, pcsx2_filename, pcsx2_identifier FROM textures"
+                ).fetchall()
+                for row in rows:
+                    inferred = (
+                        str(row["pcsx2_identifier"]).casefold()
+                        != Path(str(row["pcsx2_filename"])).stem.casefold()
+                    )
+                    if inferred:
+                        connection.execute(
+                            "UPDATE textures SET pcsx2_identifier_explicit=1 WHERE id=?",
+                            (row["id"],),
+                        )
+                connection.execute("PRAGMA user_version = 4")
+        except sqlite3.Error as error:
+            raise ValueError("Could not migrate SQLite catalog schema version 3 to 4.") from error
+
     def _validate_schema(self, schema_version: int = SCHEMA_VERSION) -> None:
         expected = {
             "games": {"id", "title", "disc_serial", "executable_crc", "region", "revision"},
             "game_titles": {"game_id", "title", "normalized_title"},
             "textures": {
-                "id", "game_id", "pcsx2_filename", "pcsx2_identifier", "local_path",
+                "id", "game_id", "pcsx2_filename", "pcsx2_identifier",
+                "pcsx2_identifier_explicit", "local_path",
                 "local_path_key",
                 "file_sha256", "decoded_pixel_hash", "rgb_hash", "alpha_hash",
                 "perceptual_hash", "width", "height", "image_format", "alpha",
@@ -441,6 +479,8 @@ class SQLiteCatalog:
         }
         if schema_version == 1:
             expected["textures"].discard("local_path_key")
+        if schema_version < 4:
+            expected["textures"].discard("pcsx2_identifier_explicit")
         for table, columns in expected.items():
             rows = self.connection.execute(f"PRAGMA table_info({table})").fetchall()
             actual = {row["name"] for row in rows}
@@ -610,6 +650,7 @@ class SQLiteCatalog:
             connection.execute("INSERT OR IGNORE INTO folders(name) VALUES (?)", (record["folder"],))
         values = (
             record["id"], game_id, record["file_name"], record["pcsx2_identifier"],
+            int(record["pcsx2_identifier_explicit"]),
             record["path"], _path_key(record["path"]),
             *(record[field] for field in HASH_FIELDS), record["width"], record["height"],
             record["image_format"], None if record["alpha"] is None else int(record["alpha"]),
@@ -621,7 +662,8 @@ class SQLiteCatalog:
         )
         connection.execute(
             """INSERT INTO textures(
-                id, game_id, pcsx2_filename, pcsx2_identifier, local_path, local_path_key, file_sha256,
+                id, game_id, pcsx2_filename, pcsx2_identifier, pcsx2_identifier_explicit,
+                local_path, local_path_key, file_sha256,
                 decoded_pixel_hash, rgb_hash, alpha_hash, perceptual_hash, width, height,
                 image_format, alpha, transparency_json, palette_json, mipmap_count,
                 description, tags_json, source_kind, folder, alpha_behavior, alpha_notes,
@@ -859,6 +901,7 @@ class SQLiteCatalog:
             result[target] = json.loads(value) if value is not None else None
         result["path"] = result.pop("local_path")
         result["file_name"] = result.pop("pcsx2_filename")
+        result["pcsx2_identifier_explicit"] = bool(result["pcsx2_identifier_explicit"])
         result["sha256"] = result["file_sha256"]
         result["alpha"] = None if result["alpha"] is None else bool(result["alpha"])
         return result
@@ -1458,6 +1501,7 @@ class SQLiteCatalog:
                         "file_name", "description", "tags", "folder", "width", "height",
                         "alpha", "alpha_behavior", "alpha_notes", "file_size", "sha256",
                         "pcsx2_identifier", "executable_crc", "region", "revision",
+                        "pcsx2_identifier_explicit",
                         "decoded_pixel_hash", "rgb_hash", "alpha_hash", "perceptual_hash",
                         "image_format", "transparency", "palette", "mipmap_count", "metadata",
                         "related",
@@ -1486,6 +1530,7 @@ class SQLiteCatalog:
                             "file_size": record["file_size"],
                             "sha256": record["file_sha256"],
                             "pcsx2_identifier": record["pcsx2_identifier"],
+                            "pcsx2_identifier_explicit": record["pcsx2_identifier_explicit"],
                             "executable_crc": record["executable_crc"],
                             "region": record["region"],
                             "revision": record["revision"],
@@ -1535,7 +1580,8 @@ class SQLiteCatalog:
                         key: full_record[key]
                         for key in (
                             "id", "game", "game_serial", "executable_crc", "region", "revision",
-                            "file_name", "pcsx2_identifier", *HASH_FIELDS, "width", "height",
+                            "file_name", "pcsx2_identifier", "pcsx2_identifier_explicit",
+                            *HASH_FIELDS, "width", "height",
                             "image_format", "alpha", "transparency", "palette", "mipmap_count",
                             "description", "tags", "source_kind", "folder", "alpha_behavior",
                             "alpha_notes", "file_size", "related", "metadata",

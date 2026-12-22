@@ -48,7 +48,7 @@ The application can open and save standalone SQLite `.ps2tdb` catalogs while
 retaining JSON/CSV/TXT import and export compatibility. Opening an existing
 JSON/CSV/TXT catalog automatically creates an adjacent SQLite database and a
 SHA-256-verified `.bak` copy of the original; it never deletes or overwrites
-that legacy source. `SQLiteCatalog` provides schema version 3, transactional
+that legacy source. `SQLiteCatalog` provides schema version 4, transactional
 imports, SQLite WAL journaling, indexed lookups, paginated search, FTS5 when
 available, and a normalized token-index fallback. `export_legacy(...)` writes
 the existing JSON/CSV/TXT formats, and SQLite's online backup API is exposed as
@@ -61,8 +61,11 @@ Equal image hashes with different replacement identifiers remain separate
 records. Returned detail arrays are capped while their counts remain complete,
 so a large comparison does not need to retain either catalog or every difference
 in memory. Schema-v1 catalogs migrate transactionally through schema versions 2
-and 3; migrations add a normalized local-path key and an indexed replacement
-target lookup.
+through 4; migrations add a normalized local-path key, an indexed replacement
+target lookup, and a persisted explicit-vs-derived replacement identifier flag.
+When migrating schema v3, explicitness is inferred from whether the identifier
+differs from the filename stem; identifiers matching the stem remain implicit
+because earlier schemas did not retain this distinction.
 `SQLiteCatalog.merge_from(...)` applies explicit add/skip/update choices in one
 transaction, including per-field selections for conflicts, while preserving
 replacement identifiers and relationships. New records and unchanged exact
