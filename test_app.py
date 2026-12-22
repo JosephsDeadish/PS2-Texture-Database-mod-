@@ -2031,6 +2031,42 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         showerror.assert_not_called()
         self.assertEqual(database.get_texture("group-a")["region"], "")
 
+    def test_encyclopedia_gui_creates_searches_and_browses_sqlite_entities(self):
+        database = self.window.sqlite_catalog
+        database.import_records([self.record(id="encyclopedia-gui", related=[])])
+        self.window.refresh()
+        self.window.table.selection_set("encyclopedia-gui")
+        self.window.on_select()
+        self.window.open_encyclopedia()
+        self.root.update()
+
+        self.window._encyclopedia_name.set("Forest Shrine")
+        self.window._encyclopedia_type.set("Location")
+        self.window._encyclopedia_description.set("A stone landmark")
+        self.window._encyclopedia_aliases.set("Shrine, Woods Shrine")
+        matching_game = next(
+            label for label, identity in self.window._encyclopedia_game_choices
+            if identity == ("serial", "SLUS-12345")
+        )
+        self.window._encyclopedia_game.set(matching_game)
+        self.window._encyclopedia_save()
+        self.assertEqual(database.search_entities("Woods Shrine")[1], 1)
+
+        self.window._encyclopedia_search_var.set("Forest Shrine")
+        self.window._encyclopedia_search(reset=True)
+        self.window._encyclopedia_list.selection_set(0)
+        self.window._encyclopedia_load_selected()
+        self.window._encyclopedia_role.set("Wall")
+        self.window._encyclopedia_usage.set("Exterior")
+        self.window._encyclopedia_link_selected_texture()
+        self.assertEqual(
+            database.query_entity_textures(self.window._encyclopedia_entity_id)[1], 1
+        )
+        self.assertEqual(database.texture_entities("encyclopedia-gui")[0]["role"], "Wall")
+        self.assertEqual(
+            self.window._encyclopedia_collection.get_children(), ("encyclopedia-gui",)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

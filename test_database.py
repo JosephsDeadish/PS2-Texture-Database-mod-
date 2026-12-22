@@ -1166,6 +1166,43 @@ class SQLiteCatalogTests(unittest.TestCase):
             self.assertEqual(len(catalog.search("synthetic catalog", limit=25)), 25)
             self.assertEqual(len(catalog.search("synthetic catalog", limit=25, offset=9990)), 10)
 
+    def test_entity_collections_categories_relationships_and_manifest_round_trip(self):
+        manifest = Path(self.temporary.name) / "encyclopedia.json"
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([self.record(id="encyclopedia-texture", related=[])])
+            parent = catalog.create_entity(
+                "Forest", "Location", aliases=["Woodland"],
+                game_identity=("serial", "SLUS-12345"),
+            )
+            child = catalog.create_entity(
+                "Ancient Tree", "Landmark",
+                game_identity=("serial", "SLUS-12345"),
+            )
+            catalog.add_entity_relationship(child, parent, "part of")
+            catalog.assign_entity_category(child, "builtin:environment.vegetation")
+            catalog.associate_texture(
+                "encyclopedia-texture", child, role="Bark", usage_context="Forest area",
+                confirmation_status="confirmed",
+            )
+            self.assertEqual(catalog.search_entities("Woodland")[1], 1)
+            self.assertEqual(catalog.query_entity_textures(child)[1], 1)
+            self.assertEqual(
+                catalog.query_entity_textures(parent, include_nested=True)[1], 1
+            )
+            catalog.export_manifest(manifest)
+
+        imported_path = Path(self.temporary.name) / "round-trip.sqlite"
+        with SQLiteCatalog(imported_path) as imported:
+            self.assertEqual(imported.import_manifest(manifest), 1)
+            self.assertEqual(imported.import_manifest(manifest), 0)
+            entity = imported.search_entities("Ancient Tree", limit=1)[0][0]
+            self.assertEqual(entity["categories"][0]["id"], "builtin:environment.vegetation")
+            self.assertEqual(imported.texture_entities("encyclopedia-texture")[0]["role"], "Bark")
+            parent_entity = imported.search_entities("Forest", limit=1)[0][0]
+            self.assertEqual(
+                imported.query_entity_textures(parent_entity["id"], include_nested=True)[1], 1
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

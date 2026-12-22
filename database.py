@@ -1080,6 +1080,14 @@ class SQLiteCatalog:
             )
         ]
 
+    def entity_relation_types(self) -> list[dict[str, Any]]:
+        return [
+            dict(row) for row in self.connection.execute(
+                "SELECT name,hierarchical,is_custom FROM entity_relation_types "
+                "ORDER BY name COLLATE NOCASE"
+            )
+        ]
+
     def add_category(
         self, name: str, parent_id: str | None = None, description: str = ""
     ) -> str:
@@ -1199,6 +1207,18 @@ class SQLiteCatalog:
                 (texture_id, category_id, confirmation_status, contributor_id),
             )
             return cursor.rowcount > 0
+
+    def assign_entity_category(self, entity_id: str, category_id: str) -> bool:
+        with self.transaction() as connection:
+            for table, identifier in (("entities", entity_id), ("categories", category_id)):
+                if not connection.execute(
+                    f"SELECT 1 FROM {table} WHERE id=?", (identifier,)
+                ).fetchone():
+                    raise ValueError(f"The selected {table[:-1]} no longer exists.")
+            return connection.execute(
+                "INSERT OR IGNORE INTO entity_categories(entity_id,category_id) VALUES(?,?)",
+                (entity_id, category_id),
+            ).rowcount > 0
 
     def remove_texture_category(self, texture_id: str, category_id: str) -> bool:
         with self.transaction() as connection:
@@ -1386,6 +1406,43 @@ class SQLiteCatalog:
                 connection, entity_id,
                 {"before": {key: current[key] for key in updated}, "after": updated},
                 contributor_id, updated["confirmation_status"],
+            )
+        return True
+
+    def set_entity_game_identity(
+        self, entity_id: str, game_identity: tuple[str, str] | None
+    ) -> bool:
+        if self.get_entity(entity_id) is None:
+            raise ValueError("The selected entity no longer exists.")
+        game_ids: list[str] = []
+        if game_identity is not None:
+            clause, parameters = self._game_identity_where(game_identity)
+            game_ids = [
+                row["id"] for row in self.connection.execute(
+                    f"SELECT id FROM games WHERE {clause} ORDER BY id", parameters
+                )
+            ]
+            if not game_ids:
+                raise ValueError("The selected game is no longer in this catalog.")
+        old_ids = [
+            row["game_id"] for row in self.connection.execute(
+                "SELECT game_id FROM entity_games WHERE entity_id=? ORDER BY game_id",
+                (entity_id,),
+            )
+        ]
+        if old_ids == game_ids:
+            return False
+        with self.transaction() as connection:
+            connection.execute("DELETE FROM entity_games WHERE entity_id=?", (entity_id,))
+            connection.executemany(
+                "INSERT INTO entity_games(entity_id,game_id) VALUES(?,?)",
+                ((entity_id, game_id) for game_id in game_ids),
+            )
+            self._refresh_entity_search(connection, entity_id)
+            self._record_entity_revision(
+                connection, entity_id,
+                {"game_ids_before": old_ids, "game_ids_after": game_ids},
+                None, "confirmed",
             )
         return True
 

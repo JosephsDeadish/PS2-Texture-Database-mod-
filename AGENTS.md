@@ -18,3 +18,7 @@
 - Preserve distinct PCSX2 replacement identifiers even when image hashes match.
 - Do not silently overwrite conflicting metadata or game identity.
 - Validate changes with the repository's existing tests and document known migration limits.
+- Keep the SQLite catalog authoritative for entity, category, role, relationship, and texture-association data.
+- Keep entity search and texture collections paginated in SQLite; never materialize the full catalog for browsing.
+- Keep visual previews local, lazy, and size-bounded; never alter source images.
+- Include portable encyclopedia metadata in community sharing while continuing to omit local paths by default.

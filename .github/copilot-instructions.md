@@ -20,3 +20,10 @@ authorization.
 Keep the core independent of the GUI, preserve distinct PCSX2 replacement
 identifiers even when visual hashes match, and do not silently overwrite
 conflicting catalog metadata.
+
+The SQLite catalog is authoritative for encyclopedia entities, categories,
+texture roles, typed relationships, and texture associations. Keep entity
+search and texture collections paginated in SQLite rather than materializing
+the full catalog. Visual previews must be local, lazy, and size-bounded, and
+must never change source images. Portable community sharing may include this
+classification metadata, but local paths remain excluded by default.

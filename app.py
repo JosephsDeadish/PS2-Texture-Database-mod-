@@ -1413,6 +1413,14 @@ class TextureDatabaseApp:
         )
         ttk.Button(toolbar, text="Add texture file…", command=self.add_file).pack(side="left", padx=6)
         ttk.Button(toolbar, text="Create subfolder…", command=self.create_folder).pack(side="left")
+        self.encyclopedia_button = ttk.Button(
+            toolbar, text="Encyclopedia…", command=self.open_encyclopedia
+        )
+        self.encyclopedia_button.pack(side="left", padx=(6, 0))
+        self._attach_tooltip(
+            self.encyclopedia_button,
+            "Search game entities, organize categories, and browse linked textures.",
+        )
         self.theme_button = ttk.Button(toolbar, command=self.toggle_theme)
         self.theme_button.pack(side="right", padx=(0, 8))
         ttk.Button(toolbar, text="Save", command=self.save_database).pack(side="right")
@@ -1692,6 +1700,590 @@ class TextureDatabaseApp:
         self._bind_copy_menu(self.status_label)
         self._attach_tooltip(self.status_label, "Database status. Right-click to copy.")
         self._apply_theme()
+
+    def open_encyclopedia(self) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            messagebox.showinfo(
+                "Encyclopedia",
+                "Open or create a SQLite catalog before using the encyclopedia.",
+                parent=self.root,
+            )
+            return
+        existing = getattr(self, "_encyclopedia_window", None)
+        if existing is not None and existing.winfo_exists():
+            existing.deiconify()
+            existing.lift()
+            return
+
+        window = tk.Toplevel(self.root)
+        self._encyclopedia_window = window
+        window.title("PS2 Texture Encyclopedia")
+        window.geometry("1060x700")
+        window.minsize(820, 540)
+        window.transient(self.root)
+        self._encyclopedia_entity_id = None
+        self._encyclopedia_entity_offset = 0
+        self._encyclopedia_collection_offset = 0
+        self._encyclopedia_entities = []
+        self._encyclopedia_game_choices = database.game_choices()
+        self._encyclopedia_game_identities = {}
+        self._encyclopedia_entity_types = [
+            item["name"] for item in database.entity_types()
+        ]
+        self._encyclopedia_categories = database.categories()
+        self._encyclopedia_roles = [
+            item["name"] for item in database.texture_roles()
+        ]
+        self._encyclopedia_relations = [
+            item["name"] for item in database.entity_relation_types()
+        ]
+
+        searchbar = ttk.Frame(window, padding=8)
+        searchbar.pack(fill="x")
+        ttk.Label(searchbar, text="Search entities").pack(side="left")
+        self._encyclopedia_search_var = tk.StringVar()
+        search_entry = ttk.Entry(searchbar, textvariable=self._encyclopedia_search_var)
+        search_entry.pack(side="left", fill="x", expand=True, padx=8)
+        search_entry.bind("<Return>", lambda _event: self._encyclopedia_search(reset=True))
+        self._attach_tooltip(search_entry, "Search entity names, aliases, descriptions, and game identities.")
+        ttk.Label(searchbar, text="Type").pack(side="left")
+        self._encyclopedia_type_var = tk.StringVar(value="All types")
+        type_filter = ttk.Combobox(
+            searchbar, textvariable=self._encyclopedia_type_var, state="readonly",
+            values=["All types", *self._encyclopedia_entity_types], width=19,
+        )
+        type_filter.pack(side="left", padx=(6, 0))
+        type_filter.bind(
+            "<<ComboboxSelected>>", lambda _event: self._encyclopedia_search(reset=True)
+        )
+        self._attach_tooltip(type_filter, "Limit the entity search to one entity type.")
+
+        panes = ttk.Panedwindow(window, orient="horizontal")
+        panes.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        listing = ttk.Frame(panes, padding=6)
+        right = ttk.Frame(panes, padding=6)
+        panes.add(listing, weight=1)
+        panes.add(right, weight=3)
+        self._encyclopedia_list = tk.Listbox(listing, exportselection=False)
+        self._encyclopedia_list.pack(fill="both", expand=True)
+        self._encyclopedia_list.bind(
+            "<<ListboxSelect>>", self._encyclopedia_load_selected
+        )
+        self._attach_tooltip(
+            self._encyclopedia_list,
+            "Select an entity to edit it and browse its linked texture collection.",
+        )
+        entity_paging = ttk.Frame(listing)
+        entity_paging.pack(fill="x", pady=(6, 0))
+        ttk.Button(
+            entity_paging, text="←", command=lambda: self._encyclopedia_search(page_delta=-1)
+        ).pack(side="left")
+        self._encyclopedia_entity_status = tk.StringVar(value="0 entities")
+        ttk.Label(entity_paging, textvariable=self._encyclopedia_entity_status).pack(
+            side="left", fill="x", expand=True
+        )
+        ttk.Button(
+            entity_paging, text="→", command=lambda: self._encyclopedia_search(page_delta=1)
+        ).pack(side="right")
+
+        fields = ttk.LabelFrame(right, text="Entity", padding=8)
+        fields.pack(fill="x")
+        fields.columnconfigure(1, weight=1)
+        self._encyclopedia_name = tk.StringVar()
+        self._encyclopedia_type = tk.StringVar()
+        self._encyclopedia_description = tk.StringVar()
+        self._encyclopedia_aliases = tk.StringVar()
+        self._encyclopedia_game = tk.StringVar()
+        entity_fields = (
+            ("Name", self._encyclopedia_name),
+            ("Type", self._encyclopedia_type),
+            ("Description", self._encyclopedia_description),
+            ("Aliases (comma separated)", self._encyclopedia_aliases),
+        )
+        for row, (label, variable) in enumerate(entity_fields):
+            ttk.Label(fields, text=label).grid(row=row, column=0, sticky="w", padx=(0, 8), pady=3)
+            if label == "Type":
+                control = ttk.Combobox(
+                    fields, textvariable=variable, values=self._encyclopedia_entity_types,
+                )
+            else:
+                control = ttk.Entry(fields, textvariable=variable)
+            control.grid(row=row, column=1, sticky="ew", pady=3)
+            self._attach_tooltip(control, f"Entity {label.lower()}.")
+        ttk.Label(fields, text="Game association").grid(
+            row=4, column=0, sticky="w", padx=(0, 8), pady=3
+        )
+        game_labels = ["(Keep existing associations)", "(No game association)"]
+        for label, identity in self._encyclopedia_game_choices:
+            self._encyclopedia_game_identities[label] = identity
+            game_labels.append(label)
+        self._encyclopedia_game_picker = ttk.Combobox(
+            fields, textvariable=self._encyclopedia_game, values=game_labels,
+            state="readonly",
+        )
+        self._encyclopedia_game_picker.grid(row=4, column=1, sticky="ew", pady=3)
+        self._encyclopedia_game.set("(No game association)")
+        self._attach_tooltip(
+            self._encyclopedia_game_picker,
+            "Associate this entity with a catalog game identity. Existing multi-release "
+            "associations are retained unless a different choice is selected.",
+        )
+        entity_actions = ttk.Frame(fields)
+        entity_actions.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        ttk.Button(entity_actions, text="New entity", command=self._encyclopedia_new).pack(side="left")
+        ttk.Button(entity_actions, text="Save entity", command=self._encyclopedia_save).pack(
+            side="left", padx=5
+        )
+        ttk.Button(
+            entity_actions, text="Link selected texture", command=self._encyclopedia_link_selected_texture
+        ).pack(side="left")
+        self._attach_tooltip(
+            entity_actions,
+            "Create or save entity metadata, or associate the main window's selected texture.",
+        )
+
+        organization = ttk.LabelFrame(right, text="Organization and relationships", padding=8)
+        organization.pack(fill="x", pady=(8, 0))
+        ttk.Label(organization, text="Category").grid(row=0, column=0, sticky="w", padx=(0, 6))
+        category_labels = {
+            f"{item['name']}  [{item['id']}]": item["id"]
+            for item in self._encyclopedia_categories
+        }
+        self._encyclopedia_category_ids = category_labels
+        self._encyclopedia_category = tk.StringVar()
+        category_picker = ttk.Combobox(
+            organization, textvariable=self._encyclopedia_category,
+            values=list(category_labels), state="readonly",
+        )
+        category_picker.grid(row=0, column=1, sticky="ew")
+        ttk.Button(
+            organization, text="Assign category", command=self._encyclopedia_assign_category
+        ).grid(row=0, column=2, padx=(5, 0))
+        ttk.Label(organization, text="Related entity").grid(
+            row=1, column=0, sticky="w", padx=(0, 6), pady=(6, 0)
+        )
+        self._encyclopedia_related = tk.StringVar()
+        self._encyclopedia_related_picker = ttk.Combobox(
+            organization, textvariable=self._encyclopedia_related, state="readonly",
+        )
+        self._encyclopedia_related_picker.grid(
+            row=1, column=1, sticky="ew", pady=(6, 0)
+        )
+        self._encyclopedia_relation = tk.StringVar(value="part of")
+        relation_picker = ttk.Combobox(
+            organization, textvariable=self._encyclopedia_relation,
+            values=self._encyclopedia_relations, width=18,
+        )
+        relation_picker.grid(row=1, column=2, padx=(5, 0), pady=(6, 0))
+        ttk.Button(
+            organization, text="Add relationship", command=self._encyclopedia_add_relationship
+        ).grid(row=1, column=3, padx=(5, 0), pady=(6, 0))
+        organization.columnconfigure(1, weight=1)
+        self._encyclopedia_entity_info = tk.StringVar(value="Select an entity.")
+        ttk.Label(
+            organization, textvariable=self._encyclopedia_entity_info, wraplength=680,
+        ).grid(row=2, column=0, columnspan=4, sticky="w", pady=(6, 0))
+
+        collection_frame = ttk.LabelFrame(right, text="Linked texture collection", padding=8)
+        collection_frame.pack(fill="both", expand=True, pady=(8, 0))
+        collection_toolbar = ttk.Frame(collection_frame)
+        collection_toolbar.pack(fill="x")
+        self._encyclopedia_nested = tk.BooleanVar(value=False)
+        nested_toggle = ttk.Checkbutton(
+            collection_toolbar, text="Include nested entities",
+            variable=self._encyclopedia_nested,
+            command=lambda: self._encyclopedia_load_collection(reset=True),
+        )
+        nested_toggle.pack(side="left")
+        self._attach_tooltip(
+            nested_toggle, "Include textures linked to child entities in the hierarchy."
+        )
+        self._encyclopedia_collection_status = tk.StringVar(value="No entity selected")
+        ttk.Label(collection_toolbar, textvariable=self._encyclopedia_collection_status).pack(
+            side="left", padx=8
+        )
+        ttk.Button(
+            collection_toolbar, text="←", command=lambda: self._encyclopedia_collection_page(-1)
+        ).pack(side="left")
+        ttk.Button(
+            collection_toolbar, text="→", command=lambda: self._encyclopedia_collection_page(1)
+        ).pack(side="left", padx=(4, 0))
+        ttk.Button(
+            collection_toolbar, text="Classify selected texture",
+            command=self._encyclopedia_classify_selected_texture,
+        ).pack(side="left", padx=(8, 0))
+        collection_pane = ttk.Panedwindow(collection_frame, orient="horizontal")
+        collection_pane.pack(fill="both", expand=True, pady=(5, 0))
+        collection_table_frame = ttk.Frame(collection_pane)
+        collection_pane.add(collection_table_frame, weight=2)
+        self._encyclopedia_collection = ttk.Treeview(
+            collection_table_frame, columns=("game", "texture", "role"), show="headings",
+            height=8,
+        )
+        for column, title, width in (
+            ("game", "Game", 150), ("texture", "Texture", 190), ("role", "Role / context", 160),
+        ):
+            self._encyclopedia_collection.heading(column, text=title)
+            self._encyclopedia_collection.column(column, width=width, minwidth=60)
+        collection_scroll = ttk.Scrollbar(
+            collection_table_frame, orient="vertical",
+            command=self._encyclopedia_collection.yview,
+        )
+        self._encyclopedia_collection.configure(yscrollcommand=collection_scroll.set)
+        self._encyclopedia_collection.pack(side="left", fill="both", expand=True)
+        collection_scroll.pack(side="right", fill="y")
+        self._encyclopedia_collection.bind(
+            "<<TreeviewSelect>>", self._encyclopedia_preview_selected
+        )
+        self._encyclopedia_collection.bind(
+            "<Double-1>", self._encyclopedia_select_main_texture
+        )
+        preview_frame = ttk.LabelFrame(collection_pane, text="Preview", padding=5)
+        collection_pane.add(preview_frame, weight=1)
+        self._encyclopedia_preview = ttk.Label(
+            preview_frame, text="Select a linked texture", anchor="center",
+        )
+        self._encyclopedia_preview.pack(fill="both", expand=True)
+        self._encyclopedia_preview_image = None
+        self._encyclopedia_role = tk.StringVar(value="Unspecified")
+        self._encyclopedia_usage = tk.StringVar()
+        association_tools = ttk.Frame(collection_frame)
+        association_tools.pack(fill="x", pady=(5, 0))
+        ttk.Label(association_tools, text="Role").pack(side="left")
+        role_picker = ttk.Combobox(
+            association_tools, textvariable=self._encyclopedia_role,
+            values=self._encyclopedia_roles, width=18,
+        )
+        role_picker.pack(side="left", padx=(4, 8))
+        ttk.Label(association_tools, text="Usage/context").pack(side="left")
+        usage_entry = ttk.Entry(association_tools, textvariable=self._encyclopedia_usage)
+        usage_entry.pack(side="left", fill="x", expand=True, padx=4)
+        self._attach_tooltip(
+            role_picker, "Role of the selected texture for this entity; custom roles can be typed."
+        )
+        self._attach_tooltip(usage_entry, "Optional in-game usage or location context.")
+
+        window.bind("<Destroy>", self._encyclopedia_window_destroyed, add="+")
+        self._encyclopedia_search(reset=True)
+        if self._active_sqlite_catalog() is not None:
+            self._encyclopedia_update_related_choices()
+
+    def _encyclopedia_window_destroyed(self, event: Any) -> None:
+        if event.widget is getattr(self, "_encyclopedia_window", None):
+            self._encyclopedia_window = None
+
+    def _encyclopedia_search(self, *, reset: bool = False, page_delta: int = 0) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            return
+        if reset:
+            self._encyclopedia_entity_offset = 0
+        else:
+            self._encyclopedia_entity_offset = max(
+                0, self._encyclopedia_entity_offset + page_delta * 100
+            )
+        selected_type = self._encyclopedia_type_var.get()
+        rows, total = database.search_entities(
+            self._encyclopedia_search_var.get(),
+            entity_type=None if selected_type == "All types" else selected_type,
+            limit=100,
+            offset=self._encyclopedia_entity_offset,
+        )
+        self._encyclopedia_entities = rows
+        self._encyclopedia_list.delete(0, "end")
+        for entity in rows:
+            self._encyclopedia_list.insert(
+                "end",
+                f"{entity['name']}  ·  {entity['entity_type']}  ·  "
+                f"{entity['texture_count']} textures",
+            )
+        self._encyclopedia_entity_status.set(
+            f"{self._encyclopedia_entity_offset + 1 if total else 0}–"
+            f"{min(self._encyclopedia_entity_offset + len(rows), total)} of {total:,}"
+        )
+        self._encyclopedia_update_related_choices()
+
+    def _encyclopedia_update_related_choices(self) -> None:
+        if not hasattr(self, "_encyclopedia_related_picker"):
+            return
+        mapping = {
+            entity["name"]: entity["id"]
+            for entity in getattr(self, "_encyclopedia_entities", [])
+            if entity["id"] != getattr(self, "_encyclopedia_entity_id", None)
+        }
+        self._encyclopedia_related_ids = mapping
+        self._encyclopedia_related_picker["values"] = list(mapping)
+        if self._encyclopedia_related.get() not in mapping:
+            self._encyclopedia_related.set("")
+
+    def _encyclopedia_load_selected(self, _event: Any = None) -> None:
+        selection = self._encyclopedia_list.curselection()
+        if not selection:
+            return
+        entity = self._encyclopedia_entities[selection[0]]
+        database = self._active_sqlite_catalog()
+        if database is None:
+            return
+        entity = database.get_entity(entity["id"])
+        if entity is None:
+            return
+        self._encyclopedia_entity_id = entity["id"]
+        self._encyclopedia_name.set(entity["name"])
+        self._encyclopedia_type.set(entity["entity_type"])
+        self._encyclopedia_description.set(entity["description"])
+        self._encyclopedia_aliases.set(", ".join(entity["aliases"]))
+        self._encyclopedia_game.set("(Keep existing associations)")
+        if len(entity["games"]) == 1:
+            game = entity["games"][0]
+            identity = ("serial", game["disc_serial"]) if game["disc_serial"] else (
+                "name", game["title"]
+            )
+            label = next(
+                (label for label, candidate in self._encyclopedia_game_choices
+                 if candidate == identity),
+                None,
+            )
+            if label:
+                self._encyclopedia_game.set(label)
+        category_names = ", ".join(item["name"] for item in entity["categories"])
+        relations = ", ".join(
+            f"{item['relation_type']}: {item['name']}"
+            for item in entity["relationships"]
+        )
+        self._encyclopedia_entity_info.set(
+            f"{entity['confirmation_status']} · Categories: {category_names or 'none'}"
+            f" · Relationships: {relations or 'none'}"
+        )
+        self._encyclopedia_update_related_choices()
+        self._encyclopedia_load_collection(reset=True)
+
+    def _encyclopedia_new(self) -> None:
+        self._encyclopedia_entity_id = None
+        self._encyclopedia_name.set("")
+        self._encyclopedia_type.set("Other")
+        self._encyclopedia_description.set("")
+        self._encyclopedia_aliases.set("")
+        self._encyclopedia_game.set("(No game association)")
+        self._encyclopedia_entity_info.set("New entity · no metadata saved yet.")
+        self._encyclopedia_collection.delete(*self._encyclopedia_collection.get_children())
+        self._encyclopedia_collection_status.set("Save the entity before linking textures.")
+        self._encyclopedia_preview.configure(image="", text="Select a linked texture")
+        self._encyclopedia_preview_image = None
+
+    def _encyclopedia_selected_game_identity(self) -> tuple[str, str] | None:
+        choice = self._encyclopedia_game.get()
+        if choice in ("(Keep existing associations)", "(No game association)", ""):
+            return None
+        return self._encyclopedia_game_identities.get(choice)
+
+    def _encyclopedia_save(self) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            return
+        name = self._encyclopedia_name.get().strip()
+        entity_type = self._encyclopedia_type.get().strip() or "Other"
+        aliases = self._encyclopedia_aliases.get().split(",")
+        try:
+            identity = self._encyclopedia_selected_game_identity()
+            with database.transaction():
+                if self._encyclopedia_entity_id is None:
+                    entity_id = database.create_entity(
+                        name, entity_type, description=self._encyclopedia_description.get(),
+                        aliases=aliases, game_identity=identity,
+                    )
+                    self._encyclopedia_entity_id = entity_id
+                else:
+                    entity_id = self._encyclopedia_entity_id
+                    database.update_entity(
+                        entity_id, name=name, entity_type=entity_type,
+                        description=self._encyclopedia_description.get(), aliases=aliases,
+                    )
+                    choice = self._encyclopedia_game.get()
+                    if choice != "(Keep existing associations)":
+                        database.set_entity_game_identity(entity_id, identity)
+            self._sqlite_dirty = True
+            self._encyclopedia_search(reset=True)
+            entity = database.get_entity(entity_id)
+            self._encyclopedia_entity_info.set(
+                f"{entity['confirmation_status']} · Entity saved. "
+                "Search results updated from SQLite."
+            )
+            self._encyclopedia_load_collection(reset=True)
+            self.refresh()
+        except (ValueError, sqlite3.Error) as error:
+            messagebox.showerror("Could not save entity", str(error), parent=self._encyclopedia_window)
+
+    def _encyclopedia_assign_category(self) -> None:
+        database = self._active_sqlite_catalog()
+        entity_id = getattr(self, "_encyclopedia_entity_id", None)
+        category_id = self._encyclopedia_category_ids.get(self._encyclopedia_category.get())
+        if database is None or entity_id is None or category_id is None:
+            return
+        try:
+            if database.assign_entity_category(entity_id, category_id):
+                self._sqlite_dirty = True
+                self._encyclopedia_load_selected()
+                self.refresh()
+        except (ValueError, sqlite3.Error) as error:
+            messagebox.showerror("Could not assign category", str(error), parent=self._encyclopedia_window)
+
+    def _encyclopedia_classify_selected_texture(self) -> None:
+        database = self._active_sqlite_catalog()
+        entry = self._selected_entry()
+        category_id = self._encyclopedia_category_ids.get(self._encyclopedia_category.get())
+        if database is None or entry is None or category_id is None:
+            messagebox.showinfo(
+                "Choose a texture and category",
+                "Select a texture in the main window and a category in the encyclopedia.",
+                parent=self._encyclopedia_window,
+            )
+            return
+        try:
+            database.set_texture_category(entry["id"], category_id)
+            self._sqlite_dirty = True
+            self.refresh()
+        except (ValueError, sqlite3.Error) as error:
+            messagebox.showerror(
+                "Could not classify texture", str(error), parent=self._encyclopedia_window
+            )
+
+    def _encyclopedia_add_relationship(self) -> None:
+        database = self._active_sqlite_catalog()
+        entity_id = getattr(self, "_encyclopedia_entity_id", None)
+        target_id = self._encyclopedia_related_ids.get(self._encyclopedia_related.get())
+        relation = self._encyclopedia_relation.get().strip()
+        if database is None or entity_id is None or target_id is None:
+            messagebox.showinfo(
+                "Choose an entity",
+                "Save and select one entity, then choose another entity from the search results.",
+                parent=self._encyclopedia_window,
+            )
+            return
+        try:
+            if database.add_entity_relationship(entity_id, target_id, relation):
+                self._sqlite_dirty = True
+                self._encyclopedia_load_selected()
+                self.refresh()
+        except (ValueError, sqlite3.Error) as error:
+            messagebox.showerror(
+                "Could not add relationship", str(error), parent=self._encyclopedia_window
+            )
+
+    def _encyclopedia_link_selected_texture(self) -> None:
+        database = self._active_sqlite_catalog()
+        entry = self._selected_entry()
+        entity_id = getattr(self, "_encyclopedia_entity_id", None)
+        if database is None or entry is None or entity_id is None:
+            messagebox.showinfo(
+                "Choose a texture and entity",
+                "Select a texture in the main window and an entity in the encyclopedia.",
+                parent=self._encyclopedia_window,
+            )
+            return
+        try:
+            database.associate_texture(
+                entry["id"], entity_id,
+                role=self._encyclopedia_role.get() or "Unspecified",
+                usage_context=self._encyclopedia_usage.get(),
+                confirmation_status="confirmed",
+            )
+            self._sqlite_dirty = True
+            self._encyclopedia_load_collection(reset=True)
+            self._encyclopedia_search()
+            self.refresh()
+        except (ValueError, sqlite3.Error) as error:
+            messagebox.showerror(
+                "Could not link texture", str(error), parent=self._encyclopedia_window
+            )
+
+    def _encyclopedia_load_collection(self, *, reset: bool = False) -> None:
+        database = self._active_sqlite_catalog()
+        entity_id = getattr(self, "_encyclopedia_entity_id", None)
+        if database is None or entity_id is None:
+            return
+        if reset:
+            self._encyclopedia_collection_offset = 0
+        rows, count = database.query_entity_textures(
+            entity_id,
+            include_nested=self._encyclopedia_nested.get(),
+            limit=50,
+            offset=self._encyclopedia_collection_offset,
+        )
+        table = self._encyclopedia_collection
+        table.delete(*table.get_children())
+        for row in rows:
+            table.insert(
+                "", "end", iid=row["id"],
+                values=(
+                    row["game"],
+                    row["file_name"],
+                    " · ".join(filter(None, (row["texture_roles"], row["usage_contexts"]))),
+                ),
+            )
+        start = self._encyclopedia_collection_offset + 1 if count else 0
+        self._encyclopedia_collection_status.set(
+            f"{start}–{min(self._encyclopedia_collection_offset + len(rows), count)} of "
+            f"{count:,} textures"
+        )
+        self._encyclopedia_collection_rows = {row["id"]: row for row in rows}
+
+    def _encyclopedia_collection_page(self, delta: int) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None or getattr(self, "_encyclopedia_entity_id", None) is None:
+            return
+        new_offset = max(0, self._encyclopedia_collection_offset + delta * 50)
+        if new_offset == self._encyclopedia_collection_offset:
+            return
+        self._encyclopedia_collection_offset = new_offset
+        self._encyclopedia_load_collection()
+
+    def _encyclopedia_preview_selected(self, _event: Any = None) -> None:
+        selection = self._encyclopedia_collection.selection()
+        if not selection:
+            return
+        entry = self._encyclopedia_collection_rows.get(selection[0])
+        if entry is None:
+            return
+        path = Path(entry["path"])
+        if not path.is_file() or path.suffix.casefold() not in (".png", ".gif"):
+            self._encyclopedia_preview.configure(
+                image="", text="Preview unavailable (only local PNG/GIF files are previewed)."
+            )
+            self._encyclopedia_preview_image = None
+            return
+        if path.stat().st_size > 8 * 1024 * 1024:
+            self._encyclopedia_preview.configure(image="", text="Preview skipped (file exceeds 8 MiB).")
+            self._encyclopedia_preview_image = None
+            return
+        metadata = image_metadata(path)
+        width, height = metadata["width"], metadata["height"]
+        if not width or not height or width * height > 4_000_000:
+            self._encyclopedia_preview.configure(
+                image="", text="Preview skipped (image dimensions are unavailable or too large)."
+            )
+            self._encyclopedia_preview_image = None
+            return
+        try:
+            image = tk.PhotoImage(file=str(path))
+            factor = max(1, (width + 239) // 240, (height + 179) // 180)
+            if factor > 1:
+                image = image.subsample(factor, factor)
+            self._encyclopedia_preview_image = image
+            self._encyclopedia_preview.configure(image=image, text="")
+        except (OSError, tk.TclError):
+            self._encyclopedia_preview.configure(image="", text="This image could not be previewed.")
+            self._encyclopedia_preview_image = None
+
+    def _encyclopedia_select_main_texture(self, _event: Any = None) -> None:
+        selection = self._encyclopedia_collection.selection()
+        if not selection:
+            return
+        texture_id = selection[0]
+        self.root.lift()
+        if self.table.exists(texture_id):
+            self.table.selection_set(texture_id)
+            self.table.see(texture_id)
 
     def _bind_detail_scrolling(self, widget: Any) -> None:
         if isinstance(widget, tk.Text):
