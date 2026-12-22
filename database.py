@@ -1092,9 +1092,89 @@ class SQLiteCatalog:
         if (not isinstance(data, dict) or type(data.get("manifest_version")) is not int
                 or data["manifest_version"] != MANIFEST_VERSION
                 or not isinstance(data.get("textures"), list)
-                or not isinstance(data.get("folders", []), list)):
+                or not isinstance(data.get("folders", []), list)
+                or not isinstance(data.get("contributors", []), list)
+                or not isinstance(data.get("revisions", []), list)):
             raise ValueError("Unsupported or malformed contribution manifest.")
-        return self.import_records(data["textures"], data.get("folders", []))
+        records = []
+        for raw in data["textures"]:
+            if not isinstance(raw, dict):
+                raise ValueError("Malformed texture record in contribution manifest.")
+            record = dict(raw)
+            existing = self.get_texture(str(record.get("id") or ""))
+            if existing is not None:
+                # Portable manifests omit local paths; retain the recipient's path
+                # while checking the rest of the record for an exact idempotent import.
+                record["path"] = existing["path"]
+                if self._import_fingerprint(_clean_record(record)) != self._import_fingerprint(
+                    _clean_record(existing)
+                ):
+                    raise sqlite3.IntegrityError(
+                        f"Texture record id conflicts with existing metadata: {record['id']}"
+                    )
+                continue
+            records.append(record)
+        count = self.import_records(records, data.get("folders", []))
+        with self.transaction() as connection:
+            for contributor in data.get("contributors", []):
+                if (not isinstance(contributor, dict)
+                        or not isinstance(contributor.get("id"), str)
+                        or not contributor["id"].strip()
+                        or not isinstance(contributor.get("display_name"), str)
+                        or not contributor["display_name"].strip()):
+                    raise ValueError("Malformed contributor in contribution manifest.")
+                existing = connection.execute(
+                    "SELECT display_name FROM contributors WHERE id=?",
+                    (contributor["id"],),
+                ).fetchone()
+                if existing and existing["display_name"] != contributor["display_name"]:
+                    raise ValueError("Contributor identity conflicts with existing metadata.")
+                connection.execute(
+                    "INSERT OR IGNORE INTO contributors(id,display_name) VALUES (?,?)",
+                    (contributor["id"], contributor["display_name"]),
+                )
+            for revision in data.get("revisions", []):
+                if (not isinstance(revision, dict)
+                        or not isinstance(revision.get("texture_id"), str)
+                        or type(revision.get("revision")) is not int
+                        or revision["revision"] < 1
+                        or not isinstance(revision.get("payload"), dict)
+                        or revision.get("moderation_status", "unreviewed")
+                        not in ("unreviewed", "accepted", "rejected")
+                        or not isinstance(revision.get("created_at"), str)):
+                    raise ValueError("Malformed revision in contribution manifest.")
+                texture_id = revision["texture_id"]
+                if not connection.execute(
+                    "SELECT 1 FROM textures WHERE id=?", (texture_id,)
+                ).fetchone():
+                    raise ValueError("Manifest revision refers to a missing texture.")
+                contributor_id = revision.get("contributor_id")
+                if contributor_id and not connection.execute(
+                    "SELECT 1 FROM contributors WHERE id=?", (contributor_id,)
+                ).fetchone():
+                    raise ValueError("Manifest revision refers to a missing contributor.")
+                payload = _json(_portable(revision["payload"]))
+                existing = connection.execute(
+                    """SELECT contributor_id, created_at, payload_json, moderation_status
+                       FROM record_revisions WHERE texture_id=? AND revision=?""",
+                    (texture_id, revision["revision"]),
+                ).fetchone()
+                values = (
+                    contributor_id, revision["created_at"], payload,
+                    revision.get("moderation_status", "unreviewed"),
+                )
+                if existing:
+                    if tuple(existing) != values:
+                        raise ValueError("Revision history conflicts with existing catalog data.")
+                    continue
+                connection.execute(
+                    """INSERT INTO record_revisions(
+                           texture_id, contributor_id, revision, created_at,
+                           payload_json, moderation_status
+                       ) VALUES (?, ?, ?, ?, ?, ?)""",
+                    (texture_id, contributor_id, revision["revision"], *values[1:]),
+                )
+        return count
 
     def _search_sql(self, query: str) -> tuple[str, list[Any]]:
         terms = list(dict.fromkeys(term.casefold() for term in TOKEN_RE.findall(query)))
@@ -2477,6 +2557,12 @@ class SQLiteCatalog:
                     if entry["game_serial"]:
                         field("Game serial", entry["game_serial"])
                     field("PCSX2 filename stem", Path(entry["file_name"]).stem or "Unknown")
+                    if entry["pcsx2_identifier"]:
+                        field("PCSX2 replacement identifier", entry["pcsx2_identifier"])
+                    field(
+                        "Identifier provenance",
+                        "explicit" if entry["pcsx2_identifier_explicit"] else "inferred",
+                    )
                     if entry["sha256"]:
                         field("SHA-256", entry["sha256"])
                     if entry["source_kind"]:
@@ -2487,10 +2573,21 @@ class SQLiteCatalog:
                     field("Dimensions", dimensions if width is not None or height is not None else "Unknown")
                     alpha = entry["alpha"]
                     field("Alpha channel", "yes" if alpha is True else "no" if alpha is False else "unknown")
+                    if entry["transparency"]:
+                        field("Transparency metadata", json.dumps(
+                            entry["transparency"], ensure_ascii=False, sort_keys=True
+                        ))
                     if entry["description"]:
                         field("Description", entry["description"])
                     if entry["tags"]:
                         field("Tags", ", ".join(entry["tags"]))
+                    categories = entry["metadata"].get("categories", entry["metadata"].get("category"))
+                    if categories:
+                        field(
+                            "Categories",
+                            ", ".join(map(str, categories))
+                            if isinstance(categories, (list, tuple, set)) else categories,
+                        )
                     if entry["alpha_behavior"]:
                         field("In-game alpha behavior", entry["alpha_behavior"])
                     if entry["alpha_notes"]:
@@ -2505,9 +2602,37 @@ class SQLiteCatalog:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
 
-    def export_manifest(self, filename: str | Path) -> int:
+    def export_manifest(
+        self,
+        filename: str | Path,
+        *,
+        game_identities: Iterable[tuple[str, str]] | None = None,
+        texture_ids: Iterable[str] | None = None,
+        folders: Iterable[str] | None = None,
+    ) -> int:
         destination = Path(filename)
         destination.parent.mkdir(parents=True, exist_ok=True)
+        game_identities = tuple(game_identities or ())
+        texture_ids = tuple(texture_ids or ())
+        folders = tuple(folders or ())
+        if game_identities or texture_ids or folders:
+            temporary_database = destination.with_name(
+                f".{destination.name}.{uuid.uuid4().hex}.ps2tdb"
+            )
+            try:
+                count = self.export_subset(
+                    temporary_database,
+                    game_identities=game_identities or None,
+                    texture_ids=texture_ids or None,
+                    folders=folders or None,
+                )
+                with SQLiteCatalog(temporary_database) as subset:
+                    subset.export_manifest(destination)
+                return count
+            finally:
+                temporary_database.unlink(missing_ok=True)
+                Path(str(temporary_database) + "-wal").unlink(missing_ok=True)
+                Path(str(temporary_database) + "-shm").unlink(missing_ok=True)
         temporary: Path | None = None
         count = 0
         try:
@@ -2540,6 +2665,29 @@ class SQLiteCatalog:
                     }
                     json.dump(_portable(record), stream, ensure_ascii=False, separators=(",", ":"))
                     count += 1
+                stream.write('], "contributors": [')
+                contributors = self.connection.execute(
+                    """SELECT DISTINCT c.id,c.display_name
+                       FROM contributors c JOIN record_revisions r
+                         ON r.contributor_id=c.id
+                       ORDER BY c.id"""
+                )
+                for index, contributor in enumerate(contributors):
+                    if index:
+                        stream.write(",")
+                    json.dump(dict(contributor), stream, ensure_ascii=False, separators=(",", ":"))
+                stream.write('], "revisions": [')
+                revisions = self.connection.execute(
+                    """SELECT texture_id,contributor_id,revision,created_at,
+                              payload_json,moderation_status
+                       FROM record_revisions ORDER BY texture_id,revision"""
+                )
+                for index, revision in enumerate(revisions):
+                    if index:
+                        stream.write(",")
+                    item = dict(revision)
+                    item["payload"] = _portable(json.loads(item.pop("payload_json")))
+                    json.dump(_portable(item), stream, ensure_ascii=False, separators=(",", ":"))
                 stream.write("]}\n")
                 stream.flush()
                 os.fsync(stream.fileno())

@@ -1,5 +1,6 @@
 import copy
 import errno
+import json
 import os
 import sqlite3
 import tempfile
@@ -1451,6 +1452,113 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.assertIsNone(self.window.sqlite_catalog.connection.execute(
             "SELECT name FROM folders WHERE name='New Folder'"
         ).fetchone())
+
+    def test_game_rename_and_serial_assignment_use_sqlite_transactions(self):
+        database = self.window.sqlite_catalog
+        database.import_records([self.record(id="unassigned", game="GUI Test Game",
+                                             game_serial="", related=[])])
+        self.window.refresh()
+        label = next(label for label, identity in database.game_choices() if identity[0] == "name")
+        self.window.game_filter.set(label)
+        with (
+            patch.object(app.simpledialog, "askstring", return_value="SLES-54321"),
+            patch.object(app.messagebox, "askyesno", return_value=True),
+        ):
+            self.window.assign_game_serial()
+        self.assertEqual(database.get_texture("unassigned")["game_serial"], "SLES-54321")
+        self.assertEqual(self.window.catalog.textures, [])
+        self.assertTrue(self.window._sqlite_dirty)
+
+        self.window.refresh()
+        label = next(label for label, identity in database.game_choices() if identity[0] == "serial")
+        self.window.game_filter.set(label)
+        with (
+            patch.object(app.simpledialog, "askstring", return_value="Renamed Game"),
+            patch.object(app.messagebox, "askyesno", return_value=True),
+        ):
+            self.window.rename_serial_group()
+        self.assertEqual(database.get_texture("unassigned")["game"], "Renamed Game")
+        self.assertEqual(self.window.catalog.textures, [])
+
+    def test_relink_and_exports_use_authoritative_sqlite(self):
+        database = self.window.sqlite_catalog
+        database.import_records([self.record(id="exported", related=[])])
+        database.register_contributor("gui-contributor", "GUI Contributor")
+        database.record_revision("exported", {"note": "prior"}, "gui-contributor")
+        self.window.refresh()
+        self.window.table.selection_set("exported")
+
+        texture_path = Path(self.temporary.name) / "replacement.png"
+        texture_path.write_bytes(b"replacement texture")
+        with (
+            patch.object(app.filedialog, "askopenfilename", return_value=str(texture_path)),
+            patch.object(app, "_file_sha256", return_value="f" * 64),
+        ):
+            self.window.relink_file()
+        updated = database.get_texture("exported")
+        self.assertEqual(updated["path"], str(texture_path.resolve()))
+        self.assertEqual(updated["file_name"], "replacement.png")
+        self.assertEqual(updated["pcsx2_identifier"], "replacement-a")
+        self.assertEqual(self.window.catalog.textures, [])
+
+        manifest = Path(self.temporary.name) / "selected.ps2tdb.json"
+        with (
+            patch.object(app.filedialog, "asksaveasfilename", return_value=str(manifest)),
+            patch.object(app.messagebox, "showinfo"),
+        ):
+            self.window.export_contribution()
+        manifest_text = manifest.read_text(encoding="utf-8")
+        self.assertNotIn(str(texture_path.resolve()), manifest_text)
+        manifest_data = json.loads(manifest_text)
+        self.assertEqual(len(manifest_data["textures"]), 1)
+        self.assertEqual(manifest_data["revisions"][0]["contributor_id"], "gui-contributor")
+
+        report = Path(self.temporary.name) / "report.txt"
+        with (
+            patch.object(app.filedialog, "asksaveasfilename", return_value=str(report)),
+            patch.object(app.messagebox, "showinfo"),
+        ):
+            self.window.export_report()
+        report_text = report.read_text(encoding="utf-8")
+        self.assertIn("PCSX2 replacement identifier: replacement-a", report_text)
+        self.assertIn("replacement.png", report_text)
+
+    def test_individual_game_sqlite_export_reopens(self):
+        database = self.window.sqlite_catalog
+        database.import_records([self.record(id="game-export", related=[])])
+        self.window.refresh()
+        label = next(label for label, _identity in database.game_choices())
+        self.window.game_filter.set(label)
+        destination = Path(self.temporary.name) / "game.ps2tdb"
+        with (
+            patch.object(app.filedialog, "asksaveasfilename", return_value=str(destination)),
+            patch.object(app.messagebox, "showinfo"),
+        ):
+            self.window.export_game_database()
+        with app.SQLiteCatalog(destination) as exported:
+            self.assertEqual(exported.table_count("textures"), 1)
+            self.assertEqual(exported.get_texture("game-export")["pcsx2_identifier"], "replacement-a")
+        self.assertEqual(self.window.catalog.textures, [])
+
+    def test_selected_texture_export_is_scoped_and_sqlite_backed(self):
+        database = self.window.sqlite_catalog
+        database.import_records([
+            self.record(id="selected-export", related=[]),
+            self.record(id="not-selected", file_name="other.png",
+                        pcsx2_identifier="other-target", related=[]),
+        ])
+        self.window.refresh()
+        self.window.table.selection_set("selected-export")
+        destination = Path(self.temporary.name) / "selection.ps2tdb"
+        with (
+            patch.object(app.filedialog, "asksaveasfilename", return_value=str(destination)),
+            patch.object(app.messagebox, "showinfo"),
+        ):
+            self.window.export_selected_data()
+        with app.SQLiteCatalog(destination) as exported:
+            self.assertEqual(exported.table_count("textures"), 1)
+            self.assertIsNotNone(exported.get_texture("selected-export"))
+            self.assertIsNone(exported.get_texture("not-selected"))
 
     def test_compare_and_merge_use_sqlite_and_keep_source_unchanged(self):
         source = Path(self.temporary.name) / "incoming.ps2tdb"

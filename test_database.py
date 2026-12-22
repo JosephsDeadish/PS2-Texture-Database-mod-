@@ -75,6 +75,96 @@ class SQLiteCatalogTests(unittest.TestCase):
             self.assertEqual(catalog.table_count("texture_hashes"), 5)
             self.assertEqual(catalog.table_count("visual_assets"), 1)
 
+    def test_game_correction_preserves_relationships_and_rejects_identity_collisions(self):
+        first = self.record(id="first", related=[{"id": "second", "relation": "same_scene"}])
+        second = self.record(
+            id="second", file_name="other.png", pcsx2_identifier="other-target",
+            related=[], path="",
+        )
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([first, second])
+            catalog.register_contributor("contributor-a", "Contributor A")
+            catalog.record_revision("first", {"note": "prior"}, "contributor-a")
+            changed = catalog.update_game_group(("serial", "SLUS-12345"), {
+                "game": "Corrected Title", "region": "NTSC-U",
+            })
+            self.assertEqual(changed, 2)
+            self.assertEqual(catalog.get_texture("first")["game"], "Corrected Title")
+            self.assertEqual(catalog.get_texture("first")["related"], [
+                {"id": "second", "relation": "same_scene"},
+            ])
+            self.assertEqual(catalog.revision_history("first")[0]["payload"], {"note": "prior"})
+            self.assertEqual(catalog.revision_history("first")[1]["contributor_id"], None)
+
+            catalog.import_records([self.record(
+                id="collision", game="Another", game_serial="SLUS-99999",
+                file_name="000000000000ABCD.png",
+                pcsx2_identifier="000000000000ABCD",
+                related=[],
+            )])
+            with self.assertRaisesRegex(ValueError, "collides"):
+                catalog.update_game_group(("serial", "SLUS-12345"), {"game_serial": "SLUS-99999"})
+            self.assertEqual(catalog.get_texture("first")["game_serial"], "SLUS-12345")
+
+    def test_relink_updates_only_file_metadata_and_keeps_relationships(self):
+        target = Path(self.temporary.name) / "new.png"
+        target.write_bytes(b"new local bytes")
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([
+                self.record(id="relink-a", related=[{"id": "relink-b", "relation": "paired"}]),
+                self.record(id="relink-b", file_name="b.png", pcsx2_identifier="target-b",
+                            related=[], path=""),
+            ])
+            catalog.register_contributor("contributor-a", "Contributor A")
+            catalog.record_revision("relink-a", {"note": "before"}, "contributor-a")
+            before_b = catalog.get_texture("relink-b")
+            changed = catalog.relink_texture("relink-a", target, {
+                "file_size": target.stat().st_size,
+                "file_sha256": "f" * 64,
+                "image_format": "png",
+                "width": 32, "height": 16, "alpha": False,
+            })
+            self.assertEqual(changed["path"], str(target.resolve()))
+            self.assertEqual(changed["file_name"], "new.png")
+            self.assertEqual(changed["pcsx2_identifier"], "000000000000ABCD")
+            self.assertEqual(changed["related"], [
+                {"id": "relink-b", "relation": "paired"},
+            ])
+            self.assertEqual(catalog.get_texture("relink-b"), before_b)
+            self.assertEqual(catalog.revision_history("relink-a")[0]["payload"], {"note": "before"})
+
+    def test_scoped_exports_and_portable_manifest_keep_history_without_paths(self):
+        manifest = Path(self.temporary.name) / "subset.ps2tdb.json"
+        sqlite_export = Path(self.temporary.name) / "subset.ps2tdb"
+        first = self.record(id="selected", path="/private/local/selected.png")
+        second = self.record(
+            id="omitted", file_name="other.png", pcsx2_identifier="other-target",
+            folder="Other", path="/private/local/omitted.png", related=[],
+        )
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([first, second], ["Empty"])
+            catalog.register_contributor("contributor-a", "Contributor A")
+            catalog.record_revision("selected", {"description": "history"}, "contributor-a")
+            self.assertEqual(catalog.export_subset(sqlite_export, texture_ids=["selected"]), 1)
+            self.assertEqual(catalog.export_manifest(manifest, folders=["World"]), 1)
+        with SQLiteCatalog(sqlite_export) as exported:
+            self.assertEqual(exported.table_count("textures"), 1)
+            self.assertEqual(exported.revision_history("selected")[0]["contributor_id"], "contributor-a")
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        self.assertEqual([row["id"] for row in data["textures"]], ["selected"])
+        self.assertNotIn("/private/local/selected.png", manifest.read_text(encoding="utf-8"))
+        self.assertEqual(data["contributors"], [
+            {"id": "contributor-a", "display_name": "Contributor A"},
+        ])
+        imported_path = Path(self.temporary.name) / "imported.sqlite"
+        with SQLiteCatalog(imported_path) as imported:
+            self.assertEqual(imported.import_manifest(manifest), 1)
+            self.assertEqual(imported.import_manifest(manifest), 0)
+            self.assertEqual(imported.revision_history("selected")[0]["payload"], {
+                "description": "history",
+            })
+            self.assertEqual(imported.get_texture("selected")["path"], "")
+
     def test_schema_v1_migrates_and_builds_path_keys(self):
         record = self.record(
             id="migration", file_sha256="", path=r"C:\Games\Textures\Tree.PNG",

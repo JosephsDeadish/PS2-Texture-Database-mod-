@@ -1367,6 +1367,10 @@ class TextureDatabaseApp:
             label="Export portable contribution…", command=self.export_contribution
         )
         file_menu.add_command(label="Export selected game database…", command=self.export_game_database)
+        file_menu.add_command(
+            label="Export selected records, folder, or games…",
+            command=self.export_selected_data,
+        )
         file_menu.add_command(label="Assign serial to selected game…", command=self.assign_game_serial)
         file_menu.add_command(label="Rename selected serial game…", command=self.rename_serial_group)
         file_menu.add_command(label="Export readable text report…", command=self.export_report)
@@ -1501,7 +1505,7 @@ class TextureDatabaseApp:
             "file_status": "Source file",
             "folder": "Database folder",
         }
-        self.table = ttk.Treeview(left, columns=columns, show="headings", selectmode="browse")
+        self.table = ttk.Treeview(left, columns=columns, show="headings", selectmode="extended")
         for column, title, width in (
             ("game", "Game", 150), ("file", "Texture", 210), ("size", "Dimensions", 90),
             ("alpha", "Alpha", 65), ("file_status", "Source file", 80),
@@ -2598,6 +2602,33 @@ class TextureDatabaseApp:
         )
         if not filename:
             return
+        database = self._active_sqlite_catalog()
+        if database is not None:
+            try:
+                path = Path(filename).expanduser().resolve()
+                stat = path.stat()
+                entry = database.relink_texture(
+                    entry["id"],
+                    path,
+                    {
+                        "file_size": stat.st_size,
+                        "file_sha256": _file_sha256(path),
+                        "image_format": path.suffix.lstrip(".").lower(),
+                        "source_kind": classify_folder(path.parent) or entry["source_kind"],
+                        **image_metadata(path),
+                    },
+                )
+            except (OSError, ValueError, sqlite3.Error) as error:
+                messagebox.showerror("Could not relink texture", str(error), parent=self.root)
+                return
+            self._sqlite_dirty = True
+            self._sqlite_undo_history.clear()
+            self.refresh()
+            if self.table.exists(entry["id"]):
+                self.table.selection_set(entry["id"])
+            self._detail_id = None
+            self.on_select()
+            return
         before = self._catalog_snapshot()
         try:
             entry = self.catalog.relink(entry["id"], filename)
@@ -2943,6 +2974,17 @@ class TextureDatabaseApp:
                 )
                 return
             database = self._active_sqlite_catalog()
+            selected_ids = tuple(self.table.selection()) if hasattr(self, "table") else ()
+            identity = self._sqlite_game_filters.get(self.game_filter.get()) \
+                if database is not None and hasattr(self, "game_filter") else None
+            folder = self.folder_filter.get() if hasattr(self, "folder_filter") else "All folders"
+            filters: dict[str, Any] = {}
+            if selected_ids:
+                filters["texture_ids"] = selected_ids
+            elif folder not in ("All folders", UNFILED_LABEL):
+                filters["folders"] = (folder,)
+            elif identity is not None:
+                filters["game_identities"] = (identity,)
             if database is None:
                 with tempfile.TemporaryDirectory(prefix="ps2tdb-export-") as temporary:
                     database_path = Path(temporary) / "catalog.ps2tdb"
@@ -2952,13 +2994,14 @@ class TextureDatabaseApp:
                         )
                         exported = compatibility_database.export_manifest(filename)
             else:
-                exported = database.export_manifest(filename)
+                exported = database.export_manifest(filename, **filters)
         except (OSError, ValueError, sqlite3.Error) as error:
             messagebox.showerror("Could not export contribution", str(error), parent=self.root)
             return
         messagebox.showinfo(
             "Contribution exported",
-            f"Exported {exported} metadata records without local texture paths to:\n{filename}",
+            f"Exported {exported} metadata record(s) without local texture paths "
+            f"to:\n{filename}",
             parent=self.root,
         )
 
@@ -3453,6 +3496,58 @@ class TextureDatabaseApp:
         if not self._confirm_detail_draft():
             return
         game = self.game_filter.get()
+        database = self._active_sqlite_catalog()
+        if database is not None:
+            identity = self._sqlite_game_filters.get(game)
+            if identity is None or identity[0] != "serial":
+                messagebox.showerror(
+                    "Could not rename game",
+                    "Choose a specific game with a serial from the Game selector.",
+                    parent=self.root,
+                )
+                return
+            try:
+                summary = database.game_group_summary(identity)
+            except (ValueError, sqlite3.Error) as error:
+                messagebox.showerror("Could not rename game", str(error), parent=self.root)
+                return
+            serial = identity[1]
+            title = simpledialog.askstring(
+                "Rename serial game", f"Enter the title for {serial}:",
+                initialvalue=known_title(serial) or summary["title"], parent=self.root,
+            )
+            if title is None:
+                return
+            title = title.strip()
+            if not title:
+                messagebox.showerror("Invalid game title", "Enter a non-empty game title.", parent=self.root)
+                return
+            if title == summary["title"]:
+                return
+            count = summary["texture_count"]
+            if not messagebox.askyesno(
+                "Confirm game rename",
+                f'Change the game title to "{title}" for {count} texture record(s) with {serial}?\n\n'
+                "This replaces their existing game names, regardless of other filters. "
+                "Serials, other metadata, and source files will not be changed.\n\n"
+                "Unsaved texture detail edits will be discarded if you proceed.",
+                parent=self.root,
+            ):
+                return
+            try:
+                changed = database.update_game_group(identity, {"game": title})
+            except (ValueError, sqlite3.Error) as error:
+                messagebox.showerror("Could not rename game", str(error), parent=self.root)
+                return
+            if changed:
+                self._sqlite_dirty = True
+                self._sqlite_undo_history.clear()
+            self.table.selection_remove(*self.table.selection())
+            self.clear_details()
+            self.folder_picker.set("")
+            self.game_filter.set("All games")
+            self.reset_page()
+            return
         try:
             serial, entries = self.catalog.serial_group(game)
         except ValueError as error:
@@ -3495,6 +3590,57 @@ class TextureDatabaseApp:
         if not self._confirm_detail_draft():
             return
         game = self.game_filter.get()
+        database = self._active_sqlite_catalog()
+        if database is not None:
+            identity = self._sqlite_game_filters.get(game)
+            if identity is None or identity[0] != "name":
+                messagebox.showerror(
+                    "Could not assign serial",
+                    "Choose a specific game without a serial from the Game selector.",
+                    parent=self.root,
+                )
+                return
+            try:
+                summary = database.game_group_summary(identity)
+            except (ValueError, sqlite3.Error) as error:
+                messagebox.showerror("Could not assign serial", str(error), parent=self.root)
+                return
+            count = summary["texture_count"]
+            serial = simpledialog.askstring(
+                "Assign game serial", f'Enter the game serial for "{game}":',
+                parent=self.root,
+            )
+            if serial is None:
+                return
+            normalized = normalize_serial(serial)
+            if not normalized:
+                messagebox.showerror(
+                    "Invalid game serial", "Enter a valid game serial such as SLUS-12345.",
+                    parent=self.root,
+                )
+                return
+            if not messagebox.askyesno(
+                "Confirm serial assignment",
+                f'Assign {normalized} to {count} texture record(s) in "{game}"?\n\n'
+                "Conflicting replacement targets will be rejected without changing the catalog. "
+                "Source texture files will not be changed.\n\n"
+                "Unsaved texture detail edits will be discarded if you proceed.",
+                parent=self.root,
+            ):
+                return
+            try:
+                database.update_game_group(identity, {"game_serial": normalized})
+            except (ValueError, sqlite3.Error) as error:
+                messagebox.showerror("Could not assign serial", str(error), parent=self.root)
+                return
+            self._sqlite_dirty = True
+            self._sqlite_undo_history.clear()
+            self.table.selection_remove(*self.table.selection())
+            self.clear_details()
+            self.folder_picker.set("")
+            self.game_filter.set("All games")
+            self.reset_page()
+            return
         try:
             count = self.catalog.serial_assignment_count(game)
         except ValueError as error:
@@ -3541,6 +3687,8 @@ class TextureDatabaseApp:
         if not self._confirm_detail_draft():
             return
         game = self.game_filter.get()
+        database = self._active_sqlite_catalog()
+        identity = self._sqlite_game_filters.get(game) if database is not None else None
         if game == "All games":
             game = simpledialog.askstring(
                 "Choose game",
@@ -3548,6 +3696,60 @@ class TextureDatabaseApp:
                 parent=self.root,
             )
         if not game:
+            return
+        if database is not None:
+            if identity is None:
+                candidates = [
+                    candidate for label, candidate in database.game_choices()
+                    if label.casefold() == game.strip().casefold()
+                    or candidate[1].casefold() == game.strip().casefold()
+                ]
+                if len(candidates) != 1:
+                    messagebox.showerror(
+                        "Could not export game",
+                        "Choose one unambiguous game by selecting it in the Game selector.",
+                        parent=self.root,
+                    )
+                    return
+                identity = candidates[0]
+            filename = filedialog.asksaveasfilename(
+                title=f"Export {game} database",
+                initialfile=f"{game}.ps2tdb",
+                defaultextension=".ps2tdb",
+                filetypes=(
+                    ("SQLite database", "*.ps2tdb"),
+                    ("JSON database (reduced metadata)", "*.json"),
+                    ("CSV database (reduced metadata)", "*.csv"),
+                    ("Tab-separated text database (reduced metadata)", "*.txt"),
+                ),
+            )
+            if not filename:
+                return
+            if self._protected_destination(filename):
+                messagebox.showerror(
+                    "Could not export game",
+                    "Choose a destination that is not the open database or a cataloged texture.",
+                    parent=self.root,
+                )
+                return
+            suffix = Path(filename).suffix.lower()
+            if suffix not in (".ps2tdb", ".sqlite", ".db") and not messagebox.askyesno(
+                "Reduced metadata export",
+                "This legacy format cannot preserve all SQLite metadata, including contributor "
+                "attribution, revision history, and visual relationships. Continue?",
+                parent=self.root,
+            ):
+                return
+            try:
+                count = database.export_subset(filename, game_identities=(identity,))
+            except (OSError, ValueError, sqlite3.Error) as error:
+                messagebox.showerror("Could not export game", str(error), parent=self.root)
+                return
+            messagebox.showinfo(
+                "Game database exported",
+                f'Exported {count} textures for "{game}" to:\n{filename}',
+                parent=self.root,
+            )
             return
         try:
             catalog = self.catalog.for_game(game.strip())
@@ -3580,6 +3782,114 @@ class TextureDatabaseApp:
             f'Exported {len(catalog.textures)} textures for "{game}" to:\n{filename}',
         )
 
+    def export_selected_data(self) -> None:
+        if not self._confirm_detail_draft():
+            return
+        database = self._active_sqlite_catalog()
+        if database is None:
+            messagebox.showerror(
+                "SQLite export required",
+                "Selective export is available for SQLite-backed catalogs.",
+                parent=self.root,
+            )
+            return
+
+        selected_ids = tuple(self.table.selection()) if hasattr(self, "table") else ()
+        filters: dict[str, Any] = {}
+        scope = "the entire catalog"
+        if selected_ids:
+            filters["texture_ids"] = selected_ids
+            scope = f"{len(selected_ids)} selected texture record(s)"
+        else:
+            folder = self.folder_filter.get() if hasattr(self, "folder_filter") else "All folders"
+            if folder != "All folders":
+                filters["folders"] = ("",) if folder == UNFILED_LABEL else (folder,)
+                scope = f'folder "{folder}"'
+            elif self.game_filter.get() != "All games":
+                identity = self._sqlite_game_filters.get(self.game_filter.get())
+                if identity is None:
+                    messagebox.showerror(
+                        "Could not export selection",
+                        "The selected game is no longer available.",
+                        parent=self.root,
+                    )
+                    return
+                filters["game_identities"] = (identity,)
+                scope = f'game "{self.game_filter.get()}"'
+            else:
+                entered = simpledialog.askstring(
+                    "Choose games",
+                    "Enter one or more exact game names or serials separated by commas. "
+                    "Leave blank to export the entire catalog.",
+                    parent=self.root,
+                )
+                if entered is None:
+                    return
+                if entered.strip():
+                    choices = database.game_choices()
+                    identities = []
+                    for requested in (part.strip().casefold() for part in entered.split(",")):
+                        matches = {
+                            identity for label, identity in choices
+                            if label.casefold() == requested or identity[1].casefold() == requested
+                        }
+                        if len(matches) != 1:
+                            messagebox.showerror(
+                                "Could not export games",
+                                f'Game "{requested}" is missing or ambiguous.',
+                                parent=self.root,
+                            )
+                            return
+                        identities.extend(matches)
+                    filters["game_identities"] = tuple(dict.fromkeys(identities))
+                    scope = f"{len(filters['game_identities'])} selected game(s)"
+
+        filename = filedialog.asksaveasfilename(
+            title="Export selected catalog data",
+            initialfile="PS2-Texture-Database.ps2tdb",
+            defaultextension=".ps2tdb",
+            filetypes=(
+                ("SQLite database", "*.ps2tdb"),
+                ("JSON database (reduced metadata)", "*.json"),
+                ("CSV database (reduced metadata)", "*.csv"),
+                ("Tab-separated text database (reduced metadata)", "*.txt"),
+            ),
+            parent=self.root,
+        )
+        if not filename:
+            return
+        if self._protected_destination(filename):
+            messagebox.showerror(
+                "Could not export catalog",
+                "Choose a destination that is not the open database or a cataloged texture.",
+                parent=self.root,
+            )
+            return
+        suffix = Path(filename).suffix.lower()
+        if suffix not in (".ps2tdb", ".sqlite", ".db") and not messagebox.askyesno(
+            "Reduced metadata export",
+            "This legacy format cannot preserve contributor attribution, revision history, "
+            "visual relationships, or all SQLite provenance. Continue?",
+            parent=self.root,
+        ):
+            return
+        try:
+            if filters:
+                count = database.export_subset(filename, **filters)
+            elif suffix in (".ps2tdb", ".sqlite", ".db"):
+                database.backup_to(filename)
+                count = database.table_count("textures")
+            else:
+                count = database.export_legacy(filename)
+        except (OSError, ValueError, sqlite3.Error) as error:
+            messagebox.showerror("Could not export catalog", str(error), parent=self.root)
+            return
+        messagebox.showinfo(
+            "Catalog export complete",
+            f"Exported {count} texture record(s) from {scope} to:\n{filename}",
+            parent=self.root,
+        )
+
     def export_report(self) -> None:
         if not self._confirm_detail_draft():
             return
@@ -3597,9 +3907,14 @@ class TextureDatabaseApp:
                     "Choose a destination that is not the open database or a cataloged texture.",
                 )
                 return
-            with open(filename, "w", encoding="utf-8") as stream:
-                stream.write(readable_report(self.catalog.textures))
-        except OSError as error:
+            database = self._active_sqlite_catalog()
+            if database is not None:
+                identity = self._sqlite_game_filters.get(self.game_filter.get())
+                database.write_readable_report(filename, game_identity=identity)
+            else:
+                with open(filename, "w", encoding="utf-8") as stream:
+                    stream.write(readable_report(self.catalog.textures))
+        except (OSError, ValueError, sqlite3.Error) as error:
             messagebox.showerror("Could not export report", str(error))
 
     def scan_folder(self) -> None:
