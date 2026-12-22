@@ -1798,6 +1798,11 @@ class SQLiteCatalogTests(unittest.TestCase):
             self.assertEqual(
                 catalog.query_entity_textures(parent, include_nested=True)[1], 1
             )
+            self.assertEqual(
+                catalog.texture_usage_summaries(["encyclopedia-texture"])["encyclopedia-texture"],
+                {"roles": "Bark", "usages": "Forest area"},
+            )
+            self.assertEqual(catalog.texture_usage_summaries([]), {})
             catalog.export_manifest(manifest)
 
         imported_path = Path(self.temporary.name) / "round-trip.sqlite"

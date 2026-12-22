@@ -1591,7 +1591,7 @@ class TextureDatabaseApp:
             card = {
                 "frame": frame, "canvas": image_canvas, "size": size,
                 "canvas_width": canvas_width, "canvas_height": canvas_height,
-                "status": None, "image": None,
+                "status": None, "image": None, "index": index,
             }
             self._draw_gallery_checkerboard(card)
             title = str(row.get("description") or "").strip() or str(row.get("file_name") or "Unnamed texture")
@@ -1643,6 +1643,7 @@ class TextureDatabaseApp:
             status = ttk.Label(frame, text="", anchor="center", justify="center", wraplength=size + 32)
             status.pack(fill="x", pady=(2, 0))
             card["status"] = status
+            card["role"] = role_label
             self._gallery_cards[(context, texture_id)] = card
             self._style_gallery_card(card, texture_id in chosen)
             for widget in (frame, image_canvas, name_label, file_label, info, role_label, status):
@@ -1677,6 +1678,23 @@ class TextureDatabaseApp:
                 self._queue_gallery_thumbnail(context, texture_id, row)
         for column in range(columns):
             parent.columnconfigure(column, weight=1)
+
+    def _gallery_parent_configured(
+        self, _event: Any, context: str, parent: Any, canvas: Any
+    ) -> None:
+        canvas.configure(scrollregion=canvas.bbox("all"))
+        entries = self._gallery_entries.get(context, {})
+        columns = max(1, min(6, max(parent.winfo_width(), 1) //
+                             (self.thumbnail_size + 42)))
+        for column in range(columns):
+            parent.columnconfigure(column, weight=1)
+        for index, texture_id in enumerate(entries):
+            card = self._gallery_cards.get((context, texture_id))
+            if card:
+                card["index"] = index
+                card["frame"].grid_configure(
+                    row=index // columns, column=index % columns
+                )
 
     def _draw_gallery_checkerboard(self, card: dict[str, Any]) -> None:
         background = "#30363f" if self.dark_mode.get() else "#f2f3f5"
@@ -1725,7 +1743,10 @@ class TextureDatabaseApp:
             self._gallery_selection = old_selection
         else:
             self._gallery_selection = {texture_id}
-        self._gallery_last_selected_id = texture_id
+        self._gallery_last_selected_id = (
+            texture_id if texture_id in self._gallery_selection
+            else next(iter(self._gallery_selection), None)
+        )
         if len((self._selected_texture_ids - set(visible)) | self._gallery_selection) > MAX_MANUAL_BULK_SELECTION:
             messagebox.showinfo(
                 "Selection limit",
@@ -1815,6 +1836,14 @@ class TextureDatabaseApp:
             return
         if self.view_mode == "table":
             self._gallery_selection = set(self.table.selection())
+        else:
+            selected = [
+                texture_id for texture_id in self._gallery_visible_ids
+                if texture_id in self._gallery_selection and self.table.exists(texture_id)
+            ]
+            self.table.selection_remove(*self.table.selection())
+            if selected:
+                self.table.selection_set(*selected)
         self.view_mode = "gallery" if self.view_mode == "table" else "table"
         self.gallery_button.configure(
             text="Table view" if self.view_mode == "gallery" else "Gallery view"
@@ -2132,8 +2161,8 @@ class TextureDatabaseApp:
         )
         self.main_gallery_contents.bind(
             "<Configure>",
-            lambda _event: self.main_gallery_canvas.configure(
-                scrollregion=self.main_gallery_canvas.bbox("all")
+            lambda event: self._gallery_parent_configured(
+                event, "main", self.main_gallery_contents, self.main_gallery_canvas
             ),
         )
         self.main_gallery_frame.grid(row=0, column=0, sticky="nsew")
@@ -2649,8 +2678,9 @@ class TextureDatabaseApp:
         )
         self._encyclopedia_gallery_contents.bind(
             "<Configure>",
-            lambda _event: entity_gallery_canvas.configure(
-                scrollregion=entity_gallery_canvas.bbox("all")
+            lambda event: self._gallery_parent_configured(
+                event, "entity", self._encyclopedia_gallery_contents,
+                entity_gallery_canvas,
             ),
         )
         entity_gallery_canvas.bind("<MouseWheel>", lambda event: self._gallery_mousewheel(event, entity_gallery_canvas))
@@ -3524,7 +3554,7 @@ class TextureDatabaseApp:
                 self.table.grid_remove()
                 self.main_gallery_frame.grid()
                 self._gallery_selection = set(retained)
-                if selected:
+                if selected and self.table.exists(selected):
                     self._gallery_selection.add(selected)
                 self._render_gallery(
                     "main", self.main_gallery_contents, page_results,
@@ -3580,7 +3610,8 @@ class TextureDatabaseApp:
                 ),
                 self.sort_column, self.sort_descending,
             )
-            page_rows, _ = paginate_textures(results_before_render, self.current_page, self.page_size)
+            legacy_page_size = MAX_GALLERY_ITEMS if self.view_mode == "gallery" else self.page_size
+            page_rows, _ = paginate_textures(results_before_render, self.current_page, legacy_page_size)
             if self._detail_id not in {entry["id"] for entry in page_rows}:
                 if not self._confirm_detail_draft():
                     self._restore_view_state()
@@ -3610,9 +3641,10 @@ class TextureDatabaseApp:
             self.sort_column,
             self.sort_descending,
         )
-        total_pages = max(1, (len(results) + self.page_size - 1) // self.page_size)
+        legacy_page_size = MAX_GALLERY_ITEMS if self.view_mode == "gallery" else self.page_size
+        total_pages = max(1, (len(results) + legacy_page_size - 1) // legacy_page_size)
         self.current_page = min(self.current_page, total_pages)
-        page_results, _ = paginate_textures(results, self.current_page, self.page_size)
+        page_results, _ = paginate_textures(results, self.current_page, legacy_page_size)
         for entry in page_results:
             dimensions = (f'{entry["width"]}×{entry["height"]}'
                           if entry["width"] and entry["height"] else "Unknown")
@@ -3625,6 +3657,26 @@ class TextureDatabaseApp:
             self.table.selection_set(selected)
         elif selected:
             self.clear_details()
+        if self.view_mode == "gallery":
+            self.table.grid_remove()
+            self.main_gallery_frame.grid()
+            self._gallery_selection = set(self._selected_texture_ids)
+            if selected and self.table.exists(selected):
+                self._gallery_selection.add(selected)
+            self._render_gallery(
+                "main", self.main_gallery_contents, page_results,
+                self._gallery_selection,
+            )
+        else:
+            self.main_gallery_frame.grid_remove()
+            self.table.grid()
+            self._cancel_thumbnail_requests("main")
+            for key in [key for key in self._gallery_cards if key[0] == "main"]:
+                self._gallery_cards.pop(key, None)
+            for child in self.main_gallery_contents.winfo_children():
+                child.destroy()
+            self._gallery_entries["main"] = {}
+            self._gallery_visible_ids = []
         self.status.set(
             f"{len(self.catalog.textures)} textures · {len(games)} games · "
             f"{len(self.catalog.folders)} folders · {len(results)} matching"
@@ -3778,10 +3830,15 @@ class TextureDatabaseApp:
 
     def _current_main_selection(self) -> list[str]:
         if self.view_mode == "gallery":
-            return [
+            selected = [
                 texture_id for texture_id in self._gallery_visible_ids
                 if texture_id in self._gallery_selection
             ]
+            active = self._gallery_last_selected_id
+            if active in selected:
+                selected.remove(active)
+                selected.insert(0, active)
+            return selected
         return list(self.table.selection())
 
     def _current_main_visible_ids(self) -> list[str]:
@@ -5025,6 +5082,7 @@ class TextureDatabaseApp:
             )
             return
         if self.confirm_replace_catalog():
+            self._stop_thumbnail_workers()
             database = getattr(self, "sqlite_catalog", None)
             if database is not None:
                 database.close()

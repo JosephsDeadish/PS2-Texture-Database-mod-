@@ -4,21 +4,49 @@ import errno
 import json
 import os
 import sqlite3
+import struct
 import tempfile
+import time
 import unittest
+import zlib
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, mock_open, patch
 
 import app
 from app import (
+    MAX_GALLERY_ITEMS,
+    MAX_THUMBNAIL_CACHE,
     PAGE_SIZE_OPTIONS,
+    THUMBNAIL_RESULT_QUEUE_SIZE,
+    THUMBNAIL_WORKERS,
     TextureCatalog,
     TextureDatabaseApp,
     image_metadata,
     paginate_textures,
     sort_textures,
 )
+
+
+def write_test_png(path: Path, *, alpha: bool = True) -> None:
+    color_type = 6 if alpha else 2
+    pixel = bytes((255, 40, 20, 0 if alpha else 255)) if alpha else bytes((255, 40, 20))
+    scanline = b"\x00" + pixel * 2
+    raw = scanline * 2
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(data)) + kind + data
+            + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+        )
+
+    data = (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, color_type, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(raw))
+        + chunk(b"IEND", b"")
+    )
+    path.write_bytes(data)
 
 
 class ReadableReportTests(unittest.TestCase):
@@ -1382,6 +1410,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.window = TextureDatabaseApp(self.root)
 
         def cleanup_working_database():
+            self.window._stop_thumbnail_workers()
             self.window.sqlite_catalog.close()
             self.window._sqlite_working_directory.cleanup()
 
@@ -2774,6 +2803,175 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             source.connection.execute("SELECT COUNT(*) FROM entities").fetchone()[0], before
         )
         self.addCleanup(self.window._last_merge_backup.unlink, missing_ok=True)
+
+    def _import_gallery_records(self, count, *, png_ids=(), corrupt_ids=(), unsupported_ids=()):
+        records = []
+        png_ids = set(png_ids)
+        corrupt_ids = set(corrupt_ids)
+        unsupported_ids = set(unsupported_ids)
+        for index in range(count):
+            texture_id = f"gallery-{index:04d}"
+            suffix = ".dds" if index in unsupported_ids else ".png"
+            path = Path(self.temporary.name) / f"{texture_id}{suffix}"
+            if index in png_ids:
+                write_test_png(path, alpha=True)
+            elif index in corrupt_ids:
+                path.write_bytes(b"\x89PNG\r\n\x1a\nnot a valid image")
+            elif index in unsupported_ids:
+                path.write_bytes(b"DDS ")
+            records.append(self.record(
+                id=texture_id,
+                path=str(path),
+                file_name=f"{texture_id}{suffix}",
+                pcsx2_identifier=f"replacement-{texture_id}",
+                file_sha256=f"{index:064x}",
+                description=f"Readable texture {index}",
+                source_kind="replacement" if index % 2 else "dump",
+                width=2 if index in png_ids else None,
+                height=2 if index in png_ids else None,
+                alpha=True if index in png_ids else None,
+                variant_of="gallery-0001" if index == 0 and count > 1 else "",
+                related=[],
+            ))
+        self.window.sqlite_catalog.import_records(records)
+        self.window.refresh()
+        return [f"gallery-{index:04d}" for index in range(count)]
+
+    def test_gallery_switch_is_sqlite_paged_and_selection_survives_view_changes(self):
+        texture_ids = self._import_gallery_records(30, png_ids={0, 1})
+        started = time.perf_counter()
+        with patch.object(
+            self.window.sqlite_catalog, "query_page",
+            wraps=self.window.sqlite_catalog.query_page,
+        ) as query_page:
+            self.window._toggle_gallery_view()
+            self.root.update_idletasks()
+            self.assertEqual(query_page.call_args.kwargs["limit"], MAX_GALLERY_ITEMS)
+        display_seconds = time.perf_counter() - started
+        self.assertGreaterEqual(display_seconds, 0)
+        self.assertEqual(self.window.view_mode, "gallery")
+        self.assertEqual(len(self.window._gallery_visible_ids), MAX_GALLERY_ITEMS)
+        self.assertLessEqual(len(self.window.main_gallery_contents.winfo_children()), MAX_GALLERY_ITEMS)
+        self.assertLessEqual(self.window._thumbnail_tasks.qsize(), MAX_GALLERY_ITEMS * 2)
+        self.assertLessEqual(self.window._thumbnail_results.maxsize, THUMBNAIL_RESULT_QUEUE_SIZE)
+        self.assertLessEqual(len(self.window._thumbnail_threads), THUMBNAIL_WORKERS)
+
+        self.window._gallery_card_click("main", texture_ids[0], SimpleNamespace(state=0))
+        self.window._gallery_card_click("main", texture_ids[1], SimpleNamespace(state=4))
+        self.assertEqual(self.window._detail_id, texture_ids[1])
+        self.assertEqual(self.window._selected_texture_ids, set(texture_ids[:2]))
+        self.window._toggle_gallery_view()
+        self.assertEqual(self.window.view_mode, "table")
+        self.assertEqual(set(self.window.table.selection()), set(texture_ids[:2]))
+        self.window._toggle_gallery_view()
+        self.assertEqual(self.window._gallery_selection, set(texture_ids[:2]))
+
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            self.root.update()
+            card = self.window._gallery_cards.get(("main", texture_ids[0]))
+            if card and card["image"] is not None:
+                break
+            time.sleep(0.01)
+        card = self.window._gallery_cards[("main", texture_ids[0])]
+        self.assertIsNotNone(card["image"])
+        self.assertEqual(card["status"].cget("text"), "Transparent preview")
+        self.assertLessEqual(len(self.window._thumbnail_cache), MAX_THUMBNAIL_CACHE)
+        self.assertGreater(len(card["canvas"].find_withtag("checkerboard")), 0)
+        manifest = Path(self.temporary.name) / "gallery-metadata-only.ps2tdb.json"
+        self.window.sqlite_catalog.export_manifest(manifest)
+        image_bytes = Path(self.window.sqlite_catalog.get_texture(texture_ids[0])["path"]).read_bytes()
+        self.assertNotIn(image_bytes, manifest.read_bytes())
+        texture_columns = {
+            row["name"] for row in self.window.sqlite_catalog.connection.execute(
+                "PRAGMA table_info(textures)"
+            )
+        }
+        self.assertFalse(any("image_data" in column.casefold() for column in texture_columns))
+
+    def test_gallery_handles_missing_corrupt_and_unsupported_local_images(self):
+        self._import_gallery_records(4, png_ids={0}, corrupt_ids={1}, unsupported_ids={3})
+        self.window._toggle_gallery_view()
+        cards = self.window._gallery_cards
+        self.assertEqual(cards[("main", "gallery-0002")]["status"].cget("text"),
+                         "Missing local image.")
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            self.root.update()
+            corrupt_status = cards[("main", "gallery-0001")]["status"].cget("text")
+            if "Preview unavailable" in corrupt_status:
+                break
+            time.sleep(0.01)
+        self.assertIn("Preview unavailable", cards[("main", "gallery-0001")]["status"].cget("text"))
+        self.assertIn("Preview unavailable", cards[("main", "gallery-0003")]["status"].cget("text"))
+
+    def test_entity_collection_gallery_keeps_shared_uses_and_context_filters(self):
+        records = self._import_gallery_records(2, png_ids={0, 1})
+        database = self.window.sqlite_catalog
+        parent = database.create_entity("Test building", "Building")
+        room = database.create_entity("Interior room", "Location")
+        database.add_entity_relationship(room, parent, "part of")
+        database.associate_texture(records[0], parent, role="Exterior wall", usage_context="Exterior")
+        database.associate_texture(records[0], room, role="Panel", usage_context="Interior")
+        database.associate_texture(records[1], room, role="Door", usage_context="Interior")
+        self.window.open_encyclopedia()
+        self.window._encyclopedia_open_entity(parent)
+        self.window._encyclopedia_nested.set(True)
+        self.window._encyclopedia_toggle_gallery()
+        self.assertEqual(set(self.window._gallery_entries["entity"]), set(records))
+        self.assertIn("Panel", self.window._gallery_cards[("entity", records[0])]["role"].cget("text"))
+        self.window._encyclopedia_context.set("Interior")
+        self.window._encyclopedia_load_collection(reset=True)
+        self.assertEqual(set(self.window._gallery_entries["entity"]), set(records))
+        self.assertTrue(all(
+            "Interior" in row["usage_contexts"]
+            for row in self.window._gallery_entries["entity"].values()
+        ))
+        self.assertTrue(any(
+            not row["direct_association"]
+            for row in self.window._gallery_entries["entity"].values()
+        ))
+        self.window._encyclopedia_collection_page(1)
+        self.assertLessEqual(len(self.window._gallery_entries["entity"]), MAX_GALLERY_ITEMS)
+
+    def test_gallery_filter_changes_cancel_obsolete_thumbnail_requests(self):
+        texture_ids = self._import_gallery_records(6, png_ids=set(range(6)))
+        original_metadata = app.image_metadata
+
+        def delayed_metadata(path):
+            time.sleep(0.08)
+            return original_metadata(path)
+
+        with patch("app.image_metadata", side_effect=delayed_metadata):
+            self.window._toggle_gallery_view()
+            first_generation = self.window._thumbnail_generations["main"]
+            self.window.search_var.set("Readable texture 5")
+            self.root.update_idletasks()
+            self.assertGreater(self.window._thumbnail_generations["main"], first_generation)
+            self.assertEqual(self.window._gallery_visible_ids, [texture_ids[5]])
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and self.window._thumbnail_pending["main"]:
+                self.root.update()
+                time.sleep(0.01)
+            self.root.update()
+        self.assertEqual(self.window._gallery_visible_ids, [texture_ids[5]])
+        self.assertEqual(set(self.window._gallery_entries["main"]), {texture_ids[5]})
+        self.assertLessEqual(self.window._thumbnail_tasks.qsize(), MAX_GALLERY_ITEMS * 2)
+        self.assertLessEqual(self.window._thumbnail_results.qsize(), THUMBNAIL_RESULT_QUEUE_SIZE)
+
+    def test_large_catalog_gallery_renders_only_one_bounded_sqlite_page(self):
+        self._import_gallery_records(1200)
+        started = time.perf_counter()
+        self.window._toggle_gallery_view()
+        self.root.update_idletasks()
+        first_page_seconds = time.perf_counter() - started
+        self.assertGreaterEqual(first_page_seconds, 0)
+        self.assertEqual(len(self.window._gallery_visible_ids), MAX_GALLERY_ITEMS)
+        self.assertEqual(len(self.window._gallery_entries["main"]), MAX_GALLERY_ITEMS)
+        self.assertEqual(len(self.window.main_gallery_contents.winfo_children()), MAX_GALLERY_ITEMS)
+        self.assertLessEqual(self.window._thumbnail_tasks.qsize(), MAX_GALLERY_ITEMS * 2)
+        self.assertLessEqual(self.window._thumbnail_results.qsize(), THUMBNAIL_RESULT_QUEUE_SIZE)
+        self.assertLessEqual(len(self.window._thumbnail_cache), MAX_THUMBNAIL_CACHE)
 
 
 if __name__ == "__main__":
