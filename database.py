@@ -1842,6 +1842,32 @@ class SQLiteCatalog:
                 "DELETE FROM texture_entity_associations WHERE id=?", (association_id,)
             ).rowcount > 0
 
+    def texture_usage_summaries(self, texture_ids: Iterable[str]) -> dict[str, dict[str, str]]:
+        """Return bounded role and usage labels for a page of texture identifiers."""
+        identifiers = list(dict.fromkeys(str(texture_id) for texture_id in texture_ids))
+        if not identifiers:
+            return {}
+        if len(identifiers) > 900:
+            raise ValueError("Request usage summaries for one bounded texture page at a time.")
+        placeholders = ",".join("?" for _ in identifiers)
+        rows = self.connection.execute(
+            f"""SELECT a.texture_id,
+                       GROUP_CONCAT(DISTINCT r.name) AS roles,
+                       GROUP_CONCAT(DISTINCT NULLIF(a.usage_context,'')) AS usages
+                FROM texture_entity_associations a
+                JOIN texture_roles r ON r.id=a.role_id
+                WHERE a.texture_id IN ({placeholders})
+                GROUP BY a.texture_id""",
+            identifiers,
+        )
+        return {
+            row["texture_id"]: {
+                "roles": row["roles"] or "",
+                "usages": row["usages"] or "",
+            }
+            for row in rows
+        }
+
     def texture_entities(self, texture_id: str) -> list[dict[str, Any]]:
         return [
             dict(row) for row in self.connection.execute(

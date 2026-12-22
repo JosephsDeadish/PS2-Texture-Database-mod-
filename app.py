@@ -1289,6 +1289,9 @@ class TextureDatabaseApp:
         self._thumbnail_stop = threading.Event()
         self._thumbnail_poll_after: str | None = None
         self._thumbnail_pending: dict[str, set[str]] = {"main": set(), "entity": set()}
+        self._gallery_entries: dict[str, dict[str, dict[str, Any]]] = {
+            "main": {}, "entity": {},
+        }
         self._gallery_entity_view = False
         self._sqlite_game_filters: dict[str, tuple[str, str]] = {}
         self._source_signature: tuple[str, str] | None = None
@@ -1323,6 +1326,7 @@ class TextureDatabaseApp:
     def _cleanup_working_database_on_destroy(self, event: Any) -> None:
         if event.widget is not self.root:
             return
+        self._stop_thumbnail_workers()
         database = getattr(self, "sqlite_catalog", None)
         if database is not None:
             database.close()
@@ -1330,6 +1334,507 @@ class TextureDatabaseApp:
         temporary = getattr(self, "_sqlite_working_directory", None)
         if temporary is not None:
             temporary.cleanup()
+
+    def _ensure_thumbnail_workers(self) -> None:
+        if self._thumbnail_threads or self._thumbnail_stop.is_set():
+            return
+        self._thumbnail_threads = [
+            threading.Thread(
+                target=self._thumbnail_worker,
+                name=f"texture-thumbnail-{index}",
+                daemon=True,
+            )
+            for index in range(THUMBNAIL_WORKERS)
+        ]
+        for worker in self._thumbnail_threads:
+            worker.start()
+        self._thumbnail_poll_after = self.root.after(60, self._poll_thumbnail_results)
+
+    def _thumbnail_worker(self) -> None:
+        while not self._thumbnail_stop.is_set():
+            try:
+                task = self._thumbnail_tasks.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if task is None:
+                return
+            context, generation, texture_id, path_text, size = task
+            if generation != self._thumbnail_generations.get(context):
+                continue
+            result: tuple[Any, ...]
+            try:
+                path = Path(path_text)
+                stat = path.stat()
+                if stat.st_size > MAX_THUMBNAIL_BYTES:
+                    raise ValueError("Preview skipped (image exceeds 8 MiB).")
+                metadata = image_metadata(path)
+                width, height = metadata["width"], metadata["height"]
+                if not width or not height:
+                    raise ValueError("Preview unavailable (image dimensions could not be read).")
+                if width * height > MAX_THUMBNAIL_PIXELS:
+                    raise ValueError("Preview skipped (image dimensions are too large).")
+                with path.open("rb") as stream:
+                    data = stream.read(MAX_THUMBNAIL_BYTES + 1)
+                if len(data) > MAX_THUMBNAIL_BYTES:
+                    raise ValueError("Preview skipped (image exceeds 8 MiB).")
+                if generation != self._thumbnail_generations.get(context):
+                    continue
+                encoded = base64.b64encode(data)
+                cache_key = (str(path.resolve()), stat.st_mtime_ns, size)
+                result = (
+                    context, generation, texture_id, cache_key, encoded,
+                    metadata, "",
+                )
+            except (OSError, ValueError) as error:
+                result = (context, generation, texture_id, None, None, None, str(error))
+            while (
+                not self._thumbnail_stop.is_set()
+                and generation == self._thumbnail_generations.get(context)
+            ):
+                try:
+                    self._thumbnail_results.put(result, timeout=0.1)
+                    break
+                except queue.Full:
+                    continue
+
+    def _poll_thumbnail_results(self) -> None:
+        self._thumbnail_poll_after = None
+        if self._thumbnail_stop.is_set():
+            return
+        while True:
+            try:
+                result = self._thumbnail_results.get_nowait()
+            except queue.Empty:
+                break
+            context, generation, texture_id, cache_key, encoded, metadata, error = result
+            if generation != self._thumbnail_generations.get(context):
+                continue
+            self._thumbnail_pending[context].discard(texture_id)
+            card = self._gallery_cards.get((context, texture_id))
+            if card is None:
+                continue
+            if error:
+                self._set_gallery_placeholder(card, error)
+                continue
+            image = self._thumbnail_cache.get(cache_key)
+            if image is None:
+                try:
+                    source = tk.PhotoImage(data=encoded)
+                    factor = max(
+                        1,
+                        (source.width() + card["size"] - 1) // card["size"],
+                        (source.height() + card["size"] - 1) // card["size"],
+                    )
+                    image = source.subsample(factor, factor) if factor > 1 else source
+                except (OSError, tk.TclError):
+                    self._set_gallery_placeholder(card, "Preview could not be decoded.")
+                    continue
+                self._thumbnail_cache[cache_key] = image
+                self._thumbnail_cache.move_to_end(cache_key)
+                while len(self._thumbnail_cache) > MAX_THUMBNAIL_CACHE:
+                    self._thumbnail_cache.popitem(last=False)
+            else:
+                self._thumbnail_cache.move_to_end(cache_key)
+            canvas = card["canvas"]
+            canvas.delete("preview-content")
+            canvas.create_image(
+                card["canvas_width"] // 2, card["canvas_height"] // 2,
+                image=image, tags=("preview-content",),
+            )
+            card["image"] = image
+            card["status"].configure(
+                text="Transparent preview" if metadata["alpha"] is True else "Preview ready"
+            )
+        self._thumbnail_poll_after = self.root.after(60, self._poll_thumbnail_results)
+
+    def _stop_thumbnail_workers(self) -> None:
+        if self._thumbnail_stop.is_set():
+            return
+        self._thumbnail_stop.set()
+        for thread in self._thumbnail_threads:
+            try:
+                self._thumbnail_tasks.put_nowait(None)
+            except queue.Full:
+                try:
+                    self._thumbnail_tasks.get_nowait()
+                    self._thumbnail_tasks.put_nowait(None)
+                except queue.Empty:
+                    pass
+        if self._thumbnail_poll_after is not None:
+            try:
+                self.root.after_cancel(self._thumbnail_poll_after)
+            except (AttributeError, tk.TclError):
+                pass
+            self._thumbnail_poll_after = None
+        for thread in self._thumbnail_threads:
+            thread.join(timeout=0.1)
+        self._thumbnail_threads.clear()
+
+    def _cancel_thumbnail_requests(self, context: str) -> None:
+        self._thumbnail_generations[context] += 1
+        self._thumbnail_pending[context].clear()
+        remaining: list[tuple[Any, ...] | None] = []
+        while True:
+            try:
+                task = self._thumbnail_tasks.get_nowait()
+            except queue.Empty:
+                break
+            if task is not None and task[0] != context:
+                remaining.append(task)
+        for task in remaining:
+            try:
+                self._thumbnail_tasks.put_nowait(task)
+            except queue.Full:
+                break
+
+    def _queue_gallery_thumbnail(self, context: str, texture_id: str, entry: dict[str, Any]) -> None:
+        path = Path(str(entry.get("path") or ""))
+        suffix = path.suffix.casefold()
+        if suffix not in (".png", ".gif"):
+            self._set_gallery_placeholder(
+                self._gallery_cards[(context, texture_id)],
+                f"Preview unavailable for {suffix or 'this file type'}.",
+            )
+            return
+        if not path.is_file():
+            self._set_gallery_placeholder(
+                self._gallery_cards[(context, texture_id)], "Missing local image."
+            )
+            return
+        card = self._gallery_cards[(context, texture_id)]
+        try:
+            stat = path.stat()
+        except OSError:
+            self._set_gallery_placeholder(
+                card, "Local image is unavailable or unreadable."
+            )
+            return
+        cache_key = (str(path.resolve()), stat.st_mtime_ns, self.thumbnail_size)
+        image = self._thumbnail_cache.get(cache_key)
+        if image is not None:
+            self._thumbnail_cache.move_to_end(cache_key)
+            card["canvas"].delete("preview-content")
+            card["canvas"].create_image(
+                card["canvas_width"] // 2, card["canvas_height"] // 2,
+                image=image, tags=("preview-content",),
+            )
+            card["image"] = image
+            card["status"].configure(text="Transparent preview" if entry.get("alpha") is True
+                                     else "Preview ready")
+            return
+        context_generation = self._thumbnail_generations[context]
+        self._thumbnail_pending[context].add(texture_id)
+        self._set_gallery_placeholder(card, "Loading local preview…")
+        self._ensure_thumbnail_workers()
+        task = (context, context_generation, texture_id, str(path), self.thumbnail_size)
+        try:
+            self._thumbnail_tasks.put_nowait(task)
+        except queue.Full:
+            self._thumbnail_pending[context].discard(texture_id)
+            self._set_gallery_placeholder(card, "Preview queue is full; change page to retry.")
+
+    @staticmethod
+    def _set_gallery_placeholder(card: dict[str, Any], text: str) -> None:
+        card["canvas"].delete("preview-content")
+        card["canvas"].create_text(
+            card["canvas_width"] // 2, card["canvas_height"] // 2,
+            text=text, width=card["canvas_width"] - 12, justify="center",
+            tags=("preview-content",),
+        )
+        card["image"] = None
+        card["status"].configure(text=text)
+
+    def _render_gallery(
+        self, context: str, parent: Any, rows: list[dict[str, Any]],
+        selected_ids: set[str] | None = None,
+    ) -> None:
+        self._cancel_thumbnail_requests(context)
+        for key in [key for key in self._gallery_cards if key[0] == context]:
+            self._gallery_cards.pop(key, None)
+        for child in parent.winfo_children():
+            child.destroy()
+        entries = {row["id"]: row for row in rows}
+        self._gallery_entries[context] = entries
+        if context == "main":
+            self._gallery_visible_ids = [row["id"] for row in rows]
+        if not rows:
+            ttk.Label(
+                parent, text="No textures on this page. Adjust filters or browse another page.",
+                anchor="center", padding=20,
+            ).grid(row=0, column=0, sticky="nsew")
+            return
+        size = self.thumbnail_size
+        card_width = size + 42
+        available_width = max(parent.winfo_width(), card_width + 16)
+        columns = max(1, min(6, available_width // card_width))
+        chosen = selected_ids or set()
+        database = self._active_sqlite_catalog()
+        usage_summaries = (
+            database.texture_usage_summaries(entries)
+            if context == "main" and database is not None else {}
+        )
+        for index, row in enumerate(rows):
+            texture_id = row["id"]
+            frame = tk.Frame(parent, borderwidth=2, relief="flat", padx=4, pady=4)
+            frame.grid(
+                row=index // columns, column=index % columns,
+                padx=4, pady=4, sticky="n",
+            )
+            frame.grid_propagate(False)
+            frame.configure(width=card_width, height=size + 160)
+            canvas_width, canvas_height = size + 24, size + 24
+            image_canvas = tk.Canvas(
+                frame, width=canvas_width, height=canvas_height,
+                highlightthickness=0, borderwidth=0,
+            )
+            image_canvas.pack(pady=(0, 4))
+            card = {
+                "frame": frame, "canvas": image_canvas, "size": size,
+                "canvas_width": canvas_width, "canvas_height": canvas_height,
+                "status": None, "image": None,
+            }
+            self._draw_gallery_checkerboard(card)
+            title = str(row.get("description") or "").strip() or str(row.get("file_name") or "Unnamed texture")
+            name_label = ttk.Label(
+                frame, text=title, width=max(16, (size + 32) // 7),
+                anchor="center", justify="center", wraplength=size + 32,
+            )
+            name_label.pack(fill="x")
+            file_label = ttk.Label(
+                frame, text=str(row.get("file_name") or ""), anchor="center",
+                justify="center", wraplength=size + 32,
+            )
+            file_label.pack(fill="x")
+            width, height = row.get("width"), row.get("height")
+            dimension_label = f"{width}×{height}" if width and height else "Unknown dimensions"
+            alpha_label = (
+                "Transparent" if row.get("alpha") is True
+                else "Opaque" if row.get("alpha") is False else "Alpha unknown"
+            )
+            source_kind = row.get("source_kind")
+            source_label = {
+                "dump": "Original / dump",
+                "replacement": "Replacement",
+            }.get(source_kind, "Source type unknown")
+            if row.get("variant_of"):
+                source_label += " · Variant"
+            info = ttk.Label(
+                frame, text=f"{dimension_label} · {alpha_label}\n{source_label}",
+                anchor="center", justify="center", wraplength=size + 32,
+            )
+            info.pack(fill="x")
+            summary = row.get("texture_roles") or usage_summaries.get(
+                texture_id, {}
+            ).get("roles", "")
+            usages = row.get("usage_contexts") or usage_summaries.get(
+                texture_id, {}
+            ).get("usages", "")
+            if context == "entity":
+                role_line = " · ".join(filter(None, (summary, usages))) or "No role or usage recorded"
+                association_line = "Direct association" if row.get("direct_association") else "Nested association"
+                info.configure(text=f"{dimension_label} · {alpha_label}\n{role_line}\n{association_line}")
+            else:
+                role_line = " · ".join(filter(None, (summary, usages))) or "No role or usage recorded"
+            role_label = ttk.Label(
+                frame, text=role_line, anchor="center", justify="center",
+                wraplength=size + 32,
+            )
+            role_label.pack(fill="x")
+            status = ttk.Label(frame, text="", anchor="center", justify="center", wraplength=size + 32)
+            status.pack(fill="x", pady=(2, 0))
+            card["status"] = status
+            self._gallery_cards[(context, texture_id)] = card
+            self._style_gallery_card(card, texture_id in chosen)
+            for widget in (frame, image_canvas, name_label, file_label, info, role_label, status):
+                widget.bind(
+                    "<Button-1>",
+                    lambda event, item=texture_id, view=context: self._gallery_card_click(
+                        view, item, event
+                    ),
+                )
+                widget.bind(
+                    "<Button-3>",
+                    lambda event, item=texture_id, view=context: self._gallery_context_menu(
+                        event, item, view
+                    ),
+                )
+                widget.bind(
+                    "<Button-2>",
+                    lambda event, item=texture_id, view=context: self._gallery_context_menu(
+                        event, item, view
+                    ),
+                )
+            if context == "entity":
+                for widget in (frame, image_canvas, name_label, file_label, info, role_label, status):
+                    widget.bind(
+                        "<Double-Button-1>",
+                        lambda _event, item=texture_id: self._encyclopedia_select_main_texture_id(item),
+                    )
+            path = Path(str(row.get("path") or ""))
+            if not path.is_file():
+                self._set_gallery_placeholder(card, "Missing local image.")
+            else:
+                self._queue_gallery_thumbnail(context, texture_id, row)
+        for column in range(columns):
+            parent.columnconfigure(column, weight=1)
+
+    def _draw_gallery_checkerboard(self, card: dict[str, Any]) -> None:
+        background = "#30363f" if self.dark_mode.get() else "#f2f3f5"
+        color_a = "#555b64" if self.dark_mode.get() else "#e2e4e7"
+        color_b = "#414750" if self.dark_mode.get() else "#f7f8f9"
+        canvas = card["canvas"]
+        canvas.configure(background=background)
+        canvas.delete("checkerboard")
+        square = max(12, card["size"] // 8)
+        for row, y in enumerate(range(0, card["canvas_height"], square)):
+            for column, x in enumerate(range(0, card["canvas_width"], square)):
+                fill = color_a if (row + column) % 2 == 0 else color_b
+                canvas.create_rectangle(
+                    x, y, x + square, y + square, fill=fill, outline=fill,
+                    tags=("checkerboard",),
+                )
+        canvas.tag_raise("preview-content")
+
+    def _style_gallery_card(self, card: dict[str, Any], selected: bool) -> None:
+        dark = self.dark_mode.get()
+        card["frame"].configure(
+            background=("#3d5874" if selected else ("#30363f" if dark else "#ffffff")),
+            highlightthickness=1,
+            highlightbackground=("#88b8e8" if selected else ("#454c55" if dark else "#c5c8cc")),
+            highlightcolor=("#88b8e8" if selected else ("#454c55" if dark else "#c5c8cc")),
+        )
+
+    def _gallery_card_click(self, context: str, texture_id: str, event: Any) -> None:
+        if context == "entity":
+            if self._encyclopedia_collection.exists(texture_id):
+                self._encyclopedia_collection.selection_set(texture_id)
+                self._encyclopedia_collection.focus(texture_id)
+                self._encyclopedia_preview_selected()
+            return
+        visible = self._gallery_visible_ids
+        old_selection = set(self._gallery_selection)
+        if event.state & 0x0001 and self._gallery_last_selected_id in visible:
+            start = visible.index(self._gallery_last_selected_id)
+            end = visible.index(texture_id)
+            self._gallery_selection = set(visible[min(start, end):max(start, end) + 1])
+        elif event.state & 0x0004:
+            if texture_id in old_selection:
+                old_selection.remove(texture_id)
+            else:
+                old_selection.add(texture_id)
+            self._gallery_selection = old_selection
+        else:
+            self._gallery_selection = {texture_id}
+        self._gallery_last_selected_id = texture_id
+        if len((self._selected_texture_ids - set(visible)) | self._gallery_selection) > MAX_MANUAL_BULK_SELECTION:
+            messagebox.showinfo(
+                "Selection limit",
+                f"Manual selection is limited to {MAX_MANUAL_BULK_SELECTION:,} textures.",
+                parent=self.root,
+            )
+            self._gallery_selection = old_selection
+            return
+        for item in visible:
+            card = self._gallery_cards.get(("main", item))
+            if card:
+                self._style_gallery_card(card, item in self._gallery_selection)
+        self.main_gallery_canvas.focus_set()
+        self.on_select()
+
+    def _encyclopedia_toggle_gallery(self) -> None:
+        self._gallery_entity_view = not self._gallery_entity_view
+        if self._gallery_entity_view:
+            self._encyclopedia_collection_pane.forget(
+                self._encyclopedia_collection_table_frame
+            )
+            self._encyclopedia_collection_pane.add(
+                self._encyclopedia_gallery_frame, weight=2
+            )
+            self._encyclopedia_collection_view_button.configure(text="Table view")
+        else:
+            self._encyclopedia_collection_pane.forget(self._encyclopedia_gallery_frame)
+            self._encyclopedia_collection_pane.insert(
+                0, self._encyclopedia_collection_table_frame, weight=2
+            )
+            self._encyclopedia_collection_view_button.configure(text="Gallery view")
+        self._encyclopedia_load_collection(reset=True)
+
+    def _encyclopedia_select_main_texture_id(self, texture_id: str) -> None:
+        if self._encyclopedia_collection.exists(texture_id):
+            self._encyclopedia_collection.selection_set(texture_id)
+            self._encyclopedia_collection.focus(texture_id)
+        self._encyclopedia_select_main_texture()
+
+    def _gallery_context_menu(self, event: Any, texture_id: str, context: str = "main") -> str:
+        entry = self._gallery_entries[context].get(texture_id)
+        if entry is None:
+            return "break"
+        menu = self.copy_menu
+        menu.delete(0, "end")
+        menu.add_command(
+            label="Copy display name",
+            command=lambda: self._copy_to_clipboard(entry.get("description") or entry["file_name"]),
+        )
+        menu.add_command(
+            label="Copy PCSX2 filename",
+            command=lambda: self._copy_to_clipboard(entry["file_name"]),
+        )
+        menu.add_command(
+            label="Copy hash / filename stem",
+            command=lambda: self._copy_to_clipboard(Path(entry["file_name"]).stem),
+        )
+        menu.add_command(
+            label="Copy file SHA-256",
+            state="normal" if entry.get("sha256") else "disabled",
+            command=lambda: self._copy_to_clipboard(entry.get("sha256") or ""),
+        )
+        menu.tk_popup(event.x_root, event.y_root)
+        return "break"
+
+    def _gallery_move_selection(self, event: Any) -> str:
+        if not self._gallery_visible_ids:
+            return "break"
+        selected = next(iter(self._gallery_selection), self._gallery_visible_ids[0])
+        index = self._gallery_visible_ids.index(selected)
+        columns = max(1, min(6, max(self.main_gallery_contents.winfo_width(), 1) //
+                             (self.thumbnail_size + 42)))
+        delta = {"Left": -1, "Right": 1, "Up": -columns, "Down": columns}.get(event.keysym, 0)
+        next_index = max(0, min(len(self._gallery_visible_ids) - 1, index + delta))
+        self._gallery_card_click("main", self._gallery_visible_ids[next_index], SimpleNamespace(state=0))
+        return "break"
+
+    def _gallery_mousewheel(self, event: Any, canvas: Any = None) -> str:
+        target = canvas or self.main_gallery_canvas
+        delta = -1 if getattr(event, "delta", 0) > 0 else 1
+        target.yview_scroll(delta, "units")
+        return "break"
+
+    def _toggle_gallery_view(self) -> None:
+        if not self._confirm_detail_draft():
+            self._restore_view_state()
+            return
+        if self.view_mode == "table":
+            self._gallery_selection = set(self.table.selection())
+        self.view_mode = "gallery" if self.view_mode == "table" else "table"
+        self.gallery_button.configure(
+            text="Table view" if self.view_mode == "gallery" else "Gallery view"
+        )
+        self.current_page = 1
+        self.refresh()
+
+    def _change_thumbnail_size(self, _event: Any = None) -> None:
+        try:
+            size = int(self.thumbnail_size_picker.get())
+        except ValueError:
+            return
+        if size not in THUMBNAIL_SIZE_OPTIONS or size == self.thumbnail_size:
+            return
+        self.thumbnail_size = size
+        self._thumbnail_cache.clear()
+        if self.view_mode == "gallery":
+            self.refresh()
+        if self._gallery_entity_view and getattr(self, "_encyclopedia_entity_id", None):
+            self._encyclopedia_load_collection(reset=True)
 
     @staticmethod
     def _file_signature(path: Path) -> tuple[str, str]:
@@ -2092,6 +2597,7 @@ class TextureDatabaseApp:
         ).pack(side="left", padx=(8, 0))
         collection_pane = ttk.Panedwindow(collection_frame, orient="horizontal")
         collection_pane.pack(fill="both", expand=True, pady=(5, 0))
+        self._encyclopedia_collection_pane = collection_pane
         collection_table_frame = ttk.Frame(collection_pane)
         collection_pane.add(collection_table_frame, weight=2)
         self._encyclopedia_collection_table_frame = collection_table_frame
@@ -2405,6 +2911,11 @@ class TextureDatabaseApp:
         self._encyclopedia_related_list.set("")
         self._encyclopedia_related_status.set("No related entities")
         self._encyclopedia_collection.delete(*self._encyclopedia_collection.get_children())
+        self._cancel_thumbnail_requests("entity")
+        for key in [key for key in self._gallery_cards if key[0] == "entity"]:
+            self._gallery_cards.pop(key, None)
+        for child in self._encyclopedia_gallery_contents.winfo_children():
+            child.destroy()
         self._encyclopedia_collection_status.set("Save the entity before linking textures.")
         self._encyclopedia_preview.configure(image="", text="Select a linked texture")
         self._encyclopedia_preview_image = None
@@ -2550,11 +3061,12 @@ class TextureDatabaseApp:
             context = "All uses"
             self._encyclopedia_context.set(context)
         self._encyclopedia_context_picker["values"] = ["All uses", *contexts]
+        collection_page_size = MAX_GALLERY_ITEMS if self._gallery_entity_view else 50
         rows, count = database.query_entity_textures(
             entity_id,
             include_nested=self._encyclopedia_nested.get(),
             usage_context=None if context == "All uses" else context,
-            limit=50,
+            limit=collection_page_size,
             offset=self._encyclopedia_collection_offset,
         )
         table = self._encyclopedia_collection
@@ -2575,12 +3087,24 @@ class TextureDatabaseApp:
             f"{count:,} textures"
         )
         self._encyclopedia_collection_rows = {row["id"]: row for row in rows}
+        if self._gallery_entity_view:
+            selected = set(self._encyclopedia_collection.selection())
+            self._render_gallery(
+                "entity", self._encyclopedia_gallery_contents, rows, selected
+            )
+        else:
+            self._cancel_thumbnail_requests("entity")
+            for key in [key for key in self._gallery_cards if key[0] == "entity"]:
+                self._gallery_cards.pop(key, None)
+            for child in self._encyclopedia_gallery_contents.winfo_children():
+                child.destroy()
 
     def _encyclopedia_collection_page(self, delta: int) -> None:
         database = self._active_sqlite_catalog()
         if database is None or getattr(self, "_encyclopedia_entity_id", None) is None:
             return
-        new_offset = max(0, self._encyclopedia_collection_offset + delta * 50)
+        page_size = MAX_GALLERY_ITEMS if self._gallery_entity_view else 50
+        new_offset = max(0, self._encyclopedia_collection_offset + delta * page_size)
         if new_offset == self._encyclopedia_collection_offset:
             return
         self._encyclopedia_collection_offset = new_offset
@@ -2806,7 +3330,7 @@ class TextureDatabaseApp:
         self._copy_to_clipboard("\t".join(map(str, self.table.item(row, "values"))))
 
     def _copy_selected_table_row(self, _event: Any) -> str:
-        selected = self.table.selection()
+        selected = self._current_main_selection()
         if selected:
             self._copy_table_row(selected[0])
         return "break"
@@ -2880,6 +3404,16 @@ class TextureDatabaseApp:
         )
         self.style.configure("Treeview.Heading", background=background, foreground=foreground)
         self.style.map("Treeview", background=[("selected", selected)], foreground=[("selected", foreground)])
+        for (context, texture_id), card in self._gallery_cards.items():
+            self._draw_gallery_checkerboard(card)
+            self._style_gallery_card(
+                card,
+                texture_id in (
+                    self._gallery_selection if context == "main" else
+                    set(self._encyclopedia_collection.selection())
+                    if hasattr(self, "_encyclopedia_collection") else set()
+                ),
+            )
         for text in self._comparison_texts:
             self._theme_comparison_text(text, background, field, foreground, selected)
         for tooltip in list(getattr(self, "_tooltip_windows", set())):
@@ -2898,10 +3432,12 @@ class TextureDatabaseApp:
                        selectbackground=selected, selectforeground=foreground)
 
     def refresh(self) -> None:
-        selected = self.table.selection()[0] if self.table.selection() else None
+        selected_ids = self._current_main_selection()
+        selected = selected_ids[0] if selected_ids else None
         database = self._active_sqlite_catalog()
         if database is not None:
             self._refreshing_table = True
+            view_page_size = MAX_GALLERY_ITEMS if self.view_mode == "gallery" else self.page_size
             if self._detail_draft_dirty() and self._detail_id:
                 options = dict(database.game_choices())
                 page_rows, _ = database.query_page(
@@ -2913,8 +3449,8 @@ class TextureDatabaseApp:
                     missing_serial_only=self.missing_serial_only.get(),
                     sort_column=self.sort_column,
                     descending=self.sort_descending,
-                    limit=self.page_size,
-                    offset=(self.current_page - 1) * self.page_size,
+                    limit=view_page_size,
+                    offset=(self.current_page - 1) * view_page_size,
                 )
                 if self._detail_id not in {entry["id"] for entry in page_rows}:
                     if not self._confirm_detail_draft():
@@ -2947,10 +3483,10 @@ class TextureDatabaseApp:
                 missing_serial_only=self.missing_serial_only.get(),
                 sort_column=self.sort_column,
                 descending=self.sort_descending,
-                limit=self.page_size,
-                offset=(self.current_page - 1) * self.page_size,
+                limit=view_page_size,
+                offset=(self.current_page - 1) * view_page_size,
             )
-            total_pages = max(1, (result_count + self.page_size - 1) // self.page_size)
+            total_pages = max(1, (result_count + view_page_size - 1) // view_page_size)
             clamped_page = min(self.current_page, total_pages)
             if clamped_page != self.current_page:
                 self.current_page = clamped_page
@@ -2963,8 +3499,8 @@ class TextureDatabaseApp:
                     missing_serial_only=self.missing_serial_only.get(),
                     sort_column=self.sort_column,
                     descending=self.sort_descending,
-                    limit=self.page_size,
-                    offset=(self.current_page - 1) * self.page_size,
+                    limit=view_page_size,
+                    offset=(self.current_page - 1) * view_page_size,
                 )
             for entry in page_results:
                 dimensions = (f'{entry["width"]}×{entry["height"]}'
@@ -2984,6 +3520,26 @@ class TextureDatabaseApp:
                 self.table.selection_add(*retained)
             elif selected:
                 self.clear_details()
+            if self.view_mode == "gallery":
+                self.table.grid_remove()
+                self.main_gallery_frame.grid()
+                self._gallery_selection = set(retained)
+                if selected:
+                    self._gallery_selection.add(selected)
+                self._render_gallery(
+                    "main", self.main_gallery_contents, page_results,
+                    self._gallery_selection,
+                )
+            else:
+                self.main_gallery_frame.grid_remove()
+                self.table.grid()
+                self._cancel_thumbnail_requests("main")
+                for key in [key for key in self._gallery_cards if key[0] == "main"]:
+                    self._gallery_cards.pop(key, None)
+                for child in self.main_gallery_contents.winfo_children():
+                    child.destroy()
+                self._gallery_entries["main"] = {}
+                self._gallery_visible_ids = []
             texture_count = database.table_count("textures")
             game_count = len(games)
             folder_count = len(folders)
@@ -3220,8 +3776,35 @@ class TextureDatabaseApp:
         self.next_page()
         return "break"
 
+    def _current_main_selection(self) -> list[str]:
+        if self.view_mode == "gallery":
+            return [
+                texture_id for texture_id in self._gallery_visible_ids
+                if texture_id in self._gallery_selection
+            ]
+        return list(self.table.selection())
+
+    def _current_main_visible_ids(self) -> list[str]:
+        if self.view_mode == "gallery":
+            return list(self._gallery_visible_ids)
+        return list(self.table.get_children())
+
+    def _set_current_main_selection(self, texture_ids: Iterable[str]) -> None:
+        selected = set(texture_ids)
+        if self.view_mode == "gallery":
+            self._gallery_selection = selected.intersection(self._gallery_visible_ids)
+            for texture_id in self._gallery_visible_ids:
+                card = self._gallery_cards.get(("main", texture_id))
+                if card:
+                    self._style_gallery_card(card, texture_id in self._gallery_selection)
+            return
+        self.table.selection_remove(*self.table.selection())
+        visible = [texture_id for texture_id in selected if self.table.exists(texture_id)]
+        if visible:
+            self.table.selection_set(*visible)
+
     def _selected_entry(self) -> dict[str, Any] | None:
-        selected = self.table.selection()
+        selected = self._current_main_selection()
         if not selected:
             return None
         database = self._active_sqlite_catalog()
@@ -3233,8 +3816,8 @@ class TextureDatabaseApp:
         if self._active_sqlite_catalog() is not None and not getattr(
             self, "_refreshing_table", False
         ):
-            visible = set(self.table.get_children())
-            chosen = set(self.table.selection())
+            visible = set(self._current_main_visible_ids())
+            chosen = set(self._current_main_selection())
             prospective = (self._selected_texture_ids - visible) | chosen
             if len(prospective) > MAX_MANUAL_BULK_SELECTION:
                 messagebox.showinfo(
@@ -3245,9 +3828,7 @@ class TextureDatabaseApp:
                 )
                 chosen = set(sorted(prospective)[:MAX_MANUAL_BULK_SELECTION])
                 self._refreshing_table = True
-                self.table.selection_set(*(
-                    texture_id for texture_id in chosen if self.table.exists(texture_id)
-                ))
+                self._set_current_main_selection(chosen)
                 self._refreshing_table = False
                 prospective = (self._selected_texture_ids - visible) | chosen
             self._selected_texture_ids = prospective
@@ -3257,16 +3838,10 @@ class TextureDatabaseApp:
         intended_id = entry["id"] if entry else None
         if self._detail_id is not None and intended_id != self._detail_id and self._detail_draft_dirty():
             previous_id = self._detail_id
-            if self.table.exists(previous_id):
-                self.table.selection_set(previous_id)
-            else:
-                self.table.selection_remove(*self.table.selection())
+            self._set_current_main_selection((previous_id,))
             if not self._confirm_detail_draft():
                 return "break"
-            if intended_id is not None and self.table.exists(intended_id):
-                self.table.selection_set(intended_id)
-            else:
-                self.table.selection_remove(*self.table.selection())
+            self._set_current_main_selection((intended_id,) if intended_id is not None else ())
             database = self._active_sqlite_catalog()
             entry = database.get_texture(intended_id) if database is not None else next(
                 (row for row in self.catalog.textures if row["id"] == intended_id), None
@@ -3348,7 +3923,7 @@ class TextureDatabaseApp:
 
     def select_current_page(self) -> None:
         self._select_all_matching = False
-        page_ids = set(self.table.get_children())
+        page_ids = set(self._current_main_visible_ids())
         if len(self._selected_texture_ids | page_ids) > MAX_MANUAL_BULK_SELECTION:
             messagebox.showinfo(
                 "Selection limit",
@@ -3359,7 +3934,7 @@ class TextureDatabaseApp:
             return
         self._selected_texture_ids.update(page_ids)
         self._refreshing_table = True
-        self.table.selection_set(*self.table.get_children())
+        self._set_current_main_selection(page_ids)
         self._refreshing_table = False
         self._update_selection_status()
 
@@ -3372,9 +3947,8 @@ class TextureDatabaseApp:
         self._select_all_matching = True
         self._selected_texture_ids.clear()
         self._refreshing_table = True
-        children = self.table.get_children()
-        if children:
-            self.table.selection_set(*children)
+        children = self._current_main_visible_ids()
+        self._set_current_main_selection(children)
         self._refreshing_table = False
         self._update_selection_status(count)
 
@@ -3382,6 +3956,7 @@ class TextureDatabaseApp:
         self._select_all_matching = False
         self._selected_texture_ids.clear()
         self._refreshing_table = True
+        self._set_current_main_selection(())
         self.table.selection_remove(*self.table.selection())
         self._refreshing_table = False
         self._update_selection_status()

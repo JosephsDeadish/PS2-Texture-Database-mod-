@@ -1,4 +1,5 @@
 import copy
+from contextlib import closing
 import errno
 import json
 import os
@@ -1833,7 +1834,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
 
         self.assertEqual(source.read_bytes(), before)
         self.assertEqual(calls, [])
-        with sqlite3.connect(source) as connection:
+        with closing(sqlite3.connect(source)) as connection, connection:
             self.assertEqual(
                 connection.execute(
                     "SELECT description FROM textures WHERE id='source-texture'"

@@ -23,7 +23,15 @@ class TitleMappingPersistenceTests(unittest.TestCase):
         with (patch.object(TextureDatabaseApp, "_build_ui"),
               patch.object(TextureDatabaseApp, "refresh"),
               patch.object(app, "tk", SimpleNamespace(PhotoImage=Mock(), TclError=Exception))):
-            return TextureDatabaseApp(Mock())
+            window = TextureDatabaseApp(Mock())
+
+        def cleanup_window():
+            window._stop_thumbnail_workers()
+            window.sqlite_catalog.close()
+            window._sqlite_working_directory.cleanup()
+
+        self.addCleanup(cleanup_window)
+        return window
 
     def load_csv(self, window, text):
         csv_path = Path(self.directory.name) / "mapping.csv"
