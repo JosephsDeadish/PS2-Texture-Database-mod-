@@ -1643,7 +1643,7 @@ class TextureDatabaseApp:
             if context == "entity":
                 role_line = " · ".join(filter(None, (summary, usages))) or "No role or usage recorded"
                 association_line = "Direct association" if row.get("direct_association") else "Nested association"
-                info.configure(text=f"{dimension_label} · {alpha_label}\n{role_line}\n{association_line}")
+                info.configure(text=f"{dimension_label} · {alpha_label}\n{association_line}")
             else:
                 role_line = " · ".join(filter(None, (summary, usages))) or "No role or usage recorded"
             role_label = ttk.Label(
@@ -2258,8 +2258,13 @@ class TextureDatabaseApp:
                          "title_conflicts")
         }
         self.detail_entries: dict[str, ttk.Entry] = {}
+        self._advanced_details_visible = False
+        self._advanced_details_button = ttk.Button(
+            right, text="Show advanced identifiers ▸", command=self._toggle_advanced_details
+        )
+        self._advanced_details_button.pack(anchor="w", pady=(0, 6))
         reference = ttk.LabelFrame(right, text="Texture identifiers · right-click to copy", padding=8)
-        reference.pack(fill="x", pady=(0, 10))
+        self._advanced_details_frame = reference
         reference.columnconfigure(1, weight=1)
         for row, (name, label) in enumerate((
             ("filename", "Filename"),
@@ -2352,10 +2357,23 @@ class TextureDatabaseApp:
         self.status_label = ttk.Label(
             self.root, textvariable=self.status, relief="sunken", anchor="w", padding=(8, 4)
         )
-        self.status_label.pack(fill="x")
+        self.status_label.pack(side="bottom", fill="x", before=pane)
         self._bind_copy_menu(self.status_label)
         self._attach_tooltip(self.status_label, "Database status. Right-click to copy.")
         self._apply_theme()
+
+    def _toggle_advanced_details(self) -> None:
+        self._advanced_details_visible = not self._advanced_details_visible
+        if self._advanced_details_visible:
+            self._advanced_details_frame.pack(
+                fill="x", pady=(0, 10), after=self._advanced_details_button
+            )
+        else:
+            self._advanced_details_frame.pack_forget()
+        self._advanced_details_button.configure(
+            text="Hide advanced identifiers ▾" if self._advanced_details_visible
+            else "Show advanced identifiers ▸"
+        )
 
     def open_encyclopedia(self) -> None:
         database = self._active_sqlite_catalog()
@@ -2439,6 +2457,11 @@ class TextureDatabaseApp:
         panes.add(listing, weight=1)
         panes.add(right, weight=3)
         self._encyclopedia_list = tk.Listbox(listing, exportselection=False)
+        if self.dark_mode.get():
+            self._encyclopedia_list.configure(
+                background="#30363f", foreground="#e7e9ec",
+                selectbackground="#3d5874", selectforeground="#e7e9ec",
+            )
         self._encyclopedia_list.pack(fill="both", expand=True)
         self._encyclopedia_list.bind(
             "<<ListboxSelect>>", self._encyclopedia_load_selected
@@ -2753,14 +2776,14 @@ class TextureDatabaseApp:
     def _show_encyclopedia_workspace(self) -> None:
         for widget in self._texture_workspace_widgets:
             widget.pack_forget()
-        self._encyclopedia_window.pack(fill="both", expand=True, before=self.status_label)
+        self._encyclopedia_window.pack(fill="both", expand=True)
 
     def _show_texture_workspace(self) -> None:
         self._encyclopedia_window.pack_forget()
         searchbar, filters, pane = self._texture_workspace_widgets
         searchbar.pack(fill="x", before=self.status_label)
         filters.pack(fill="x", before=self.status_label)
-        pane.pack(fill="both", expand=True, padx=10, pady=8, before=self.status_label)
+        pane.pack(fill="both", expand=True, padx=10, pady=8)
 
     def _encyclopedia_toggle_edit(self) -> None:
         self._encyclopedia_editing = not self._encyclopedia_editing
@@ -3493,6 +3516,12 @@ class TextureDatabaseApp:
             background, foreground, field = "#f2f3f5", "#202124", "#ffffff"
             selected, border = "#c8def3", "#c5c8cc"
         self.root.configure(background=background)
+        entity_list = getattr(self, "_encyclopedia_list", None)
+        if entity_list is not None and entity_list.winfo_exists():
+            entity_list.configure(
+                background=field, foreground=foreground,
+                selectbackground=selected, selectforeground=foreground,
+            )
         self.detail_canvas.configure(background=background)
         self.alpha_notes_text.configure(background=field, foreground=foreground,
                                         insertbackground=foreground, selectbackground=selected,

@@ -6,6 +6,7 @@ import os
 import sqlite3
 import struct
 import tempfile
+import threading
 import time
 import unittest
 import zlib
@@ -2967,6 +2968,17 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.assertTrue(self.window._encyclopedia_window.winfo_ismapped())
         self.assertEqual(self.window._encyclopedia_entity_id, parent)
 
+    def test_texture_advanced_identifiers_can_be_expanded_and_collapsed(self):
+        self.root.update()
+        self.assertFalse(self.window._advanced_details_frame.winfo_ismapped())
+        self.window._toggle_advanced_details()
+        self.root.update()
+        self.assertTrue(self.window._advanced_details_frame.winfo_ismapped())
+        self.assertIn("Hide", self.window._advanced_details_button.cget("text"))
+        self.window._toggle_advanced_details()
+        self.root.update()
+        self.assertFalse(self.window._advanced_details_frame.winfo_ismapped())
+
     def test_gallery_decodes_local_formats_and_dds_compression(self):
         formats = [
             ("png", "PNG", {}), ("gif", "GIF", {}), ("jpg", "JPEG", {}),
@@ -3004,6 +3016,39 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         for index in (7, 8):
             self.assertTrue(self.window._gallery_cards[("main", f"preview-{index}")]["image"].transparency_get(0, 0))
         self.assertEqual(original_bytes, {path: path.read_bytes() for path in original_bytes})
+
+    def test_gallery_decodes_in_worker_and_rejects_excessive_dimensions(self):
+        valid = Path(self.temporary.name) / "valid.png"
+        oversized = Path(self.temporary.name) / "oversized.png"
+        write_test_png(valid)
+        data = bytearray(valid.read_bytes())
+        data[16:24] = struct.pack(">II", app.MAX_THUMBNAIL_PIXELS + 1, 1)
+        data[29:33] = struct.pack(">I", zlib.crc32(data[12:29]) & 0xFFFFFFFF)
+        oversized.write_bytes(data)
+        self.window.sqlite_catalog.import_records([
+            self.record(id="valid", path=str(valid), file_name=valid.name,
+                        pcsx2_identifier="valid", related=[]),
+            self.record(id="oversized", path=str(oversized), file_name=oversized.name,
+                        pcsx2_identifier="oversized", related=[]),
+        ])
+        self.window.refresh()
+        calls = []
+        original_open = app.Image.open
+
+        def capture_thread(*args, **kwargs):
+            calls.append(threading.current_thread().name)
+            return original_open(*args, **kwargs)
+
+        with patch("app.Image.open", side_effect=capture_thread):
+            self.window._toggle_gallery_view()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and self.window._thumbnail_pending["main"]:
+                self.root.update()
+                time.sleep(0.01)
+        self.assertTrue(calls)
+        self.assertTrue(all(name.startswith("texture-thumbnail-") for name in calls))
+        self.assertIsNotNone(self.window._gallery_cards[("main", "valid")]["image"])
+        self.assertIn("dimensions", self.window._gallery_cards[("main", "oversized")]["status"].cget("text"))
 
     def test_gallery_filter_changes_cancel_obsolete_thumbnail_requests(self):
         texture_ids = self._import_gallery_records(6, png_ids=set(range(6)))
