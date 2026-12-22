@@ -27,3 +27,22 @@ search and texture collections paginated in SQLite rather than materializing
 the full catalog. Visual previews must be local, lazy, and size-bounded, and
 must never change source images. Portable community sharing may include this
 classification metadata, but local paths remain excluded by default.
+
+## Metadata-only storage and scale
+
+- Never embed texture images, replacement images, or thumbnail binaries in SQLite catalogs or portable contributions. Store metadata, identifiers, hashes, descriptions, relationships, and local file references only.
+- Generate previews from locally available files. Any future thumbnail cache must be separate, disposable, size-limited, and excluded from exports.
+- Imported documentation must remain usable without local images. Never expose private absolute paths in community contributions.
+- Design for millions of texture records using indexed queries, pagination, and bounded memory.
+
+## Identity and classification
+
+- Use the bundled offline PS2 game serial database. Normalize equivalent serial formatting without combining different releases.
+- Preserve game, release, revision, and PCSX2 replacement-target distinctions. Never identify a texture globally using only a hash, filename, or display name; identical hashes may legitimately occur across games, releases, and replacement targets.
+- Distinguish file identity, image identity, replacement-target identity, and semantic usage. Human-readable names and aliases are searchable metadata, not unique identifiers.
+- Changing a display name must never rename the physical texture file. Preserve confirmed manual classifications during scanning and merging.
+- Ambiguous game or texture identification requires review. Visual similarity is evidence, not proof of identity. Original and replacement image versions must remain distinguishable.
+
+## Offline operation
+
+- All core functionality remains completely offline and standalone. Do not add external service requirements, telemetry, accounts, API keys, or mandatory runtime downloads.
