@@ -1235,6 +1235,40 @@ class SQLiteCatalogTests(unittest.TestCase):
                 imported.query_entity_textures(parent_entity["id"], include_nested=True)[1], 1
             )
 
+    def test_related_entities_and_category_search_are_paginated_by_identity(self):
+        with SQLiteCatalog(self.path) as catalog:
+            parent = catalog.create_entity("Region", "Location")
+            children = [
+                catalog.create_entity("House", "Building") for _ in range(53)
+            ]
+            for child in children:
+                catalog.add_entity_relationship(child, parent, "located within")
+                catalog.assign_entity_category(child, "builtin:building.houses")
+            first, count = catalog.related_entities_page(parent, limit=50)
+            second, count2 = catalog.related_entities_page(parent, limit=50, offset=50)
+            self.assertEqual((count, count2, len(first), len(second)), (53, 53, 50, 3))
+            self.assertEqual({row["entity_id"] for row in first + second}, set(children))
+            self.assertTrue(all(row["direction"] == "incoming" for row in first + second))
+            reverse, count = catalog.related_entities_page(children[0])
+            self.assertEqual((count, reverse[0]["entity_id"], reverse[0]["direction"]),
+                             (1, parent, "outgoing"))
+            page, count = catalog.search_entities(
+                category_id="builtin:buildings", limit=10, offset=10,
+            )
+            self.assertEqual((count, len(page)), (53, 10))
+
+    def test_texture_file_order_offset_matches_query_page(self):
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([
+                self.record(id="z", file_name="z.png", pcsx2_identifier="target-z"),
+                self.record(id="a", file_name="A.png", pcsx2_identifier="target-a"),
+                self.record(id="b", file_name="b.png", pcsx2_identifier="target-b"),
+            ])
+            rows, _ = catalog.query_page(sort_column="file", limit=10)
+            for index, row in enumerate(rows):
+                self.assertEqual(catalog.texture_file_order_offset(row["id"]), index)
+            self.assertIsNone(catalog.texture_file_order_offset("missing"))
+
 
 if __name__ == "__main__":
     unittest.main()

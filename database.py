@@ -1446,7 +1446,9 @@ class SQLiteCatalog:
             )
         return True
 
-    def get_entity(self, entity_id: str) -> dict[str, Any] | None:
+    def get_entity(
+        self, entity_id: str, *, include_relationships: bool = True
+    ) -> dict[str, Any] | None:
         row = self.connection.execute(
             """SELECT e.*,t.name AS entity_type,t.description AS entity_type_description
                FROM entities e JOIN entity_types t ON t.id=e.entity_type_id WHERE e.id=?""",
@@ -1495,12 +1497,13 @@ class SQLiteCatalog:
                    ) ORDER BY name COLLATE NOCASE""",
                 (entity_id, entity_id),
             )
-        ]
+        ] if include_relationships else []
         return result
 
     def search_entities(
         self, query: str = "", *, game_identity: tuple[str, str] | None = None,
-        entity_type: str | None = None, limit: int = 100, offset: int = 0,
+        entity_type: str | None = None, category_id: str | None = None,
+        limit: int = 100, offset: int = 0,
     ) -> tuple[list[dict[str, Any]], int]:
         if limit < 1 or offset < 0:
             raise ValueError("limit must be positive and offset must be non-negative.")
@@ -1522,6 +1525,19 @@ class SQLiteCatalog:
         if entity_type:
             clauses.append("et.name=? COLLATE NOCASE")
             parameters.append(entity_type)
+        if category_id:
+            clauses.append(
+                """EXISTS(
+                       SELECT 1 FROM entity_categories ec WHERE ec.entity_id=e.id
+                         AND ec.category_id IN (
+                             WITH RECURSIVE descendants(id) AS (
+                                 SELECT ? UNION SELECT c.id FROM categories c
+                                 JOIN descendants d ON c.parent_id=d.id
+                             ) SELECT id FROM descendants
+                         )
+                   )"""
+            )
+            parameters.append(category_id)
         if game_identity:
             game_clause, game_parameters = self._game_identity_where(game_identity)
             clauses.append(
@@ -1562,6 +1578,60 @@ class SQLiteCatalog:
             ).fetchone()[0]
             results.append(result)
         return results, total
+
+    def related_entities_page(
+        self, entity_id: str, *, limit: int = 50, offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        if limit < 1 or offset < 0:
+            raise ValueError("limit must be positive and offset must be non-negative.")
+        related_sql = """SELECT r.target_entity_id AS entity_id,r.relation_type,e.name,
+                                'outgoing' AS direction
+                         FROM entity_relationships r JOIN entities e ON e.id=r.target_entity_id
+                         WHERE r.source_entity_id=?
+                         UNION ALL
+                         SELECT r.source_entity_id AS entity_id,r.relation_type,e.name,
+                                'incoming' AS direction
+                         FROM entity_relationships r JOIN entities e ON e.id=r.source_entity_id
+                         WHERE r.target_entity_id=?"""
+        parameters = (entity_id, entity_id)
+        total = self.connection.execute(
+            f"SELECT COUNT(*) FROM ({related_sql})", parameters
+        ).fetchone()[0]
+        rows = self.connection.execute(
+            f"""SELECT * FROM ({related_sql})
+                ORDER BY name COLLATE NOCASE,entity_id,relation_type,direction
+                LIMIT ? OFFSET ?""",
+            (*parameters, limit, offset),
+        )
+        return [dict(row) for row in rows], total
+
+    def entity_texture_contexts(
+        self, entity_id: str, *, include_nested: bool = False, limit: int = 100,
+    ) -> list[str]:
+        if limit < 1:
+            raise ValueError("limit must be positive.")
+        recursive = (
+            """WITH RECURSIVE collection_entities(id) AS (
+                   SELECT ? UNION
+                   SELECT r.source_entity_id FROM entity_relationships r
+                   JOIN collection_entities parent ON parent.id=r.target_entity_id
+                   JOIN entity_relation_types rt ON rt.name=r.relation_type
+                   WHERE rt.hierarchical=1
+               )"""
+            if include_nested else "WITH collection_entities(id) AS (SELECT ?)"
+        )
+        return [
+            row["usage_context"] for row in self.connection.execute(
+                recursive + """ SELECT DISTINCT a.usage_context
+                    FROM texture_entity_associations a
+                    JOIN collection_entities ce ON ce.id=a.entity_id
+                    WHERE a.usage_context!=''
+                    ORDER BY CASE WHEN LOWER(a.usage_context) IN ('interior','exterior')
+                                  THEN 0 ELSE 1 END,
+                             a.usage_context COLLATE NOCASE LIMIT ?""",
+                (entity_id, limit),
+            )
+        ]
 
     def add_entity_relationship(
         self, source_entity_id: str, target_entity_id: str,
@@ -2673,6 +2743,21 @@ class SQLiteCatalog:
             )
         ]
         return record
+
+    def texture_file_order_offset(self, texture_id: str) -> int | None:
+        """Locate a texture in the unfiltered ascending filename order without loading rows."""
+        row = self.connection.execute(
+            """SELECT position FROM (
+                   SELECT id, ROW_NUMBER() OVER (
+                       ORDER BY CASE WHEN pcsx2_filename IS NULL OR pcsx2_filename=''
+                                     THEN 1 ELSE 0 END,
+                                pcsx2_filename COLLATE NOCASE ASC, id ASC
+                   ) - 1 AS position
+                   FROM textures
+               ) WHERE id=?""",
+            (texture_id,),
+        ).fetchone()
+        return int(row["position"]) if row else None
 
     def contains_local_path(self, path: str | Path) -> bool:
         key = _path_key(str(path))

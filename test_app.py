@@ -2067,6 +2067,129 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             self.window._encyclopedia_collection.get_children(), ("encyclopedia-gui",)
         )
 
+    def test_encyclopedia_location_navigation_contexts_and_off_page_edit(self):
+        database = self.window.sqlite_catalog
+        database.import_records([
+            self.record(id="interior", file_name="interior.png", related=[],
+                        description="Farmhouse wall"),
+            self.record(id="exterior", file_name="exterior.png", related=[],
+                        pcsx2_identifier="replacement-b",
+                        path=str(Path(self.temporary.name) / "textures" / "b.png"),
+                        description="Outside wall"),
+        ])
+        self.window.open_encyclopedia()
+        self.root.update()
+
+        def create(name, entity_type):
+            self.window._encyclopedia_new()
+            self.window._encyclopedia_name.set(name)
+            self.window._encyclopedia_type.set(entity_type)
+            self.window._encyclopedia_save()
+            rows, count = database.search_entities(name)
+            self.assertEqual(count, 1)
+            return rows[0]["id"]
+
+        region = create("Dragon Realms", "Location")
+        farm = create("Tor's Farm", "Location")
+        house = create("Tor's House", "Building")
+        spyro = create("Spyro", "Character")
+        self.window._encyclopedia_search_var.set("")
+        self.window._encyclopedia_search(reset=True)
+        for source, target in ((farm, "Dragon Realms"), (house, "Tor's Farm")):
+            self.window._encyclopedia_open_entity(source)
+            self.window._encyclopedia_related.set(target)
+            self.window._encyclopedia_relation.set("located within")
+            self.window._encyclopedia_add_relationship()
+        self.window._encyclopedia_category.set("Houses  [builtin:building.houses]")
+        self.window._encyclopedia_assign_category()
+        self.window.refresh()
+        for texture, context in (("interior", "Interior"), ("exterior", "Exterior")):
+            self.window.table.selection_set(texture)
+            self.window.on_select()
+            self.window._encyclopedia_role.set("Wall")
+            self.window._encyclopedia_usage.set(context)
+            self.window._encyclopedia_link_selected_texture()
+        self.window._encyclopedia_open_entity(spyro)
+        self.window.table.selection_set("interior")
+        self.window.on_select()
+        self.window._encyclopedia_role.set("Body")
+        self.window._encyclopedia_usage.set("")
+        self.window._encyclopedia_link_selected_texture()
+
+        self.window._encyclopedia_search_var.set("Dragon Realms")
+        self.window._encyclopedia_search(reset=True)
+        self.window._encyclopedia_list.selection_set(0)
+        self.window._encyclopedia_load_selected()
+        for expected in (farm, house):
+            index = next(
+                i for i, row in enumerate(self.window._encyclopedia_related_rows)
+                if row["entity_id"] == expected
+            )
+            self.window._encyclopedia_related_list.current(index)
+            self.window._encyclopedia_related_list.event_generate("<<ComboboxSelected>>")
+            self.root.update()
+            self.assertEqual(self.window._encyclopedia_entity_id, expected)
+
+        self.window._encyclopedia_context.set("Interior")
+        self.window._encyclopedia_context_picker.event_generate("<<ComboboxSelected>>")
+        self.root.update()
+        collection = self.window._encyclopedia_collection
+        self.assertEqual(collection.get_children(), ("interior",))
+        self.assertIn("Farmhouse wall", collection.item("interior")["values"])
+        self.window._encyclopedia_context.set("Exterior")
+        self.window._encyclopedia_load_collection(reset=True)
+        self.assertEqual(collection.get_children(), ("exterior",))
+        self.assertEqual(database.table_count("textures"), 2)
+
+        self.window.search_var.set("no matching texture")
+        self.root.update()
+        collection.selection_set("exterior")
+        self.window._encyclopedia_select_main_texture()
+        self.assertEqual(self.window._detail_id, "exterior")
+        self.window.detail_vars["description"].set("Edited outside wall")
+        self.assertTrue(self.window.save_details())
+        self.assertEqual(database.get_texture("exterior")["description"], "Edited outside wall")
+        self.window._encyclopedia_go_back()
+        self.assertEqual(self.window._encyclopedia_entity_id, farm)
+        self.window._encyclopedia_nested.set(True)
+        self.window._encyclopedia_load_collection(reset=True)
+        self.assertEqual(set(collection.get_children()), {"interior", "exterior"})
+        self.assertEqual(collection.item("interior")["values"][-1], "Nested")
+
+        self.window._encyclopedia_search_var.set("Tor's House")
+        self.window._encyclopedia_category_filter.set("Buildings  [builtin:buildings]")
+        self.window._encyclopedia_search(reset=True)
+        self.assertEqual([row["id"] for row in self.window._encyclopedia_entities], [house])
+        self.window._encyclopedia_category_filter.set("All categories")
+        self.window._encyclopedia_search_var.set("Spyro")
+        self.window._encyclopedia_search(reset=True)
+        self.window._encyclopedia_list.selection_set(0)
+        self.window._encyclopedia_load_selected()
+        self.assertEqual(collection.get_children(), ("interior",))
+
+    def test_encyclopedia_texture_navigation_respects_cancelled_edits(self):
+        database = self.window.sqlite_catalog
+        database.import_records([
+            self.record(id="first", file_name="first.png", related=[]),
+            self.record(id="second", file_name="second.png", related=[],
+                        pcsx2_identifier="replacement-b",
+                        path=str(Path(self.temporary.name) / "b.png")),
+        ])
+        entity_id = database.create_entity("Test building", "Building")
+        database.associate_texture("second", entity_id)
+        self.window.refresh()
+        self.window.table.selection_set("first")
+        self.window.on_select()
+        self.window.open_encyclopedia()
+        self.window._encyclopedia_open_entity(entity_id)
+        self.window.detail_vars["description"].set("Unsaved edit")
+        self.window._encyclopedia_collection.selection_set("second")
+        with patch.object(app.messagebox, "askyesnocancel", return_value=None):
+            self.window._encyclopedia_select_main_texture()
+        self.assertEqual(self.window._detail_id, "first")
+        self.assertEqual(self.window.detail_vars["description"].get(), "Unsaved edit")
+        self.assertEqual(database.get_texture("first")["description"], "Original description")
+
 
 if __name__ == "__main__":
     unittest.main()

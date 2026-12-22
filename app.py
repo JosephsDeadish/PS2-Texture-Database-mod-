@@ -1725,6 +1725,8 @@ class TextureDatabaseApp:
         self._encyclopedia_entity_id = None
         self._encyclopedia_entity_offset = 0
         self._encyclopedia_collection_offset = 0
+        self._encyclopedia_related_offset = 0
+        self._encyclopedia_navigation = []
         self._encyclopedia_entities = []
         self._encyclopedia_game_choices = database.game_choices()
         self._encyclopedia_game_identities = {}
@@ -1758,6 +1760,22 @@ class TextureDatabaseApp:
             "<<ComboboxSelected>>", lambda _event: self._encyclopedia_search(reset=True)
         )
         self._attach_tooltip(type_filter, "Limit the entity search to one entity type.")
+        self._encyclopedia_category_filter = tk.StringVar(value="All categories")
+        self._encyclopedia_category_filter_ids = {
+            f"{item['name']}  [{item['id']}]": item["id"]
+            for item in self._encyclopedia_categories
+        }
+        category_filter = ttk.Combobox(
+            searchbar, textvariable=self._encyclopedia_category_filter, state="readonly",
+            values=["All categories", *self._encyclopedia_category_filter_ids], width=19,
+        )
+        category_filter.pack(side="left", padx=(6, 0))
+        category_filter.bind(
+            "<<ComboboxSelected>>", lambda _event: self._encyclopedia_search(reset=True)
+        )
+        self._attach_tooltip(
+            category_filter, "Find entities in a category or any of its subcategories."
+        )
 
         panes = ttk.Panedwindow(window, orient="horizontal")
         panes.pack(fill="both", expand=True, padx=8, pady=(0, 8))
@@ -1885,6 +1903,30 @@ class TextureDatabaseApp:
             organization, textvariable=self._encyclopedia_entity_info, wraplength=680,
         ).grid(row=2, column=0, columnspan=4, sticky="w", pady=(6, 0))
 
+        navigation = ttk.Frame(right)
+        navigation.pack(fill="x", pady=(5, 0))
+        ttk.Button(navigation, text="← Back", command=self._encyclopedia_go_back).pack(side="left")
+        self._encyclopedia_related_list = ttk.Combobox(navigation, state="readonly")
+        self._encyclopedia_related_list.pack(side="left", fill="x", expand=True, padx=4)
+        self._encyclopedia_related_list.bind(
+            "<<ComboboxSelected>>", lambda _event: self._encyclopedia_open_related()
+        )
+        ttk.Button(
+            navigation, text="Open related", command=self._encyclopedia_open_related
+        ).pack(side="left")
+        ttk.Button(
+            navigation, text="◀", command=lambda: self._encyclopedia_related_page(-1)
+        ).pack(side="left", padx=(4, 0))
+        ttk.Button(
+            navigation, text="▶", command=lambda: self._encyclopedia_related_page(1)
+        ).pack(side="left")
+        self._encyclopedia_related_status = tk.StringVar(value="No related entities")
+        ttk.Label(navigation, textvariable=self._encyclopedia_related_status).pack(side="left", padx=4)
+        self._attach_tooltip(
+            self._encyclopedia_related_list,
+            "Choose a related location, character, or other entity to open its collection.",
+        )
+
         collection_frame = ttk.LabelFrame(right, text="Linked texture collection", padding=8)
         collection_frame.pack(fill="both", expand=True, pady=(8, 0))
         collection_toolbar = ttk.Frame(collection_frame)
@@ -1898,6 +1940,18 @@ class TextureDatabaseApp:
         nested_toggle.pack(side="left")
         self._attach_tooltip(
             nested_toggle, "Include textures linked to child entities in the hierarchy."
+        )
+        self._encyclopedia_context = tk.StringVar(value="All uses")
+        self._encyclopedia_context_picker = ttk.Combobox(
+            collection_toolbar, textvariable=self._encyclopedia_context,
+            values=["All uses"], state="readonly", width=14,
+        )
+        self._encyclopedia_context_picker.pack(side="left", padx=(6, 0))
+        self._encyclopedia_context_picker.bind(
+            "<<ComboboxSelected>>", lambda _event: self._encyclopedia_load_collection(reset=True)
+        )
+        self._attach_tooltip(
+            self._encyclopedia_context_picker, "Filter this collection by recorded usage, such as Interior or Exterior."
         )
         self._encyclopedia_collection_status = tk.StringVar(value="No entity selected")
         ttk.Label(collection_toolbar, textvariable=self._encyclopedia_collection_status).pack(
@@ -1918,11 +1972,12 @@ class TextureDatabaseApp:
         collection_table_frame = ttk.Frame(collection_pane)
         collection_pane.add(collection_table_frame, weight=2)
         self._encyclopedia_collection = ttk.Treeview(
-            collection_table_frame, columns=("game", "texture", "role"), show="headings",
+            collection_table_frame, columns=("game", "texture", "role", "source"), show="headings",
             height=8,
         )
         for column, title, width in (
             ("game", "Game", 150), ("texture", "Texture", 190), ("role", "Role / context", 160),
+            ("source", "Linked to", 90),
         ):
             self._encyclopedia_collection.heading(column, text=title)
             self._encyclopedia_collection.column(column, width=width, minwidth=60)
@@ -1987,6 +2042,9 @@ class TextureDatabaseApp:
         rows, total = database.search_entities(
             self._encyclopedia_search_var.get(),
             entity_type=None if selected_type == "All types" else selected_type,
+            category_id=self._encyclopedia_category_filter_ids.get(
+                self._encyclopedia_category_filter.get()
+            ),
             limit=100,
             offset=self._encyclopedia_entity_offset,
         )
@@ -2021,13 +2079,19 @@ class TextureDatabaseApp:
         selection = self._encyclopedia_list.curselection()
         if not selection:
             return
-        entity = self._encyclopedia_entities[selection[0]]
+        self._encyclopedia_open_entity(self._encyclopedia_entities[selection[0]]["id"])
+
+    def _encyclopedia_open_entity(self, entity_id: str, *, remember: bool = True) -> None:
         database = self._active_sqlite_catalog()
         if database is None:
             return
-        entity = database.get_entity(entity["id"])
+        entity = database.get_entity(entity_id, include_relationships=False)
         if entity is None:
             return
+        previous = self._encyclopedia_entity_id
+        if remember and previous is not None and previous != entity_id:
+            self._encyclopedia_navigation.append(previous)
+            del self._encyclopedia_navigation[:-100]
         self._encyclopedia_entity_id = entity["id"]
         self._encyclopedia_name.set(entity["name"])
         self._encyclopedia_type.set(entity["entity_type"])
@@ -2047,16 +2111,52 @@ class TextureDatabaseApp:
             if label:
                 self._encyclopedia_game.set(label)
         category_names = ", ".join(item["name"] for item in entity["categories"])
-        relations = ", ".join(
-            f"{item['relation_type']}: {item['name']}"
-            for item in entity["relationships"]
-        )
         self._encyclopedia_entity_info.set(
             f"{entity['confirmation_status']} · Categories: {category_names or 'none'}"
-            f" · Relationships: {relations or 'none'}"
         )
+        self._encyclopedia_related_offset = 0
+        self._encyclopedia_load_related()
         self._encyclopedia_update_related_choices()
+        self._encyclopedia_context.set("All uses")
         self._encyclopedia_load_collection(reset=True)
+
+    def _encyclopedia_load_related(self) -> None:
+        database = self._active_sqlite_catalog()
+        entity_id = self._encyclopedia_entity_id
+        if database is None or entity_id is None:
+            return
+        rows, total = database.related_entities_page(
+            entity_id, limit=50, offset=self._encyclopedia_related_offset,
+        )
+        self._encyclopedia_related_rows = rows
+        self._encyclopedia_related_list["values"] = [
+            f"{row['name']} · {row['relation_type']} "
+            f"({'to' if row['direction'] == 'outgoing' else 'from'})"
+            for row in rows
+        ]
+        self._encyclopedia_related_list.set("")
+        start = self._encyclopedia_related_offset + 1 if total else 0
+        self._encyclopedia_related_status.set(
+            f"{start}–{min(self._encyclopedia_related_offset + len(rows), total)} of {total}"
+        )
+        self._encyclopedia_related_total = total
+
+    def _encyclopedia_related_page(self, delta: int) -> None:
+        next_offset = max(0, self._encyclopedia_related_offset + delta * 50)
+        if next_offset >= getattr(self, "_encyclopedia_related_total", 0):
+            return
+        self._encyclopedia_related_offset = next_offset
+        self._encyclopedia_load_related()
+
+    def _encyclopedia_open_related(self) -> None:
+        index = self._encyclopedia_related_list.current()
+        rows = getattr(self, "_encyclopedia_related_rows", [])
+        if 0 <= index < len(rows):
+            self._encyclopedia_open_entity(rows[index]["entity_id"])
+
+    def _encyclopedia_go_back(self) -> None:
+        if self._encyclopedia_navigation:
+            self._encyclopedia_open_entity(self._encyclopedia_navigation.pop(), remember=False)
 
     def _encyclopedia_new(self) -> None:
         self._encyclopedia_entity_id = None
@@ -2066,6 +2166,10 @@ class TextureDatabaseApp:
         self._encyclopedia_aliases.set("")
         self._encyclopedia_game.set("(No game association)")
         self._encyclopedia_entity_info.set("New entity · no metadata saved yet.")
+        self._encyclopedia_related_rows = []
+        self._encyclopedia_related_list["values"] = []
+        self._encyclopedia_related_list.set("")
+        self._encyclopedia_related_status.set("No related entities")
         self._encyclopedia_collection.delete(*self._encyclopedia_collection.get_children())
         self._encyclopedia_collection_status.set("Save the entity before linking textures.")
         self._encyclopedia_preview.configure(image="", text="Select a linked texture")
@@ -2123,7 +2227,7 @@ class TextureDatabaseApp:
         try:
             if database.assign_entity_category(entity_id, category_id):
                 self._sqlite_dirty = True
-                self._encyclopedia_load_selected()
+                self._encyclopedia_open_entity(entity_id, remember=False)
                 self.refresh()
         except (ValueError, sqlite3.Error) as error:
             messagebox.showerror("Could not assign category", str(error), parent=self._encyclopedia_window)
@@ -2163,7 +2267,7 @@ class TextureDatabaseApp:
         try:
             if database.add_entity_relationship(entity_id, target_id, relation):
                 self._sqlite_dirty = True
-                self._encyclopedia_load_selected()
+                self._encyclopedia_open_entity(entity_id, remember=False)
                 self.refresh()
         except (ValueError, sqlite3.Error) as error:
             messagebox.showerror(
@@ -2204,9 +2308,18 @@ class TextureDatabaseApp:
             return
         if reset:
             self._encyclopedia_collection_offset = 0
+        contexts = database.entity_texture_contexts(
+            entity_id, include_nested=self._encyclopedia_nested.get(),
+        )
+        context = self._encyclopedia_context.get()
+        if context != "All uses" and context not in contexts:
+            context = "All uses"
+            self._encyclopedia_context.set(context)
+        self._encyclopedia_context_picker["values"] = ["All uses", *contexts]
         rows, count = database.query_entity_textures(
             entity_id,
             include_nested=self._encyclopedia_nested.get(),
+            usage_context=None if context == "All uses" else context,
             limit=50,
             offset=self._encyclopedia_collection_offset,
         )
@@ -2217,8 +2330,9 @@ class TextureDatabaseApp:
                 "", "end", iid=row["id"],
                 values=(
                     row["game"],
-                    row["file_name"],
+                    row["description"] or row["file_name"],
                     " · ".join(filter(None, (row["texture_roles"], row["usage_contexts"]))),
+                    "Direct" if row["direct_association"] else "Nested",
                 ),
             )
         start = self._encyclopedia_collection_offset + 1 if count else 0
@@ -2280,10 +2394,40 @@ class TextureDatabaseApp:
         if not selection:
             return
         texture_id = selection[0]
+        database = self._active_sqlite_catalog()
+        if database is None:
+            return
+        if texture_id != self._detail_id and not self._confirm_detail_draft():
+            return
+        if not self.table.exists(texture_id):
+            offset = database.texture_file_order_offset(texture_id)
+            if offset is None:
+                messagebox.showinfo(
+                    "Texture unavailable", "This texture is no longer in the catalog.",
+                    parent=self._encyclopedia_window,
+                )
+                return
+            self._suppress_search_refresh = True
+            try:
+                self.search_var.set("")
+                self.game_filter.set("All games")
+                self.folder_filter.set("All folders")
+                self.dimension_filter.set(DIMENSION_FILTERS[0])
+                self.missing_serial_only.set(False)
+            finally:
+                self._suppress_search_refresh = False
+            self.sort_column = "file"
+            self.sort_descending = False
+            self.current_page = offset // self.page_size + 1
+            self._selected_texture_ids.clear()
+            self._select_all_matching = False
+            self.refresh()
         self.root.lift()
         if self.table.exists(texture_id):
+            self._selected_texture_ids.clear()
             self.table.selection_set(texture_id)
             self.table.see(texture_id)
+            self.on_select()
 
     def _bind_detail_scrolling(self, widget: Any) -> None:
         if isinstance(widget, tk.Text):
