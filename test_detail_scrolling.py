@@ -301,6 +301,89 @@ class DetailScrollingTkTests(unittest.TestCase):
         self.assertEqual(window.catalog.folders, ["Existing"])
         self.assertTrue(window.catalog.is_dirty)
 
+    def test_undo_folder_assignment_and_relink(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "located.png"
+            path.write_bytes(b"texture data")
+            window = self.window
+            window.catalog = app.TextureCatalog([{
+                "game": "Game", "path": "/missing/original.png", "file_name": "original.png",
+                "folder": "",
+            }])
+            original = copy.deepcopy(window.catalog.textures)
+            window.refresh()
+            row = window.table.get_children()[0]
+            window.table.selection_set(row)
+            self.root.update()
+            window.folder_picker.set("World")
+            window.assign_selected_folder()
+            self.assertEqual(window.catalog.textures[0]["folder"], "World")
+            window.undo_catalog_change()
+            self.assertEqual(window.catalog.textures, original)
+            self.assertEqual(window.catalog.folders, [])
+
+            window.table.selection_set(row)
+            self.root.update()
+            with patch.object(app.filedialog, "askopenfilename", return_value=str(path)):
+                window.relink_file()
+            self.assertEqual(window.catalog.textures[0]["path"], str(path.resolve()))
+            window.undo_catalog_change()
+            self.assertEqual(window.catalog.textures, original)
+
+    def test_folder_assignment_respects_unsaved_detail_draft(self):
+        window = self.window
+        window.catalog = app.TextureCatalog([{
+            "game": "Game", "path": "texture.png", "description": "Original",
+        }])
+        window.refresh()
+        row = window.table.get_children()[0]
+        window.table.selection_set(row)
+        self.root.update()
+        window.detail_vars["description"].set("Draft")
+        window.folder_picker.set("World")
+        with patch.object(app.messagebox, "askyesnocancel", return_value=None):
+            window.assign_selected_folder()
+        self.assertEqual(window.catalog.textures[0]["folder"], "")
+        self.assertEqual(window.detail_vars["description"].get(), "Draft")
+        self.assertEqual(window.folder_picker.get(), "World")
+        self.assertEqual(window._undo_history, [])
+
+    def test_undo_added_file_and_created_folder(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "texture.png"
+            path.write_bytes(b"texture data")
+            window = self.window
+            window.catalog = app.TextureCatalog()
+            window.refresh()
+            with (patch.object(app.filedialog, "askopenfilename", return_value=str(path)),
+                  patch.object(app.simpledialog, "askstring", return_value="Game")):
+                window.add_file()
+            self.assertEqual(len(window.catalog.textures), 1)
+            window.undo_catalog_change()
+            self.assertEqual(window.catalog.textures, [])
+            with (patch.object(app.simpledialog, "askstring", return_value="World"),
+                  patch.object(app.messagebox, "showinfo")):
+                window.create_folder()
+            self.assertEqual(window.catalog.folders, ["World"])
+            window.undo_catalog_change()
+            self.assertEqual(window.catalog.folders, [])
+
+    def test_undo_serial_game_rename(self):
+        window = self.window
+        window.catalog = app.TextureCatalog([
+            {"game": "Old title", "game_serial": "SLUS-12345", "path": "one.png"},
+            {"game": "Old title", "game_serial": "SLUS-12345", "path": "two.png"},
+        ])
+        original = copy.deepcopy(window.catalog.textures)
+        window.refresh()
+        window.game_filter.set(window.catalog.game_options()[0])
+        with (patch.object(app.simpledialog, "askstring", return_value="New title"),
+              patch.object(app.messagebox, "askyesno", return_value=True)):
+            window.rename_serial_group()
+        self.assertEqual({row["game"] for row in window.catalog.textures}, {"New title"})
+        window.undo_catalog_change()
+        self.assertEqual(window.catalog.textures, original)
+
     def test_details_scroll_without_intercepting_table_notes_or_right_click(self):
         window = self.window
         canvas = window.detail_canvas

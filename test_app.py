@@ -1013,6 +1013,14 @@ class BackgroundScanTests(unittest.TestCase):
             "description": "My curated grass description",
         }])
         self.window.root = Mock()
+        self.window.table = Mock()
+        self.window.table.selection.return_value = ()
+        self.window.detail_vars = {}
+        self.window.reference_vars = {}
+        self.window.folder_picker = Mock()
+        self.window.alpha_notes_text = Mock()
+        self.window.path_label = Mock()
+        self.window.file_status = Mock()
         self.window.scan_button = Mock()
         self.window.cancel_scan_button = Mock()
         self.window.scan_progress = Mock()
@@ -1022,6 +1030,8 @@ class BackgroundScanTests(unittest.TestCase):
         self.window._scan_results = app.queue.Queue()
         self.window._scan_progress = app.queue.Queue()
         self.window._scan_cancel_event = app.threading.Event()
+        self.window._undo_history = []
+        self.window._saved_catalog_snapshot = self.window._catalog_snapshot()
 
     def test_catalog_scan_reports_progress_for_supported_files(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1083,6 +1093,27 @@ class BackgroundScanTests(unittest.TestCase):
         self.assertIn(
             "Added 1 new textures; updated 1 matching records",
             dialog.showinfo.call_args.args[1],
+        )
+        self.window.undo_catalog_change()
+        self.assertEqual(len(self.window.catalog.textures), 1)
+        self.assertEqual(self.window.catalog.textures[0]["description"], "My curated grass description")
+
+    def test_scan_results_are_discarded_when_detail_draft_is_cancelled(self):
+        scanned = TextureCatalog([{
+            "game": "Game", "path": "/new/grass.png", "sha256": "new",
+        }])
+        self.window._scan_results.put((scanned, 0, None))
+        self.window._confirm_detail_draft = Mock(return_value=False)
+        original = copy.deepcopy(self.window.catalog.textures)
+
+        self.window._poll_scan_result()
+
+        self.assertEqual(self.window.catalog.textures, original)
+        self.assertEqual(self.window._undo_history, [])
+        self.window._confirm_detail_draft.assert_called_once_with()
+        self.window.refresh.assert_not_called()
+        self.window.status.set.assert_called_once_with(
+            "Scan results discarded; texture detail edits were left unchanged."
         )
 
     def test_scan_errors_restore_controls_and_report_the_problem(self):

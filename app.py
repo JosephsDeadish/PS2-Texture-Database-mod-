@@ -2080,6 +2080,8 @@ class TextureDatabaseApp:
         self.refresh()
 
     def assign_selected_folder(self, _event: Any = None) -> None:
+        if not self._confirm_detail_draft():
+            return
         entry = self._selected_entry()
         if not entry:
             return
