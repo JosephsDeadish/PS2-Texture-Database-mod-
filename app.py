@@ -1373,6 +1373,10 @@ class TextureDatabaseApp:
         )
         file_menu.add_command(label="Assign serial to selected game…", command=self.assign_game_serial)
         file_menu.add_command(label="Rename selected serial game…", command=self.rename_serial_group)
+        file_menu.add_command(
+            label="Correct selected release information…",
+            command=self.correct_game_release,
+        )
         file_menu.add_command(label="Export readable text report…", command=self.export_report)
         file_menu.add_separator()
         file_menu.add_command(label="Exit", command=self.close)
@@ -3593,10 +3597,10 @@ class TextureDatabaseApp:
         database = self._active_sqlite_catalog()
         if database is not None:
             identity = self._sqlite_game_filters.get(game)
-            if identity is None or identity[0] != "name":
+            if identity is None:
                 messagebox.showerror(
                     "Could not assign serial",
-                    "Choose a specific game without a serial from the Game selector.",
+                    "Choose a specific game from the Game selector.",
                     parent=self.root,
                 )
                 return
@@ -3607,7 +3611,9 @@ class TextureDatabaseApp:
                 return
             count = summary["texture_count"]
             serial = simpledialog.askstring(
-                "Assign game serial", f'Enter the game serial for "{game}":',
+                "Correct game serial",
+                f'Enter the corrected serial for "{game}":',
+                initialvalue=summary["disc_serial"],
                 parent=self.root,
             )
             if serial is None:
@@ -3681,6 +3687,60 @@ class TextureDatabaseApp:
         self.clear_details()
         self.folder_picker.set("")
         self.game_filter.set(target)
+        self.reset_page()
+
+    def correct_game_release(self) -> None:
+        if not self._confirm_detail_draft():
+            return
+        database = self._active_sqlite_catalog()
+        identity = self._sqlite_game_filters.get(self.game_filter.get())
+        if database is None or identity is None:
+            messagebox.showerror(
+                "Could not correct release",
+                "Choose a specific game from the Game selector in an SQLite catalog.",
+                parent=self.root,
+            )
+            return
+        try:
+            summary = database.game_group_summary(identity)
+        except (ValueError, sqlite3.Error) as error:
+            messagebox.showerror("Could not correct release", str(error), parent=self.root)
+            return
+        fields: dict[str, str] = {}
+        for field, label in (
+            ("region", "Region"),
+            ("executable_crc", "Executable CRC"),
+            ("revision", "Release revision"),
+        ):
+            value = simpledialog.askstring(
+                "Correct release information",
+                f'{label} for "{self.game_filter.get()}" '
+                "(leave unchanged, or enter an empty value to clear):",
+                initialvalue=summary[field],
+                parent=self.root,
+            )
+            if value is None:
+                return
+            fields[field] = value.strip()
+        if not messagebox.askyesno(
+            "Confirm release correction",
+            f"Apply the release information to {summary['texture_count']} texture record(s) "
+            f'for "{self.game_filter.get()}"?\n\n'
+            "This applies to every release variant grouped under this game selector. "
+            "Replacement-target collisions are rejected; original files remain unchanged.",
+            parent=self.root,
+        ):
+            return
+        try:
+            changed = database.update_game_group(identity, fields)
+        except (ValueError, sqlite3.Error) as error:
+            messagebox.showerror("Could not correct release", str(error), parent=self.root)
+            return
+        if changed:
+            self._sqlite_dirty = True
+            self._sqlite_undo_history.clear()
+        self.table.selection_remove(*self.table.selection())
+        self.clear_details()
         self.reset_page()
 
     def export_game_database(self) -> None:

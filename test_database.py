@@ -90,6 +90,7 @@ class SQLiteCatalogTests(unittest.TestCase):
             })
             self.assertEqual(changed, 2)
             self.assertEqual(catalog.get_texture("first")["game"], "Corrected Title")
+            self.assertEqual(len(catalog.search(query="Corrected Title", limit=10)), 2)
             self.assertEqual(catalog.get_texture("first")["related"], [
                 {"id": "second", "relation": "same_scene"},
             ])
@@ -127,6 +128,7 @@ class SQLiteCatalogTests(unittest.TestCase):
             self.assertEqual(changed["path"], str(target.resolve()))
             self.assertEqual(changed["file_name"], "new.png")
             self.assertEqual(changed["pcsx2_identifier"], "000000000000ABCD")
+            self.assertEqual(changed["decoded_pixel_hash"], "b" * 64)
             self.assertEqual(changed["related"], [
                 {"id": "relink-b", "relation": "paired"},
             ])
@@ -147,6 +149,8 @@ class SQLiteCatalogTests(unittest.TestCase):
             catalog.record_revision("selected", {"description": "history"}, "contributor-a")
             self.assertEqual(catalog.export_subset(sqlite_export, texture_ids=["selected"]), 1)
             self.assertEqual(catalog.export_manifest(manifest, folders=["World"]), 1)
+            self.assertEqual(catalog.import_manifest(manifest), 0)
+            self.assertEqual(catalog.get_texture("selected")["path"], first["path"])
         with SQLiteCatalog(sqlite_export) as exported:
             self.assertEqual(exported.table_count("textures"), 1)
             self.assertEqual(exported.revision_history("selected")[0]["contributor_id"], "contributor-a")

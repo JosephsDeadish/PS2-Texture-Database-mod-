@@ -858,6 +858,8 @@ class SQLiteCatalog:
         clause, parameters = self._game_identity_where(identity)
         row = self.connection.execute(
             f"""SELECT MIN(g.title) AS title, MIN(g.disc_serial) AS disc_serial,
+                       MIN(g.executable_crc) AS executable_crc,
+                       MIN(g.region) AS region, MIN(g.revision) AS revision,
                        COUNT(t.id) AS texture_count
                 FROM games g JOIN textures t ON t.game_id=g.id WHERE {clause}""",
             parameters,
@@ -967,6 +969,22 @@ class SQLiteCatalog:
                     connection.execute(
                         "UPDATE textures SET game_id=? WHERE id=?", (target_id, texture_id)
                     )
+                    refreshed = self.get_texture(texture_id)
+                    search_content = self._searchable(refreshed)
+                    connection.execute("DELETE FROM search_terms WHERE texture_id=?", (texture_id,))
+                    connection.executemany(
+                        "INSERT OR IGNORE INTO search_terms(texture_id,term) VALUES (?,?)",
+                        ((texture_id, term.casefold())
+                         for term in TOKEN_RE.findall(search_content)),
+                    )
+                    if self.fts5_available:
+                        connection.execute(
+                            "DELETE FROM texture_search WHERE texture_id=?", (texture_id,)
+                        )
+                        connection.execute(
+                            "INSERT INTO texture_search(texture_id,content) VALUES (?,?)",
+                            (texture_id, search_content),
+                        )
                     before = {
                         "game": old_game["title"], "game_serial": old_game["disc_serial"],
                         "executable_crc": old_game["executable_crc"],
@@ -1096,18 +1114,87 @@ class SQLiteCatalog:
                 or not isinstance(data.get("contributors", []), list)
                 or not isinstance(data.get("revisions", []), list)):
             raise ValueError("Unsupported or malformed contribution manifest.")
+        raw_records = data["textures"]
+        if any(not isinstance(raw, dict) for raw in raw_records):
+            raise ValueError("Malformed texture record in contribution manifest.")
+        incoming_ids = {str(raw.get("id") or "").strip() for raw in raw_records}
+        if "" in incoming_ids or len(incoming_ids) != len(raw_records):
+            raise ValueError("Manifest texture ids must be non-empty and unique.")
+        if any(not isinstance(folder, str) for folder in data.get("folders", [])):
+            raise ValueError("Manifest folders must be strings.")
+        contributors_by_id: dict[str, str] = {}
+        for contributor in data.get("contributors", []):
+            if (not isinstance(contributor, dict)
+                    or not isinstance(contributor.get("id"), str)
+                    or not contributor["id"].strip()
+                    or not isinstance(contributor.get("display_name"), str)
+                    or not contributor["display_name"].strip()):
+                raise ValueError("Malformed contributor in contribution manifest.")
+            contributor_id = contributor["id"].strip()
+            display_name = contributor["display_name"].strip()
+            if contributor_id in contributors_by_id and contributors_by_id[contributor_id] != display_name:
+                raise ValueError("Contributor identity conflicts within the manifest.")
+            contributors_by_id[contributor_id] = display_name
+            existing = self.connection.execute(
+                "SELECT display_name FROM contributors WHERE id=?", (contributor_id,)
+            ).fetchone()
+            if existing and existing["display_name"] != display_name:
+                raise ValueError("Contributor identity conflicts with existing metadata.")
+        revisions_by_key: dict[tuple[str, int], tuple[Any, ...]] = {}
+        for revision in data.get("revisions", []):
+            if (not isinstance(revision, dict)
+                    or not isinstance(revision.get("texture_id"), str)
+                    or type(revision.get("revision")) is not int
+                    or revision["revision"] < 1
+                    or not isinstance(revision.get("payload"), dict)
+                    or revision.get("moderation_status", "unreviewed")
+                    not in ("unreviewed", "accepted", "rejected")
+                    or not isinstance(revision.get("created_at"), str)
+                    or (revision.get("contributor_id") is not None
+                        and not isinstance(revision.get("contributor_id"), str))):
+                raise ValueError("Malformed revision in contribution manifest.")
+            texture_id = revision["texture_id"]
+            contributor_id = revision.get("contributor_id")
+            if texture_id not in incoming_ids and self.get_texture(texture_id) is None:
+                raise ValueError("Manifest revision refers to a missing texture.")
+            if contributor_id and contributor_id not in contributors_by_id \
+                    and self.connection.execute(
+                        "SELECT 1 FROM contributors WHERE id=?", (contributor_id,)
+                    ).fetchone() is None:
+                raise ValueError("Manifest revision refers to a missing contributor.")
+            revision_key = (texture_id, revision["revision"])
+            values = (
+                contributor_id, revision["created_at"],
+                _json(_portable(revision["payload"])),
+                revision.get("moderation_status", "unreviewed"),
+            )
+            previous = revisions_by_key.get(revision_key)
+            if previous is not None and previous != values:
+                raise ValueError("Revision history conflicts within the manifest.")
+            revisions_by_key[revision_key] = values
+            existing = self.connection.execute(
+                """SELECT contributor_id, created_at, payload_json, moderation_status
+                   FROM record_revisions WHERE texture_id=? AND revision=?""",
+                revision_key,
+            ).fetchone()
+            if existing:
+                existing_values = (
+                    existing["contributor_id"], existing["created_at"],
+                    _json(_portable(json.loads(existing["payload_json"]))),
+                    existing["moderation_status"],
+                )
+                if existing_values != values:
+                    raise ValueError("Revision history conflicts with existing catalog data.")
         records = []
-        for raw in data["textures"]:
-            if not isinstance(raw, dict):
-                raise ValueError("Malformed texture record in contribution manifest.")
+        for raw in raw_records:
             record = dict(raw)
             existing = self.get_texture(str(record.get("id") or ""))
             if existing is not None:
                 # Portable manifests omit local paths; retain the recipient's path
                 # while checking the rest of the record for an exact idempotent import.
                 record["path"] = existing["path"]
-                if self._import_fingerprint(_clean_record(record)) != self._import_fingerprint(
-                    _clean_record(existing)
+                if self._import_fingerprint(_portable(_clean_record(record))) != self._import_fingerprint(
+                    _portable(_clean_record(existing))
                 ):
                     raise sqlite3.IntegrityError(
                         f"Texture record id conflicts with existing metadata: {record['id']}"
@@ -1117,62 +1204,27 @@ class SQLiteCatalog:
         count = self.import_records(records, data.get("folders", []))
         with self.transaction() as connection:
             for contributor in data.get("contributors", []):
-                if (not isinstance(contributor, dict)
-                        or not isinstance(contributor.get("id"), str)
-                        or not contributor["id"].strip()
-                        or not isinstance(contributor.get("display_name"), str)
-                        or not contributor["display_name"].strip()):
-                    raise ValueError("Malformed contributor in contribution manifest.")
-                existing = connection.execute(
-                    "SELECT display_name FROM contributors WHERE id=?",
-                    (contributor["id"],),
-                ).fetchone()
-                if existing and existing["display_name"] != contributor["display_name"]:
-                    raise ValueError("Contributor identity conflicts with existing metadata.")
                 connection.execute(
                     "INSERT OR IGNORE INTO contributors(id,display_name) VALUES (?,?)",
-                    (contributor["id"], contributor["display_name"]),
+                    (contributor["id"].strip(), contributor["display_name"].strip()),
                 )
             for revision in data.get("revisions", []):
-                if (not isinstance(revision, dict)
-                        or not isinstance(revision.get("texture_id"), str)
-                        or type(revision.get("revision")) is not int
-                        or revision["revision"] < 1
-                        or not isinstance(revision.get("payload"), dict)
-                        or revision.get("moderation_status", "unreviewed")
-                        not in ("unreviewed", "accepted", "rejected")
-                        or not isinstance(revision.get("created_at"), str)):
-                    raise ValueError("Malformed revision in contribution manifest.")
                 texture_id = revision["texture_id"]
-                if not connection.execute(
-                    "SELECT 1 FROM textures WHERE id=?", (texture_id,)
-                ).fetchone():
-                    raise ValueError("Manifest revision refers to a missing texture.")
                 contributor_id = revision.get("contributor_id")
-                if contributor_id and not connection.execute(
-                    "SELECT 1 FROM contributors WHERE id=?", (contributor_id,)
-                ).fetchone():
-                    raise ValueError("Manifest revision refers to a missing contributor.")
-                payload = _json(_portable(revision["payload"]))
+                values = revisions_by_key[(texture_id, revision["revision"])]
                 existing = connection.execute(
                     """SELECT contributor_id, created_at, payload_json, moderation_status
                        FROM record_revisions WHERE texture_id=? AND revision=?""",
                     (texture_id, revision["revision"]),
                 ).fetchone()
-                values = (
-                    contributor_id, revision["created_at"], payload,
-                    revision.get("moderation_status", "unreviewed"),
-                )
                 if existing:
-                    if tuple(existing) != values:
-                        raise ValueError("Revision history conflicts with existing catalog data.")
                     continue
                 connection.execute(
                     """INSERT INTO record_revisions(
                            texture_id, contributor_id, revision, created_at,
                            payload_json, moderation_status
                        ) VALUES (?, ?, ?, ?, ?, ?)""",
-                    (texture_id, contributor_id, revision["revision"], *values[1:]),
+                    (texture_id, values[0], revision["revision"], *values[1:]),
                 )
         return count
 
@@ -1379,7 +1431,7 @@ class SQLiteCatalog:
             fields = {
                 "source_kind": metadata.get("source_kind", ""),
                 "file_size": metadata.get("file_size"),
-                **{field: metadata.get(field) for field in HASH_FIELDS},
+                **{field: metadata[field] for field in HASH_FIELDS if field in metadata},
                 "width": metadata.get("width"),
                 "height": metadata.get("height"),
                 "image_format": metadata.get(

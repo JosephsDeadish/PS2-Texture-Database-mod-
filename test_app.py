@@ -1479,6 +1479,29 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             self.window.rename_serial_group()
         self.assertEqual(database.get_texture("unassigned")["game"], "Renamed Game")
         self.assertEqual(self.window.catalog.textures, [])
+        self.window.refresh()
+        label = next(label for label, identity in database.game_choices() if identity[0] == "serial")
+        self.window.game_filter.set(label)
+        with (
+            patch.object(app.simpledialog, "askstring", return_value="SLES-54322"),
+            patch.object(app.messagebox, "askyesno", return_value=True),
+        ):
+            self.window.assign_game_serial()
+        self.assertEqual(database.get_texture("unassigned")["game_serial"], "SLES-54322")
+        self.window.refresh()
+        label = next(label for label, identity in database.game_choices() if identity[0] == "serial")
+        self.window.game_filter.set(label)
+        with (
+            patch.object(
+                app.simpledialog, "askstring",
+                side_effect=["PAL", "AABBCCDD", "1.02"],
+            ),
+            patch.object(app.messagebox, "askyesno", return_value=True),
+        ):
+            self.window.correct_game_release()
+        updated = database.get_texture("unassigned")
+        self.assertEqual((updated["region"], updated["executable_crc"], updated["revision"]),
+                         ("PAL", "AABBCCDD", "1.02"))
 
     def test_relink_and_exports_use_authoritative_sqlite(self):
         database = self.window.sqlite_catalog
