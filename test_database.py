@@ -115,8 +115,8 @@ class SQLiteCatalogTests(unittest.TestCase):
             }
             self.assertIn("textures_replacement_target_idx", indexes)
 
-    def test_schema_v3_migrates_and_infers_explicit_replacement_identifiers(self):
-        record = self.record(pcsx2_identifier="different-replacement-target")
+    def test_schema_v3_migrates_missing_provenance_as_explicit(self):
+        record = self.record()
         with SQLiteCatalog(self.path) as catalog:
             catalog.import_records([record])
             catalog.connection.execute(

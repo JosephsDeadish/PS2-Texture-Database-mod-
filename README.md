@@ -63,9 +63,11 @@ so a large comparison does not need to retain either catalog or every difference
 in memory. Schema-v1 catalogs migrate transactionally through schema versions 2
 through 4; migrations add a normalized local-path key, an indexed replacement
 target lookup, and a persisted explicit-vs-derived replacement identifier flag.
-When migrating schema v3, explicitness is inferred from whether the identifier
-differs from the filename stem; identifiers matching the stem remain implicit
-because earlier schemas did not retain this distinction.
+Older schemas and legacy formats did not retain identifier provenance. To apply
+one consistent compatibility rule, a supplied identifier without an explicit
+provenance flag is treated as explicit, and schema-v3 rows are migrated as
+explicit; callers with a filename-derived identifier can mark it implicit with
+`pcsx2_identifier_explicit: false`.
 `SQLiteCatalog.merge_from(...)` applies explicit add/skip/update choices in one
 transaction, including per-field selections for conflicts, while preserving
 replacement identifiers and relationships. New records and unchanged exact

@@ -434,19 +434,9 @@ class SQLiteCatalog:
                     """ALTER TABLE textures ADD COLUMN pcsx2_identifier_explicit
                        INTEGER NOT NULL DEFAULT 0 CHECK(pcsx2_identifier_explicit IN (0, 1))"""
                 )
-                rows = connection.execute(
-                    "SELECT id, pcsx2_filename, pcsx2_identifier FROM textures"
-                ).fetchall()
-                for row in rows:
-                    inferred = (
-                        str(row["pcsx2_identifier"]).casefold()
-                        != Path(str(row["pcsx2_filename"])).stem.casefold()
-                    )
-                    if inferred:
-                        connection.execute(
-                            "UPDATE textures SET pcsx2_identifier_explicit=1 WHERE id=?",
-                            (row["id"],),
-                        )
+                connection.execute(
+                    "UPDATE textures SET pcsx2_identifier_explicit=1"
+                )
                 connection.execute("PRAGMA user_version = 4")
         except sqlite3.Error as error:
             raise ValueError("Could not migrate SQLite catalog schema version 3 to 4.") from error
