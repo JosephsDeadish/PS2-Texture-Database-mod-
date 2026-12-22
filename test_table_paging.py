@@ -221,11 +221,22 @@ class ClearFiltersTkTests(unittest.TestCase):
         window.table.selection_set(selected)
         self.root.update()
         window.detail_vars["description"].set("unsaved edit")
-        window.clear_filters_button.invoke()
+        with patch.object(app.messagebox, "askyesnocancel", return_value=None) as prompt:
+            window.clear_filters_button.invoke()
         self.root.update()
+        prompt.assert_called_once()
         self.assertEqual(window.table.selection(), (selected,))
         self.assertEqual(window._detail_id, selected)
         self.assertEqual(window.detail_vars["description"].get(), "unsaved edit")
+        self.assertEqual(window.game_filter.get(), "Game A")
+        self.assertEqual(window.page_status.get(), "Page 1 of 2 · Showing 2 of 3")
+        with patch.object(app.messagebox, "askyesnocancel", return_value=False):
+            window.clear_filters_button.invoke()
+        self.root.update()
+        self.assertEqual(window.game_filter.get(), "All games")
+        self.assertEqual(window.table.selection(), (selected,))
+        self.assertEqual(window._detail_id, selected)
+        self.assertEqual(window.detail_vars["description"].get(), "")
 
     def test_empty_and_already_clear_filters_refresh_once(self):
         window = self.window

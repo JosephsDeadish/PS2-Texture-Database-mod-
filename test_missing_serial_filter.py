@@ -111,12 +111,22 @@ class MissingSerialLiveTkTests(unittest.TestCase):
         window.table.selection_set(retained)
         self.root.update()
         window.detail_vars["description"].set("unsaved edit")
-        window.missing_serial_button.invoke()
+        with patch.object(app.messagebox, "askyesnocancel", return_value=None) as prompt:
+            window.missing_serial_button.invoke()
         self.root.update()
+        prompt.assert_called_once()
         self.assertEqual(window.table.selection(), (retained,))
         self.assertEqual(window._detail_id, retained)
         self.assertEqual(window.detail_vars["description"].get(), "unsaved edit")
-        self.assertEqual(window.page_status.get(), "Page 1 of 5 · Showing 1 of 5")
+        self.assertTrue(window.missing_serial_only.get())
+        self.assertEqual(window.page_status.get(), "Page 1 of 4 · Showing 1 of 4")
+        with patch.object(app.messagebox, "askyesnocancel", return_value=False):
+            window.missing_serial_button.invoke()
+        self.root.update()
+        self.assertFalse(window.missing_serial_only.get())
+        self.assertEqual(window.table.selection(), (retained,))
+        self.assertEqual(window._detail_id, retained)
+        self.assertEqual(window.detail_vars["description"].get(), "")
         self.assertEqual(window.catalog.textures, original)
 
 
