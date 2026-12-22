@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import csv
+import base64
 import copy
 import hashlib
 import json
@@ -17,6 +18,7 @@ import tempfile
 import threading
 import uuid
 import webbrowser
+from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterable, Iterator
@@ -45,6 +47,13 @@ AUTO_DETECT_GAME = "Auto-detect from folders"
 PAGE_SIZE_OPTIONS = (25, 50, 100, 250, 500)
 MAX_MANUAL_BULK_SELECTION = 5000
 DIMENSION_FILTERS = ("All dimensions", "Square", "Landscape", "Portrait", "Unknown")
+MAX_GALLERY_ITEMS = 24
+MAX_THUMBNAIL_CACHE = 48
+MAX_THUMBNAIL_BYTES = 8 * 1024 * 1024
+MAX_THUMBNAIL_PIXELS = 4_000_000
+THUMBNAIL_WORKERS = 2
+THUMBNAIL_RESULT_QUEUE_SIZE = 4
+THUMBNAIL_SIZE_OPTIONS = (96, 144, 192)
 CSV_FIELDS = (
     "record_type", "id", "game", "game_serial", "source_kind", "path", "file_name", "description", "tags",
     "folder", "width", "height", "alpha", "alpha_behavior", "alpha_notes",
@@ -1262,6 +1271,25 @@ class TextureDatabaseApp:
         self._sqlite_redo_history: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = []
         self._selected_texture_ids: set[str] = set()
         self._select_all_matching = False
+        self.view_mode = "table"
+        self.thumbnail_size = 144
+        self._gallery_visible_ids: list[str] = []
+        self._gallery_selection: set[str] = set()
+        self._gallery_last_selected_id: str | None = None
+        self._gallery_cards: dict[tuple[str, str], dict[str, Any]] = {}
+        self._thumbnail_generations = {"main": 0, "entity": 0}
+        self._thumbnail_tasks: queue.Queue[tuple[Any, ...] | None] = queue.Queue(
+            maxsize=MAX_GALLERY_ITEMS * 2
+        )
+        self._thumbnail_results: queue.Queue[tuple[Any, ...]] = queue.Queue(
+            maxsize=THUMBNAIL_RESULT_QUEUE_SIZE
+        )
+        self._thumbnail_cache: OrderedDict[tuple[str, int, int], Any] = OrderedDict()
+        self._thumbnail_threads: list[threading.Thread] = []
+        self._thumbnail_stop = threading.Event()
+        self._thumbnail_poll_after: str | None = None
+        self._thumbnail_pending: dict[str, set[str]] = {"main": set(), "entity": set()}
+        self._gallery_entity_view = False
         self._sqlite_game_filters: dict[str, tuple[str, str]] = {}
         self._source_signature: tuple[str, str] | None = None
         self._undo_history: list[tuple[str, tuple[Any, Any], tuple[Any, Any]]] = []
@@ -1298,6 +1326,7 @@ class TextureDatabaseApp:
         database = getattr(self, "sqlite_catalog", None)
         if database is not None:
             database.close()
+        self._stop_thumbnail_workers()
         temporary = getattr(self, "_sqlite_working_directory", None)
         if temporary is not None:
             temporary.cleanup()
@@ -1428,6 +1457,28 @@ class TextureDatabaseApp:
             self.encyclopedia_button,
             "Search game entities, organize categories, and browse linked textures.",
         )
+        self.gallery_button = ttk.Button(
+            toolbar, text="Gallery view", command=self._toggle_gallery_view
+        )
+        self.gallery_button.pack(side="left", padx=(8, 0))
+        self._attach_tooltip(
+            self.gallery_button,
+            "Switch between the advanced texture table and a local-preview gallery.",
+        )
+        ttk.Label(toolbar, text="Thumbnail").pack(side="left", padx=(8, 3))
+        self.thumbnail_size_picker = ttk.Combobox(
+            toolbar, state="readonly", width=5,
+            values=[str(size) for size in THUMBNAIL_SIZE_OPTIONS],
+        )
+        self.thumbnail_size_picker.set(str(self.thumbnail_size))
+        self.thumbnail_size_picker.pack(side="left")
+        self.thumbnail_size_picker.bind(
+            "<<ComboboxSelected>>", self._change_thumbnail_size
+        )
+        self._attach_tooltip(
+            self.thumbnail_size_picker,
+            "Choose the maximum gallery thumbnail size in pixels.",
+        )
         self.theme_button = ttk.Button(toolbar, command=self.toggle_theme)
         self.theme_button.pack(side="right", padx=(0, 8))
         support_button = ttk.Button(
@@ -1553,6 +1604,50 @@ class TextureDatabaseApp:
         left.rowconfigure(0, weight=1)
         left.columnconfigure(0, weight=1)
         self.table.grid(row=0, column=0, sticky="nsew")
+        self.main_gallery_frame = ttk.Frame(left)
+        self.main_gallery_canvas = tk.Canvas(
+            self.main_gallery_frame, highlightthickness=0, borderwidth=0
+        )
+        gallery_scrollbar = ttk.Scrollbar(
+            self.main_gallery_frame, orient="vertical",
+            command=self.main_gallery_canvas.yview,
+        )
+        self.main_gallery_canvas.configure(yscrollcommand=gallery_scrollbar.set)
+        gallery_scrollbar.pack(side="right", fill="y")
+        self.main_gallery_canvas.pack(side="left", fill="both", expand=True)
+        self.main_gallery_contents = ttk.Frame(self.main_gallery_canvas, padding=8)
+        self._main_gallery_window = self.main_gallery_canvas.create_window(
+            0, 0, anchor="nw", window=self.main_gallery_contents
+        )
+        self.main_gallery_canvas.bind(
+            "<Configure>",
+            lambda event: self.main_gallery_canvas.itemconfigure(
+                self._main_gallery_window, width=event.width
+            ),
+        )
+        self.main_gallery_contents.bind(
+            "<Configure>",
+            lambda _event: self.main_gallery_canvas.configure(
+                scrollregion=self.main_gallery_canvas.bbox("all")
+            ),
+        )
+        self.main_gallery_frame.grid(row=0, column=0, sticky="nsew")
+        self.main_gallery_frame.grid_remove()
+        self.main_gallery_canvas.bind("<Alt-Left>", self._previous_page_shortcut)
+        self.main_gallery_canvas.bind("<Alt-Right>", self._next_page_shortcut)
+        self.main_gallery_canvas.bind("<Left>", self._gallery_move_selection)
+        self.main_gallery_canvas.bind("<Right>", self._gallery_move_selection)
+        self.main_gallery_canvas.bind("<Up>", self._gallery_move_selection)
+        self.main_gallery_canvas.bind("<Down>", self._gallery_move_selection)
+        self.main_gallery_canvas.bind("<Control-c>", self._copy_selected_table_row)
+        self.main_gallery_canvas.bind("<Command-c>", self._copy_selected_table_row)
+        self.main_gallery_canvas.bind("<MouseWheel>", self._gallery_mousewheel)
+        self.main_gallery_canvas.bind(
+            "<Button-4>", lambda _event: self.main_gallery_canvas.yview_scroll(-1, "units")
+        )
+        self.main_gallery_canvas.bind(
+            "<Button-5>", lambda _event: self.main_gallery_canvas.yview_scroll(1, "units")
+        )
         scrollbar.grid(row=0, column=1, sticky="ns")
         horizontal.grid(row=1, column=0, sticky="ew")
         self.table.bind("<<TreeviewSelect>>", self.on_select)
@@ -1972,6 +2067,15 @@ class TextureDatabaseApp:
         self._attach_tooltip(
             self._encyclopedia_context_picker, "Filter this collection by recorded usage, such as Interior or Exterior."
         )
+        self._encyclopedia_collection_view_button = ttk.Button(
+            collection_toolbar, text="Gallery view",
+            command=self._encyclopedia_toggle_gallery,
+        )
+        self._encyclopedia_collection_view_button.pack(side="left", padx=(8, 0))
+        self._attach_tooltip(
+            self._encyclopedia_collection_view_button,
+            "Switch linked textures between the table and thumbnail gallery.",
+        )
         self._encyclopedia_collection_status = tk.StringVar(value="No entity selected")
         ttk.Label(collection_toolbar, textvariable=self._encyclopedia_collection_status).pack(
             side="left", padx=8
@@ -1990,6 +2094,7 @@ class TextureDatabaseApp:
         collection_pane.pack(fill="both", expand=True, pady=(5, 0))
         collection_table_frame = ttk.Frame(collection_pane)
         collection_pane.add(collection_table_frame, weight=2)
+        self._encyclopedia_collection_table_frame = collection_table_frame
         self._encyclopedia_collection = ttk.Treeview(
             collection_table_frame, columns=("game", "texture", "role", "source"), show="headings",
             height=8,
@@ -2012,6 +2117,42 @@ class TextureDatabaseApp:
         )
         self._encyclopedia_collection.bind(
             "<Double-1>", self._encyclopedia_select_main_texture
+        )
+        entity_gallery_frame = ttk.Frame(collection_pane)
+        self._encyclopedia_gallery_frame = entity_gallery_frame
+        entity_gallery_canvas = tk.Canvas(
+            entity_gallery_frame, highlightthickness=0, borderwidth=0
+        )
+        entity_gallery_scrollbar = ttk.Scrollbar(
+            entity_gallery_frame, orient="vertical", command=entity_gallery_canvas.yview
+        )
+        entity_gallery_canvas.configure(yscrollcommand=entity_gallery_scrollbar.set)
+        entity_gallery_scrollbar.pack(side="right", fill="y")
+        entity_gallery_canvas.pack(side="left", fill="both", expand=True)
+        self._encyclopedia_gallery_contents = ttk.Frame(
+            entity_gallery_canvas, padding=8
+        )
+        self._encyclopedia_gallery_window = entity_gallery_canvas.create_window(
+            0, 0, anchor="nw", window=self._encyclopedia_gallery_contents
+        )
+        entity_gallery_canvas.bind(
+            "<Configure>",
+            lambda event: entity_gallery_canvas.itemconfigure(
+                self._encyclopedia_gallery_window, width=event.width
+            ),
+        )
+        self._encyclopedia_gallery_contents.bind(
+            "<Configure>",
+            lambda _event: entity_gallery_canvas.configure(
+                scrollregion=entity_gallery_canvas.bbox("all")
+            ),
+        )
+        entity_gallery_canvas.bind("<MouseWheel>", lambda event: self._gallery_mousewheel(event, entity_gallery_canvas))
+        entity_gallery_canvas.bind(
+            "<Button-4>", lambda _event: entity_gallery_canvas.yview_scroll(-1, "units")
+        )
+        entity_gallery_canvas.bind(
+            "<Button-5>", lambda _event: entity_gallery_canvas.yview_scroll(1, "units")
         )
         preview_frame = ttk.LabelFrame(collection_pane, text="Preview", padding=5)
         collection_pane.add(preview_frame, weight=1)
