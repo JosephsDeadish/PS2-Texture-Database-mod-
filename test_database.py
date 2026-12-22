@@ -2124,6 +2124,60 @@ class SQLiteCatalogTests(unittest.TestCase):
                 catalog.get_texture("doc-b")["metadata"]["display_name"],
                 "Farmhouse wall",
             )
+            manifest = Path(self.temporary.name) / "documented.ps2tdb.json"
+            catalog.export_manifest(manifest)
+            imported_path = Path(self.temporary.name) / "imported.ps2tdb"
+            with SQLiteCatalog(imported_path) as imported:
+                imported.import_manifest(manifest)
+                self.assertEqual(
+                    imported.get_texture("doc-a")["metadata"]["display_name"],
+                    "Farmhouse wall",
+                )
+                self.assertEqual(
+                    imported.texture_entities("doc-a")[0]["usage_context"], "Exterior"
+                )
+                self.assertEqual(
+                    imported.query_page(
+                        virtual_collection=("category", category_id), limit=10
+                    )[1],
+                    2,
+                )
+
+    def test_quick_documentation_rolls_back_all_textures_on_identity_mismatch(self):
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([
+                self.record(id="doc-valid", game_serial="SLUS-12345"),
+                self.record(
+                    id="doc-other-game", game="Another Game", game_serial="SLES-54321",
+                    file_name="other.png", pcsx2_identifier="other-game-target",
+                ),
+            ])
+            category_id = catalog.add_category("Buildings")
+            entity_id = catalog.create_entity(
+                "Farm", "Building", game_identity=("serial", "SLUS-12345")
+            )
+            token = catalog.create_documentation_undo_capture(
+                ("doc-valid", "doc-other-game")
+            )
+            with self.assertRaisesRegex(ValueError, "associated with each selected texture"):
+                catalog.apply_documentation(
+                    ("doc-valid", "doc-other-game"),
+                    fields={"display_name": "Farmhouse"},
+                    category_id=category_id,
+                    entity_id=entity_id,
+                    role="Wall",
+                )
+            catalog.discard_documentation_undo_capture(token)
+            self.assertNotIn(
+                "display_name", catalog.get_texture("doc-valid")["metadata"]
+            )
+            self.assertEqual(
+                catalog.connection.execute(
+                    "SELECT COUNT(*) FROM texture_categories"
+                ).fetchone()[0],
+                0,
+            )
+            self.assertEqual(catalog.texture_entities("doc-valid"), [])
 
 
 if __name__ == "__main__":

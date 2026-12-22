@@ -3258,8 +3258,6 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
                 pcsx2_identifier="replacement-b", related=[],
             ),
         ])
-        category_id = database.add_category("Buildings")
-        entity_id = database.create_entity("Farm", "Building")
         self.window._selected_texture_ids = {"gui-texture-a", "gui-texture-b"}
         self.window.refresh()
         self.window.open_quick_documentation()
@@ -3280,17 +3278,41 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             if isinstance(widget, app.ttk.Combobox)
             and widget.grid_info().get("row") == 6
         )
+        usage_picker = next(
+            widget for widget in widgets
+            if isinstance(widget, app.ttk.Combobox)
+            and widget.grid_info().get("row") == 10
+        )
         entity_picker = next(
             widget for widget in widgets
             if isinstance(widget, app.ttk.Combobox)
             and widget.grid_info().get("row") == 7
         )
-        category_picker.set("Buildings")
-        entity_picker.set("Farm · Building")
+        variant_picker = next(
+            widget for widget in widgets
+            if isinstance(widget, app.ttk.Combobox)
+            and widget.grid_info().get("row") == 8
+        )
         buttons = {
             widget.cget("text"): widget for widget in widgets
             if isinstance(widget, app.ttk.Button)
         }
+        create_buttons = {
+            widget.grid_info().get("row"): widget for widget in widgets
+            if isinstance(widget, app.ttk.Button)
+            and widget.cget("text") == "Create…"
+        }
+        with patch.object(app.simpledialog, "askstring", side_effect=["Buildings", "Farm"]):
+            create_buttons[6].invoke()
+            create_buttons[7].invoke()
+        category_id = database.connection.execute(
+            """SELECT id FROM categories
+               WHERE name='Buildings' COLLATE NOCASE AND parent_id IS NULL"""
+        ).fetchone()["id"]
+        entity_id = database.search_entities("Farm", limit=1)[0][0]["id"]
+        category_picker.set("Buildings")
+        entity_picker.set("Farm · Building")
+        usage_picker.set("Exterior")
         buttons["Apply shared classifications"].invoke()
         self.assertEqual(
             {item["entity_id"] for item in database.texture_entities("gui-texture-a")},
@@ -3314,10 +3336,17 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         ]
         entries[0].insert(0, "Farmhouse exterior")
         operations[0].set("Replace")
+        variant_picker.set(next(
+            value for value in variant_picker.cget("values") if "b.png" in value
+        ))
         buttons["Save and next →"].invoke()
         self.assertEqual(
             database.get_texture("gui-texture-a")["metadata"]["display_name"],
             "Farmhouse exterior",
+        )
+        self.assertEqual(
+            database.get_texture("gui-texture-a")["related"][0]["id"],
+            "gui-texture-b",
         )
         entries[0].insert(0, "Farm roof")
         operations[0].set("Replace")
@@ -3338,6 +3367,25 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             ).fetchone()[0],
             0,
         )
+        self.assertEqual(database.get_texture("gui-texture-a")["related"], [])
+        for _ in range(3):
+            self.window.redo_catalog_change()
+
+        destination = Path(self.temporary.name) / "documented-gui.ps2tdb"
+        self.assertTrue(self.window._save_working_database(destination))
+        with app.SQLiteCatalog(destination) as reopened:
+            self.assertEqual(
+                reopened.get_texture("gui-texture-a")["metadata"]["display_name"],
+                "Farmhouse exterior",
+            )
+            self.assertEqual(
+                reopened.get_texture("gui-texture-a")["related"][0]["id"],
+                "gui-texture-b",
+            )
+            self.assertEqual(
+                reopened.texture_entities("gui-texture-a")[0]["usage_context"],
+                "Exterior",
+            )
 
     def test_inspector_and_entity_preview_share_bounded_background_decoder(self):
         path = Path(self.temporary.name) / "shared-preview.dds"

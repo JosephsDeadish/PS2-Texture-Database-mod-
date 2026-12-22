@@ -2243,10 +2243,19 @@ class SQLiteCatalog:
                 (texture_id,),
             )
         ]
+        relationships = [
+            dict(row) for row in self.connection.execute(
+                """SELECT source_texture_id,target_texture_id,relation_type
+                   FROM texture_relationships WHERE source_texture_id=?
+                   ORDER BY target_texture_id,relation_type""",
+                (texture_id,),
+            )
+        ]
         return {
             "texture": texture_values,
             "categories": categories,
             "associations": associations,
+            "relationships": relationships,
         }
 
     def apply_documentation(
@@ -2256,6 +2265,7 @@ class SQLiteCatalog:
         fields: dict[str, Any] | None = None,
         category_id: str | None = None,
         entity_id: str | None = None,
+        variant_of: str | None = None,
         role: str = "Unspecified",
         usage_context: str = "",
         confirmation_status: str = "confirmed",
@@ -2281,6 +2291,12 @@ class SQLiteCatalog:
             "SELECT 1 FROM entities WHERE id=?", (entity_id,)
         ).fetchone():
             raise ValueError("The selected entity no longer exists.")
+        if variant_of and not self.connection.execute(
+            "SELECT 1 FROM textures WHERE id=?", (variant_of,)
+        ).fetchone():
+            raise ValueError("The selected variant texture no longer exists.")
+        if variant_of in identifiers:
+            raise ValueError("A texture cannot be a variant of itself.")
         role_name = str(role).strip() or "Unspecified"
         usage = str(usage_context).strip()
         changed = 0
@@ -2321,6 +2337,13 @@ class SQLiteCatalog:
                            ON CONFLICT(texture_id,category_id) DO UPDATE SET
                              confirmation_status=excluded.confirmation_status""",
                         (texture_id, category_id, confirmation_status),
+                    ).rowcount
+                if variant_of:
+                    changed += connection.execute(
+                        """INSERT OR IGNORE INTO texture_relationships(
+                               source_texture_id,target_texture_id,relation_type
+                           ) VALUES(?,?,'variant_of')""",
+                        (texture_id, variant_of),
                     ).rowcount
                 if entity_id:
                     texture = self._record_by_id(texture_id)
@@ -2441,6 +2464,22 @@ class SQLiteCatalog:
                             "confirmation_status", "metadata_json", "contributor_id",
                         ))
                         for item in target["associations"]
+                    ),
+                )
+                connection.execute(
+                    "DELETE FROM texture_relationships WHERE source_texture_id=?",
+                    (row["texture_id"],),
+                )
+                connection.executemany(
+                    """INSERT INTO texture_relationships(
+                           source_texture_id,target_texture_id,relation_type
+                       ) VALUES(?,?,?)""",
+                    (
+                        (
+                            item["source_texture_id"], item["target_texture_id"],
+                            item["relation_type"],
+                        )
+                        for item in target["relationships"]
                     ),
                 )
         return len(rows)

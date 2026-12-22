@@ -4794,8 +4794,9 @@ class TextureDatabaseApp:
                 self.search_var.get(), self.game_filter.get(), self.folder_filter.get(),
                 self.release_filter.get() if hasattr(self, "release_filter") else "All releases",
                 self.dimension_filter.get(), self.missing_serial_only.get(),
-                getattr(self, "_unclassified_only", False), self._review_missing_filters,
-                self._virtual_collection_filter,
+                getattr(self, "_unclassified_only", False),
+                getattr(self, "_review_missing_filters", ()),
+                getattr(self, "_virtual_collection_filter", None),
                 self.current_page, self.page_size,
             )
             self._refreshing_table = False
@@ -4911,8 +4912,9 @@ class TextureDatabaseApp:
             self.search_var.get(), self.game_filter.get(), self.folder_filter.get(),
             self.release_filter.get() if hasattr(self, "release_filter") else "All releases",
             self.dimension_filter.get(), self.missing_serial_only.get(),
-            getattr(self, "_unclassified_only", False), self._review_missing_filters,
-            self._virtual_collection_filter,
+            getattr(self, "_unclassified_only", False),
+            getattr(self, "_review_missing_filters", ()),
+            getattr(self, "_virtual_collection_filter", None),
             self.current_page, self.page_size,
         )
 
@@ -5374,10 +5376,41 @@ class TextureDatabaseApp:
             return "break"
         if not self._confirm_detail_draft():
             return "break"
-        chosen = list(dict.fromkeys(
-            texture_id for texture_id in self._selected_texture_ids
-            if database.get_texture(texture_id) is not None
-        ))
+        if self._select_all_matching:
+            count = self._matching_texture_count()
+            if count > MAX_MANUAL_BULK_SELECTION:
+                messagebox.showinfo(
+                    "Selection limit",
+                    f"Quick documentation is limited to {MAX_MANUAL_BULK_SELECTION:,} textures. "
+                    "Narrow the filters or select a smaller set.",
+                    parent=self.root,
+                )
+                return "break"
+            if count:
+                matches, _count = database.query_page(
+                    query=self.search_var.get(),
+                    game_identity=self._sqlite_game_filters.get(self.game_filter.get()),
+                    release_id=self._sqlite_release_filters.get(self.release_filter.get()),
+                    folder=self.folder_filter.get(),
+                    unfiled_label=UNFILED_LABEL,
+                    dimensions=self.dimension_filter.get(),
+                    missing_serial_only=self.missing_serial_only.get(),
+                    unclassified_only=self._unclassified_only,
+                    review_missing=self._review_missing_filters,
+                    virtual_collection=self._virtual_collection_filter,
+                    sort_column=self.sort_column,
+                    descending=self.sort_descending,
+                    limit=count,
+                    offset=0,
+                )
+                chosen = [item["id"] for item in matches]
+            else:
+                chosen = []
+        else:
+            chosen = list(dict.fromkeys(
+                texture_id for texture_id in self._selected_texture_ids
+                if database.get_texture(texture_id) is not None
+            ))
         if not chosen:
             chosen = self._current_main_selection()
         if not chosen:
@@ -5411,6 +5444,7 @@ class TextureDatabaseApp:
         recent_values = database.recent_documentation_values()
         categories_by_label: dict[str, str] = {}
         entities_by_label: dict[str, str] = {}
+        variants_by_label: dict[str, str] = {}
 
         def category_label(item: dict[str, Any]) -> str:
             name = item["name"]
@@ -5458,6 +5492,15 @@ class TextureDatabaseApp:
         folder = tk.StringVar()
         category = tk.StringVar()
         entity = tk.StringVar()
+        variant = tk.StringVar()
+        entity_type_choices = database.entity_types()
+        entity_type = tk.StringVar(
+            value=next(
+                (item["name"] for item in entity_type_choices
+                 if item["name"].casefold() == "building"),
+                entity_type_choices[0]["name"] if entity_type_choices else "Other",
+            )
+        )
         role = tk.StringVar(value="Unspecified")
         usage = tk.StringVar()
         status = tk.StringVar(value="confirmed")
@@ -5537,12 +5580,17 @@ class TextureDatabaseApp:
             values=entity_labels, width=35,
         )
         entity_picker.grid(row=row, column=1, sticky="ew", padx=6, pady=3)
+        ttk.Combobox(
+            wrapper, textvariable=entity_type,
+            values=[item["name"] for item in entity_type_choices],
+            state="readonly", width=14,
+        ).grid(row=row, column=2, sticky="ew", padx=(0, 4), pady=3)
         ttk.Button(
             wrapper, text="Create…",
             command=lambda: self._quick_document_create_entity(
-                database, entity, entity_picker, entities_by_label,
+                database, entity, entity_picker, entities_by_label, entity_type,
             ),
-        ).grid(row=row, column=2, sticky="ew", pady=3)
+        ).grid(row=row, column=3, sticky="ew", pady=3)
 
         def search_entity_choices(_event: Any = None) -> None:
             query = entity.get().strip()
@@ -5551,6 +5599,36 @@ class TextureDatabaseApp:
 
         entity_picker.bind("<KeyRelease>", search_entity_choices)
         entity_picker.bind("<<ComboboxSelected>>", search_entity_choices)
+
+        row += 1
+        ttk.Label(wrapper, text="Variant of").grid(row=row, column=0, sticky="w", pady=3)
+
+        def search_variant_choices(_event: Any = None) -> None:
+            query = variant.get().strip()
+            matches = database.search(query, limit=30) if query else database.search(limit=30)
+            variants_by_label.clear()
+            values = []
+            for item in matches:
+                label = (
+                    f"{_texture_display_title(item)} · {item['file_name']} · "
+                    f"{item['game']} [{item['id'][:6]}]"
+                )
+                variants_by_label[label] = item["id"]
+                values.append(label)
+            variant_picker.configure(values=values)
+
+        initial_variant_matches = database.search(limit=30)
+        for item in initial_variant_matches:
+            label = (
+                f"{_texture_display_title(item)} · {item['file_name']} · "
+                f"{item['game']} [{item['id'][:6]}]"
+            )
+            variants_by_label[label] = item["id"]
+        variant_picker = ttk.Combobox(
+            wrapper, textvariable=variant, values=list(variants_by_label), width=54,
+        )
+        variant_picker.grid(row=row, column=1, columnspan=3, sticky="ew", padx=6, pady=3)
+        variant_picker.bind("<KeyRelease>", search_variant_choices)
 
         row += 1
         ttk.Label(wrapper, text="Texture role").grid(row=row, column=0, sticky="w", pady=3)
@@ -5603,6 +5681,7 @@ class TextureDatabaseApp:
             category.set(values.get("category", ""))
             entity.set(values.get("entity", ""))
             role.set(values.get("role", "Unspecified"))
+            entity_type.set(values.get("entity_type", entity_type.get()))
             usage.set(values.get("usage", ""))
             status.set(values.get("status", "confirmed"))
 
@@ -5616,6 +5695,7 @@ class TextureDatabaseApp:
             values.update({
                 "category": category.get(), "entity": entity.get(), "role": role.get(),
                 "usage": usage.get(), "status": status.get(),
+                "entity_type": entity_type.get(),
             })
             return values
 
@@ -5660,6 +5740,7 @@ class TextureDatabaseApp:
             role.set("Unspecified")
             usage.set("")
             status.set("confirmed")
+            variant.set("")
 
         def build_patch(*, include_text: bool) -> dict[str, Any]:
             patch: dict[str, Any] = {}
@@ -5696,10 +5777,16 @@ class TextureDatabaseApp:
             try:
                 category_id, entity_id = selected_classification()
                 fields = build_patch(include_text=include_text)
+                variant_id = None
+                if include_text and variant.get().strip():
+                    variant_id = variants_by_label.get(variant.get().strip())
+                    if variant_id is None:
+                        raise ValueError("Choose a variant texture from the suggestions.")
                 token = database.create_documentation_undo_capture(ids)
                 try:
                     database.apply_documentation(
                         ids, fields=fields, category_id=category_id, entity_id=entity_id,
+                        variant_of=variant_id,
                         role=role.get(), usage_context=usage.get(),
                         confirmation_status=status.get(),
                     )
@@ -5752,6 +5839,7 @@ class TextureDatabaseApp:
         )
         ttk.Button(buttons, text="Close", command=dialog.destroy).pack(side="right")
         wrapper.columnconfigure(1, weight=1)
+        wrapper.columnconfigure(2, weight=1)
         load_texture(0)
         display_name_entry = wrapper.grid_slaves(row=2, column=1)
         if display_name_entry:
@@ -5788,14 +5876,15 @@ class TextureDatabaseApp:
 
     def _quick_document_create_entity(
         self, database: SQLiteCatalog, entity: tk.StringVar,
-        picker: Any, by_label: dict[str, str],
+        picker: Any, by_label: dict[str, str], entity_type: tk.StringVar,
     ) -> None:
         name = simpledialog.askstring("Create entity", "Entity name:", parent=self.root)
         if not name or not name.strip():
             return
         try:
             identifier = database.create_entity(
-                name.strip(), "Building", confirmation_status="confirmed"
+                name.strip(), entity_type.get().strip() or "Other",
+                confirmation_status="confirmed"
             )
             choices, _ = database.search_entities(name.strip(), limit=30)
             by_label.clear()
