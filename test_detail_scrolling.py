@@ -178,6 +178,71 @@ class DetailScrollingTkTests(unittest.TestCase):
         self.assertEqual(window.catalog.textures[0]["description"], "Saved")
         self.assertEqual(len(window._undo_history), 1)
 
+    def test_saving_draft_during_undo_requires_another_undo(self):
+        window = self.window
+        window.catalog = app.TextureCatalog([{"game": "Game", "path": "texture.png"}])
+        window.refresh()
+        window.table.selection_set(window.table.get_children()[0])
+        self.root.update()
+        window.detail_vars["description"].set("First")
+        window.save_details()
+        window.detail_vars["description"].set("Second")
+        with patch.object(app.messagebox, "askyesnocancel", return_value=True):
+            window.undo_catalog_change()
+        self.assertEqual(window.catalog.textures[0]["description"], "Second")
+        self.assertEqual(len(window._undo_history), 2)
+        window.undo_catalog_change()
+        self.assertEqual(window.catalog.textures[0]["description"], "First")
+
+    def test_undo_history_is_bounded_and_noops_are_not_recorded(self):
+        window = self.window
+        window.catalog = app.TextureCatalog([{"game": "Game", "path": "texture.png"}])
+        window.refresh()
+        window.table.selection_set(window.table.get_children()[0])
+        self.root.update()
+        window.save_details()
+        self.assertEqual(window._undo_history, [])
+        for value in range(6):
+            window.detail_vars["description"].set(str(value))
+            window.save_details()
+        self.assertEqual(len(window._undo_history), 5)
+        for _ in range(5):
+            window.undo_catalog_change()
+        self.assertEqual(window.catalog.textures[0]["description"], "0")
+
+    def test_undo_after_save_marks_restored_catalog_dirty(self):
+        window = self.window
+        window.catalog = app.TextureCatalog([{"game": "Game", "path": "texture.png"}])
+        window.refresh()
+        window.table.selection_set(window.table.get_children()[0])
+        self.root.update()
+        window.detail_vars["description"].set("Changed")
+        window.save_details()
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "database.json"
+            window.catalog.save(path)
+            self.assertFalse(window.catalog.is_dirty)
+            window.undo_catalog_change()
+            self.assertTrue(window.catalog.is_dirty)
+            self.assertEqual(window.catalog.textures[0]["description"], "")
+            self.assertEqual(app.TextureCatalog.load(path).textures[0]["description"], "Changed")
+
+    def test_opening_another_catalog_clears_undo_history(self):
+        window = self.window
+        window.catalog = app.TextureCatalog([{"game": "Game", "path": "texture.png"}])
+        window.refresh()
+        window.table.selection_set(window.table.get_children()[0])
+        self.root.update()
+        window.detail_vars["description"].set("Changed")
+        window.save_details()
+        replacement = app.TextureCatalog([{"game": "New", "path": "other.png"}])
+        with (patch.object(app.filedialog, "askopenfilename", return_value="new.json"),
+              patch.object(app.messagebox, "askyesnocancel", return_value=False),
+              patch.object(app.TextureCatalog, "load", return_value=replacement)):
+            window.open_database()
+        self.assertIs(window.catalog, replacement)
+        self.assertEqual(window._undo_history, [])
+
     def test_undo_serial_assignment_restores_deduplicated_records(self):
         window = self.window
         window.catalog = app.TextureCatalog([

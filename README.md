@@ -125,14 +125,15 @@ cannot be saved, the appearance still changes for the current session.
   name, content hash, and readable image metadata are refreshed.
 - Use **Remove texture from database** to remove a mistaken record. This only
   removes the catalog entry; it never deletes the original texture file.
-- **Edit → Undo catalog change** reverses up to five recent texture detail saves,
+- **Edit → Undo supported catalog change** reverses up to five recent texture detail saves,
   removals, serial assignments, or database merges in the current session.
   Undo restores catalog records and folders, never source files, and marks the
   database unsaved even if the restored contents match a previously saved file.
   Opening another database clears the history. Other catalog-changing actions,
   including scans and relinking, invalidate earlier undo history; the app will
   not undo across them or discard those later changes. Pending detail edits are
-  checked before undo, and undo is unavailable while a scan is running.
+  checked before undo. If you choose to save pending details, choose Undo again
+  to undo that save. Undo is unavailable while a scan is running.
 - Alpha-channel presence is file metadata, not a prediction of game rendering.
   Record what you observe in-game: transparent pixels disappearing, partial
   transparency working, alpha being ignored/appearing black, or a

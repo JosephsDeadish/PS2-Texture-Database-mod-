@@ -1218,7 +1218,7 @@ class TextureDatabaseApp:
         file_menu.add_command(label="Exit", command=self.close)
         menu.add_cascade(label="File", menu=file_menu)
         edit_menu = tk.Menu(menu, tearoff=False)
-        edit_menu.add_command(label="Undo catalog change", command=self.undo_catalog_change)
+        edit_menu.add_command(label="Undo supported catalog change", command=self.undo_catalog_change)
         menu.add_cascade(label="Edit", menu=edit_menu)
         self.root.config(menu=menu)
 
@@ -2047,9 +2047,14 @@ class TextureDatabaseApp:
             messagebox.showinfo("Scan in progress", "Wait for the scan to finish before undoing.",
                                 parent=self.root)
             return
+        history = getattr(self, "_undo_history", [])
+        previous_action = history[-1] if history else None
         if not self._confirm_detail_draft():
             return
         history = getattr(self, "_undo_history", [])
+        if history and history[-1] is not previous_action:
+            self.status.set("Texture details saved. Choose Undo again to undo the saved edit.")
+            return
         if not history:
             messagebox.showinfo("Undo", "There is no catalog change to undo.", parent=self.root)
             return
