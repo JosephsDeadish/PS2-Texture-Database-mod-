@@ -1546,6 +1546,8 @@ class TextureDatabaseApp:
         threads.clear()
 
     def _cancel_thumbnail_requests(self, context: str) -> None:
+        if not hasattr(self, "_thumbnail_generations"):
+            return
         self._thumbnail_generations[context] += 1
         self._thumbnail_pending[context].clear()
         remaining: list[tuple[Any, ...] | None] = []
@@ -1565,6 +1567,8 @@ class TextureDatabaseApp:
     def _queue_local_preview(
         self, context: str, texture_id: str, path: Path, size: int,
     ) -> None:
+        if self._preview_canvas_for_context(context) is None:
+            return
         if path.suffix.casefold() not in PREVIEW_EXTENSIONS:
             self._set_preview_canvas_text(
                 self._preview_canvas_for_context(context),
@@ -1616,8 +1620,9 @@ class TextureDatabaseApp:
 
     def _preview_canvas_for_context(self, context: str) -> Any:
         return (
-            self._detail_preview_canvas
-            if context == "main-detail" else self._encyclopedia_preview
+            getattr(self, "_detail_preview_canvas", None)
+            if context == "main-detail"
+            else getattr(self, "_encyclopedia_preview", None)
         )
 
     def _draw_preview_checkerboard(self, canvas: Any) -> None:
@@ -4618,8 +4623,9 @@ class TextureDatabaseApp:
             )
             self._view_state = (
                 self.search_var.get(), self.game_filter.get(), self.folder_filter.get(),
-                self.release_filter.get(), self.dimension_filter.get(),
-                self.missing_serial_only.get(), self._unclassified_only,
+                self.release_filter.get() if hasattr(self, "release_filter") else "All releases",
+                self.dimension_filter.get(), self.missing_serial_only.get(),
+                getattr(self, "_unclassified_only", False),
                 self.current_page, self.page_size,
             )
             self._refreshing_table = False
@@ -4651,8 +4657,9 @@ class TextureDatabaseApp:
         self.game_filter["values"] = options
         self.game_filter.set(current_filter if current_filter in options else "All games")
         self._sqlite_release_filters = {}
-        self.release_filter["values"] = ["All releases"]
-        self.release_filter.set("All releases")
+        if hasattr(self, "release_filter"):
+            self.release_filter["values"] = ["All releases"]
+            self.release_filter.set("All releases")
         folder_options = ["All folders", UNFILED_LABEL, *self.catalog.folders]
         current_folder = self.folder_filter.get() if hasattr(self, "folder_filter") else "All folders"
         self.folder_filter["values"] = folder_options
@@ -4732,8 +4739,9 @@ class TextureDatabaseApp:
         )
         self._view_state = (
             self.search_var.get(), self.game_filter.get(), self.folder_filter.get(),
-            self.release_filter.get(), self.dimension_filter.get(),
-            self.missing_serial_only.get(), self._unclassified_only,
+            self.release_filter.get() if hasattr(self, "release_filter") else "All releases",
+            self.dimension_filter.get(), self.missing_serial_only.get(),
+            getattr(self, "_unclassified_only", False),
             self.current_page, self.page_size,
         )
 
@@ -4780,7 +4788,8 @@ class TextureDatabaseApp:
             self.search_var.set(search)
             self.game_filter.set(game)
             self.folder_filter.set(folder)
-            self.release_filter.set(release)
+            if hasattr(self, "release_filter"):
+                self.release_filter.set(release)
             self.dimension_filter.set(dimensions)
             self.missing_serial_only.set(missing_serial)
             self._unclassified_only = unclassified
@@ -4819,7 +4828,8 @@ class TextureDatabaseApp:
         self._suppress_search_refresh = True
         try:
             self.game_filter.set("All games")
-            self.release_filter.set("All releases")
+            if hasattr(self, "release_filter"):
+                self.release_filter.set("All releases")
             self.folder_filter.set("All folders")
             self.dimension_filter.set(DIMENSION_FILTERS[0])
             self.missing_serial_only.set(False)
@@ -4979,11 +4989,12 @@ class TextureDatabaseApp:
                 + (f" · {item['usage_context']}" if item["usage_context"] else "")
                 for item in associations
             ]
-            self._detail_classification.set(
-                f"Categories: {', '.join(categories) or 'none'}\n"
-                f"Entity uses: {'; '.join(association_labels) or 'none'}"
-            )
-        else:
+            if hasattr(self, "_detail_classification"):
+                self._detail_classification.set(
+                    f"Categories: {', '.join(categories) or 'none'}\n"
+                    f"Entity uses: {'; '.join(association_labels) or 'none'}"
+                )
+        elif hasattr(self, "_detail_classification"):
             self._detail_classification.set("Classification is available in SQLite catalogs.")
         filename = entry["file_name"]
         serial = entry.get("game_serial", "")

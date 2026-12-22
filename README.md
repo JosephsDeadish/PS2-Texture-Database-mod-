@@ -54,7 +54,7 @@ The application can open and save standalone SQLite `.ps2tdb` catalogs while
 retaining JSON/CSV/TXT import and export compatibility. Opening an existing
 JSON/CSV/TXT catalog automatically creates an adjacent SQLite database and a
 SHA-256-verified `.bak` copy of the original; it never deletes or overwrites
-that legacy source. `SQLiteCatalog` provides schema version 4, transactional
+that legacy source. `SQLiteCatalog` provides schema version 7, transactional
 imports, SQLite WAL journaling, indexed lookups, paginated search, FTS5 when
 available, and a normalized token-index fallback. `export_legacy(...)` writes
 the existing JSON/CSV/TXT formats, and SQLite's online backup API is exposed as
@@ -67,8 +67,9 @@ Equal image hashes with different replacement identifiers remain separate
 records. Returned detail arrays are capped while their counts remain complete,
 so a large comparison does not need to retain either catalog or every difference
 in memory. Schema-v1 catalogs migrate transactionally through schema versions 2
-through 4; migrations add a normalized local-path key, an indexed replacement
-target lookup, and a persisted explicit-vs-derived replacement identifier flag.
+through 7; migrations add a normalized local-path key, indexed replacement
+target lookup, explicit-vs-derived replacement identifier provenance, and
+source-scoped persistent entity identity mappings.
 Older schemas and legacy formats did not retain identifier provenance. To apply
 one consistent compatibility rule, a supplied identifier without an explicit
 provenance flag is treated as explicit, and schema-v3 rows are migrated as
@@ -96,15 +97,15 @@ in the schema. `export_manifest(...)` writes a versioned, path-redacted JSON
 contribution manifest, including relationships; it can be imported with
 `import_manifest(...)`. No network service is used.
 
-The GUI's current editing and filtering implementation still uses an in-memory
-working catalog loaded from SQLite; complete SQL-backed filtering and pagination
-across the entire catalog remain outstanding. SQLite-backed GUI merges use
-transactional decisions, preserve unresolved conflicts, and back up the
-existing catalog before replacement, but per-field conflict choices are not yet
-exposed in the GUI. JSON import still materializes its input, as do several
-legacy export and comparison paths. Scan caching and image-derived hashes also
-remain future work. The indexed token fallback matches complete normalized
-words, whereas FTS5 also supports token-prefix search. Three consecutive
+The SQLite catalog is authoritative for texture browsing, release-aware filters,
+collections, unclassified textures, and paginated universal search across games,
+entities, and textures. The GUI also supports game-library navigation, entity
+browsing, local previews, and per-field merge conflict choices. The
+`TextureCatalog` adapter remains for legacy compatibility. JSON import still
+materializes its input, as do several legacy export and comparison paths. Scan
+caching and image-derived hashes remain future work. The indexed token fallback
+matches complete normalized words, whereas FTS5 also supports token-prefix
+search. Three consecutive
 synthetic 10,000-record runs on Linux (Python 3.12.3, SQLite 3.45.1) measured a
 median 4.881 s (worst 4.898 s) to import and a median 16.082 ms (worst 16.416
 ms) for one search returning 50 rows. Peak Python-traced allocation was

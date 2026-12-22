@@ -418,9 +418,8 @@ class DetailScrollingTkTests(unittest.TestCase):
     def test_details_scroll_without_intercepting_table_notes_or_right_click(self):
         window = self.window
         canvas = window.detail_canvas
-        frame = canvas.winfo_children()[0]
-        reference = next(child for child in frame.winfo_children()
-                         if isinstance(child, app.ttk.LabelFrame))
+        window._toggle_advanced_details()
+        reference = window._advanced_details_frame
         entry = next(child for child in reference.winfo_children()
                      if isinstance(child, app.ttk.Entry))
 
@@ -459,9 +458,8 @@ class DetailScrollingTkTests(unittest.TestCase):
         field = window.reference_vars["title_conflicts"].get()
         self.assertIn("21 Card Games", field)
         self.assertIn("Colosseum - Road to Freedom", field)
-        frame = window.detail_canvas.winfo_children()[0]
-        reference = next(child for child in frame.winfo_children()
-                         if isinstance(child, app.ttk.LabelFrame))
+        window._toggle_advanced_details()
+        reference = window._advanced_details_frame
         value = next(child for child in reference.winfo_children()
                      if isinstance(child, app.ttk.Entry)
                      and str(child.cget("textvariable")) == str(window.reference_vars["title_conflicts"]))
