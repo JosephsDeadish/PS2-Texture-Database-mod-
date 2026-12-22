@@ -947,7 +947,8 @@ class MergePreviewTests(unittest.TestCase):
         self.window.refresh.assert_not_called()
         preview = messages.askyesnocancel.call_args.args[1]
         for text in ("selected database: 1", "Matching textures: 1",
-                     "metadata differences: 1", "conflicts", "discarded", "Source files",
+                     "metadata differences: 1", "conflicts", "preceding prompt",
+                     "current catalog changes", "Source files",
                      "review the full comparison", "both game names", "Cancel"):
             self.assertIn(text, preview)
 
