@@ -99,6 +99,7 @@ class ScanGuiIntegrationTests(unittest.TestCase):
                 self.assertEqual(record["description"], "Manual documentation")
                 self.assertEqual(record["tags"], ["confirmed"])
                 self.assertEqual(database.table_count("textures"), 1)
+                self.assertEqual(image.read_bytes(), b"modified replacement")
                 window._scan_active = True
                 window._scan_folder_worker(str(folder), "Example")
                 window._poll_scan_result()

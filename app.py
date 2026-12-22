@@ -8583,11 +8583,11 @@ class TextureDatabaseApp:
             self.cancel_scan_button.configure(state="disabled")
         text = (
             "Canceling database integration… the SQLite transaction will roll back."
-            if self._scan_phase == "integrating"
+            if getattr(self, "_scan_phase", "") == "integrating"
             else "Canceling scan… The current file operation will finish first."
         )
         self.status.set(text)
-        dialog = self._scan_progress_dialog
+        dialog = getattr(self, "_scan_progress_dialog", None)
         if dialog is not None and dialog.winfo_exists():
             dialog.status_label.configure(text=text)
 
@@ -8652,7 +8652,7 @@ class TextureDatabaseApp:
             pass
 
     def _close_scan_progress_dialog(self) -> None:
-        dialog = self._scan_progress_dialog
+        dialog = getattr(self, "_scan_progress_dialog", None)
         self._scan_progress_dialog = None
         if dialog is not None:
             try:
@@ -8830,7 +8830,7 @@ class TextureDatabaseApp:
             self._show_scan_review_dialog(review_filename)
 
     def _poll_scan_result(self) -> None:
-        if self._scan_phase == "integrating":
+        if getattr(self, "_scan_phase", "") == "integrating":
             progress = None
             while True:
                 try:

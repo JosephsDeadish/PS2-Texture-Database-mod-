@@ -13,6 +13,7 @@ import sqlite3
 import shutil
 import os
 import tempfile
+import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -60,6 +61,8 @@ class ScanImportResult:
     recognized: int = 0
     linked: int = 0
     versions_added: int = 0
+    candidate_matching_seconds: float = 0.0
+    database_transaction_seconds: float = 0.0
     skipped: int = 0
     ambiguous: int = 0
     conflicts: int = 0
@@ -1179,6 +1182,7 @@ class SQLiteCatalog:
         or unavailable local path.
         """
         result = ScanImportResult()
+        integration_started = time.perf_counter()
         token = uuid.uuid4().hex
         retained_decisions: dict[int, ScanDecision] = {}
         decision_heap: list[tuple[int, int, int, ScanDecision]] = []
@@ -1410,19 +1414,45 @@ class SQLiteCatalog:
             for staged_row in staged:
                 cancelled()
                 number = staged_row["record_number"]
+                record = json.loads(staged_row["record_json"])
+                current_record = record
+                current_evidence = []
                 if staged_row["release_count"] > 1:
+                    for candidate in connection.execute(
+                        """SELECT t.id,t.pcsx2_identifier_explicit,t.local_path,
+                                  g.title,g.disc_serial,g.executable_crc,g.region,g.revision
+                           FROM textures t JOIN games g ON g.id=t.game_id
+                           WHERE g.disc_serial=?
+                             AND t.pcsx2_identifier=? COLLATE NOCASE
+                             AND t.pcsx2_filename=? COLLATE NOCASE
+                           ORDER BY t.id""",
+                        (
+                            staged_row["serial_key"], record["pcsx2_identifier"],
+                            record["file_name"],
+                        ),
+                    ):
+                        if len(current_evidence) < 50:
+                            current_evidence.append({
+                                "texture_id": candidate["id"],
+                                "game": candidate["title"],
+                                "game_serial": candidate["disc_serial"],
+                                "executable_crc": candidate["executable_crc"],
+                                "region": candidate["region"],
+                                "revision": candidate["revision"],
+                                "release_status": self._scan_release_status(record, candidate),
+                            })
                     decide(
                         number, "conflict",
                         "Repeated scan entries identify the same replacement target but "
                         "disagree about release metadata.",
                     )
                     continue
-                record = json.loads(staged_row["record_json"])
 
                 candidate_count = 0
                 matching_count = 0
                 uncertain_count = 0
                 matching_candidate = None
+                matching_started = time.perf_counter()
                 for candidate in connection.execute(
                     """SELECT t.id,t.game_id,t.pcsx2_identifier_explicit,t.local_path,
                               g.title,g.disc_serial,g.executable_crc,g.region,g.revision
@@ -1453,6 +1483,9 @@ class SQLiteCatalog:
                         matching_candidate = candidate
                     elif status == "incomplete":
                         uncertain_count += 1
+                result.candidate_matching_seconds += (
+                    time.perf_counter() - matching_started
+                )
                 if candidate_count:
                     if not matching_count and uncertain_count:
                         decide(
@@ -1744,6 +1777,7 @@ class SQLiteCatalog:
                 before_commit_callback()
             cancelled()
 
+        result.database_transaction_seconds = time.perf_counter() - integration_started
         result.decisions = [item[3] for item in decision_heap]
         result.decisions.sort(
             key=lambda decision: (

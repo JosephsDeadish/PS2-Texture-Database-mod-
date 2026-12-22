@@ -149,6 +149,10 @@ class SQLiteScanRecognitionTests(unittest.TestCase):
             self.catalog.integrate_scanned_records([relocated_scan])
             versions = self.catalog.file_versions("known-texture")
             self.assertEqual(len(versions), 3)
+            self.assertTrue(
+                next(item for item in versions
+                     if item["local_path"] == str(original_path))["available"]
+            )
             self.assertFalse(
                 next(item for item in versions
                      if item["local_path"] == str(replacement_path))["available"]

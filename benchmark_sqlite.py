@@ -6,6 +6,8 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import queue
+import threading
 import tempfile
 import time
 import tracemalloc
@@ -104,6 +106,12 @@ def run_recognition(count: int) -> dict[str, int | float | str]:
                 "scan_records": count,
                 "catalog_import_seconds": round(import_seconds, 3),
                 "recognition_integration_seconds": round(integration_seconds, 3),
+                "candidate_matching_seconds": round(
+                    result.candidate_matching_seconds, 3
+                ),
+                "database_transaction_seconds": round(
+                    result.database_transaction_seconds, 3
+                ),
                 "matched_records": result.recognized,
                 "records_per_second": round(count / max(integration_seconds, 1e-9), 2),
                 "python_tracemalloc_peak_bytes": peak,
@@ -140,15 +148,106 @@ def run_file_scan(count: int) -> dict[str, int | float | str]:
         }
 
 
+def run_gui_responsiveness(count: int) -> dict[str, int | float | str]:
+    """Measure Tk timer responsiveness while SQLite integration runs in its worker."""
+    import app
+    from unittest.mock import patch
+
+    if count < 1:
+        raise ValueError("count must be positive")
+    if app.tk is None:
+        raise RuntimeError("Tkinter is unavailable.")
+    root = app.tk.Tk()
+    root.withdraw()
+    window = app.TextureDatabaseApp(root)
+    window._scan_results = queue.Queue()
+    spool = tempfile.TemporaryFile(mode="w+t", encoding="utf-8")
+    for index in range(count):
+        serial = f"SLUS-{index % 100000:05d}"
+        spool.write(json.dumps({
+            "id": f"gui-{index:08d}",
+            "game": f"GUI benchmark {index % 1000}",
+            "game_serial": serial,
+            "executable_crc": "AB12CD34",
+            "region": "NTSC-U",
+            "revision": "1.00",
+            "file_name": f"texture_{index:08d}.png",
+            "pcsx2_identifier": f"gui-target-{index:08d}",
+            "pcsx2_identifier_explicit": True,
+            "path": "",
+            "related": [],
+        }) + "\n")
+    spool.seek(0)
+    window._scan_results.put((spool, 0, None))
+    window._scan_active = True
+    window._scan_phase = "scanning"
+    window._scan_cancel_event = threading.Event()
+    timer_ticks = 0
+    maximum_gap = 0.0
+    last_tick: float | None = None
+
+    def tick() -> None:
+        nonlocal timer_ticks, maximum_gap, last_tick
+        now = time.perf_counter()
+        if last_tick is not None:
+            maximum_gap = max(maximum_gap, now - last_tick)
+        last_tick = now
+        timer_ticks += 1
+        if window._scan_active:
+            root.after(5, tick)
+
+    root.after(5, tick)
+    original_review = window._show_scan_review_dialog
+    window._show_scan_review_dialog = (
+        lambda filename: window._remove_scan_review_database(filename)
+    )
+    started = time.perf_counter()
+    tracemalloc.start()
+    try:
+        with patch.object(app.messagebox, "showinfo"):
+            window._poll_scan_result()
+            deadline = started + max(60, count / 500)
+            while window._scan_active and time.perf_counter() < deadline:
+                root.update()
+                time.sleep(0.002)
+        if window._scan_active:
+            window.cancel_scan()
+            raise TimeoutError("GUI integration benchmark timed out.")
+        duration = time.perf_counter() - started
+        _current, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        return {
+            "measurement": "Tk/Xvfb responsiveness during background SQLite integration",
+            "scan_records": count,
+            "integration_seconds": round(duration, 3),
+            "timer_callbacks": timer_ticks,
+            "maximum_timer_gap_ms": round(maximum_gap * 1000, 3),
+            "python_tracemalloc_peak_bytes": peak,
+            "textures_in_working_catalog": window.sqlite_catalog.table_count("textures"),
+        }
+    finally:
+        if tracemalloc.is_tracing():
+            tracemalloc.stop()
+        window._show_scan_review_dialog = original_review
+        window._remove_scan_review_database(window._scan_review_filename or "")
+        window._stop_thumbnail_workers()
+        window.sqlite_catalog.close()
+        root.destroy()
+        window._sqlite_working_directory.cleanup()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--records", type=int, default=10_000)
     parser.add_argument("--recognition-records", type=int, default=0)
     parser.add_argument("--scan-files", type=int, default=0)
+    parser.add_argument("--gui-records", type=int, default=0)
     arguments = parser.parse_args()
     result: dict[str, object] = {"import_and_search": run(arguments.records)}
     if arguments.recognition_records:
         result["recognition"] = run_recognition(arguments.recognition_records)
     if arguments.scan_files:
         result["file_scan"] = run_file_scan(arguments.scan_files)
+    if arguments.gui_records:
+        result["gui_responsiveness"] = run_gui_responsiveness(arguments.gui_records)
     print(json.dumps(result, indent=2))
