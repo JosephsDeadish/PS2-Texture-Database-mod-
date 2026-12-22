@@ -1820,7 +1820,11 @@ class TextureDatabaseApp:
 
     def on_select(self, _event: Any = None) -> None:
         entry = self._selected_entry()
-        if not entry or entry["id"] == self._detail_id:
+        if not entry:
+            if self._detail_id is not None:
+                self.clear_details()
+            return
+        if entry["id"] == self._detail_id:
             return
         self._detail_id = entry["id"]
         self.path_label.configure(text=entry["path"])
@@ -1869,6 +1873,7 @@ class TextureDatabaseApp:
             variable.set("")
         for variable in getattr(self, "reference_vars", {}).values():
             variable.set("")
+        self.folder_picker.set("")
         self.alpha_notes_text.delete("1.0", "end")
         self.path_label.configure(text="Select a texture to edit its details.")
         self.file_status.configure(text="")
@@ -1942,12 +1947,7 @@ class TextureDatabaseApp:
         ):
             return
         self.catalog.remove(entry["id"])
-        self._detail_id = None
-        for variable in self.detail_vars.values():
-            variable.set("")
-        self.alpha_notes_text.delete("1.0", "end")
-        self.path_label.configure(text="Select a texture to edit its details.")
-        self.file_status.configure(text="")
+        self.clear_details()
         self.refresh()
 
     def relink_file(self) -> None:

@@ -118,8 +118,20 @@ class TextureReferenceFieldTests(unittest.TestCase):
 
         for variable in self.window.reference_vars.values():
             variable.set.assert_called_once_with("")
+        self.window.folder_picker.set.assert_called_once_with("")
         self.window.detail_vars["game_serial"].set.assert_called_once_with("")
         self.assertIsNone(self.window._detail_id)
+
+    def test_deselection_clears_all_details(self):
+        self.window._detail_id = "previous"
+        self.window._selected_entry = Mock(return_value=None)
+        self.window.on_select()
+        self.assertIsNone(self.window._detail_id)
+        for variable in self.window.reference_vars.values():
+            variable.set.assert_called_once_with("")
+        self.window.folder_picker.set.assert_called_once_with("")
+        self.window.on_select()
+        self.window.folder_picker.set.assert_called_once_with("")
 
     def test_select_tolerates_older_records_without_serial_or_source_kind(self):
         entry = {

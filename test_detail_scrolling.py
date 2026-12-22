@@ -1,4 +1,6 @@
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -169,6 +171,56 @@ class DetailScrollingTkTests(unittest.TestCase):
         button.invoke()
         self.assertEqual(self.root.clipboard_get(), field)
         self.assertEqual(window.catalog.textures[0]["game"], "Custom")
+        self.assertFalse(window.catalog.is_dirty)
+
+    def test_removing_selected_texture_clears_copyable_fields(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "texture.png"
+            path.write_bytes(b"texture")
+            window = self.window
+            window.catalog = app.TextureCatalog([
+                {"game": "Game", "game_serial": "SLES-53357", "path": str(path),
+                 "folder": "World", "sha256": "abc"}
+            ])
+            window.refresh()
+            row = window.table.get_children()[0]
+            window.table.selection_set(row)
+            window.on_select()
+            self.root.update()
+            self.assertEqual(window.folder_picker.get(), "World")
+            self.assertTrue(window.reference_vars["title_conflicts"].get())
+            with patch.object(app.messagebox, "askyesno", return_value=False):
+                window.remove_texture()
+            self.assertEqual(window.reference_vars["filename"].get(), "texture.png")
+            with patch.object(app.messagebox, "askyesno", return_value=True):
+                window.remove_texture()
+            self.root.update()
+            self.assertFalse(window.catalog.textures)
+            self.assertTrue(path.exists())
+            self.assertEqual(window.folder_picker.get(), "")
+            self.assertTrue(all(not variable.get() for variable in window.reference_vars.values()))
+            self.assertTrue(all(not variable.get() for variable in window.detail_vars.values()))
+            self.assertIsNone(window._detail_id)
+
+    def test_deselection_clears_details_and_reselection_restores_them(self):
+        window = self.window
+        window.catalog = app.TextureCatalog([
+            {"game": "Game", "game_serial": "SLUS-20312",
+             "path": "texture.png", "folder": "World"}
+        ])
+        window.refresh()
+        row = window.table.get_children()[0]
+        window.table.selection_set(row)
+        self.root.update()
+        self.assertEqual(window.reference_vars["filename"].get(), "texture.png")
+        window.table.selection_remove(row)
+        self.root.update()
+        self.assertEqual(window.reference_vars["filename"].get(), "")
+        self.assertEqual(window.folder_picker.get(), "")
+        window.table.selection_set(row)
+        self.root.update()
+        self.assertEqual(window.reference_vars["filename"].get(), "texture.png")
+        self.assertEqual(window.folder_picker.get(), "World")
         self.assertFalse(window.catalog.is_dirty)
 
 
