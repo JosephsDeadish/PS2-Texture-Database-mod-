@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from database import SCHEMA_VERSION, SQLiteCatalog
+from database import SCHEMA_VERSION, SQLiteCatalog, _clean_record
 
 
 class SQLiteCatalogTests(unittest.TestCase):
@@ -383,6 +383,37 @@ class SQLiteCatalogTests(unittest.TestCase):
             })
             self.assertEqual(result["updated"], 1)
             self.assertEqual(target._record_by_id("current")["metadata"], {"source": "curator"})
+
+    def test_merge_title_mapping_keeps_aliases_under_correct_game_identity(self):
+        destination = Path(self.temporary.name) / "merge-destination.sqlite"
+        source = Path(self.temporary.name) / "merge-source.sqlite"
+        current = self.record(
+            id="current", game="Name A", game_serial="", executable_crc="",
+            region="", revision="",
+        )
+        incoming = self.record(
+            id="incoming", game="Name B", game_serial="SLUS-12345",
+            executable_crc="", region="", revision="",
+        )
+        with SQLiteCatalog(destination) as target, SQLiteCatalog(source) as other:
+            target.import_records([current])
+            other.import_records([incoming])
+            target.merge_from(other, {
+                "incoming": {
+                    "action": "update", "target_id": "current",
+                    "fields": {"game": "incoming", "game_serial": "incoming"},
+                },
+            })
+            old_identity = SQLiteCatalog._game_id(_clean_record(current))
+            new_identity = SQLiteCatalog._game_id(_clean_record(incoming))
+            titles = {
+                row["game_id"]: row["title"]
+                for row in target.connection.execute(
+                    "SELECT game_id, title FROM game_titles"
+                )
+            }
+            self.assertEqual(titles[old_identity], "Name A")
+            self.assertEqual(titles[new_identity], "Name B")
 
     def test_merge_keeps_distinct_replacement_identifiers_with_matching_hashes(self):
         destination = Path(self.temporary.name) / "merge-destination.sqlite"

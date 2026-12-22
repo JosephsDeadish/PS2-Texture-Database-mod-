@@ -1130,6 +1130,7 @@ class SQLiteCatalog:
 
         old_payload = _json(previous)
         new_payload = _json(updated)
+        old_game_id = self._game_id(previous)
         game_id = self._game_id(updated)
         connection.execute(
             """INSERT INTO games(id, title, disc_serial, executable_crc, region, revision)
@@ -1143,10 +1144,13 @@ class SQLiteCatalog:
             (game_id, updated["game"], updated["game_serial"], updated["executable_crc"],
              updated["region"], updated["revision"], int("game" in fields and fields["game"] == "incoming")),
         )
-        for title in (previous["game"], updated["game"]):
+        for title_game_id, title in (
+            (old_game_id, previous["game"]),
+            (game_id, updated["game"]),
+        ):
             connection.execute(
                 "INSERT OR IGNORE INTO game_titles(game_id, title, normalized_title) VALUES (?, ?, ?)",
-                (game_id, title, title.casefold()),
+                (title_game_id, title, title.casefold()),
             )
         if updated["folder"]:
             connection.execute(

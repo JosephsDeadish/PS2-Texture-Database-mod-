@@ -86,9 +86,9 @@ still loads catalogs in memory, JSON import still materializes its input, and
 scan caching, image-derived hashes, and GUI-to-SQLite wiring remain separate
 work. The indexed token fallback matches complete normalized
 words, whereas FTS5 also supports token-prefix search. A local synthetic 10,000
-record run on Linux, Python 3.12.3, SQLite 3.45.1 measured 3.148 s to import,
-11.929 ms for one search returning 50 rows, about 1.06 MB peak Python-traced
-allocation, and 27,344,896 SQLite page bytes. These measurements are a small
+record run on Linux, Python 3.12.3, SQLite 3.45.1 measured 3.085 s to import,
+12.125 ms for one search returning 50 rows, about 1.06 MB peak Python-traced
+allocation, and 27,316,224 SQLite page bytes. These measurements are a small
 single-run baseline, not a million-record or production performance claim.
 Run `python benchmark_sqlite.py --records 10000` to repeat it.
 
