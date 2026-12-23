@@ -11184,32 +11184,37 @@ class SQLiteCatalog:
                        SELECT id FROM related"""
                 )
 
-            self.connection.execute(
-                """INSERT OR IGNORE INTO scoped_export_ids
-                   SELECT t.id
-                   FROM main.textures t JOIN main.games g ON g.id=t.game_id
-                   WHERE EXISTS(
+            if game_identities:
+                self.connection.execute(
+                    """INSERT OR IGNORE INTO scoped_export_ids
+                       SELECT t.id FROM main.textures t
+                       JOIN main.games g ON g.id=t.game_id
+                       WHERE EXISTS(
                            SELECT 1 FROM scoped_export_games sg
                            WHERE (sg.kind='serial' AND g.disc_serial=sg.value)
                               OR (sg.kind='name' AND g.disc_serial='' AND g.title=sg.value)
-                       )
-                      OR EXISTS(
+                       )"""
+                )
+            if folders:
+                self.connection.execute(
+                    """INSERT OR IGNORE INTO scoped_export_ids
+                       SELECT t.id FROM main.textures t
+                       WHERE EXISTS(
                            SELECT 1 FROM scoped_export_folders sf
                            WHERE t.folder=sf.name
                               OR substr(t.folder,1,length(sf.name)+1)=sf.name||'/'
-                       )
-                      OR EXISTS(
-                           SELECT 1 FROM main.texture_entity_associations a
-                           WHERE a.texture_id=t.id
-                             AND a.entity_id IN (SELECT id FROM scoped_export_entities)
-                       )
-                      OR EXISTS(
-                           SELECT 1 FROM main.atlas_regions ar
-                           JOIN main.atlas_region_entities are ON are.region_id=ar.id
-                           WHERE ar.texture_id=t.id
-                             AND are.entity_id IN (SELECT id FROM scoped_export_entities)
                        )"""
-            )
+                )
+            if entity_ids:
+                self.connection.execute(
+                    """INSERT OR IGNORE INTO scoped_export_ids
+                       SELECT texture_id FROM main.texture_entity_associations
+                       WHERE entity_id IN (SELECT id FROM scoped_export_entities)
+                       UNION
+                       SELECT ar.texture_id FROM main.atlas_regions ar
+                       JOIN main.atlas_region_entities are ON are.region_id=ar.id
+                       WHERE are.entity_id IN (SELECT id FROM scoped_export_entities)"""
+                )
             self.connection.execute(
                 """INSERT OR IGNORE INTO scoped_export_entities
                    SELECT entity_id FROM main.texture_entity_associations
@@ -11312,21 +11317,13 @@ class SQLiteCatalog:
             )
             copy_rows(
                 "image_fingerprints",
-                """texture_id IN (SELECT id FROM scoped_export_ids)
-                   OR file_version_id IN (
-                       SELECT id FROM main.texture_file_versions
-                       WHERE texture_id IN (SELECT id FROM scoped_export_ids)
-                   )""",
+                "texture_id IN (SELECT id FROM scoped_export_ids)",
             )
             copy_rows(
                 "image_fingerprint_bands",
                 """fingerprint_id IN (
                        SELECT id FROM main.image_fingerprints
                        WHERE texture_id IN (SELECT id FROM scoped_export_ids)
-                          OR file_version_id IN (
-                              SELECT id FROM main.texture_file_versions
-                              WHERE texture_id IN (SELECT id FROM scoped_export_ids)
-                          )
                    )""",
             )
             copy_rows(
