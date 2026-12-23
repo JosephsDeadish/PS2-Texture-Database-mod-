@@ -5581,9 +5581,10 @@ class TextureDatabaseApp:
         self._recovery_roots = entries
 
     def _schedule_recovery_detection(self, delay_ms: int) -> None:
-        if self._recovery_detection_after is not None:
+        previous = getattr(self, "_recovery_detection_after", None)
+        if previous is not None:
             try:
-                self.root.after_cancel(self._recovery_detection_after)
+                self.root.after_cancel(previous)
             except tk.TclError:
                 pass
         try:
@@ -10317,17 +10318,18 @@ class TextureDatabaseApp:
             backup = self.database_path.with_name(
                 f"{self.database_path.name}.pre-merge-{uuid.uuid4().hex[:12]}.bak"
             )
+        backup_settings = getattr(self, "_backup_settings", BackupSettings())
         if (
-            self._backup_settings.enabled
-            and self._backup_settings.before_major_operations
-            and self._backup_settings.directory
+            backup_settings.enabled
+            and backup_settings.before_major_operations
+            and backup_settings.directory
         ):
             backup, _removed = create_automatic_backup(
-                current.filename, self._backup_settings,
+                current.filename, backup_settings,
             )
-            self._backup_settings = BackupSettings(
+            backup_settings = BackupSettings(
                 **{
-                    **self._backup_settings.__dict__,
+                    **backup_settings.__dict__,
                     "last_success_at": datetime.now().astimezone().isoformat(
                         timespec="seconds"
                     ),
@@ -10335,7 +10337,10 @@ class TextureDatabaseApp:
                     "last_error": "",
                 }
             ).validated()
-            save_backup_settings(self._backup_settings_path, self._backup_settings)
+            self._backup_settings = backup_settings
+            settings_path = getattr(self, "_backup_settings_path", None)
+            if settings_path is not None:
+                save_backup_settings(settings_path, backup_settings)
         else:
             current.backup_to(backup)
         self._last_merge_backup = backup
