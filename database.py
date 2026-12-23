@@ -7193,9 +7193,14 @@ class SQLiteCatalog:
             for row in rows
         ]
 
-    def import_manifest(self, filename: str | Path) -> int:
+    def import_manifest(
+        self, filename: str | Path, *, source_identity_fallback: str | None = None,
+    ) -> int:
         with Path(filename).open(encoding="utf-8") as stream:
             data = json.load(stream)
+        if source_identity_fallback is not None:
+            source_identity = data.get("source_catalog_id") if isinstance(data, dict) else None
+            self._set_catalog_identity(source_identity or source_identity_fallback)
         encyclopedia_fields = (
             "entity_types", "roles", "categories", "entity_relation_types", "entities",
             "entity_aliases", "entity_games", "entity_relationships", "entity_categories",
@@ -7283,24 +7288,24 @@ class SQLiteCatalog:
                 )
                 if existing_values != values:
                     raise ValueError("Revision history conflicts with existing catalog data.")
-        records = []
-        for raw in raw_records:
-            record = dict(raw)
-            existing = self.get_texture(str(record.get("id") or ""))
-            if existing is not None:
-                # Portable manifests omit local paths; retain the recipient's path
-                # while checking the rest of the record for an exact idempotent import.
-                record["path"] = existing["path"]
-                if self._import_fingerprint(_portable(_clean_record(record))) != self._import_fingerprint(
-                    _portable(_clean_record(existing))
-                ):
-                    raise sqlite3.IntegrityError(
-                        f"Texture record id conflicts with existing metadata: {record['id']}"
-                    )
-                continue
-            records.append(record)
+        def records() -> Iterator[dict[str, Any]]:
+            for raw in raw_records:
+                record = dict(raw)
+                existing = self.get_texture(str(record.get("id") or ""))
+                if existing is not None:
+                    # Portable manifests omit local paths; retain the recipient's path
+                    # while checking the rest of the record for an exact idempotent import.
+                    record["path"] = existing["path"]
+                    if self._import_fingerprint(_portable(_clean_record(record))) != self._import_fingerprint(
+                        _portable(_clean_record(existing))
+                    ):
+                        raise sqlite3.IntegrityError(
+                            f"Texture record id conflicts with existing metadata: {record['id']}"
+                        )
+                    continue
+                yield record
         with self.transaction() as connection:
-            count = self.import_records(records, data.get("folders", []))
+            count = self.import_records(records(), data.get("folders", []))
             for contributor in data.get("contributors", []):
                 connection.execute(
                     "INSERT OR IGNORE INTO contributors(id,display_name) VALUES (?,?)",

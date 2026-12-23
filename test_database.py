@@ -1466,6 +1466,25 @@ class SQLiteCatalogTests(unittest.TestCase):
                 self.assertEqual(target.search()[0]["path"], "")
                 self.assertEqual(target.table_count("texture_relationships"), 1)
 
+    def test_manifest_import_rolls_back_streamed_records_on_late_conflict(self):
+        manifest_path = Path(self.temporary.name) / "conflicting.json"
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([self.record(id="existing", related=[])])
+            manifest = {
+                "manifest_version": 1,
+                "folders": ["New folder"],
+                "textures": [
+                    self.record(id="new", file_name="new.png", related=[]),
+                    self.record(id="existing", description="Conflicting", related=[]),
+                ],
+            }
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.assertRaises(sqlite3.IntegrityError):
+                catalog.import_manifest(manifest_path)
+            self.assertIsNone(catalog.get_texture("new"))
+            self.assertNotIn("New folder", catalog.folders())
+            self.assertEqual(catalog.get_texture("existing")["description"], "A test tree texture")
+
     def test_manifest_redacts_absolute_paths_with_spaces(self):
         examples = (
             r"Windows: C:\Users\Jane Doe\secret.png, note remains",

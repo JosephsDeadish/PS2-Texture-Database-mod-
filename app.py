@@ -10499,14 +10499,9 @@ class TextureDatabaseApp:
             if source.name.casefold().endswith((".ps2tdb.json", ".manifest.json")):
                 database = SQLiteCatalog(staged_path)
                 try:
-                    with source.open(encoding="utf-8") as stream:
-                        manifest = json.load(stream)
-                    source_identity = (
-                        manifest.get("source_catalog_id")
-                        if isinstance(manifest, dict) else None
+                    database.import_manifest(
+                        source, source_identity_fallback=stable_identity,
                     )
-                    database._set_catalog_identity(source_identity or stable_identity)
-                    database.import_manifest(source)
                     yield database
                 finally:
                     database.close()

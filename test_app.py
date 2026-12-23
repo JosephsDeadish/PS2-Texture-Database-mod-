@@ -205,6 +205,33 @@ class ReadableReportTests(unittest.TestCase):
 
 
 class TextureCatalogTests(unittest.TestCase):
+    def test_manifest_staging_reads_json_once_and_preserves_source_identity(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "contribution.ps2tdb.json"
+            source = Path(temporary) / "source.ps2tdb"
+            with app.SQLiteCatalog(source) as catalog:
+                catalog.import_records([{
+                    "id": "staged-texture", "game": "Game",
+                    "game_serial": "SLUS-12345", "file_name": "target.png",
+                    "pcsx2_identifier": "target",
+                }])
+                expected_identity = catalog._catalog_identity()
+                catalog.export_manifest(path)
+            real_load = json.load
+            with patch.object(app.json, "load", wraps=real_load) as load:
+                with app.TextureDatabaseApp._staged_sqlite_catalog(path) as staged:
+                    self.assertEqual(staged._catalog_identity(), expected_identity)
+                    self.assertEqual(staged.table_count("textures"), 1)
+            self.assertEqual(load.call_count, 1)
+
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            payload.pop("source_catalog_id")
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            with app.TextureDatabaseApp._staged_sqlite_catalog(path) as first:
+                fallback_identity = first._catalog_identity()
+            with app.TextureDatabaseApp._staged_sqlite_catalog(path) as second:
+                self.assertEqual(second._catalog_identity(), fallback_identity)
+
     def test_open_database_migrates_existing_legacy_file_without_tk(self):
         with tempfile.TemporaryDirectory() as temporary:
             source = Path(temporary) / "legacy.json"
@@ -1734,6 +1761,11 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         with (
             patch.object(app.filedialog, "askopenfilename", return_value=str(source)),
             patch.object(self.window, "_show_database_comparison") as show_comparison,
+            patch.object(TextureCatalog, "load", side_effect=AssertionError("full load used")),
+            patch.object(
+                self.window, "_load_catalog_contribution",
+                side_effect=AssertionError("legacy contribution adapter used"),
+            ),
         ):
             self.window.compare_database()
         comparison = show_comparison.call_args.args[0]
@@ -1759,6 +1791,10 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             patch.object(app.messagebox, "showinfo"),
             patch.object(TextureCatalog, "load", side_effect=AssertionError("full load used")),
             patch.object(TextureCatalog, "save", side_effect=AssertionError("catalog rebuild used")),
+            patch.object(
+                self.window, "_load_catalog_contribution",
+                side_effect=AssertionError("legacy contribution adapter used"),
+            ),
         ):
             self.window.merge_database()
         self.addCleanup(self.window._last_merge_backup.unlink, missing_ok=True)
