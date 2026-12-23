@@ -4985,20 +4985,31 @@ class SQLiteCatalog:
                 LIMIT ? OFFSET ?""",
             [*parameters, query.strip(), query.strip().casefold(), limit, offset],
         )
-        results = []
-        for row in rows:
-            result = dict(row)
-            result["aliases"] = [
-                item["alias"] for item in self.connection.execute(
-                    "SELECT alias FROM entity_aliases WHERE entity_id=? "
-                    "ORDER BY normalized_alias", (result["id"],)
-                )
-            ]
-            result["texture_count"] = self.connection.execute(
-                "SELECT COUNT(DISTINCT texture_id) FROM texture_entity_associations "
-                "WHERE entity_id=?", (result["id"],)
-            ).fetchone()[0]
-            results.append(result)
+        results = [dict(row) for row in rows]
+        aliases_by_entity: dict[str, list[str]] = {}
+        texture_counts: dict[str, int] = {}
+        entity_ids = [result["id"] for result in results]
+        for start in range(0, len(entity_ids), 500):
+            batch = entity_ids[start:start + 500]
+            placeholders = ",".join("?" for _ in batch)
+            for alias in self.connection.execute(
+                f"""SELECT entity_id,alias FROM entity_aliases
+                    WHERE entity_id IN ({placeholders})
+                    ORDER BY entity_id,normalized_alias""",
+                batch,
+            ):
+                aliases_by_entity.setdefault(alias["entity_id"], []).append(alias["alias"])
+            for count in self.connection.execute(
+                f"""SELECT entity_id,COUNT(DISTINCT texture_id) AS texture_count
+                    FROM texture_entity_associations
+                    WHERE entity_id IN ({placeholders})
+                    GROUP BY entity_id""",
+                batch,
+            ):
+                texture_counts[count["entity_id"]] = count["texture_count"]
+        for result in results:
+            result["aliases"] = aliases_by_entity.get(result["id"], [])
+            result["texture_count"] = texture_counts.get(result["id"], 0)
         return results, total
 
     def game_release_choices(

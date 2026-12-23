@@ -2076,6 +2076,73 @@ class SQLiteCatalogTests(unittest.TestCase):
             )
             self.assertEqual((count, len(page)), (53, 10))
 
+    def test_entity_search_batches_aliases_and_distinct_texture_counts(self):
+        with SQLiteCatalog(self.path) as catalog:
+            first = catalog.create_entity(
+                "First entity", "Character", aliases=("Zulu", "Alpha"),
+            )
+            second = catalog.create_entity("Second entity", "Character")
+            catalog.create_entity("Third entity", "Character")
+            catalog.import_records([
+                self.record(id="entity-texture-a", file_name="a.png"),
+                self.record(id="entity-texture-b", file_name="b.png"),
+            ])
+            catalog.associate_texture(
+                "entity-texture-a", first, role="Character portrait",
+            )
+            catalog.associate_texture(
+                "entity-texture-a", first, role="Character concept",
+            )
+            catalog.associate_texture(
+                "entity-texture-b", second, role="Character portrait",
+            )
+
+            statements = []
+            catalog.connection.set_trace_callback(statements.append)
+            page, total = catalog.search_entities(limit=2)
+            catalog.connection.set_trace_callback(None)
+
+            self.assertEqual(total, 3)
+            self.assertEqual([row["id"] for row in page], [first, second])
+            self.assertEqual(page[0]["aliases"], ["Alpha", "Zulu"])
+            self.assertEqual(page[0]["texture_count"], 1)
+            self.assertEqual(page[1]["aliases"], [])
+            self.assertEqual(page[1]["texture_count"], 1)
+            self.assertEqual(len(statements), 4)
+
+    def test_entity_search_enrichment_batches_large_pages(self):
+        with SQLiteCatalog(self.path) as catalog:
+            type_id = catalog.add_entity_type("Batch benchmark")
+            entities = [
+                (f"entity-{index:04d}", f"Batch entity {index:04d}")
+                for index in range(501)
+            ]
+            with catalog.transaction() as connection:
+                connection.executemany(
+                    """INSERT INTO entities(
+                           id,entity_type_id,name,description,confirmation_status,metadata_json
+                       ) VALUES(?,?,?,'','unverified','{}')""",
+                    ((identifier, type_id, name) for identifier, name in entities),
+                )
+                connection.executemany(
+                    """INSERT INTO entity_aliases(entity_id,alias,normalized_alias)
+                       VALUES(?,?,?)""",
+                    (
+                        (identifier, f"Alias {name}", f"alias {name}".casefold())
+                        for identifier, name in entities
+                    ),
+                )
+
+            statements = []
+            catalog.connection.set_trace_callback(statements.append)
+            page, total = catalog.search_entities(limit=501)
+            catalog.connection.set_trace_callback(None)
+
+            self.assertEqual((total, len(page)), (501, 501))
+            self.assertTrue(all(row["texture_count"] == 0 for row in page))
+            self.assertTrue(all(len(row["aliases"]) == 1 for row in page))
+            self.assertEqual(len(statements), 6)
+
     def test_texture_file_order_offset_matches_query_page(self):
         with SQLiteCatalog(self.path) as catalog:
             catalog.import_records([
