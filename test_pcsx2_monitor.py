@@ -1,3 +1,4 @@
+import queue
 import tempfile
 import unittest
 from pathlib import Path
@@ -47,6 +48,20 @@ class DirectoryMonitorTests(unittest.TestCase):
             self.assertEqual(monitor.poll_once(), 1)
             self.assertEqual(self.event(monitor).kind, "modified")
             self.assertEqual(monitor.poll_once(), 0)
+
+    def test_file_still_being_written_is_not_emitted_until_size_stabilizes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            monitor = self.make_monitor(root)
+            path = root / "dump.png"
+            path.write_bytes(b"first chunk")
+            monitor.poll_once()
+            path.write_bytes(b"second chunk continues writing")
+            self.assertEqual(monitor.poll_once(), 0)
+            path.write_bytes(b"completed file contents")
+            self.assertEqual(monitor.poll_once(), 0)
+            self.assertEqual(monitor.poll_once(), 1)
+            self.assertEqual(self.event(monitor).kind, "created")
 
     def test_rename_and_removal_are_reported_without_touching_source_files(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -122,6 +137,40 @@ class DirectoryMonitorTests(unittest.TestCase):
             self.assertEqual(self.event(monitor).kind, "created")
             monitor.stop()
             self.assertFalse(monitor.running)
+
+    def test_restart_reconciliation_rediscovers_existing_local_files(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / "already-present.png"
+            path.write_bytes(b"existing file")
+            first = self.make_monitor(root)
+            first.poll_once()
+            first.poll_once()
+            self.assertEqual(self.event(first).kind, "created")
+            restarted = self.make_monitor(root)
+            restarted.reconcile()
+            self.assertEqual(restarted.events.qsize(), 0)
+            restarted.poll_once()
+            self.assertEqual(self.event(restarted).kind, "created")
+
+    def test_large_burst_stays_bounded_and_reconciles_all_files(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            count = 1000
+            for index in range(count):
+                (root / f"{index:08}.png").write_bytes(b"synthetic")
+            monitor = self.make_monitor(root, event_capacity=32)
+            monitor.poll_once()
+            seen = set()
+            while len(seen) < count:
+                monitor.poll_once()
+                while True:
+                    try:
+                        seen.add(Path(self.event(monitor).path).name)
+                    except queue.Empty:
+                        break
+                self.assertLessEqual(monitor.events.qsize(), 32)
+            self.assertEqual(len(seen), count)
 
     def test_directory_settings_round_trip_and_validate_roots(self):
         with tempfile.TemporaryDirectory() as temporary:

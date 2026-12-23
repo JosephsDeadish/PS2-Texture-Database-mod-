@@ -1444,15 +1444,34 @@ class TextureDatabaseApp:
             self._monitor_settings_error = str(error)
         self._directory_monitor = DirectoryMonitor(monitored_directories)
         self._monitor_activity: deque[tuple[MonitorEvent, str]] = deque(maxlen=500)
+        self._monitor_counts = {
+            "created": 0, "recognized": 0, "undocumented": 0,
+            "ambiguous": 0, "changed": 0, "missing": 0,
+        }
+        self._monitor_error_status = ""
         self._monitor_pending_events: deque[MonitorEvent] = deque(maxlen=256)
         self._monitor_capture_results: queue.Queue[tuple[Any, list[MonitorEvent], list[str]]] = (
             queue.Queue(maxsize=1)
         )
         self._monitor_capture_active = False
+        self._monitor_capture_cancel = threading.Event()
+        self._monitor_capture_thread: threading.Thread | None = None
         self._monitor_import_batch: list[MonitorEvent] | None = None
         self._monitor_pending_review: str | None = None
+        self._monitor_pending_reviews: deque[str] = deque()
         self._monitor_workspace: dict[str, Any] | None = None
         self._monitor_poll_after: str | None = None
+        self._coverage_queries: list[dict[str, Any]] = []
+        self._coverage_exports: list[dict[str, Any]] = []
+        self._monitor_fingerprint_active = False
+        self._monitor_fingerprint_status = ""
+        self._monitor_fingerprint_cancel = threading.Event()
+        self._monitor_fingerprint_progress: queue.Queue[tuple[int, int, int]] = queue.Queue(
+            maxsize=1
+        )
+        self._monitor_fingerprint_result: queue.Queue[tuple[Any, Exception | None]] = (
+            queue.Queue(maxsize=1)
+        )
         self._scan_cancel_event = threading.Event()
         self._comparison_texts: set[Any] = set()
         self.page_size = 100
@@ -1476,6 +1495,40 @@ class TextureDatabaseApp:
     def _cleanup_working_database_on_destroy(self, event: Any) -> None:
         if event.widget is not self.root:
             return
+        if self._monitor_poll_after:
+            try:
+                self.root.after_cancel(self._monitor_poll_after)
+            except tk.TclError:
+                pass
+            self._monitor_poll_after = None
+        for coverage_state in self._coverage_queries:
+            coverage_state["closed"] = True
+            if coverage_state.get("poll_after") is not None:
+                try:
+                    self.root.after_cancel(coverage_state["poll_after"])
+                except tk.TclError:
+                    pass
+                coverage_state["poll_after"] = None
+        self._coverage_queries.clear()
+        for export_state in self._coverage_exports:
+            export_state["closed"] = True
+            if export_state.get("after") is not None:
+                try:
+                    self.root.after_cancel(export_state["after"])
+                except tk.TclError:
+                    pass
+                export_state["after"] = None
+        self._coverage_exports.clear()
+        self._monitor_capture_cancel.set()
+        capture_thread = self._monitor_capture_thread
+        if capture_thread is not None and capture_thread.is_alive():
+            capture_thread.join(1.0)
+        try:
+            pending_capture = self._monitor_capture_results.get_nowait()
+            if pending_capture[0] is not None:
+                pending_capture[0].close()
+        except queue.Empty:
+            pass
         try:
             self._directory_monitor.stop()
         except TimeoutError:
@@ -1488,8 +1541,12 @@ class TextureDatabaseApp:
         if review_filename:
             self._remove_scan_review_database(review_filename)
         pending_review = getattr(self, "_monitor_pending_review", None)
-        if pending_review and pending_review != review_filename:
-            self._remove_scan_review_database(pending_review)
+        pending_reviews = set(getattr(self, "_monitor_pending_reviews", ()))
+        if pending_review:
+            pending_reviews.add(pending_review)
+        pending_reviews.discard(review_filename)
+        for filename in pending_reviews:
+            self._remove_scan_review_database(filename)
         temporary = getattr(self, "_sqlite_working_directory", None)
         if temporary is not None:
             temporary.cleanup()
@@ -4222,6 +4279,18 @@ class TextureDatabaseApp:
         save_directories(self._monitor_config_file, self._directory_monitor.directories)
         self._directory_monitor.set_directories(self._directory_monitor.directories)
 
+    def _take_monitor_review(self) -> str | None:
+        while self._monitor_pending_reviews:
+            filename = self._monitor_pending_reviews.popleft()
+            if Path(filename).is_file():
+                self._monitor_pending_review = (
+                    self._monitor_pending_reviews[0]
+                    if self._monitor_pending_reviews else None
+                )
+                return filename
+        self._monitor_pending_review = None
+        return None
+
     def open_monitoring_workspace(self) -> None:
         database = self._active_sqlite_catalog()
         if database is None:
@@ -4319,6 +4388,10 @@ class TextureDatabaseApp:
         controls = ttk.Frame(dialog, padding=(10, 0, 10, 10))
         controls.grid(row=3, column=0, sticky="ew")
         controls.columnconfigure(0, weight=1)
+        auto_fingerprint = tk.BooleanVar(value=False)
+        fingerprint_limit = tk.StringVar(value="20")
+        state["auto_fingerprint"] = auto_fingerprint
+        state["fingerprint_limit"] = fingerprint_limit
         ttk.Label(
             controls,
             text=(
@@ -4371,11 +4444,29 @@ class TextureDatabaseApp:
             ttk.Entry(add_dialog, textvariable=root_var, width=68).grid(
                 row=0, column=1, sticky="ew", padx=6, pady=8,
             )
+
+            def choose_monitor_root() -> None:
+                selected_path = filedialog.askdirectory(parent=add_dialog)
+                if not selected_path:
+                    return
+                root_var.set(selected_path)
+                detected_serial = extract_serial(selected_path)
+                matching_releases = [
+                    row for row in releases
+                    if detected_serial
+                    and row["disc_serial"].casefold() == detected_serial.casefold()
+                ]
+                if len(matching_releases) == 1:
+                    release_var.set(matching_releases[0]["label"])
+                detected_kind = classify_folder(selected_path)
+                if detected_kind == "replacement":
+                    kind_var.set("Replacement")
+                elif detected_kind == "dump":
+                    kind_var.set("Original dump")
+
             ttk.Button(
                 add_dialog, text="Browse…",
-                command=lambda: root_var.set(
-                    filedialog.askdirectory(parent=add_dialog) or root_var.get()
-                ),
+                command=choose_monitor_root,
             ).grid(row=0, column=2, padx=(0, 10), pady=8)
             ttk.Label(add_dialog, text="Explicit game / release").grid(
                 row=1, column=0, sticky="w", padx=10, pady=6,
@@ -4395,10 +4486,13 @@ class TextureDatabaseApp:
             def commit_directory() -> None:
                 selected = release_map.get(release_var.get())
                 path = Path(root_var.get().strip()).expanduser()
-                if selected is None or not root_var.get().strip():
+                if (
+                    selected is None or not root_var.get().strip()
+                    or not path.is_dir() or path.is_symlink()
+                ):
                     messagebox.showerror(
                         "Directory and release required",
-                        "Choose a directory and an explicit game release.",
+                        "Choose an existing, non-symlink directory and an explicit game release.",
                         parent=add_dialog,
                     )
                     return
@@ -4468,9 +4562,8 @@ class TextureDatabaseApp:
                 messagebox.showerror("Could not stop monitoring", str(error), parent=dialog)
 
         def open_review() -> None:
-            filename = self._monitor_pending_review
-            if filename and Path(filename).is_file():
-                self._monitor_pending_review = None
+            filename = self._take_monitor_review()
+            if filename:
                 self._show_scan_review_dialog(filename)
             else:
                 messagebox.showinfo(
@@ -4498,6 +4591,20 @@ class TextureDatabaseApp:
         ttk.Button(buttons, text="Replacement coverage…", command=self.open_texture_coverage).pack(
             side="left",
         )
+        ttk.Checkbutton(
+            controls, text="Auto-generate fingerprints for newly recognized targets",
+            variable=auto_fingerprint,
+        ).grid(row=2, column=0, sticky="w", pady=(7, 0))
+        ttk.Label(controls, text="Maximum targets per batch:").grid(
+            row=3, column=0, sticky="w",
+        )
+        ttk.Spinbox(
+            controls, from_=1, to=100, width=5, textvariable=fingerprint_limit,
+        ).grid(row=3, column=0, sticky="w", padx=(170, 0))
+        ttk.Button(
+            controls, text="Cancel fingerprint generation",
+            command=self._monitor_fingerprint_cancel.set,
+        ).grid(row=3, column=0, sticky="w", padx=(240, 0))
 
         def close_workspace() -> None:
             state["dialog"] = None
@@ -4525,18 +4632,27 @@ class TextureDatabaseApp:
                 break
             self._monitor_activity.append((event, "Pending recognition"))
             self._monitor_pending_events.append(event)
+            if event.kind == "created":
+                self._monitor_counts["created"] += 1
+            elif event.kind in ("modified", "renamed"):
+                self._monitor_counts["changed"] += 1
+            elif event.kind == "removed":
+                self._monitor_counts["missing"] += 1
 
         if not self._monitor_capture_active and self._monitor_pending_events and not self._scan_active:
             batch: list[MonitorEvent] = []
             while self._monitor_pending_events and len(batch) < 32:
                 batch.append(self._monitor_pending_events.popleft())
             self._monitor_capture_active = True
+            self._monitor_capture_cancel.clear()
 
             def capture() -> None:
                 spool = tempfile.TemporaryFile(mode="w+t", encoding="utf-8")
                 errors: list[str] = []
                 scanned_events = []
                 for event in batch:
+                    if self._monitor_capture_cancel.is_set():
+                        break
                     if event.kind == "removed":
                         continue
                     try:
@@ -4558,12 +4674,17 @@ class TextureDatabaseApp:
                         errors.append(f"{event.path}: {error}")
                         if "still being written" in str(error):
                             self._directory_monitor.retry(event)
+                if self._monitor_capture_cancel.is_set():
+                    spool.close()
+                    self._monitor_capture_active = False
+                    return
                 spool.seek(0)
                 self._monitor_capture_results.put((spool, scanned_events, errors))
 
-            threading.Thread(
+            self._monitor_capture_thread = threading.Thread(
                 target=capture, name="pcsx2-monitor-recognition", daemon=True,
-            ).start()
+            )
+            self._monitor_capture_thread.start()
 
         try:
             spool, scanned_events, errors = self._monitor_capture_results.get_nowait()
@@ -4574,6 +4695,7 @@ class TextureDatabaseApp:
         if spool is not None:
             self._monitor_capture_active = False
             for error in errors:
+                self._monitor_error_status = error
                 self.status.set(f"Monitoring read warning: {error}")
             if scanned_events and not self._scan_active:
                 self._monitor_import_batch = scanned_events
@@ -4582,10 +4704,35 @@ class TextureDatabaseApp:
                 self._scan_cancel_event = threading.Event()
                 self._scan_integration_results = queue.Queue()
                 self._scan_integration_progress = queue.Queue(maxsize=1)
-                self._start_scan_integration(spool, len(errors))
+                self._start_scan_integration(spool, len(errors), quiet=True)
                 self.root.after(100, self._poll_scan_result)
             else:
                 spool.close()
+
+        fingerprint_progress = None
+        while True:
+            try:
+                fingerprint_progress = self._monitor_fingerprint_progress.get_nowait()
+            except queue.Empty:
+                break
+        if fingerprint_progress is not None:
+            processed, fingerprinted, skipped = fingerprint_progress
+            self._monitor_fingerprint_status = (
+                f"processing {processed}, generated {fingerprinted}, skipped {skipped}"
+            )
+        try:
+            fingerprint_result, fingerprint_error = self._monitor_fingerprint_result.get_nowait()
+        except queue.Empty:
+            fingerprint_result = fingerprint_error = None
+        else:
+            self._monitor_fingerprint_active = False
+            if fingerprint_error:
+                self._monitor_fingerprint_status = f"error: {fingerprint_error}"
+            else:
+                self._monitor_fingerprint_status = (
+                    "canceled" if fingerprint_result.get("cancelled")
+                    else f"complete · {fingerprint_result.get('fingerprinted', 0)} generated"
+                )
 
         if state and state.get("dialog") is not None:
             try:
@@ -4638,10 +4785,25 @@ class TextureDatabaseApp:
                             f"queue {self._directory_monitor.events.qsize()}/"
                             f"{self._directory_monitor.events.maxsize} · "
                             f"missed/retried {self._directory_monitor.dropped_events} · "
-                            f"review pending {'yes' if self._monitor_pending_review else 'no'}"
+                            f"new {self._monitor_counts['created']} · "
+                            f"recognized {self._monitor_counts['recognized']} · "
+                            f"undocumented {self._monitor_counts['undocumented']} · "
+                            f"ambiguous {self._monitor_counts['ambiguous']} · "
+                            f"changed {self._monitor_counts['changed']} · "
+                            f"missing {self._monitor_counts['missing']} · "
+                            f"pending {len(self._monitor_pending_events) + int(self._monitor_capture_active)} · "
+                            f"reviews pending {len(self._monitor_pending_reviews)}"
                             + (
                                 f" · error: {self._directory_monitor.last_error}"
                                 if self._directory_monitor.last_error else ""
+                            )
+                            + (
+                                f" · file warning: {self._monitor_error_status}"
+                                if self._monitor_error_status else ""
+                            )
+                            + (
+                                f" · fingerprints: {self._monitor_fingerprint_status}"
+                                if self._monitor_fingerprint_status else ""
                             )
                         )
                     )
@@ -4651,6 +4813,7 @@ class TextureDatabaseApp:
         if (
             self._directory_monitor.running or self._monitor_pending_events
             or self._monitor_capture_active or not self._monitor_capture_results.empty()
+            or self._monitor_fingerprint_active
         ):
             self._schedule_monitor_poll()
 
@@ -4677,9 +4840,9 @@ class TextureDatabaseApp:
             self.on_select()
             return
         if self._monitor_pending_review:
-            filename = self._monitor_pending_review
-            self._monitor_pending_review = None
-            self._show_scan_review_dialog(filename)
+            filename = self._take_monitor_review()
+            if filename:
+                self._show_scan_review_dialog(filename)
 
     def open_texture_coverage(self) -> None:
         database = self._active_sqlite_catalog()
@@ -4707,7 +4870,12 @@ class TextureDatabaseApp:
         filter_kind = tk.StringVar(value="All classifications")
         value_var = tk.StringVar()
         missing_only = tk.BooleanVar(value=False)
-        page = {"offset": 0, "total": 0, "records": []}
+        page = {
+            "offset": 0, "total": 0, "records": [], "generation": 0,
+            "query_pending": False, "query_results": queue.Queue(maxsize=1),
+            "poll_after": None, "closed": False,
+        }
+        self._coverage_queries.append(page)
         row_ids: dict[str, str] = {}
         header = ttk.Frame(dialog, padding=10)
         header.grid(row=0, column=0, sticky="ew")
@@ -4748,13 +4916,17 @@ class TextureDatabaseApp:
         table_frame.columnconfigure(0, weight=1)
         table = ttk.Treeview(
             table_frame,
-            columns=("game", "target", "original", "replacement", "versions", "documentation"),
-            show="headings", selectmode="browse",
+            columns=(
+                "game", "target", "original", "replacement", "versions",
+                "documentation", "associations",
+            ),
+            show="headings", selectmode="extended",
         )
         for column, title, width in (
             ("game", "Game / release", 250), ("target", "Replacement target", 260),
             ("original", "Originals", 90), ("replacement", "Replacements", 105),
             ("versions", "Missing versions", 110), ("documentation", "Documentation", 130),
+            ("associations", "Entity usage associations", 260),
         ):
             table.heading(column, text=title)
             table.column(column, width=width, minwidth=70, stretch=column == "target")
@@ -4836,32 +5008,38 @@ class TextureDatabaseApp:
                 state="readonly" if values else "disabled",
             )
 
-        def refresh_summary() -> None:
-            try:
-                metrics = database.coverage_summary(**selected_filters())
-                summary_text.set(
-                    f"{metrics['targets_with_replacements']} of {metrics['target_count']} "
-                    f"known target identities have locally available replacement images · "
-                    f"{metrics['known_original_targets']} targets have local original-dump history, "
-                    f"{metrics['available_original_targets']} have available originals · "
-                    f"{metrics['targets_without_replacements']} lack available replacements · "
-                    f"{metrics['replacements_without_original_target']} replacement targets lack "
-                    f"a recognized original · {metrics['targets_with_multiple_replacements']} "
-                    f"have multiple replacement versions · {metrics['documented_targets']} "
-                    f"documented / {metrics['undocumented_targets']} undocumented. "
-                    "These counts cover known catalog targets, not every texture in a game; "
-                    "a file existing here does not prove PCSX2 loaded it."
-                )
-            except (ValueError, sqlite3.Error) as error:
-                summary_text.set(f"Coverage query unavailable: {error}")
+        def display_summary(metrics: dict[str, int]) -> None:
+            summary_text.set(
+                f"{metrics['targets_with_replacements']} of {metrics['target_count']} "
+                f"known target identities have locally available replacement images · "
+                f"{metrics['known_original_targets']} targets have local original-dump history, "
+                f"{metrics['available_original_targets']} have available originals · "
+                f"{metrics['targets_without_replacements']} lack available replacements · "
+                f"{metrics['replacements_without_original_target']} replacement targets lack "
+                f"a recognized original · {metrics['targets_with_multiple_replacements']} "
+                f"have multiple replacement versions · {metrics['documented_targets']} "
+                f"documented / {metrics['undocumented_targets']} undocumented. "
+                "These counts cover known catalog targets, not every texture in a game; "
+                "a file existing here does not prove PCSX2 loaded it."
+            )
 
-        def refresh_page(reset: bool = False) -> None:
-            if reset:
-                page["offset"] = 0
+        def schedule_coverage_poll() -> None:
+            if not page["closed"] and page["poll_after"] is None:
+                page["poll_after"] = self.root.after(100, poll_coverage)
+
+        def poll_coverage() -> None:
+            page["poll_after"] = None
             try:
-                records, total = database.coverage_page(
-                    limit=100, offset=page["offset"], **selected_filters(),
+                generation, records, total, metrics, error = (
+                    page["query_results"].get_nowait()
                 )
+            except queue.Empty:
+                generation = None
+            if generation is not None and generation == page["generation"]:
+                page["query_pending"] = False
+                if error is not None:
+                    summary_text.set(f"Coverage query unavailable: {error}")
+                    return
                 page["records"], page["total"] = records, total
                 row_ids.clear()
                 for child in table.get_children():
@@ -4880,6 +5058,7 @@ class TextureDatabaseApp:
                             f"{record['replacement_version_count']} known",
                             record["missing_version_count"],
                             "Documented" if record["documented"] else "Needs review",
+                            record.get("usage_associations") or "",
                         ),
                     )
                     row_ids[iid] = record["texture_id"]
@@ -4887,9 +5066,46 @@ class TextureDatabaseApp:
                     text=f"Page {page['offset'] // 100 + 1} of "
                     f"{max(1, (total + 99) // 100)} · {total} targets"
                 )
-                refresh_summary()
-            except (ValueError, sqlite3.Error) as error:
-                summary_text.set(f"Coverage page unavailable: {error}")
+                display_summary(metrics)
+            if page["query_pending"] and not page["closed"]:
+                schedule_coverage_poll()
+
+        def refresh_page(reset: bool = False) -> None:
+            if reset:
+                page["offset"] = 0
+            page["generation"] += 1
+            generation = page["generation"]
+            page["query_pending"] = True
+            filters = selected_filters()
+            offset = page["offset"]
+            summary_text.set("Calculating paginated coverage in the background…")
+
+            def worker() -> None:
+                try:
+                    with SQLiteCatalog(database.filename) as worker_catalog:
+                        records, total = worker_catalog.coverage_page(
+                            limit=100, offset=offset, **filters,
+                        )
+                        metrics = worker_catalog.coverage_summary(**filters)
+                    outcome = (generation, records, total, metrics, None)
+                except Exception as error:
+                    outcome = (generation, [], 0, {}, error)
+                try:
+                    page["query_results"].put_nowait(outcome)
+                except queue.Full:
+                    try:
+                        page["query_results"].get_nowait()
+                    except queue.Empty:
+                        pass
+                    try:
+                        page["query_results"].put_nowait(outcome)
+                    except queue.Full:
+                        pass
+
+            threading.Thread(
+                target=worker, name="texture-coverage-query", daemon=True,
+            ).start()
+            schedule_coverage_poll()
 
         def change_page(delta: int) -> None:
             next_offset = page["offset"] + delta * 100
@@ -4926,17 +5142,42 @@ class TextureDatabaseApp:
             command=lambda: self._export_texture_coverage(database, selected_filters(), dialog),
         ).grid(row=1, column=1, sticky="w", pady=(7, 0))
         ttk.Button(
+            footer, text="Export selected targets…",
+            command=lambda: self._export_texture_coverage(
+                database, selected_filters(), dialog,
+                selected_records=[
+                    record for record in page["records"]
+                    if record["texture_id"] in {
+                        row_ids.get(iid) for iid in table.selection()
+                    }
+                ],
+            ),
+        ).grid(row=2, column=0, sticky="w", pady=(7, 0))
+        ttk.Button(
             footer, text="Open missing-replacement gallery",
             command=lambda: (missing_only.set(True), refresh_page(reset=True)),
         ).grid(row=1, column=2, sticky="e", pady=(7, 0))
         filter_picker.bind("<<ComboboxSelected>>", refresh_filter_values)
         game_picker.bind("<<ComboboxSelected>>", lambda _event: refresh_page(reset=True))
         search_var.trace_add("write", lambda *_args: None)
+        def close_coverage() -> None:
+            page["closed"] = True
+            if page in self._coverage_queries:
+                self._coverage_queries.remove(page)
+            if page["poll_after"] is not None:
+                try:
+                    self.root.after_cancel(page["poll_after"])
+                except tk.TclError:
+                    pass
+            dialog.destroy()
+
+        dialog.protocol("WM_DELETE_WINDOW", close_coverage)
         refresh_filter_values()
         refresh_page(reset=True)
 
     def _export_texture_coverage(
         self, database: SQLiteCatalog, filters: dict[str, Any], parent: Any,
+        *, selected_records: list[dict[str, Any]] | None = None,
     ) -> None:
         filename = filedialog.asksaveasfilename(
             parent=parent, title="Export metadata-only coverage report",
@@ -4945,17 +5186,49 @@ class TextureDatabaseApp:
         if not filename:
             return
         try:
-            metrics = database.coverage_summary(**filters)
-            records = []
-            offset = 0
-            while True:
-                page_rows, total = database.coverage_page(
-                    limit=500, offset=offset, **filters,
-                )
-                records.extend(page_rows)
-                offset += len(page_rows)
-                if not page_rows or offset >= total:
-                    break
+            if selected_records is not None:
+                if not selected_records:
+                    raise ValueError("Select one or more target rows to export.")
+                records = selected_records
+                metrics = {
+                    "target_count": len(records),
+                    "documented_targets": sum(bool(row["documented"]) for row in records),
+                    "undocumented_targets": sum(not bool(row["documented"]) for row in records),
+                    "known_original_targets": sum(
+                        row["original_version_count"] > 0 for row in records
+                    ),
+                    "available_original_targets": sum(
+                        row["available_original_version_count"] > 0 for row in records
+                    ),
+                    "targets_with_replacements": sum(
+                        row["available_replacement_version_count"] > 0 for row in records
+                    ),
+                    "targets_without_replacements": sum(
+                        row["available_replacement_version_count"] == 0 for row in records
+                    ),
+                    "replacements_without_original_target": sum(
+                        row["available_replacement_version_count"] > 0
+                        and row["original_version_count"] == 0 for row in records
+                    ),
+                    "targets_with_missing_versions": sum(
+                        row["missing_version_count"] > 0 for row in records
+                    ),
+                    "targets_with_multiple_replacements": sum(
+                        row["available_replacement_version_count"] > 1 for row in records
+                    ),
+                }
+            else:
+                metrics = database.coverage_summary(**filters)
+                records = []
+                offset = 0
+                while True:
+                    page_rows, total = database.coverage_page(
+                        limit=500, offset=offset, **filters,
+                    )
+                    records.extend(page_rows)
+                    offset += len(page_rows)
+                    if not page_rows or offset >= total:
+                        break
             payload = {
                 "format": "ps2-texture-target-coverage-v1",
                 "scope_note": (
@@ -10757,7 +11030,9 @@ class TextureDatabaseApp:
             except tk.TclError:
                 pass
 
-    def _start_scan_integration(self, spool: Any, skipped: int) -> None:
+    def _start_scan_integration(
+        self, spool: Any, skipped: int, *, quiet: bool = False,
+    ) -> None:
         database = self._active_sqlite_catalog()
         self._scan_phase = "integrating"
         if database is None:
@@ -10770,7 +11045,8 @@ class TextureDatabaseApp:
             prefix="ps2tdb-scan-review-", suffix=".sqlite"
         )
         os.close(descriptor)
-        self._show_scan_integration_progress()
+        if not quiet:
+            self._show_scan_integration_progress()
         worker = threading.Thread(
             target=self._scan_integration_worker,
             args=(spool, skipped, database.filename, review_path),
@@ -10925,10 +11201,15 @@ class TextureDatabaseApp:
             )
         if review_filename and result.total_scanned:
             if quiet:
-                self._monitor_pending_review = review_filename
+                self._monitor_pending_reviews.append(review_filename)
+                if self._monitor_pending_review is None:
+                    self._monitor_pending_review = review_filename
             else:
                 self._show_scan_review_dialog(review_filename)
         if quiet and self._monitor_import_batch:
+            self._monitor_counts["recognized"] += result.recognized
+            self._monitor_counts["undocumented"] += result.imported
+            self._monitor_counts["ambiguous"] += result.ambiguous
             event = self._monitor_import_batch[-1]
             self._monitor_activity.append((
                 event,
@@ -10936,6 +11217,59 @@ class TextureDatabaseApp:
                 f"ambiguous {result.ambiguous}; versions {result.versions_added}",
             ))
             self._monitor_import_batch = None
+            workspace = self._monitor_workspace or {}
+            auto_fingerprint = workspace.get("auto_fingerprint")
+            if auto_fingerprint is not None and auto_fingerprint.get():
+                try:
+                    limit = max(1, min(100, int(workspace["fingerprint_limit"].get())))
+                except (KeyError, TypeError, ValueError):
+                    limit = 20
+                texture_ids = list(dict.fromkeys(
+                    decision.texture_id for decision in result.decisions
+                    if decision.action in ("recognized", "imported")
+                    and decision.texture_id
+                ))[:limit]
+                if texture_ids:
+                    self._start_monitor_fingerprint(database.filename, texture_ids)
+
+    def _start_monitor_fingerprint(
+        self, database_filename: str | Path, texture_ids: list[str],
+    ) -> None:
+        if self._monitor_fingerprint_active:
+            return
+        self._monitor_fingerprint_active = True
+        self._monitor_fingerprint_cancel.clear()
+
+        def progress(processed: int, fingerprinted: int, skipped: int) -> None:
+            values = (processed, fingerprinted, skipped)
+            try:
+                self._monitor_fingerprint_progress.put_nowait(values)
+            except queue.Full:
+                try:
+                    self._monitor_fingerprint_progress.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    self._monitor_fingerprint_progress.put_nowait(values)
+                except queue.Full:
+                    pass
+
+        def worker() -> None:
+            try:
+                with SQLiteCatalog(database_filename) as worker_catalog:
+                    result = worker_catalog.generate_missing_fingerprints(
+                        texture_ids=texture_ids, batch_size=10,
+                        cancel_check=self._monitor_fingerprint_cancel,
+                        progress=progress,
+                    )
+                self._monitor_fingerprint_result.put((result, None))
+            except Exception as error:
+                self._monitor_fingerprint_result.put((None, error))
+
+        threading.Thread(
+            target=worker, name="pcsx2-monitor-fingerprints", daemon=True,
+        ).start()
+        self._schedule_monitor_poll()
 
     def _poll_scan_result(self) -> None:
         if getattr(self, "_scan_phase", "") == "integrating":

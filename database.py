@@ -2762,7 +2762,21 @@ class SQLiteCatalog:
             parameters,
         ).fetchone()[0])
         rows = self.connection.execute(
-            self._coverage_cte() + """ SELECT c.* FROM target_coverage c""" + where +
+            self._coverage_cte() + """ SELECT c.*,
+                (SELECT group_concat(usage_label,'; ') FROM (
+                    SELECT DISTINCT e.name || ' · ' || r.name ||
+                           CASE WHEN ea.usage_context='' THEN ''
+                                ELSE ' · ' || ea.usage_context END AS usage_label
+                    FROM textures ut
+                    JOIN texture_entity_associations ea ON ea.texture_id=ut.id
+                    JOIN entities e ON e.id=ea.entity_id
+                    JOIN texture_roles r ON r.id=ea.role_id
+                    WHERE ut.game_id=c.game_id
+                      AND ut.pcsx2_identifier=c.pcsx2_identifier COLLATE NOCASE
+                      AND ut.pcsx2_filename=c.pcsx2_filename COLLATE NOCASE
+                    ORDER BY usage_label COLLATE NOCASE LIMIT 100
+                )) AS usage_associations
+                FROM target_coverage c""" + where +
             """ ORDER BY c.game COLLATE NOCASE,c.game_serial COLLATE NOCASE,
                         c.pcsx2_identifier COLLATE NOCASE,c.pcsx2_filename COLLATE NOCASE,
                         c.texture_id LIMIT ? OFFSET ?""",

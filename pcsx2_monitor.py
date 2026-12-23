@@ -252,11 +252,16 @@ class DirectoryMonitor:
         if self._paused.is_set():
             return 0
         enqueued = 0
+        errors: list[str] = []
         with self._lock:
             directories = tuple(self._directories)
         for directory in directories:
             root = Path(directory.root)
-            current = self._walk(root)
+            if not root.is_dir():
+                errors.append(f"Monitored directory is unavailable: {directory.root}")
+                current = {}
+            else:
+                current = self._walk(root)
             previous = self._snapshots.get(directory.root, {})
             previous_by_inode: dict[int, str] = {}
             for old_path, signature in previous.items():
@@ -310,7 +315,7 @@ class DirectoryMonitor:
                     enqueued += 1
             self._snapshots[directory.root] = current
         self.poll_count += 1
-        self._last_error = ""
+        self._last_error = "; ".join(errors)
         return enqueued
 
     def _run(self) -> None:

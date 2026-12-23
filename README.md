@@ -448,6 +448,44 @@ overwrite backups are stored below
 local absolute paths; do not share that internal journal directory. Community
 contributions remain metadata-only and omit these paths and image bytes.
 
+## Live PCSX2 texture monitoring and coverage
+
+Use **Browse → Live PCSX2 monitoring** to add local dump or replacement
+directories and explicitly associate each with a catalog game release. Start,
+pause, resume, stop, and reconcile polling from the workspace. The dependency-
+free monitor checks file metadata once per second, waits for two stable polls,
+and queues at most 256 pending filesystem events; if a burst exceeds that
+queue, reconciliation retries the remaining changed signatures. Only supported
+texture-image files are monitored. A newly stable file is scanned once per
+changed file signature and sent through existing serial, release, replacement
+identity, and documentation-review handling. Uncertain matches are not
+accepted based on visual similarity. Optional fingerprint generation is off by
+default and capped at 100 target identities per batch, using ten-file database
+batches.
+
+Monitoring reads only the user-selected filesystem directories. It does not
+inspect a running PCSX2 process, read emulator memory, install plugins, or
+modify, rename, or delete monitored files. A recognized serial in a folder is
+used as evidence and conflicting serials require review; the selected catalog
+release remains an explicit association. Directory selections are stored in
+the local application configuration and are not included in community
+contributions. Monitoring is polling rather than native OS event watching, so
+detection latency depends on the polling interval and large trees require
+periodic full directory walks. This is synthetic/local filesystem monitoring;
+it does not assert compatibility with a PCSX2 dump workflow or verify that the
+emulator loaded a replacement.
+
+Use **Browse → Replacement coverage** to inspect distinct game/release and
+replacement-target identities, their locally available original and
+replacement versions, missing local versions, documentation state, and
+multiple replacement versions. Entity descendants and category descendants,
+roles, usage contexts, virtual folders, tags, games, and text search can filter
+the paginated results. Coverage reports contain target identifiers and
+classification metadata only, not local paths or image data. Counts describe
+known catalog targets and locally observed dump files; they are not a claim of
+complete game-texture coverage. An available replacement file also does not
+prove that PCSX2 loaded or used it.
+
 Atlas-region similarity searches cap candidate groups at 5,000 by default.
 When a result reports `candidates_truncated: true`, its
 `candidate_search_notice` says the results are not exhaustive; increase the

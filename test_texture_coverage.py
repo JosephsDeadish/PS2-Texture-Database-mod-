@@ -140,6 +140,7 @@ class TextureCoverageTests(unittest.TestCase):
             self.assertEqual(total, 1, filters)
             self.assertEqual([row["texture_id"] for row in rows],
                              ["target-with-associations"], filters)
+            self.assertIn("Temple", rows[0]["usage_associations"])
 
 
 if __name__ == "__main__":
