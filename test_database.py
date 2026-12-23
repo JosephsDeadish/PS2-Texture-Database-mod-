@@ -369,6 +369,43 @@ class SQLiteCatalogTests(unittest.TestCase):
             ["catalog.sqlite", "scoped-cancel.ps2tdb.json"],
         )
 
+    def test_scoped_manifest_export_uses_one_snapshot_during_copy(self):
+        destination = Path(self.temporary.name) / "scoped-snapshot.ps2tdb.json"
+        writer_ran = False
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([self.record(id="scoped-snapshot-original")])
+
+            def write_during_copy(update):
+                nonlocal writer_ran
+                if update["phase"] == "snapshot" and not writer_ran:
+                    writer_ran = True
+                    with SQLiteCatalog(self.path) as concurrent:
+                        concurrent.import_records([
+                            self.record(
+                                id="scoped-snapshot-concurrent",
+                                game="Concurrent Game",
+                                game_serial="SLUS-99999",
+                                file_name="concurrent.png",
+                                pcsx2_identifier="concurrent",
+                                path="",
+                            )
+                        ])
+
+            self.assertEqual(
+                catalog.export_manifest(
+                    destination,
+                    texture_ids=("scoped-snapshot-original",),
+                    progress_callback=write_during_copy,
+                ),
+                1,
+            )
+
+        manifest = json.loads(destination.read_text(encoding="utf-8"))
+        self.assertEqual(
+            [item["id"] for item in manifest["textures"]],
+            ["scoped-snapshot-original"],
+        )
+
     def test_scoped_export_keeps_only_associated_entities_and_ancestors(self):
         sqlite_export = Path(self.temporary.name) / "scoped.sqlite"
         manifest = Path(self.temporary.name) / "scoped.json"
@@ -550,32 +587,36 @@ class SQLiteCatalogTests(unittest.TestCase):
                 self.record(id="unselected", file_name="other.png",
                             pcsx2_identifier="different", description="private staged data"),
             ])
-            backup = catalog.backup_to
+            populate = catalog._populate_scoped_export
 
-            def failing_backup(filename):
+            def failing_population(filename, **kwargs):
                 staged = Path(filename)
                 observed_directories.append(staged.parent)
                 self.assertNotEqual(staged.parent.parent, destination.parent)
                 if os.name == "posix":
                     self.assertEqual(stat.S_IMODE(staged.parent.stat().st_mode), 0o700)
-                backup(staged)
+                populate(staged, **kwargs)
                 self.assertTrue(staged.exists())
-                raise RuntimeError("interrupted backup")
+                raise RuntimeError("interrupted scoped export")
 
-            with patch.object(catalog, "backup_to", side_effect=failing_backup):
-                with self.assertRaisesRegex(RuntimeError, "interrupted backup"):
+            with patch.object(
+                catalog, "backup_to", side_effect=AssertionError("full backup used")
+            ), patch.object(
+                catalog, "_populate_scoped_export", side_effect=failing_population
+            ):
+                with self.assertRaisesRegex(RuntimeError, "interrupted scoped export"):
                     catalog.export_subset(destination, texture_ids=["selected"])
             self.assertEqual(destination.read_bytes(), b"existing destination")
             self.assertEqual(catalog.table_count("textures"), 2)
             self.assertEqual(len(observed_directories), 1)
             self.assertFalse(observed_directories[0].exists())
 
-            def successful_backup(filename):
+            def successful_population(filename, **kwargs):
                 staged = Path(filename)
                 observed_directories.append(staged.parent)
                 if os.name == "posix":
                     self.assertEqual(stat.S_IMODE(staged.parent.stat().st_mode), 0o700)
-                backup(staged)
+                populate(staged, **kwargs)
 
             failed_publications = []
 
@@ -583,7 +624,9 @@ class SQLiteCatalogTests(unittest.TestCase):
                 failed_publications.append(Path(source))
                 raise OSError("publication failed")
 
-            with patch.object(catalog, "backup_to", side_effect=successful_backup), \
+            with patch.object(catalog, "backup_to", side_effect=AssertionError("full backup used")), \
+                    patch.object(catalog, "_populate_scoped_export",
+                                 side_effect=successful_population), \
                     patch("database.os.replace", side_effect=failing_replace):
                 with self.assertRaisesRegex(OSError, "publication failed"):
                     catalog.export_subset(destination, texture_ids=["selected"])
@@ -604,7 +647,9 @@ class SQLiteCatalogTests(unittest.TestCase):
                 published.append(staged)
                 replace(source, target)
 
-            with patch.object(catalog, "backup_to", side_effect=successful_backup), \
+            with patch.object(catalog, "backup_to", side_effect=AssertionError("full backup used")), \
+                    patch.object(catalog, "_populate_scoped_export",
+                                 side_effect=successful_population), \
                     patch("database.os.replace", side_effect=checked_replace):
                 self.assertEqual(catalog.export_subset(destination, texture_ids=["selected"]), 1)
             self.assertFalse(observed_directories[-1].exists())

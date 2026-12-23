@@ -11088,6 +11088,333 @@ class SQLiteCatalog:
                 temporary.unlink(missing_ok=True)
         return count
 
+    def _populate_scoped_export(
+        self,
+        filename: Path,
+        *,
+        game_identities: tuple[tuple[str, str], ...],
+        texture_ids: tuple[str, ...],
+        folders: tuple[str, ...],
+        entity_ids: tuple[str, ...],
+        include_nested_entities: bool,
+        include_related_entities: bool,
+        progress_callback: Any,
+        cancel_event: Any,
+    ) -> None:
+        """Create a snapshot containing only selected textures and their metadata."""
+        staged = SQLiteCatalog(filename, enable_fts=self._enable_fts)
+        savepoint = f"scoped_export_{uuid.uuid4().hex}"
+        savepoint_created = False
+        temp_tables = (
+            "scoped_export_ids", "scoped_export_entities",
+            "scoped_export_games", "scoped_export_folders",
+        )
+        try:
+            staged.connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            staged.connection.execute("PRAGMA journal_mode=DELETE")
+            staged.connection.execute("BEGIN")
+            staged.connection.execute("PRAGMA defer_foreign_keys=ON")
+            self.connection.execute(f"SAVEPOINT {savepoint}")
+            savepoint_created = True
+            self.connection.execute("PRAGMA defer_foreign_keys=ON")
+            for table, definition in (
+                ("scoped_export_ids", "id TEXT PRIMARY KEY"),
+                ("scoped_export_entities", "id TEXT PRIMARY KEY"),
+                ("scoped_export_games", "kind TEXT NOT NULL, value TEXT NOT NULL"),
+                ("scoped_export_folders", "name TEXT NOT NULL"),
+            ):
+                self.connection.execute(
+                    f"CREATE TEMP TABLE {table}({definition})"
+                )
+            self.connection.executemany(
+                "INSERT OR IGNORE INTO scoped_export_ids(id) VALUES (?)",
+                ((item,) for item in texture_ids),
+            )
+            self.connection.executemany(
+                "INSERT OR IGNORE INTO scoped_export_entities(id) VALUES (?)",
+                ((item,) for item in entity_ids),
+            )
+            for kind, value in game_identities:
+                if kind not in ("serial", "name"):
+                    raise ValueError("Invalid game identity.")
+                self.connection.execute(
+                    "INSERT INTO scoped_export_games(kind,value) VALUES (?,?)",
+                    (kind, value),
+                )
+            self.connection.executemany(
+                "INSERT INTO scoped_export_folders(name) VALUES (?)",
+                ((item,) for item in folders),
+            )
+            unknown = self.connection.execute(
+                """SELECT id FROM scoped_export_entities s
+                   WHERE NOT EXISTS(SELECT 1 FROM main.entities e WHERE e.id=s.id)
+                   LIMIT 1"""
+            ).fetchone()
+            if unknown:
+                raise ValueError(f"Unknown entity selected for export: {unknown['id']}.")
+
+            if include_nested_entities:
+                self.connection.execute(
+                    """WITH RECURSIVE nested(id) AS (
+                           SELECT id FROM scoped_export_entities
+                           UNION
+                           SELECT r.source_entity_id
+                           FROM main.entity_relationships r JOIN nested n
+                             ON r.target_entity_id=n.id
+                           JOIN main.entity_relation_types rt
+                             ON rt.name=r.relation_type
+                           WHERE rt.hierarchical=1
+                       )
+                       INSERT OR IGNORE INTO scoped_export_entities
+                       SELECT id FROM nested"""
+                )
+            if include_related_entities:
+                self.connection.execute(
+                    """WITH RECURSIVE related(id) AS (
+                           SELECT id FROM scoped_export_entities
+                           UNION
+                           SELECT CASE WHEN r.source_entity_id=related.id
+                                       THEN r.target_entity_id
+                                       ELSE r.source_entity_id END
+                           FROM main.entity_relationships r JOIN related
+                             ON r.source_entity_id=related.id
+                             OR r.target_entity_id=related.id
+                       )
+                       INSERT OR IGNORE INTO scoped_export_entities
+                       SELECT id FROM related"""
+                )
+
+            self.connection.execute(
+                """INSERT OR IGNORE INTO scoped_export_ids
+                   SELECT t.id
+                   FROM main.textures t JOIN main.games g ON g.id=t.game_id
+                   WHERE EXISTS(
+                           SELECT 1 FROM scoped_export_games sg
+                           WHERE (sg.kind='serial' AND g.disc_serial=sg.value)
+                              OR (sg.kind='name' AND g.disc_serial='' AND g.title=sg.value)
+                       )
+                      OR EXISTS(
+                           SELECT 1 FROM scoped_export_folders sf
+                           WHERE t.folder=sf.name
+                              OR substr(t.folder,1,length(sf.name)+1)=sf.name||'/'
+                       )
+                      OR EXISTS(
+                           SELECT 1 FROM main.texture_entity_associations a
+                           WHERE a.texture_id=t.id
+                             AND a.entity_id IN (SELECT id FROM scoped_export_entities)
+                       )
+                      OR EXISTS(
+                           SELECT 1 FROM main.atlas_regions ar
+                           JOIN main.atlas_region_entities are ON are.region_id=ar.id
+                           WHERE ar.texture_id=t.id
+                             AND are.entity_id IN (SELECT id FROM scoped_export_entities)
+                       )"""
+            )
+            self.connection.execute(
+                """INSERT OR IGNORE INTO scoped_export_entities
+                   SELECT entity_id FROM main.texture_entity_associations
+                   WHERE texture_id IN (SELECT id FROM scoped_export_ids)
+                   UNION
+                   SELECT are.entity_id FROM main.atlas_region_entities are
+                   JOIN main.atlas_regions ar ON ar.id=are.region_id
+                   WHERE ar.texture_id IN (SELECT id FROM scoped_export_ids)"""
+            )
+            self.connection.execute(
+                """WITH RECURSIVE ancestors(id) AS (
+                       SELECT id FROM scoped_export_entities
+                       UNION
+                       SELECT r.target_entity_id
+                       FROM main.entity_relationships r JOIN ancestors a
+                         ON r.source_entity_id=a.id
+                       JOIN main.entity_relation_types rt
+                         ON rt.name=r.relation_type
+                       WHERE rt.hierarchical=1
+                   )
+                   INSERT OR IGNORE INTO scoped_export_entities
+                   SELECT id FROM ancestors"""
+            )
+
+            copy_step = 0
+
+            def copy_rows(
+                table: str, where: str = "1", *, replace_existing: bool = False
+            ) -> None:
+                nonlocal copy_step
+                columns = [
+                    row["name"] for row in self.connection.execute(
+                        f"PRAGMA main.table_info('{table}')"
+                    )
+                ]
+                if not columns:
+                    return
+                quoted = ",".join(f'"{column}"' for column in columns)
+                conflict = "OR REPLACE" if replace_existing else "OR IGNORE"
+                cursor = self.connection.execute(
+                    f"""SELECT {quoted} FROM main."{table}" WHERE {where}"""
+                )
+                copy_step += 1
+                insert = (
+                    f"""INSERT {conflict} INTO "{table}" ({quoted})
+                        VALUES ({','.join('?' for _ in columns)})"""
+                )
+                while True:
+                    self._check_export_cancelled(cancel_event)
+                    batch = cursor.fetchmany(512)
+                    if not batch:
+                        break
+                    staged.connection.executemany(insert, (tuple(row) for row in batch))
+                    self._report_export_progress(
+                        progress_callback, "snapshot", copy_step
+                    )
+
+            self._check_export_cancelled(cancel_event)
+            self._report_export_progress(progress_callback, "snapshot", 0, 1)
+            self.connection.execute("PRAGMA defer_foreign_keys=ON")
+
+            copy_rows("catalog_metadata", replace_existing=True)
+            for table in (
+                "entity_types", "texture_roles",
+                "entity_relation_types", "categories", "contributors",
+            ):
+                copy_rows(table)
+            copy_rows(
+                "games",
+                """id IN (SELECT game_id FROM main.textures
+                          WHERE id IN (SELECT id FROM scoped_export_ids))
+                   OR id IN (SELECT eg.game_id FROM main.entity_games eg
+                             WHERE eg.entity_id IN (SELECT id FROM scoped_export_entities))""",
+            )
+            copy_rows(
+                "entities", "id IN (SELECT id FROM scoped_export_entities)"
+            )
+            copy_rows(
+                "textures", "id IN (SELECT id FROM scoped_export_ids)"
+            )
+            copy_rows("folders", """EXISTS(
+                SELECT 1 FROM main.textures t
+                WHERE t.id IN (SELECT id FROM scoped_export_ids)
+                  AND (t.folder=main.folders.name
+                       OR substr(t.folder,1,length(main.folders.name)+1)=main.folders.name||'/')
+            )""")
+            copy_rows(
+                "game_titles",
+                """game_id IN (
+                       SELECT game_id FROM main.textures
+                       WHERE id IN (SELECT id FROM scoped_export_ids)
+                   ) OR game_id IN (
+                       SELECT game_id FROM main.entity_games
+                       WHERE entity_id IN (SELECT id FROM scoped_export_entities)
+                   )""",
+            )
+            copy_rows(
+                "texture_file_versions",
+                "texture_id IN (SELECT id FROM scoped_export_ids)",
+            )
+            copy_rows(
+                "image_fingerprints",
+                """texture_id IN (SELECT id FROM scoped_export_ids)
+                   OR file_version_id IN (
+                       SELECT id FROM main.texture_file_versions
+                       WHERE texture_id IN (SELECT id FROM scoped_export_ids)
+                   )""",
+            )
+            copy_rows(
+                "image_fingerprint_bands",
+                """fingerprint_id IN (
+                       SELECT id FROM main.image_fingerprints
+                       WHERE texture_id IN (SELECT id FROM scoped_export_ids)
+                          OR file_version_id IN (
+                              SELECT id FROM main.texture_file_versions
+                              WHERE texture_id IN (SELECT id FROM scoped_export_ids)
+                          )
+                   )""",
+            )
+            copy_rows(
+                "atlas_regions",
+                "texture_id IN (SELECT id FROM scoped_export_ids)",
+            )
+            copy_rows(
+                "atlas_region_fingerprints",
+                """region_id IN (SELECT id FROM main.atlas_regions
+                                 WHERE texture_id IN (SELECT id FROM scoped_export_ids))""",
+            )
+            copy_rows(
+                "atlas_region_fingerprint_bands",
+                """fingerprint_id IN (
+                       SELECT id FROM main.atlas_region_fingerprints
+                       WHERE region_id IN (
+                           SELECT id FROM main.atlas_regions
+                           WHERE texture_id IN (SELECT id FROM scoped_export_ids)
+                       )
+                   )""",
+            )
+            copy_rows(
+                "visual_assets",
+                """id IN (
+                       SELECT visual_asset_id FROM main.visual_asset_textures
+                       WHERE texture_id IN (SELECT id FROM scoped_export_ids)
+                   )""",
+            )
+
+            for table, where in (
+                ("entity_aliases", "entity_id IN (SELECT id FROM scoped_export_entities)"),
+                ("entity_categories", "entity_id IN (SELECT id FROM scoped_export_entities)"),
+                ("entity_games", "entity_id IN (SELECT id FROM scoped_export_entities)"),
+                ("entity_identity_mappings",
+                 """source_entity_id IN (SELECT id FROM scoped_export_entities)
+                    AND target_entity_id IN (SELECT id FROM scoped_export_entities)"""),
+                ("entity_relationships",
+                 """source_entity_id IN (SELECT id FROM scoped_export_entities)
+                    AND target_entity_id IN (SELECT id FROM scoped_export_entities)"""),
+                ("entity_revisions", "entity_id IN (SELECT id FROM scoped_export_entities)"),
+                ("entity_search_terms", "entity_id IN (SELECT id FROM scoped_export_entities)"),
+                ("record_revisions", "texture_id IN (SELECT id FROM scoped_export_ids)"),
+                ("search_terms", "texture_id IN (SELECT id FROM scoped_export_ids)"),
+                ("texture_hashes", "texture_id IN (SELECT id FROM scoped_export_ids)"),
+                ("texture_categories", "texture_id IN (SELECT id FROM scoped_export_ids)"),
+                ("texture_entity_associations",
+                 "texture_id IN (SELECT id FROM scoped_export_ids)"),
+                ("texture_relationships",
+                 """source_texture_id IN (SELECT id FROM scoped_export_ids)
+                    AND target_texture_id IN (SELECT id FROM scoped_export_ids)"""),
+                ("visual_asset_textures", "texture_id IN (SELECT id FROM scoped_export_ids)"),
+                ("atlas_region_entities",
+                 """region_id IN (SELECT id FROM main.atlas_regions
+                                  WHERE texture_id IN (SELECT id FROM scoped_export_ids))"""),
+                ("atlas_region_categories",
+                 """region_id IN (SELECT id FROM main.atlas_regions
+                                  WHERE texture_id IN (SELECT id FROM scoped_export_ids))"""),
+                ("atlas_region_search_terms",
+                 """region_id IN (SELECT id FROM main.atlas_regions
+                                  WHERE texture_id IN (SELECT id FROM scoped_export_ids))"""),
+                ("atlas_region_revisions",
+                 """region_id IN (SELECT id FROM main.atlas_regions
+                                  WHERE texture_id IN (SELECT id FROM scoped_export_ids))"""),
+            ):
+                copy_rows(table, where)
+            if self.fts5_available:
+                copy_rows(
+                    "texture_search",
+                    "texture_id IN (SELECT id FROM scoped_export_ids)",
+                )
+
+            self._check_export_cancelled(cancel_event)
+            staged.connection.execute("COMMIT")
+            self.connection.execute(f"RELEASE {savepoint}")
+            savepoint_created = False
+            self._report_export_progress(progress_callback, "snapshot", 1, 1)
+        except BaseException:
+            if staged.connection.in_transaction:
+                staged.connection.execute("ROLLBACK")
+            if savepoint_created and self.connection.in_transaction:
+                self.connection.execute(f"ROLLBACK TO {savepoint}")
+                self.connection.execute(f"RELEASE {savepoint}")
+            raise
+        finally:
+            for table in temp_tables:
+                self.connection.execute(f"DROP TABLE IF EXISTS temp.{table}")
+            staged.close()
+
     def export_subset(
         self,
         filename: str | Path,
@@ -11115,13 +11442,17 @@ class SQLiteCatalog:
         with tempfile.TemporaryDirectory(prefix="ps2tdb-subset-") as directory:
             temporary = Path(directory) / "subset.sqlite"
             self._check_export_cancelled(cancel_event)
-            if progress_callback is None and cancel_event is None:
-                self.backup_to(temporary)
-            else:
-                self.backup_to(
-                    temporary, progress_callback=progress_callback,
-                    cancel_event=cancel_event,
-                )
+            self._populate_scoped_export(
+                temporary,
+                game_identities=game_identities,
+                texture_ids=texture_ids,
+                folders=folders,
+                entity_ids=entity_ids,
+                include_nested_entities=include_nested_entities,
+                include_related_entities=include_related_entities,
+                progress_callback=progress_callback,
+                cancel_event=cancel_event,
+            )
             with SQLiteCatalog(temporary) as subset:
                 with subset.transaction() as connection:
                     conditions: list[str] = []

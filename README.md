@@ -98,6 +98,32 @@ in the schema. `export_manifest(...)` writes a versioned, path-redacted JSON
 contribution manifest, including relationships; it can be imported with
 `import_manifest(...)`. No network service is used.
 
+### Temporary space for large imports and exports
+
+Large manifest imports use temporary SQLite storage for parsed JSON arrays
+while building the destination catalog. Keep free space on the system temporary
+filesystem for the input manifest, its import spool, and the new catalog, in
+addition to the source catalog and other existing files. As a practical
+starting estimate, allow at least 1.2 times the sum of those three measured
+sizes; actual spool and catalog sizes depend on metadata and SQLite indexes.
+
+Exports are published atomically, so the new output is staged before replacing
+an existing file. A full manifest export needs roughly one output file's worth
+of additional space beside its destination. Scoped exports stage a SQLite
+catalog containing the selected textures and required metadata, plus the
+manifest output; temporary usage therefore scales with the selection rather
+than requiring a copy of the complete source catalog. A scoped SQLite database
+export briefly holds both its private staged database and the publication copy.
+Check free space on both the system temporary filesystem and the destination
+filesystem, especially when they are on separate volumes.
+
+To estimate requirements for a representative synthetic collection, run
+`python benchmark_sqlite.py --records 1 --manifest-export-records 100000`.
+Its `fresh_import_free_space_recommendation_bytes` uses the measured full
+manifest size, import-spool peak, and restored catalog size with a 20% reserve.
+This is a planning estimate, not a guarantee or a substitute for accounting for
+the current database, existing outputs, and other temporary files.
+
 The SQLite catalog is authoritative for texture browsing, release-aware filters,
 collections, unclassified textures, and paginated universal search across games,
 entities, and textures. The GUI also supports game-library navigation, entity
