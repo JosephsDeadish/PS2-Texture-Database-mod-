@@ -103,6 +103,25 @@ class SQLiteCatalogTests(unittest.TestCase):
             self.assertTrue(versions[0]["is_preferred"])
             self.assertEqual(versions[0]["classification"], "original")
 
+    def test_schema_v12_migration_adds_region_fingerprint_indexes(self):
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([self.record(id="v12-fingerprint")])
+            catalog.connection.execute("DROP TABLE atlas_region_fingerprint_bands")
+            catalog.connection.execute("DROP TABLE atlas_region_fingerprints")
+            catalog.connection.execute("PRAGMA user_version=12")
+        with SQLiteCatalog(self.path) as migrated:
+            self.assertEqual(
+                migrated.connection.execute("PRAGMA user_version").fetchone()[0],
+                SCHEMA_VERSION,
+            )
+            self.assertEqual(
+                migrated.connection.execute(
+                    "SELECT COUNT(*) FROM pragma_index_list('atlas_region_fingerprints') "
+                    "WHERE name='atlas_region_fingerprints_exact_idx'"
+                ).fetchone()[0],
+                1,
+            )
+
     def test_local_file_versions_are_not_exported_with_community_metadata(self):
         source = Path(self.temporary.name) / "private-version.png"
         source.write_bytes(b"texture data")
@@ -2401,6 +2420,155 @@ class SQLiteCatalogTests(unittest.TestCase):
                     reference_width=32, reference_height=16,
                     x=30, y=0, width=4, height=4,
                 )
+
+    def test_atlas_region_fingerprints_are_optional_searchable_and_portable(self):
+        import hashlib
+        import json
+
+        from PIL import Image
+        from image_fingerprints import fingerprint_region_image
+
+        original_path = Path(self.temporary.name) / "region-source.png"
+        with Image.new("RGBA", (64, 48), (22, 80, 140, 180)) as source:
+            for y in range(12, 36):
+                for x in range(10, 34):
+                    source.putpixel((x, y), (x * 3, y * 4, 240 - x, 255))
+            source.save(original_path)
+        digest = hashlib.sha256(original_path.read_bytes()).hexdigest()
+        second_path = Path(self.temporary.name) / "region-source-copy.png"
+        second_path.write_bytes(original_path.read_bytes())
+        second_digest = hashlib.sha256(second_path.read_bytes()).hexdigest()
+
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([
+                self.record(
+                    id="atlas-fingerprint-a", path=str(original_path),
+                    file_sha256=digest, width=64, height=48,
+                ),
+                self.record(
+                    id="atlas-fingerprint-b", game="Different Release",
+                    game_serial="SLUS-54321", pcsx2_identifier="different-target",
+                    file_name="000000000000DCBA.png", path=str(second_path),
+                    file_sha256=second_digest, width=64, height=48,
+                ),
+            ])
+            regions = []
+            for texture_id in ("atlas-fingerprint-a", "atlas-fingerprint-b"):
+                version = catalog.file_versions(texture_id)[0]
+                regions.append(catalog.create_atlas_region(
+                    texture_id,
+                    name="Blue emblem",
+                    reference_width=64, reference_height=48,
+                    x=10, y=12, width=24, height=24,
+                    file_version_id=version["id"],
+                    layout_sha256=version["file_sha256"],
+                ))
+            cancelled = catalog.generate_atlas_region_fingerprints(
+                (regions[0],), cancel_check=lambda: True,
+            )
+            self.assertTrue(cancelled["cancelled"])
+            self.assertEqual(catalog.atlas_region_fingerprints(regions[0]), [])
+
+            generated = catalog.generate_atlas_region_fingerprints(regions)
+            self.assertEqual(generated["fingerprinted"], 2)
+            fingerprints = catalog.atlas_region_fingerprints(regions[0])
+            self.assertEqual(
+                {item["algorithm"] for item in fingerprints},
+                {"rgba_sha256", "rgb_sha256", "alpha_sha256", "phash64", "alpha_phash64"},
+            )
+            self.assertTrue(all(
+                len(item["digest"]) in (16, 64) for item in fingerprints
+            ))
+            repeated = catalog.generate_atlas_region_fingerprints(regions)
+            self.assertEqual(repeated["unchanged"], 2)
+
+            with Image.open(original_path) as source:
+                crop = source.crop((10, 12, 34, 36))
+                try:
+                    query = fingerprint_region_image(crop)
+                finally:
+                    crop.close()
+            search = catalog.search_similar_atlas_regions(query)
+            self.assertEqual(search["total"], 2)
+            self.assertEqual(
+                {item["name"] for item in search["results"]}, {"Blue emblem"},
+            )
+            self.assertEqual(
+                {item["game_serial"] for item in search["results"]},
+                {"SLUS-12345", "SLUS-54321"},
+            )
+            self.assertTrue(all(
+                "Exact RGBA region pixels" in item["evidence"]
+                for item in search["results"]
+            ))
+            perceptual_query = {
+                "fingerprints": [
+                    dict(item) for item in query["fingerprints"]
+                    if item["algorithm"] == "phash64"
+                ],
+            }
+            perceptual_query["fingerprints"][0]["digest"] = format(
+                int(perceptual_query["fingerprints"][0]["digest"], 16) ^ 1, "016x",
+            )
+            perceptual = catalog.search_similar_atlas_regions(
+                perceptual_query, max_hamming=1,
+            )
+            self.assertEqual(perceptual["total"], 2)
+            self.assertTrue(all(
+                any("Perceptual region pattern" in evidence
+                    for evidence in item["evidence"])
+                for item in perceptual["results"]
+            ))
+            filtered = catalog.search_similar_atlas_regions(
+                query, game_serial="SLUS54321", limit=1,
+            )
+            self.assertEqual(filtered["total"], 1)
+            self.assertEqual(
+                filtered["results"][0]["texture_id"], "atlas-fingerprint-b",
+            )
+
+            contribution = Path(self.temporary.name) / "regions.json"
+            catalog.export_manifest(
+                contribution, texture_ids=("atlas-fingerprint-a",),
+            )
+            payload = contribution.read_text(encoding="utf-8")
+            self.assertNotIn(str(original_path), payload)
+            self.assertNotIn("source_file_sha256", payload)
+            self.assertNotIn("thumbnail", payload.casefold())
+            self.assertEqual(
+                len(json.loads(payload)["atlas_region_fingerprints"]), 5,
+            )
+            before_edit = catalog.atlas_region_state(regions[0])
+            catalog.update_atlas_region(regions[0], name="Edited emblem")
+            after_edit = catalog.atlas_region_state(regions[0])
+            catalog.restore_atlas_region_state(
+                regions[0], before_edit, expected_state=after_edit,
+            )
+            self.assertEqual(
+                len(catalog.atlas_region_fingerprints(regions[0])), 5,
+            )
+
+            imported_path = Path(self.temporary.name) / "regions-imported.sqlite"
+            with SQLiteCatalog(imported_path) as imported:
+                imported.import_manifest(contribution)
+                self.assertEqual(
+                    len(imported.atlas_region_fingerprints(regions[0])), 5,
+                )
+                self.assertEqual(
+                    imported.search_similar_atlas_regions(query)["total"], 1,
+                )
+                merged_path = Path(self.temporary.name) / "regions-merged.sqlite"
+                with SQLiteCatalog(merged_path) as merged:
+                    merged.merge_from(imported)
+                    self.assertEqual(
+                        len(merged.atlas_region_fingerprints(regions[0])), 5,
+                    )
+
+            with Image.new("RGBA", (64, 48), (2, 4, 6, 8)) as changed:
+                changed.save(original_path)
+            stale = catalog.generate_atlas_region_fingerprints((regions[0],))
+            self.assertEqual(stale["skipped"], 1)
+            self.assertIn("changed since this version", stale["errors"][0]["error"])
 
 
 if __name__ == "__main__":

@@ -141,6 +141,28 @@ def fingerprint_bytes(data: bytes) -> dict[str, Any]:
     }
 
 
+def fingerprint_region_image(image: Image.Image) -> dict[str, Any]:
+    """Fingerprint a selected crop using v1 image algorithms, without file identity."""
+    if not image.width or not image.height:
+        raise ValueError("A region fingerprint requires non-empty image dimensions.")
+    if image.width * image.height > MAX_FINGERPRINT_PIXELS:
+        raise ValueError("The region exceeds the 16-million-pixel fingerprinting limit.")
+    rgba = image.convert("RGBA")
+    try:
+        encoded = io.BytesIO()
+        rgba.save(encoded, format="PNG")
+        if encoded.tell() > MAX_FINGERPRINT_FILE_BYTES:
+            raise ValueError("The region exceeds the 64 MiB fingerprinting limit.")
+        fingerprint = fingerprint_bytes(encoded.getvalue())
+    finally:
+        rgba.close()
+    fingerprint["fingerprints"] = [
+        item for item in fingerprint["fingerprints"]
+        if item["algorithm"] != "file_sha256"
+    ]
+    return fingerprint
+
+
 def fingerprint_file(path: str | Path) -> dict[str, Any]:
     image_path = Path(path)
     try:

@@ -10,7 +10,7 @@ from typing import Any
 
 from PIL import Image, ImageTk
 import tkinter as tk
-from tkinter import colorchooser, messagebox, simpledialog, ttk
+from tkinter import colorchooser, filedialog, messagebox, simpledialog, ttk
 
 from image_decoding import (
     MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, decode_local_image, inspection_mode_image,
@@ -582,6 +582,7 @@ class AtlasAnnotationWindow:
         *,
         on_change: Any = None,
         highlight_region_id: str | None = None,
+        on_navigate_region: Any = None,
     ) -> None:
         self.parent = parent
         self.database = database
@@ -589,6 +590,7 @@ class AtlasAnnotationWindow:
         self.version = version
         self.on_change = on_change
         self.highlight_region_id = highlight_region_id
+        self.on_navigate_region = on_navigate_region
         self.window = tk.Toplevel(parent)
         self.window.title("Atlas regions")
         self.window.geometry("1120x760")
@@ -632,6 +634,12 @@ class AtlasAnnotationWindow:
         ttk.Button(toolbar, text="Confirm selected layout", command=self.confirm_layout).pack(
             side="left", padx=5,
         )
+        ttk.Button(
+            toolbar, text="Fingerprint selected", command=self.fingerprint_selected,
+        ).pack(side="left", padx=5)
+        ttk.Button(
+            toolbar, text="Search image area", command=self.search_image_area,
+        ).pack(side="left", padx=5)
         ttk.Label(
             toolbar,
             text=f"{self.version.get('classification', 'unknown').capitalize()} reference · "
@@ -1084,6 +1092,40 @@ class AtlasAnnotationWindow:
             lambda: self.database.confirm_atlas_region_layout(identifier, version_id),
         )
 
+    def fingerprint_selected(self) -> None:
+        identifier = self._selected_region
+        if identifier is None:
+            self.status.set("Select a documented region before fingerprinting.")
+            return
+        try:
+            result = self.database.generate_atlas_region_fingerprints((identifier,))
+        except (OSError, ValueError, sqlite3.Error) as error:
+            messagebox.showerror("Could not fingerprint region", str(error), parent=self.window)
+            return
+        if result["fingerprinted"] or result["unchanged"]:
+            self.status.set(
+                f"Region fingerprint ready · {result['fingerprinted']} generated, "
+                f"{result['unchanged']} unchanged."
+            )
+        elif result["errors"]:
+            self.status.set(f"Fingerprint unavailable: {result['errors'][0]['error']}")
+        elif result["cancelled"]:
+            self.status.set("Region fingerprint generation cancelled.")
+
+    def search_image_area(self) -> None:
+        filename = filedialog.askopenfilename(
+            parent=self.window,
+            title="Select a local reference image",
+            filetypes=(("Image files", "*.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff"),
+                       ("All files", "*")),
+        )
+        if not filename:
+            return
+        AtlasRegionSearchWindow(
+            self.window, self.database, filename,
+            on_navigate=self.on_navigate_region,
+        )
+
     def close(self) -> None:
         self._closed = True
         worker = getattr(self, "_load_thread", None)
@@ -1092,4 +1134,256 @@ class AtlasAnnotationWindow:
         if self.image is not None:
             self.image.close()
             self.image = None
+        self.window.destroy()
+
+
+class AtlasRegionSearchWindow:
+    """Search documented regions using one user-selected area of a local image."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        database: Any,
+        filename: str,
+        *,
+        on_navigate: Any = None,
+    ) -> None:
+        self.database = database
+        self.filename = filename
+        self.on_navigate = on_navigate
+        self.window = tk.Toplevel(parent)
+        self.window.title("Search atlas regions")
+        self.window.geometry("1120x760")
+        self.window.minsize(760, 520)
+        self.image: Image.Image | None = None
+        self.photo: ImageTk.PhotoImage | None = None
+        self.scale = 1.0
+        self.origin_x = 0.0
+        self.origin_y = 0.0
+        self.drag_start: tuple[int, int] | None = None
+        self.selection: tuple[int, int, int, int] | None = None
+        self.results: list[dict[str, Any]] = []
+        self.offset = 0
+        self.total = 0
+        self._closed = False
+        self.status = tk.StringVar(value="Select a rectangular area, then search.")
+        self._build()
+        self.window.protocol("WM_DELETE_WINDOW", self.close)
+        try:
+            self.image, self.metadata = decode_local_image(filename)
+        except (OSError, ValueError, EOFError, SyntaxError, NotImplementedError,
+                Image.DecompressionBombError) as error:
+            self.status.set(f"Reference image unavailable: {error}")
+            self.search_button.configure(state="disabled")
+            return
+        self.window.title(
+            f"Search atlas regions · {self.image.width}×{self.image.height} "
+            f"{self.metadata.get('format', 'image')}"
+        )
+        self._draw()
+
+    def _build(self) -> None:
+        body = ttk.Panedwindow(self.window, orient="horizontal")
+        body.pack(fill="both", expand=True, padx=8, pady=8)
+        canvas_frame = ttk.Frame(body)
+        self.canvas = tk.Canvas(canvas_frame, background="#262626", highlightthickness=0)
+        self.canvas.pack(fill="both", expand=True)
+        self.canvas.bind("<Configure>", lambda _event: self._draw())
+        self.canvas.bind("<ButtonPress-1>", self._area_start)
+        self.canvas.bind("<B1-Motion>", self._area_move)
+        self.canvas.bind("<ButtonRelease-1>", self._area_end)
+        body.add(canvas_frame, weight=3)
+
+        panel = ttk.Frame(body, padding=(8, 0, 0, 0))
+        body.add(panel, weight=2)
+        ttk.Label(panel, text="Matching documented regions").pack(anchor="w")
+        self.result_list = tk.Listbox(panel, exportselection=False)
+        self.result_list.pack(fill="both", expand=True, pady=(4, 6))
+        self.result_list.bind("<<ListboxSelect>>", self._show_result)
+        self.result_list.bind("<Double-Button-1>", self._navigate_selected)
+        self.evidence = tk.Text(panel, height=7, wrap="word", state="disabled")
+        self.evidence.pack(fill="x")
+        pagination = ttk.Frame(panel)
+        pagination.pack(fill="x", pady=(6, 0))
+        self.previous_button = ttk.Button(
+            pagination, text="Previous", command=lambda: self._search(self.offset - 25),
+            state="disabled",
+        )
+        self.previous_button.pack(side="left")
+        self.page_label = ttk.Label(pagination, text="No results")
+        self.page_label.pack(side="left", expand=True)
+        self.next_button = ttk.Button(
+            pagination, text="Next", command=lambda: self._search(self.offset + 25),
+            state="disabled",
+        )
+        self.next_button.pack(side="right")
+        controls = ttk.Frame(self.window)
+        controls.pack(fill="x", padx=8)
+        ttk.Label(
+            controls, text="Drag on the image to choose a query area.", anchor="w",
+        ).pack(side="left", expand=True, fill="x")
+        self.search_button = ttk.Button(
+            controls, text="Search documented regions", command=lambda: self._search(0),
+        )
+        self.search_button.pack(side="right")
+        ttk.Label(
+            self.window, textvariable=self.status, anchor="w", padding=(8, 5),
+        ).pack(fill="x")
+
+    def _draw(self) -> None:
+        if self._closed or self.image is None or not self.canvas.winfo_exists():
+            return
+        width = max(1, self.canvas.winfo_width())
+        height = max(1, self.canvas.winfo_height())
+        self.scale = min(
+            (width - 20) / self.image.width,
+            (height - 20) / self.image.height,
+            1.0,
+        )
+        display_width = max(1, round(self.image.width * self.scale))
+        display_height = max(1, round(self.image.height * self.scale))
+        resized = self.image.resize(
+            (display_width, display_height), Image.Resampling.LANCZOS,
+        )
+        try:
+            self.photo = ImageTk.PhotoImage(resized, master=self.window)
+        finally:
+            resized.close()
+        self.origin_x = (width - display_width) / 2
+        self.origin_y = (height - display_height) / 2
+        self.canvas.delete("all")
+        self.canvas.create_image(
+            self.origin_x, self.origin_y, image=self.photo, anchor="nw",
+        )
+        if self.selection is not None:
+            left, top, right, bottom = self.selection
+            self.canvas.create_rectangle(
+                self.origin_x + left * self.scale, self.origin_y + top * self.scale,
+                self.origin_x + right * self.scale, self.origin_y + bottom * self.scale,
+                outline="#fff45c", width=2,
+            )
+
+    def _image_pixel(self, x: int, y: int) -> tuple[int, int]:
+        assert self.image is not None
+        return (
+            max(0, min(self.image.width, round((x - self.origin_x) / self.scale))),
+            max(0, min(self.image.height, round((y - self.origin_y) / self.scale))),
+        )
+
+    def _area_start(self, event: Any) -> None:
+        if self.image is None:
+            return
+        self.drag_start = (event.x, event.y)
+        self.selection = None
+
+    def _area_move(self, event: Any) -> None:
+        if self.drag_start is None:
+            return
+        x1, y1 = self.drag_start
+        self.canvas.delete("query-area")
+        self.canvas.create_rectangle(
+            x1, y1, event.x, event.y,
+            outline="#fff45c", width=2, tags=("query-area",),
+        )
+
+    def _area_end(self, event: Any) -> None:
+        if self.drag_start is None:
+            return
+        start = self.drag_start
+        self.drag_start = None
+        x1, y1 = self._image_pixel(*start)
+        x2, y2 = self._image_pixel(event.x, event.y)
+        left, right = sorted((x1, x2))
+        top, bottom = sorted((y1, y2))
+        if right <= left or bottom <= top:
+            self.status.set("Choose a larger rectangular area.")
+            return
+        self.selection = (left, top, right, bottom)
+        self.status.set(
+            f"Selected {right - left}×{bottom - top} pixels · search is local and metadata-only."
+        )
+        self._draw()
+
+    def _search(self, offset: int) -> None:
+        if self.image is None or self.selection is None:
+            self.status.set("Select a rectangular query area first.")
+            return
+        from image_fingerprints import fingerprint_region_image
+
+        left, top, right, bottom = self.selection
+        crop = self.image.crop((left, top, right, bottom))
+        try:
+            query = fingerprint_region_image(crop)
+        finally:
+            crop.close()
+        try:
+            result = self.database.search_similar_atlas_regions(
+                query, limit=25, offset=max(0, offset),
+            )
+        except (OSError, ValueError, sqlite3.Error) as error:
+            messagebox.showerror("Region search failed", str(error), parent=self.window)
+            return
+        self.results = result["results"]
+        self.offset = result["offset"]
+        self.total = result["total"]
+        self.result_list.delete(0, "end")
+        for item in self.results:
+            self.result_list.insert(
+                "end",
+                f"{item['game']} ({item['game_serial']}) · {item['name']} · "
+                f"{item['similarity']:.1f}%",
+            )
+        self.page_label.configure(
+            text=f"{self.offset + 1 if self.total else 0}–"
+                 f"{min(self.offset + len(self.results), self.total)} of {self.total}",
+        )
+        self.previous_button.configure(state="normal" if self.offset else "disabled")
+        self.next_button.configure(
+            state="normal" if self.offset + len(self.results) < self.total else "disabled",
+        )
+        self.status.set(
+            f"{self.total} matching regions · similarity is evidence, not identity."
+        )
+        if self.results:
+            self.result_list.selection_set(0)
+            self._show_result()
+        else:
+            self._set_evidence("")
+
+    def _selected_result(self) -> dict[str, Any] | None:
+        selected = self.result_list.curselection()
+        if not selected or selected[0] >= len(self.results):
+            return None
+        return self.results[selected[0]]
+
+    def _show_result(self, _event: Any = None) -> None:
+        result = self._selected_result()
+        if result is None:
+            return
+        evidence = (
+            f"{result['game']} · {result['game_serial']} · {result['game_revision']}\n"
+            f"{result['image_role'].capitalize()} · {result['name']}\n"
+            f"Replacement target: {result['pcsx2_identifier']}\n"
+            f"Region bounds: {result['bounds']}\n"
+            f"Match evidence: {', '.join(result['evidence'])}"
+        )
+        self._set_evidence(evidence)
+
+    def _set_evidence(self, value: str) -> None:
+        self.evidence.configure(state="normal")
+        self.evidence.delete("1.0", "end")
+        self.evidence.insert("1.0", value)
+        self.evidence.configure(state="disabled")
+
+    def _navigate_selected(self, _event: Any = None) -> None:
+        result = self._selected_result()
+        if result is not None and self.on_navigate:
+            self.on_navigate(result)
+
+    def close(self) -> None:
+        self._closed = True
+        if self.image is not None:
+            self.image.close()
+            self.image = None
+        self.photo = None
         self.window.destroy()

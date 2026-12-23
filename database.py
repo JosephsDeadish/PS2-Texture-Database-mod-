@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 MANIFEST_VERSION = 1
 HASH_FIELDS = (
     "file_sha256",
@@ -434,6 +434,9 @@ class SQLiteCatalog:
         if version == 11:
             self._migrate_v11_to_v12()
             version = 12
+        if version == 12:
+            self._migrate_v12_to_v13()
+            version = 13
         if version == SCHEMA_VERSION:
             self._validate_schema()
             self.fts5_available = self._enable_fts and self._has_fts()
@@ -559,6 +562,7 @@ class SQLiteCatalog:
         self._migrate_v9_to_v10()
         self._migrate_v10_to_v11()
         self._migrate_v11_to_v12()
+        self._migrate_v12_to_v13()
         self.fts5_available = self._create_fts() if self._enable_fts else False
 
     def _migrate_v1_to_v2(self) -> None:
@@ -998,6 +1002,54 @@ class SQLiteCatalog:
                 "Could not migrate SQLite catalog schema version 11 to 12."
             ) from error
 
+    def _migrate_v12_to_v13(self) -> None:
+        try:
+            self._validate_schema(schema_version=12)
+            with self.transaction() as connection:
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS atlas_region_fingerprints(
+                           id TEXT PRIMARY KEY,
+                           region_id TEXT NOT NULL REFERENCES atlas_regions(id)
+                             ON DELETE CASCADE,
+                           layout_sha256 TEXT NOT NULL,
+                           algorithm TEXT NOT NULL,
+                           algorithm_version INTEGER NOT NULL CHECK(algorithm_version >= 0),
+                           digest TEXT NOT NULL,
+                           width INTEGER NOT NULL CHECK(width > 0),
+                           height INTEGER NOT NULL CHECK(height > 0),
+                           characteristics_json TEXT NOT NULL DEFAULT '{}',
+                           UNIQUE(region_id,layout_sha256,algorithm,algorithm_version)
+                       )"""
+                )
+                connection.execute(
+                    """CREATE INDEX IF NOT EXISTS atlas_region_fingerprints_exact_idx
+                       ON atlas_region_fingerprints(algorithm,algorithm_version,digest)"""
+                )
+                connection.execute(
+                    """CREATE INDEX IF NOT EXISTS atlas_region_fingerprints_region_idx
+                       ON atlas_region_fingerprints(region_id,layout_sha256,algorithm)"""
+                )
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS atlas_region_fingerprint_bands(
+                           fingerprint_id TEXT NOT NULL
+                             REFERENCES atlas_region_fingerprints(id) ON DELETE CASCADE,
+                           band_number INTEGER NOT NULL,
+                           band_value TEXT NOT NULL,
+                           PRIMARY KEY(fingerprint_id,band_number)
+                       )"""
+                )
+                connection.execute(
+                    """CREATE INDEX IF NOT EXISTS atlas_region_fingerprint_bands_lookup_idx
+                       ON atlas_region_fingerprint_bands(
+                           band_number,band_value,fingerprint_id
+                       )"""
+                )
+                connection.execute("PRAGMA user_version=13")
+        except sqlite3.Error as error:
+            raise ValueError(
+                "Could not migrate SQLite catalog schema version 12 to 13."
+            ) from error
+
     def _set_catalog_identity(self, identity: str) -> None:
         if not isinstance(identity, str) or not re.fullmatch(
             r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-"
@@ -1312,6 +1364,17 @@ class SQLiteCatalog:
                     "payload_json", "confirmation_status",
                 },
             })
+        if schema_version >= 13:
+            expected.update({
+                "atlas_region_fingerprints": {
+                    "id", "region_id", "layout_sha256", "algorithm",
+                    "algorithm_version", "digest", "width", "height",
+                    "characteristics_json",
+                },
+                "atlas_region_fingerprint_bands": {
+                    "fingerprint_id", "band_number", "band_value",
+                },
+            })
         for table, columns in expected.items():
             rows = self.connection.execute(f"PRAGMA table_info({table})").fetchall()
             actual = {row["name"] for row in rows}
@@ -1363,6 +1426,20 @@ class SQLiteCatalog:
                 "image_fingerprint_bands_lookup_idx",
             }.issubset(existing_indexes):
                 raise ValueError("SQLite catalog schema is missing image fingerprint indexes.")
+        if schema_version >= 13:
+            existing_indexes = {
+                row["name"] for row in self.connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index'"
+                )
+            }
+            if not {
+                "atlas_region_fingerprints_exact_idx",
+                "atlas_region_fingerprints_region_idx",
+                "atlas_region_fingerprint_bands_lookup_idx",
+            }.issubset(existing_indexes):
+                raise ValueError(
+                    "SQLite catalog schema is missing atlas region fingerprint indexes."
+                )
 
     def _has_fts(self) -> bool:
         row = self.connection.execute(
@@ -5208,6 +5285,7 @@ class SQLiteCatalog:
             return None
         return {
             "region": dict(row),
+            "fingerprints": self.atlas_region_fingerprints(region_id),
             "entities": [
                 dict(link) for link in self.connection.execute(
                     "SELECT * FROM atlas_region_entities WHERE region_id=? "
@@ -5221,6 +5299,405 @@ class SQLiteCatalog:
                     (region_id,),
                 )
             ],
+        }
+
+    def atlas_region_fingerprints(self, region_id: str) -> list[dict[str, Any]]:
+        return [
+            {
+                **dict(row),
+                "characteristics": json.loads(row["characteristics_json"]),
+            }
+            for row in self.connection.execute(
+                """SELECT layout_sha256,algorithm,algorithm_version,digest,width,height,
+                          characteristics_json
+                   FROM atlas_region_fingerprints WHERE region_id=?
+                   ORDER BY layout_sha256,algorithm,algorithm_version""",
+                (region_id,),
+            )
+        ]
+
+    @staticmethod
+    def _insert_atlas_region_fingerprint(
+        connection: sqlite3.Connection,
+        region_id: str,
+        layout_sha256: str,
+        item: dict[str, Any],
+    ) -> None:
+        fingerprint_id = uuid.uuid5(
+            TEXTURE_ID_NAMESPACE,
+            _json([
+                "atlas-region-fingerprint", region_id, layout_sha256,
+                item["algorithm"], item["version"],
+            ]),
+        ).hex
+        connection.execute(
+            "DELETE FROM atlas_region_fingerprint_bands WHERE fingerprint_id=?",
+            (fingerprint_id,),
+        )
+        connection.execute(
+            """INSERT INTO atlas_region_fingerprints(
+                   id,region_id,layout_sha256,algorithm,algorithm_version,digest,
+                   width,height,characteristics_json
+               ) VALUES(?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(id)
+               DO UPDATE SET digest=excluded.digest,width=excluded.width,
+                             height=excluded.height,
+                             characteristics_json=excluded.characteristics_json""",
+            (
+                fingerprint_id, region_id, layout_sha256, item["algorithm"],
+                item["version"], item["digest"], item["width"], item["height"],
+                _json(_portable(item.get("characteristics", {}))),
+            ),
+        )
+        if item["algorithm"] in ("phash64", "alpha_phash64") and item["version"] == 1:
+            for index in range(8):
+                connection.execute(
+                    """INSERT OR REPLACE INTO atlas_region_fingerprint_bands(
+                           fingerprint_id,band_number,band_value
+                       ) VALUES(?,?,?)""",
+                    (
+                        fingerprint_id, index,
+                        item["digest"][index * 2:(index + 1) * 2],
+                    ),
+                )
+
+    def generate_atlas_region_fingerprints(
+        self,
+        region_ids: Iterable[str],
+        *,
+        progress: Any = None,
+        cancel_check: Any = None,
+    ) -> dict[str, Any]:
+        """Fingerprint only selected annotated crops from compatible local images."""
+        selected = tuple(dict.fromkeys(str(item) for item in region_ids if str(item)))
+        if not selected or len(selected) > 5000:
+            raise ValueError("Select between 1 and 5,000 atlas regions.")
+        from image_decoding import MAX_IMAGE_BYTES, decode_image_bytes
+        from image_fingerprints import fingerprint_region_image
+
+        result = {
+            "processed": 0, "fingerprinted": 0, "unchanged": 0,
+            "skipped": 0, "errors": [], "cancelled": False,
+        }
+        for region_id in selected:
+            if self._scan_cancelled(cancel_check):
+                result["cancelled"] = True
+                break
+            row = self.connection.execute(
+                """SELECT r.id,r.file_version_id,r.reference_width,r.reference_height,
+                          r.pixel_x,r.pixel_y,r.pixel_width,r.pixel_height,
+                          r.layout_sha256,v.local_path,v.file_sha256,v.available
+                   FROM atlas_regions r
+                   LEFT JOIN texture_file_versions v ON v.id=r.file_version_id
+                   WHERE r.id=?""",
+                (region_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"Unknown atlas region: {region_id}.")
+            if not row["file_version_id"] or not row["local_path"] or not row["available"]:
+                raise ValueError(
+                    "Region fingerprints require an available local reference image version."
+                )
+            result["processed"] += 1
+            image = None
+            crop = None
+            try:
+                import hashlib
+                path = Path(row["local_path"])
+                before = path.stat()
+                if before.st_size > MAX_IMAGE_BYTES:
+                    raise ValueError("The reference image exceeds the 8 MiB region limit.")
+                with path.open("rb") as stream:
+                    image_bytes = stream.read(MAX_IMAGE_BYTES + 1)
+                if len(image_bytes) > MAX_IMAGE_BYTES:
+                    raise ValueError("The reference image exceeds the 8 MiB region limit.")
+                after = path.stat()
+                if (before.st_size, before.st_mtime_ns) != (
+                    after.st_size, after.st_mtime_ns,
+                ):
+                    raise ValueError("The reference image changed while it was being read.")
+                actual_sha256 = hashlib.sha256(image_bytes).hexdigest()
+                if row["file_sha256"] and row["file_sha256"] != actual_sha256:
+                    raise ValueError(
+                        "The reference image changed since this version was cataloged."
+                    )
+                if row["layout_sha256"] and actual_sha256 != row["layout_sha256"]:
+                    raise ValueError(
+                        "The reference image layout changed; confirm compatibility before "
+                        "fingerprinting this region."
+                    )
+                image, _metadata = decode_image_bytes(
+                    image_bytes, image_name=path.name,
+                )
+                if image.size != (row["reference_width"], row["reference_height"]):
+                    raise ValueError(
+                        "The reference image dimensions changed; review its atlas layout first."
+                    )
+                x, y = row["pixel_x"], row["pixel_y"]
+                crop = image.crop((
+                    x, y, x + row["pixel_width"], y + row["pixel_height"],
+                ))
+                fingerprints = fingerprint_region_image(crop)
+                if self._scan_cancelled(cancel_check):
+                    result["cancelled"] = True
+                    break
+                layout_sha256 = actual_sha256
+                existing = self.connection.execute(
+                    """SELECT COUNT(*) FROM atlas_region_fingerprints
+                       WHERE region_id=? AND layout_sha256=?""",
+                    (region_id, layout_sha256),
+                ).fetchone()[0]
+                with self.transaction() as connection:
+                    for item in fingerprints["fingerprints"]:
+                        item = {
+                            **item,
+                            "width": fingerprints["width"],
+                            "height": fingerprints["height"],
+                            "characteristics": fingerprints["characteristics"],
+                        }
+                        self._insert_atlas_region_fingerprint(
+                            connection, region_id, layout_sha256, item,
+                        )
+                if existing == len(fingerprints["fingerprints"]):
+                    result["unchanged"] += 1
+                else:
+                    result["fingerprinted"] += 1
+            except (OSError, ValueError, sqlite3.Error) as error:
+                result["skipped"] += 1
+                result["errors"].append({"region_id": region_id, "error": str(error)})
+            finally:
+                if crop is not None:
+                    crop.close()
+                if image is not None:
+                    image.close()
+            if callable(progress):
+                progress(
+                    result["processed"], result["fingerprinted"], result["skipped"],
+                )
+        return result
+
+    def search_similar_atlas_regions(
+        self,
+        fingerprints: dict[str, Any] | Iterable[dict[str, Any]],
+        *,
+        max_hamming: int = 14,
+        game_serial: str = "",
+        image_role: str = "any",
+        limit: int = 25,
+        offset: int = 0,
+        candidate_limit: int = 5000,
+        exclude_region_id: str = "",
+    ) -> dict[str, Any]:
+        """Search indexed region hashes; matches are evidence, never identity decisions."""
+        from image_fingerprints import fingerprint_bands, hamming_distance
+
+        if not 0 <= max_hamming <= 64:
+            raise ValueError("max_hamming must be between 0 and 64.")
+        if not 1 <= limit <= 100 or offset < 0:
+            raise ValueError("Search pages must contain 1–100 results and a non-negative offset.")
+        if not 1 <= candidate_limit <= 10000:
+            raise ValueError("candidate_limit must be between 1 and 10,000.")
+        if image_role not in ("any", "original", "replacement", "unknown"):
+            raise ValueError("Invalid atlas image role.")
+        raw_items = fingerprints.get("fingerprints", []) if isinstance(fingerprints, dict) \
+            else fingerprints
+        query_items = _clean_image_fingerprints(raw_items)
+        query_items = [
+            item for item in query_items
+            if item["algorithm"] != "file_sha256"
+        ]
+        if not query_items:
+            raise ValueError("The selected area has no supported region fingerprints.")
+        query_by_algorithm: dict[str, list[dict[str, Any]]] = {}
+        for item in query_items:
+            query_by_algorithm.setdefault(item["algorithm"], []).append(item)
+
+        selects: list[str] = []
+        parameters: list[Any] = []
+        for algorithm in ("rgba_sha256", "rgb_sha256", "alpha_sha256"):
+            for item in query_by_algorithm.get(algorithm, []):
+                selects.append(
+                    """SELECT region_id,layout_sha256 FROM atlas_region_fingerprints
+                       WHERE algorithm=? AND algorithm_version=? AND digest=?"""
+                )
+                parameters.extend((algorithm, item["version"], item["digest"]))
+        for algorithm in ("phash64", "alpha_phash64"):
+            for item in query_by_algorithm.get(algorithm, []):
+                if item["version"] != 1:
+                    continue
+                for band_number, band_value in enumerate(fingerprint_bands(item["digest"])):
+                    selects.append(
+                        """SELECT f.region_id,f.layout_sha256
+                           FROM atlas_region_fingerprint_bands b
+                           JOIN atlas_region_fingerprints f ON f.id=b.fingerprint_id
+                           WHERE b.band_number=? AND b.band_value=?
+                             AND f.algorithm=? AND f.algorithm_version=1"""
+                    )
+                    parameters.extend((band_number, band_value, algorithm))
+        if not selects:
+            raise ValueError("No compatible exact or perceptual region hashes were selected.")
+        clauses = []
+        filter_parameters: list[Any] = []
+        if game_serial:
+            serial = re.sub(r"[\s-]", "", game_serial).upper()
+            normalized = (
+                f"{serial[:-5]}-{serial[-5:]}"
+                if re.fullmatch(r"[A-Z]{2,5}\d{5}", serial)
+                else game_serial.strip().upper()
+            )
+            clauses.append("g.disc_serial=? COLLATE NOCASE")
+            filter_parameters.append(normalized)
+        if image_role != "any":
+            clauses.append("r.image_role=?")
+            filter_parameters.append(image_role)
+        if exclude_region_id:
+            clauses.append("r.id!=?")
+            filter_parameters.append(exclude_region_id)
+        where = "WHERE " + " AND ".join(clauses) if clauses else ""
+        groups = self.connection.execute(
+            f"""WITH indexed_candidates AS ({' UNION '.join(selects)})
+                SELECT c.region_id,c.layout_sha256
+                FROM indexed_candidates c
+                JOIN atlas_regions r ON r.id=c.region_id
+                JOIN textures t ON t.id=r.texture_id
+                JOIN games g ON g.id=t.game_id
+                {where}
+                GROUP BY c.region_id,c.layout_sha256
+                ORDER BY c.region_id,c.layout_sha256 LIMIT ?""",
+            [*parameters, *filter_parameters, candidate_limit + 1],
+        ).fetchall()
+        truncated = len(groups) > candidate_limit
+        groups = groups[:candidate_limit]
+        self.connection.execute(
+            """CREATE TEMP TABLE IF NOT EXISTS atlas_region_search_candidates(
+                   region_id TEXT NOT NULL,layout_sha256 TEXT NOT NULL,
+                   PRIMARY KEY(region_id,layout_sha256)
+               )"""
+        )
+        self.connection.execute("DELETE FROM atlas_region_search_candidates")
+        self.connection.executemany(
+            """INSERT OR IGNORE INTO atlas_region_search_candidates(
+                   region_id,layout_sha256
+               ) VALUES(?,?)""",
+            ((row["region_id"], row["layout_sha256"]) for row in groups),
+        )
+        rows = self.connection.execute(
+            """SELECT f.region_id,f.layout_sha256,f.algorithm,f.algorithm_version,
+                      f.digest,f.width,f.height,f.characteristics_json,
+                      r.texture_id,r.name,r.description,r.image_role,
+                      r.pixel_x,r.pixel_y,r.pixel_width,r.pixel_height,
+                      t.pcsx2_identifier,t.pcsx2_filename,g.id AS game_id,g.title AS game,
+                      g.disc_serial AS game_serial,g.region AS game_region,
+                      g.revision AS game_revision,
+                      v.id AS version_id,v.local_path,v.classification
+               FROM atlas_region_search_candidates c
+               JOIN atlas_region_fingerprints f
+                 ON f.region_id=c.region_id AND f.layout_sha256=c.layout_sha256
+               JOIN atlas_regions r ON r.id=f.region_id
+               JOIN textures t ON t.id=r.texture_id
+               JOIN games g ON g.id=t.game_id
+               LEFT JOIN texture_file_versions v ON v.id=r.file_version_id
+               ORDER BY r.id,f.algorithm,f.algorithm_version"""
+        ).fetchall()
+        candidates: dict[tuple[str, str], dict[str, Any]] = {}
+        for row in rows:
+            key = (row["region_id"], row["layout_sha256"])
+            candidate = candidates.get(key)
+            if candidate is None:
+                candidate = {
+                    "region_id": row["region_id"],
+                    "layout_sha256": row["layout_sha256"],
+                    "texture_id": row["texture_id"],
+                    "name": row["name"],
+                    "description": row["description"],
+                    "image_role": row["image_role"],
+                    "bounds": (
+                        row["pixel_x"], row["pixel_y"],
+                        row["pixel_width"], row["pixel_height"],
+                    ),
+                    "pcsx2_identifier": row["pcsx2_identifier"],
+                    "pcsx2_filename": row["pcsx2_filename"],
+                    "game_id": row["game_id"],
+                    "game": row["game"],
+                    "game_serial": row["game_serial"],
+                    "game_region": row["game_region"],
+                    "game_revision": row["game_revision"],
+                    "version_id": row["version_id"],
+                    "local_path": row["local_path"] or "",
+                    "classification": row["classification"] or row["image_role"],
+                    "fingerprints": {},
+                }
+                candidates[key] = candidate
+            candidate["fingerprints"].setdefault(row["algorithm"], []).append({
+                "version": row["algorithm_version"],
+                "digest": row["digest"],
+                "width": row["width"],
+                "height": row["height"],
+                "characteristics": json.loads(row["characteristics_json"]),
+            })
+        results = []
+        for candidate in candidates.values():
+            evidence = []
+            distances = []
+            for algorithm, label in (
+                ("rgba_sha256", "Exact RGBA region pixels"),
+                ("rgb_sha256", "Exact RGB region pixels"),
+                ("alpha_sha256", "Exact region alpha channel"),
+            ):
+                query_values = {
+                    (item["version"], item["digest"])
+                    for item in query_by_algorithm.get(algorithm, [])
+                }
+                target_values = {
+                    (item["version"], item["digest"])
+                    for item in candidate["fingerprints"].get(algorithm, [])
+                }
+                if query_values.intersection(target_values):
+                    evidence.append(label)
+            for algorithm, label in (
+                ("phash64", "Perceptual region pattern"),
+                ("alpha_phash64", "Region transparency pattern"),
+            ):
+                query_values = [
+                    item["digest"] for item in query_by_algorithm.get(algorithm, [])
+                    if item["version"] == 1
+                ]
+                target_values = [
+                    item["digest"] for item in candidate["fingerprints"].get(algorithm, [])
+                    if item["version"] == 1
+                ]
+                distance = min(
+                    (hamming_distance(left, right) for left in query_values
+                     for right in target_values),
+                    default=None,
+                )
+                if distance is not None and distance <= max_hamming:
+                    evidence.append(f"{label} distance {distance}/64")
+                    distances.append(distance)
+            if not evidence:
+                continue
+            exact = any(item.startswith(("Exact RGBA", "Exact RGB"))
+                        for item in evidence)
+            candidate["similarity"] = (
+                100.0 if exact else round(
+                    100.0 - min(distances) * 100.0 / 64.0, 1,
+                ) if distances else 0.0
+            )
+            candidate["evidence"] = evidence
+            candidate.pop("fingerprints")
+            results.append(candidate)
+        results.sort(key=lambda item: (
+            -item["similarity"], -len(item["evidence"]),
+            item["game"].casefold(), item["name"].casefold(),
+            item["texture_id"], item["region_id"], item["layout_sha256"],
+        ))
+        return {
+            "results": results[offset:offset + limit],
+            "total": len(results),
+            "offset": offset,
+            "limit": limit,
+            "candidate_count": len(groups),
+            "candidates_truncated": truncated,
         }
 
     def _record_atlas_region_revision(
@@ -5293,8 +5770,10 @@ class SQLiteCatalog:
             row = state.get("region")
             entities = state.get("entities")
             categories = state.get("categories")
+            fingerprints = state.get("fingerprints", [])
             if (not isinstance(row, dict) or row.get("id") != region_id
-                    or not isinstance(entities, list) or not isinstance(categories, list)):
+                    or not isinstance(entities, list) or not isinstance(categories, list)
+                    or not isinstance(fingerprints, list)):
                 raise ValueError("Invalid atlas region history state.")
             fields = (
                 "id", "texture_id", "file_version_id", "image_role", "layout_sha256",
@@ -5328,6 +5807,20 @@ class SQLiteCatalog:
                     tuple(link[key] for key in (
                         "region_id", "category_id", "confirmation_status", "contributor_id",
                     )),
+                )
+            for fingerprint in fingerprints:
+                self._insert_atlas_region_fingerprint(
+                    connection,
+                    region_id,
+                    fingerprint["layout_sha256"],
+                    {
+                        "algorithm": fingerprint["algorithm"],
+                        "version": fingerprint["algorithm_version"],
+                        "digest": fingerprint["digest"],
+                        "width": fingerprint["width"],
+                        "height": fingerprint["height"],
+                        "characteristics": fingerprint["characteristics"],
+                    },
                 )
             self._refresh_atlas_region_search(connection, region_id)
             self._record_atlas_region_revision(connection, region_id)
@@ -5725,7 +6218,7 @@ class SQLiteCatalog:
             "entity_aliases", "entity_games", "entity_relationships", "entity_categories",
             "texture_categories", "texture_entity_associations", "entity_revisions",
             "atlas_regions", "atlas_region_entities", "atlas_region_categories",
-            "atlas_region_revisions",
+            "atlas_region_revisions", "atlas_region_fingerprints",
         )
         if (not isinstance(data, dict) or type(data.get("manifest_version")) is not int
                 or data["manifest_version"] != MANIFEST_VERSION
@@ -5857,7 +6350,7 @@ class SQLiteCatalog:
             "entity_aliases", "entity_games", "entity_relationships", "entity_categories",
             "texture_categories", "texture_entity_associations", "entity_revisions",
             "atlas_regions", "atlas_region_entities", "atlas_region_categories",
-            "atlas_region_revisions",
+            "atlas_region_revisions", "atlas_region_fingerprints",
         ):
             if any(not isinstance(item, dict) for item in data.get(field, [])):
                 raise ValueError(f"Malformed {field} entry in contribution manifest.")
@@ -6352,6 +6845,79 @@ class SQLiteCatalog:
                 self.connection.execute(
                     "INSERT INTO atlas_region_entities VALUES(?,?,?,?,?,?)", values,
                 )
+        allowed_region_algorithms = {
+            "rgba_sha256", "rgb_sha256", "alpha_sha256", "phash64", "alpha_phash64",
+        }
+        fingerprints_by_key: dict[tuple[str, str, str, int], tuple[Any, ...]] = {}
+        for item in data.get("atlas_region_fingerprints", []):
+            region_id = item.get("region_id")
+            layout_sha256 = item.get("layout_sha256")
+            algorithm = item.get("algorithm")
+            version = item.get("algorithm_version")
+            digest = item.get("digest")
+            width, height = item.get("width"), item.get("height")
+            characteristics = item.get("characteristics", {})
+            if (
+                region_id not in regions
+                or not isinstance(layout_sha256, str)
+                or not re.fullmatch(r"[a-fA-F0-9]{64}", layout_sha256)
+                or algorithm not in allowed_region_algorithms
+                or type(version) is not int or version != 1
+                or not isinstance(digest, str)
+                or not re.fullmatch(
+                    r"[a-fA-F0-9]{16}" if algorithm in ("phash64", "alpha_phash64")
+                    else r"[a-fA-F0-9]{64}",
+                    digest,
+                )
+                or type(width) is not int or width < 1
+                or type(height) is not int or height < 1
+                or width * height > 16_000_000
+                or not isinstance(characteristics, dict)
+            ):
+                raise ValueError("Malformed atlas region fingerprint.")
+            key = (region_id, layout_sha256.lower(), algorithm, version)
+            values = (
+                digest.lower(), width, height, _json(_portable(characteristics)),
+            )
+            previous = fingerprints_by_key.get(key)
+            if previous is not None and previous != values:
+                raise ValueError("Atlas region fingerprints conflict within the manifest.")
+            fingerprints_by_key[key] = values
+            existing = self.connection.execute(
+                """SELECT digest,width,height,characteristics_json
+                   FROM atlas_region_fingerprints
+                   WHERE region_id=? AND layout_sha256=? AND algorithm=?
+                     AND algorithm_version=?""",
+                key,
+            ).fetchone()
+            if existing and tuple(existing) != values:
+                raise ValueError("Atlas region fingerprints conflict with existing metadata.")
+        for (region_id, layout_sha256, algorithm, version), values in fingerprints_by_key.items():
+            fingerprint_id = uuid.uuid5(
+                TEXTURE_ID_NAMESPACE,
+                _json([
+                    "atlas-region-fingerprint", region_id, layout_sha256,
+                    algorithm, version,
+                ]),
+            ).hex
+            self.connection.execute(
+                """INSERT OR IGNORE INTO atlas_region_fingerprints(
+                       id,region_id,layout_sha256,algorithm,algorithm_version,digest,
+                       width,height,characteristics_json
+                   ) VALUES(?,?,?,?,?,?,?,?,?)""",
+                (
+                    fingerprint_id, region_id, layout_sha256, algorithm, version,
+                    *values,
+                ),
+            )
+            if algorithm in ("phash64", "alpha_phash64") and version == 1:
+                for index in range(8):
+                    self.connection.execute(
+                        """INSERT OR IGNORE INTO atlas_region_fingerprint_bands(
+                               fingerprint_id,band_number,band_value
+                           ) VALUES(?,?,?)""",
+                        (fingerprint_id, index, values[0][index * 2:(index + 1) * 2]),
+                    )
         for identifier in regions:
             self._refresh_atlas_region_search(self.connection, identifier)
         incoming_revisions = data.get("atlas_region_revisions", [])
@@ -8368,6 +8934,41 @@ class SQLiteCatalog:
                 connection.execute(
                     "INSERT INTO atlas_region_entities VALUES(?,?,?,?,?,?)", values,
                 )
+        for row in other.connection.execute(
+            """SELECT * FROM atlas_region_fingerprints
+               ORDER BY region_id,layout_sha256,algorithm,algorithm_version"""
+        ):
+            key = (
+                row["region_id"], row["layout_sha256"],
+                row["algorithm"], row["algorithm_version"],
+            )
+            values = (
+                row["digest"], row["width"], row["height"],
+                _json(_portable(json.loads(row["characteristics_json"]))),
+            )
+            existing = connection.execute(
+                """SELECT digest,width,height,characteristics_json
+                   FROM atlas_region_fingerprints
+                   WHERE region_id=? AND layout_sha256=? AND algorithm=?
+                     AND algorithm_version=?""",
+                key,
+            ).fetchone()
+            if existing and tuple(existing) != values:
+                raise ValueError("Atlas region fingerprint conflict.")
+            if not existing:
+                self._insert_atlas_region_fingerprint(
+                    connection,
+                    row["region_id"],
+                    row["layout_sha256"],
+                    {
+                        "algorithm": row["algorithm"],
+                        "version": row["algorithm_version"],
+                        "digest": row["digest"],
+                        "width": row["width"],
+                        "height": row["height"],
+                        "characteristics": json.loads(row["characteristics_json"]),
+                    },
+                )
         for row in other.connection.execute("SELECT id FROM atlas_regions"):
             self._refresh_atlas_region_search(connection, row["id"])
         for row in other.connection.execute(
@@ -9507,6 +10108,17 @@ class SQLiteCatalog:
                     renamed_json_fields={
                         "compatible_layout_hashes_json": "compatible_layout_hashes",
                     },
+                )
+                stream.write('], "atlas_region_fingerprints": [')
+                self._write_manifest_rows(
+                    stream,
+                    "atlas_region_fingerprints",
+                    """SELECT region_id,layout_sha256,algorithm,algorithm_version,digest,
+                              width,height,characteristics_json
+                       FROM atlas_region_fingerprints
+                       ORDER BY region_id,layout_sha256,algorithm,algorithm_version""",
+                    json_fields=("characteristics_json",),
+                    renamed_json_fields={"characteristics_json": "characteristics"},
                 )
                 stream.write('], "atlas_region_entities": [')
                 self._write_manifest_rows(

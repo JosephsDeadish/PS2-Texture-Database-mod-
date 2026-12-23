@@ -9851,11 +9851,13 @@ class TextureDatabaseApp:
         database: SQLiteCatalog,
         texture_id: str,
         version: dict[str, Any],
+        *,
+        highlight_region_id: str | None = None,
     ) -> None:
         matches = database.search_atlas_regions(
             self.search_var.get(), texture_id=texture_id, limit=1,
         )
-        highlight = matches[0]["id"] if matches else None
+        highlight = highlight_region_id or (matches[0]["id"] if matches else None)
         AtlasAnnotationWindow(
             self.root,
             database,
@@ -9863,6 +9865,32 @@ class TextureDatabaseApp:
             version,
             on_change=self._push_atlas_region_change,
             highlight_region_id=highlight,
+            on_navigate_region=lambda result: self._navigate_atlas_region(
+                database, result,
+            ),
+        )
+
+    def _navigate_atlas_region(
+        self, database: SQLiteCatalog, result: dict[str, Any],
+    ) -> None:
+        versions = [
+            item for item in database.file_versions(result["texture_id"])
+            if item["available"]
+        ]
+        version = next(
+            (item for item in versions if item["id"] == result.get("version_id")),
+            next((item for item in versions if item["is_preferred"]), None),
+        )
+        if version is None:
+            messagebox.showinfo(
+                "Local reference unavailable",
+                "This matching region has no available local image version to open.",
+                parent=self.root,
+            )
+            return
+        self._show_atlas_annotations(
+            database, result["texture_id"], version,
+            highlight_region_id=result["region_id"],
         )
 
     def _push_atlas_region_change(

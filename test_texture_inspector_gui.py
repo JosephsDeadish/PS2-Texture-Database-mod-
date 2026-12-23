@@ -12,6 +12,7 @@ from PIL import Image
 from database import SQLiteCatalog
 from texture_inspector import (
     AtlasAnnotationWindow,
+    AtlasRegionSearchWindow,
     TextureComparisonWindow,
     TextureInspectorWindow,
 )
@@ -374,5 +375,46 @@ class TextureInspectorGuiTests(unittest.TestCase):
         window.delete_selected()
         self.assertIsNone(self.catalog.atlas_region_state(first_id))
         self.assertEqual(self.original_path.read_bytes(), source_before)
+
+    def test_region_fingerprint_search_opens_and_highlights_matching_annotation(self):
+        version = next(item for item in self.versions if item["classification"] == "original")
+        source_before = self.original_path.read_bytes()
+        region_id = self.catalog.create_atlas_region(
+            "atlas-target", name="Blue emblem", reference_width=96,
+            reference_height=64, x=12, y=8, width=24, height=20,
+            file_version_id=version["id"], layout_sha256=version["file_sha256"],
+        )
+        editor = self._track_window(AtlasAnnotationWindow(
+            self.root, self.catalog, "atlas-target", version,
+            highlight_region_id=region_id,
+        ))
+        self._pump_until(lambda: editor.image is not None)
+        editor.fingerprint_selected()
+        self.assertEqual(
+            len(self.catalog.atlas_region_fingerprints(region_id)), 5,
+        )
+
+        navigated = []
+        search = self._track_window(AtlasRegionSearchWindow(
+            self.root, self.catalog, str(self.original_path),
+            on_navigate=navigated.append,
+        ))
+        self.root.update()
+        self.assertIsNotNone(search.image)
+        x1 = round(search.origin_x + 12 * search.scale)
+        y1 = round(search.origin_y + 8 * search.scale)
+        x2 = round(search.origin_x + 36 * search.scale)
+        y2 = round(search.origin_y + 28 * search.scale)
+        search._area_start(SimpleNamespace(x=x1, y=y1))
+        search._area_end(SimpleNamespace(x=x2, y=y2))
+        self.assertEqual(search.selection, (12, 8, 36, 28))
+        search._search(0)
+        self.assertEqual(search.total, 1)
+        self.assertEqual(search.results[0]["region_id"], region_id)
+        search._navigate_selected()
+        self.assertEqual(navigated[0]["region_id"], region_id)
+        self.assertEqual(self.original_path.read_bytes(), source_before)
+
+
 if __name__ == "__main__":
     unittest.main()
