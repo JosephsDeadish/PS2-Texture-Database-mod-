@@ -341,20 +341,299 @@ class SQLiteCatalog:
 
     def backup_to(self, filename: str | Path) -> None:
         destination = Path(filename)
+        self._require_separate_export_destination(destination)
+        self._assert_no_sqlite_sidecars(destination)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, staging_name = tempfile.mkstemp(
+            prefix=f".{destination.name}.", suffix=".backup", dir=destination.parent
+        )
+        os.close(descriptor)
+        staging = Path(staging_name)
         try:
-            same_path = os.path.samefile(destination, self.filename)
+            target = sqlite3.connect(staging)
+            try:
+                self.connection.backup(target)
+                self._finalize_staged_database(target)
+            finally:
+                target.close()
+            self._validate_backup_file(staging)
+            self._assert_staging_has_no_sidecars(staging)
+            self._assert_no_sqlite_sidecars(destination)
+            if os.path.lexists(destination):
+                os.replace(staging, destination)
+            else:
+                os.link(staging, destination)
+        finally:
+            self._cleanup_staging_files(staging)
+
+    @staticmethod
+    def _finalize_staged_database(connection: sqlite3.Connection) -> None:
+        journal_mode = str(
+            connection.execute("PRAGMA journal_mode").fetchone()[0]
+        ).casefold()
+        if journal_mode == "wal":
+            checkpoint = connection.execute(
+                "PRAGMA wal_checkpoint(TRUNCATE)"
+            ).fetchone()
+            if checkpoint is not None and (
+                checkpoint[0] != 0
+                or (checkpoint[1] >= 0 and checkpoint[1] != checkpoint[2])
+            ):
+                raise sqlite3.DatabaseError(
+                    "Could not checkpoint the staged SQLite database."
+                )
+        result = connection.execute("PRAGMA journal_mode=DELETE").fetchone()
+        if result is None or str(result[0]).casefold() != "delete":
+            raise sqlite3.DatabaseError(
+                "Could not finalize the staged SQLite database journal."
+            )
+
+    @staticmethod
+    def _assert_staging_has_no_sidecars(filename: str | Path) -> None:
+        staging = Path(filename)
+        sidecars = [
+            suffix
+            for suffix in ("-wal", "-shm", "-journal")
+            if os.path.lexists(Path(f"{staging}{suffix}"))
+        ]
+        if sidecars:
+            raise sqlite3.DatabaseError(
+                "Refusing to publish a staged database with SQLite sidecars: "
+                + ", ".join(sidecars)
+                + "."
+            )
+
+    @staticmethod
+    def _cleanup_staging_files(filename: str | Path) -> None:
+        staging = Path(filename)
+        for path in (
+            Path(f"{staging}-wal"),
+            Path(f"{staging}-shm"),
+            Path(f"{staging}-journal"),
+            staging,
+        ):
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+
+    @staticmethod
+    def _validate_backup_file(filename: str | Path) -> None:
+        uri = f"{Path(filename).resolve().as_uri()}?mode=ro"
+        connection = sqlite3.connect(uri, uri=True)
+        connection.row_factory = sqlite3.Row
+        try:
+            integrity_errors = 0
+            for row in connection.execute("PRAGMA integrity_check"):
+                integrity_errors += row[0] != "ok"
+            foreign_key_errors = 0
+            for _row in connection.execute("PRAGMA foreign_key_check"):
+                foreign_key_errors += 1
+            version = connection.execute("PRAGMA user_version").fetchone()[0]
+            if integrity_errors:
+                raise sqlite3.DatabaseError(
+                    "Backup failed SQLite integrity validation."
+                )
+            if foreign_key_errors:
+                raise sqlite3.DatabaseError(
+                    "Backup failed SQLite foreign-key validation."
+                )
+            if version != SCHEMA_VERSION:
+                raise sqlite3.DatabaseError(
+                    "Backup failed catalog schema validation."
+                )
+            validator = object.__new__(SQLiteCatalog)
+            validator.connection = connection
+            try:
+                validator._validate_schema(schema_version=version)
+            except ValueError as error:
+                raise sqlite3.DatabaseError(
+                    "Backup failed catalog schema validation."
+                ) from error
+        finally:
+            connection.close()
+
+    @staticmethod
+    def restore_from(
+        backup_filename: str | Path, destination_filename: str | Path
+    ) -> None:
+        """Validate and atomically restore to a closed path without SQLite sidecars."""
+        source = Path(backup_filename)
+        destination = Path(destination_filename)
+        try:
+            same_path = os.path.samefile(source, destination)
         except (FileNotFoundError, OSError):
-            same_path = os.path.normcase(os.path.realpath(destination)) == os.path.normcase(
-                os.path.realpath(self.filename)
+            same_path = os.path.normcase(os.path.realpath(source)) == os.path.normcase(
+                os.path.realpath(destination)
             )
         if same_path:
-            raise ValueError("A backup must use a separate SQLite database file.")
+            raise ValueError("A restore requires separate backup and destination files.")
+
+        SQLiteCatalog._assert_no_sqlite_sidecars(destination)
+        SQLiteCatalog._validate_backup_file(source)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        target = sqlite3.connect(destination)
+        descriptor, staging_name = tempfile.mkstemp(
+            prefix=f".{destination.name}.", suffix=".restore", dir=destination.parent
+        )
+        os.close(descriptor)
+        staging = Path(staging_name)
+        source_connection: sqlite3.Connection | None = None
+        target_connection: sqlite3.Connection | None = None
         try:
-            self.connection.backup(target)
+            source_uri = f"{source.resolve().as_uri()}?mode=ro"
+            source_connection = sqlite3.connect(source_uri, uri=True)
+            target_connection = sqlite3.connect(staging)
+            try:
+                source_connection.backup(target_connection)
+                SQLiteCatalog._finalize_staged_database(target_connection)
+            finally:
+                try:
+                    target_connection.close()
+                finally:
+                    target_connection = None
+                    source_connection.close()
+                    source_connection = None
+            SQLiteCatalog._validate_backup_file(staging)
+            SQLiteCatalog._assert_staging_has_no_sidecars(staging)
+            SQLiteCatalog._assert_no_sqlite_sidecars(destination)
+            os.replace(staging, destination)
         finally:
-            target.close()
+            if target_connection is not None:
+                target_connection.close()
+            if source_connection is not None:
+                source_connection.close()
+            SQLiteCatalog._cleanup_staging_files(staging)
+
+    @staticmethod
+    def _assert_no_sqlite_sidecars(filename: str | Path) -> None:
+        path = Path(filename)
+        if path.is_symlink():
+            raise ValueError("Cannot safely replace a symbolic-link database destination.")
+        present = [
+            suffix
+            for suffix in ("-wal", "-shm", "-journal")
+            if os.path.lexists(Path(f"{path}{suffix}"))
+        ]
+        if present:
+            raise ValueError(
+                "Cannot safely replace a database destination with SQLite sidecars: "
+                + ", ".join(present)
+                + ". Close the catalog and let SQLite checkpoint/clean up first."
+            )
+
+    def integrity_report(self, max_examples: int = 20) -> dict[str, Any]:
+        """Return bounded SQLite/catalog diagnostics without changing catalog data.
+
+        Missing local files are reported separately because they do not imply that
+        the database itself is corrupt. File paths are deliberately omitted.
+        """
+        if not isinstance(max_examples, int) or isinstance(max_examples, bool):
+            raise TypeError("max_examples must be an integer.")
+        if not 0 <= max_examples <= 100:
+            raise ValueError("max_examples must be between 0 and 100.")
+
+        integrity_errors: list[str] = []
+        integrity_error_count = 0
+        try:
+            for row in self.connection.execute("PRAGMA integrity_check"):
+                if row[0] != "ok":
+                    integrity_error_count += 1
+                    if len(integrity_errors) < max_examples:
+                        integrity_errors.append(str(row[0]))
+        except sqlite3.DatabaseError as error:
+            integrity_error_count += 1
+            if max_examples:
+                integrity_errors.append(str(error))
+
+        foreign_key_violations: list[dict[str, Any]] = []
+        foreign_key_violation_count = 0
+        try:
+            for row in self.connection.execute("PRAGMA foreign_key_check"):
+                foreign_key_violation_count += 1
+                if len(foreign_key_violations) < max_examples:
+                    foreign_key_violations.append({
+                        "table": row[0],
+                        "rowid": row[1],
+                        "parent": row[2],
+                        "foreign_key": row[3],
+                    })
+        except sqlite3.DatabaseError as error:
+            foreign_key_violation_count += 1
+            if max_examples:
+                foreign_key_violations.append({"error": str(error)})
+
+        domain_checks: dict[str, dict[str, Any]] = {}
+        for table, path_column, id_column in (
+            ("textures", "local_path", "id"),
+            ("texture_file_versions", "local_path", "id"),
+        ):
+            exists = self.connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (table,),
+            ).fetchone()
+            if exists is None:
+                continue
+            rows = self.connection.execute(
+                f"""SELECT {id_column} FROM {table}
+                    WHERE {path_column} != ''
+                      AND local_path_key != catalog_path_key({path_column})"""
+            )
+            count = 0
+            examples: list[str] = []
+            for row in rows:
+                count += 1
+                if len(examples) < max_examples:
+                    examples.append(str(row[0]))
+            domain_checks[f"{table}_path_key_mismatches"] = {
+                "count": count,
+                "examples": examples,
+            }
+
+        missing_file_count = 0
+        missing_file_examples: list[dict[str, str]] = []
+        file_sources = [("textures", "id", "local_path", None)]
+        versions_exist = self.connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='texture_file_versions'"
+        ).fetchone()
+        if versions_exist is not None:
+            file_sources.append(
+                ("texture_file_versions", "id", "local_path", "available=1")
+            )
+        for table, id_column, path_column, condition in file_sources:
+            where = f"{path_column} != ''"
+            if condition:
+                where += f" AND {condition}"
+            rows = self.connection.execute(
+                f"""SELECT {id_column} FROM {table}
+                    WHERE {where} AND catalog_file_available({path_column})=0"""
+            )
+            for row in rows:
+                missing_file_count += 1
+                if len(missing_file_examples) < max_examples:
+                    missing_file_examples.append({
+                        "table": table,
+                        "id": str(row[0]),
+                    })
+
+        return {
+            "ok": integrity_error_count == 0 and foreign_key_violation_count == 0
+            and all(check["count"] == 0 for check in domain_checks.values()),
+            "integrity_check": {
+                "ok": integrity_error_count == 0,
+                "error_count": integrity_error_count,
+                "errors": integrity_errors,
+            },
+            "foreign_key_check": {
+                "ok": foreign_key_violation_count == 0,
+                "violation_count": foreign_key_violation_count,
+                "violations": foreign_key_violations,
+            },
+            "domain_checks": domain_checks,
+            "missing_files": {
+                "count": missing_file_count,
+                "examples": missing_file_examples,
+            },
+        }
 
     def _require_separate_export_destination(self, destination: Path) -> None:
         source_filename = self.connection.execute("PRAGMA database_list").fetchone()["file"]

@@ -1465,6 +1465,8 @@ class TextureDatabaseApp:
         self._monitor_poll_after: str | None = None
         self._coverage_queries: list[dict[str, Any]] = []
         self._coverage_exports: list[dict[str, Any]] = []
+        self._organization_states: list[dict[str, Any]] = []
+        self._integrity_task: dict[str, Any] | None = None
         self._monitor_fingerprint_active = False
         self._monitor_fingerprint_status = ""
         self._monitor_fingerprint_cancel = threading.Event()
@@ -1521,6 +1523,13 @@ class TextureDatabaseApp:
                     pass
                 export_state["after"] = None
         self._coverage_exports.clear()
+        if self._integrity_task is not None:
+            after_id = self._integrity_task.get("poll_after")
+            if after_id is not None:
+                try:
+                    self.root.after_cancel(after_id)
+                except tk.TclError:
+                    pass
         self._monitor_capture_cancel.set()
         capture_thread = self._monitor_capture_thread
         if capture_thread is not None and capture_thread.is_alive():
@@ -2315,6 +2324,8 @@ class TextureDatabaseApp:
         file_menu.add_command(label="Save database", command=self.save_database)
         file_menu.add_command(label="Save database as…", command=self.save_as)
         file_menu.add_command(label="Save backup copy…", command=self.save_backup)
+        file_menu.add_command(label="Restore backup to new database…", command=self.restore_backup)
+        file_menu.add_command(label="Check database integrity…", command=self.check_database_integrity)
         file_menu.add_separator()
         file_menu.add_command(label="Import and merge database…", command=self.merge_database)
         file_menu.add_command(label="Load serial/title mapping…", command=self.load_serial_title_mapping)
@@ -4629,6 +4640,11 @@ class TextureDatabaseApp:
             self._monitor_poll_after = self.root.after(200, self._poll_monitor_workspace)
 
     def _poll_monitor_workspace(self) -> None:
+        if self._monitor_poll_after is not None:
+            try:
+                self.root.after_cancel(self._monitor_poll_after)
+            except tk.TclError:
+                pass
         self._monitor_poll_after = None
         state = self._monitor_workspace
         while len(self._monitor_pending_events) < self._monitor_pending_events.maxlen:
@@ -6004,6 +6020,7 @@ class TextureDatabaseApp:
             state["running"] = True
             state["committing"] = False
             state["cancel"].clear()
+            self._organization_states.append(state)
             selected_mode = operation.get()
             run_button.configure(state="disabled")
             cancel_button.configure(state="normal")
@@ -6065,6 +6082,8 @@ class TextureDatabaseApp:
                     return
                 state["running"] = False
                 state["committing"] = False
+                if state in self._organization_states:
+                    self._organization_states.remove(state)
                 run_button.configure(state="normal")
                 cancel_button.configure(state="disabled")
                 if update[0] == "error":
@@ -6097,6 +6116,7 @@ class TextureDatabaseApp:
             dialog.destroy()
 
         dialog.protocol("WM_DELETE_WINDOW", close_workspace)
+        close_button.configure(command=close_workspace)
 
         if context_record and context_record.get("game_serial"):
             profile_picker.configure(
@@ -7968,6 +7988,24 @@ class TextureDatabaseApp:
             self._discard_sqlite_history_action(database, self._sqlite_undo_history.pop(0))
         self._sqlite_dirty = True
 
+    def _push_simple_sqlite_action(self, action: tuple[str, str, dict[str, Any], dict[str, Any]]) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            return
+        if action[0] in ("add texture", "folder scan"):
+            marker = (
+                database.connection.total_changes,
+                database.connection.execute("PRAGMA data_version").fetchone()[0],
+            )
+            action = (action[0], action[1], action[2], {**action[3], "mutation_marker": marker})
+        self._sqlite_undo_history.append(action)
+        for redo_action in self._sqlite_redo_history:
+            self._discard_sqlite_history_action(database, redo_action)
+        self._sqlite_redo_history.clear()
+        while len(self._sqlite_undo_history) > 50:
+            self._discard_sqlite_history_action(database, self._sqlite_undo_history.pop(0))
+        self._sqlite_dirty = True
+
     @staticmethod
     def _discard_sqlite_history_action(database: SQLiteCatalog, action: tuple[Any, ...]) -> None:
         if action[0] == "sqlite delta":
@@ -8773,7 +8811,7 @@ class TextureDatabaseApp:
                     messagebox.showerror("Could not undo catalog change", str(error), parent=self.root)
                     return
                 self._sqlite_redo_history.append((_action, texture_id, before, after))
-                self._sqlite_dirty = bool(history)
+                self._sqlite_dirty = True
                 self.clear_details()
                 self.refresh()
                 return
@@ -8793,8 +8831,21 @@ class TextureDatabaseApp:
                 self.refresh()
                 return
             if _action == "add texture":
+                marker = (
+                    database.connection.total_changes,
+                    database.connection.execute("PRAGMA data_version").fetchone()[0],
+                )
+                if marker != after.get("mutation_marker"):
+                    history.append((_action, texture_id, before, after))
+                    messagebox.showinfo(
+                        "Undo unavailable",
+                        "The catalog changed after this texture was added. Undo was "
+                        "not applied because later documentation could be lost.",
+                        parent=self.root,
+                    )
+                    return
                 database.delete_texture(texture_id)
-                self._sqlite_dirty = bool(history)
+                self._sqlite_dirty = True
                 self.table.selection_remove(*self.table.selection())
                 self.refresh()
                 return
@@ -8806,22 +8857,36 @@ class TextureDatabaseApp:
                         parent=self.root,
                     )
                     return
-                self._sqlite_dirty = bool(history)
+                self._sqlite_dirty = True
                 self.refresh()
                 return
             if _action == "folder scan":
+                marker = (
+                    database.connection.total_changes,
+                    database.connection.execute("PRAGMA data_version").fetchone()[0],
+                )
+                if marker != after.get("mutation_marker"):
+                    history.append((_action, texture_id, before, after))
+                    messagebox.showinfo(
+                        "Undo unavailable",
+                        "The catalog changed after this scan. Undo was not applied "
+                        "because later documentation could be lost.",
+                        parent=self.root,
+                    )
+                    return
                 database.delete_textures(before["ids"])
                 for folder_name in before["folders"]:
                     database.delete_empty_folder(folder_name)
-                self._sqlite_dirty = bool(history)
+                self._sqlite_dirty = True
                 self.refresh()
                 return
             current = database.get_texture(texture_id)
             if current is None or any(current.get(field) != value for field, value in after.items()):
-                history.clear()
+                history.append((_action, texture_id, before, after))
                 messagebox.showinfo(
                     "Undo unavailable",
-                    "The catalog changed after the last undoable action. Undo history was cleared.",
+                    "The catalog changed after this action. Undo was not applied; "
+                    "the existing history was retained to protect later changes.",
                     parent=self.root,
                 )
                 return
@@ -8831,7 +8896,7 @@ class TextureDatabaseApp:
                 history.append((_action, texture_id, before, after))
                 messagebox.showerror("Could not undo catalog change", str(error), parent=self.root)
                 return
-            self._sqlite_dirty = bool(history)
+            self._sqlite_dirty = True
             self.table.selection_remove(*self.table.selection())
             self.clear_details()
             self.refresh()
@@ -9056,14 +9121,19 @@ class TextureDatabaseApp:
         if not entry:
             messagebox.showinfo("Select a texture", "Select a texture to remove from this database.")
             return
+        database = self._active_sqlite_catalog()
+        recovery_notice = (
+            " This removal cannot be undone. Save a backup copy first if you may need "
+            "to restore the documentation."
+            if database is not None else ""
+        )
         if not messagebox.askyesno(
             "Remove texture",
             f'Remove "{entry["file_name"]}" from this database?\n\n'
-            "The original file will not be deleted.",
+            f"The original file will not be deleted.{recovery_notice}",
             parent=self.root,
         ):
             return
-        database = self._active_sqlite_catalog()
         if database is not None:
             try:
                 removed = database.delete_texture(entry["id"])
@@ -9072,7 +9142,6 @@ class TextureDatabaseApp:
                 return
             if removed:
                 self._sqlite_dirty = True
-                self._sqlite_undo_history.clear()
             self.clear_details()
             self.refresh()
             return
@@ -9097,6 +9166,13 @@ class TextureDatabaseApp:
             return
         database = self._active_sqlite_catalog()
         if database is not None:
+            if not messagebox.askyesno(
+                "Relink texture",
+                "Relinking this local file cannot be undone. Save a backup copy first "
+                "if you may need to restore its current associations. Continue?",
+                parent=self.root,
+            ):
+                return
             try:
                 path = Path(filename).expanduser().resolve()
                 stat = path.stat()
@@ -9115,7 +9191,6 @@ class TextureDatabaseApp:
                 messagebox.showerror("Could not relink texture", str(error), parent=self.root)
                 return
             self._sqlite_dirty = True
-            self._sqlite_undo_history.clear()
             self.refresh()
             if self.table.exists(entry["id"]):
                 self.table.selection_set(entry["id"])
@@ -9367,6 +9442,188 @@ class TextureDatabaseApp:
             return
         messagebox.showinfo("Backup saved", f"Saved a backup copy to:\n{filename}", parent=self.root)
 
+    def check_database_integrity(self) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            messagebox.showinfo(
+                "Integrity check unavailable", "Open a SQLite catalog first.", parent=self.root,
+            )
+            return
+        if self._integrity_task is not None:
+            messagebox.showinfo(
+                "Integrity check in progress", "Wait for the current check to finish.",
+                parent=self.root,
+            )
+            return
+        result_queue: queue.Queue[tuple[Any, Exception | None]] = queue.Queue(maxsize=1)
+        filename = database.filename
+        task = {"results": result_queue}
+        self._integrity_task = task
+        self.status.set("Checking database integrity in the background…")
+
+        def worker() -> None:
+            try:
+                with SQLiteCatalog(filename) as catalog:
+                    report = catalog.integrity_report()
+                result_queue.put((report, None))
+            except Exception as error:
+                result_queue.put((None, error))
+
+        def poll() -> None:
+            task["poll_after"] = None
+            try:
+                report, error = result_queue.get_nowait()
+            except queue.Empty:
+                task["poll_after"] = self.root.after(100, poll)
+                return
+            self._integrity_task = None
+            if error is not None:
+                self.status.set("Database integrity check failed.")
+                messagebox.showerror("Integrity check failed", str(error), parent=self.root)
+                return
+            dialog = tk.Toplevel(self.root)
+            dialog.title("Database integrity results")
+            dialog.geometry("800x560")
+            dialog.columnconfigure(0, weight=1)
+            dialog.rowconfigure(1, weight=1)
+            heading = (
+                "No checked integrity problems found"
+                if report["ok"] else "Integrity problems require review"
+            )
+            ttk.Label(dialog, text=heading, padding=10).grid(row=0, column=0, sticky="w")
+            text = tk.Text(dialog, wrap="word")
+            text.grid(row=1, column=0, sticky="nsew", padx=10)
+            text.insert("end", "SQLite integrity errors: ")
+            text.insert("end", f"{report['integrity_check']['error_count']}\n")
+            text.insert("end", "Foreign-key violations: ")
+            text.insert("end", f"{report['foreign_key_check']['violation_count']}\n")
+            for name, result in report["domain_checks"].items():
+                text.insert("end", f"{name.replace('_', ' ').capitalize()}: {result['count']}\n")
+            text.insert(
+                "end", f"Missing local file references: {report['missing_files']['count']}\n\n"
+                "Missing local files do not mean the database is corrupt. "
+                "This check does not repair or delete anything.\n\n"
+                "Diagnostic details (examples are limited):\n",
+            )
+            text.insert("end", json.dumps(report, ensure_ascii=False, indent=2))
+            text.configure(state="disabled")
+            ttk.Button(dialog, text="Close", command=dialog.destroy).grid(
+                row=2, column=0, sticky="e", padx=10, pady=10,
+            )
+            self.status.set(heading)
+
+        threading.Thread(target=worker, name="catalog-integrity", daemon=True).start()
+        task["poll_after"] = self.root.after(100, poll)
+
+    def restore_backup(self) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None or self._integrity_task is not None:
+            messagebox.showinfo(
+                "Restore unavailable",
+                "Open a SQLite catalog and wait for any integrity or restore task to finish.",
+                parent=self.root,
+            )
+            return
+        if not self._confirm_detail_draft():
+            return
+        backup = filedialog.askopenfilename(
+            parent=self.root, title="Select SQLite backup to restore",
+            filetypes=(("SQLite database", "*.ps2tdb *.sqlite *.db *.bak"), ("All files", "*")),
+        )
+        if not backup:
+            return
+        safety = filedialog.asksaveasfilename(
+            parent=self.root, title="Save a safety backup of the current catalog",
+            defaultextension=".ps2tdb", filetypes=(("SQLite database", "*.ps2tdb"),),
+        )
+        if not safety:
+            return
+        destination = filedialog.asksaveasfilename(
+            parent=self.root, title="Restore to a new database file",
+            defaultextension=".ps2tdb", filetypes=(("SQLite database", "*.ps2tdb"),),
+        )
+        if not destination:
+            return
+        if (
+            self._protected_destination(safety)
+            or self._protected_destination(destination)
+            or _same_report_path(backup, safety)
+            or _same_report_path(backup, destination)
+            or _same_report_path(safety, destination)
+        ):
+            messagebox.showerror(
+                "Restore unavailable",
+                "Choose three separate paths that are not the open database or cataloged textures.",
+                parent=self.root,
+            )
+            return
+        if Path(destination).exists():
+            messagebox.showerror(
+                "Restore unavailable",
+                "Choose a new destination; existing files are never replaced by restore.",
+                parent=self.root,
+            )
+            return
+        if not messagebox.askyesno(
+            "Restore backup",
+            "First save a verified safety copy of the current catalog, then restore "
+            "the selected backup to the new file? The open catalog will not be replaced.",
+            parent=self.root,
+        ):
+            return
+        result_queue: queue.Queue[Exception | None] = queue.Queue(maxsize=1)
+        filename = database.filename
+        task: dict[str, Any] = {"results": result_queue}
+        self._integrity_task = task
+        self.status.set("Creating safety backup and restoring in the background…")
+
+        def worker() -> None:
+            temporary: str | None = None
+            try:
+                SQLiteCatalog._validate_backup_file(backup)
+                with SQLiteCatalog(filename) as catalog:
+                    catalog.backup_to(safety)
+                output = Path(destination)
+                descriptor, temporary = tempfile.mkstemp(
+                    prefix=f".{output.name}.", suffix=".restore", dir=output.parent,
+                )
+                os.close(descriptor)
+                os.unlink(temporary)
+                SQLiteCatalog.restore_from(backup, temporary)
+                os.link(temporary, output)
+                result_queue.put(None)
+            except Exception as error:
+                result_queue.put(error)
+            finally:
+                if temporary is not None:
+                    try:
+                        os.unlink(temporary)
+                    except FileNotFoundError:
+                        pass
+
+        def poll() -> None:
+            task["poll_after"] = None
+            try:
+                error = result_queue.get_nowait()
+            except queue.Empty:
+                task["poll_after"] = self.root.after(100, poll)
+                return
+            self._integrity_task = None
+            if error is not None:
+                self.status.set("Backup restore failed; the open catalog was not replaced.")
+                messagebox.showerror("Restore failed", str(error), parent=self.root)
+                return
+            self.status.set("Backup restored to a new database.")
+            messagebox.showinfo(
+                "Backup restored",
+                f"Restored database:\n{destination}\n\nSafety backup:\n{safety}\n\n"
+                "The current catalog is unchanged. Open the restored database when ready.",
+                parent=self.root,
+            )
+
+        threading.Thread(target=worker, name="catalog-restore", daemon=True).start()
+        task["poll_after"] = self.root.after(100, poll)
+
     def _merge_sqlite_import(
         self, imported: SQLiteCatalog, choices: dict[str, dict[str, Any]] | None = None,
         entity_choices: dict[str, dict[str, Any]] | None = None,
@@ -9604,6 +9861,24 @@ class TextureDatabaseApp:
         )
 
     def confirm_replace_catalog(self) -> bool:
+        if (
+            getattr(self, "_scan_active", False)
+            or any(state.get("running") for state in getattr(self, "_organization_states", ()))
+            or getattr(self, "_monitor_capture_active", False)
+            or getattr(self, "_monitor_fingerprint_active", False)
+            or getattr(self, "_coverage_exports", ())
+            or any(
+                state.get("query_pending")
+                for state in getattr(self, "_coverage_queries", ())
+            )
+            or getattr(self, "_integrity_task", None) is not None
+        ):
+            messagebox.showinfo(
+                "Background work in progress",
+                "Wait for catalog operations to finish before replacing the current database.",
+                parent=self.root,
+            )
+            return False
         if not self._confirm_detail_draft():
             return False
         dirty = self._sqlite_dirty if self._active_sqlite_catalog() is not None \
@@ -9626,6 +9901,30 @@ class TextureDatabaseApp:
             messagebox.showinfo(
                 "Scan in progress",
                 "Wait for the folder scan to finish before closing the application.",
+                parent=self.root,
+            )
+            return
+        if any(state.get("running") for state in getattr(self, "_organization_states", ())):
+            messagebox.showinfo(
+                "Organization in progress",
+                "Wait for organization to finish or cancel it in its workspace before closing.",
+                parent=self.root,
+            )
+            return
+        if (
+            getattr(self, "_monitor_capture_active", False)
+            or getattr(self, "_monitor_fingerprint_active", False)
+            or getattr(self, "_coverage_exports", ())
+        ):
+            if getattr(self, "_monitor_capture_active", False):
+                self._monitor_capture_cancel.set()
+            if getattr(self, "_monitor_fingerprint_active", False):
+                self._monitor_fingerprint_cancel.set()
+            self._directory_monitor.pause()
+            messagebox.showinfo(
+                "Background work in progress",
+                "Monitoring work is paused or canceling. Wait for background tasks "
+                "and coverage exports to finish before closing.",
                 parent=self.root,
             )
             return
@@ -11580,14 +11879,12 @@ class TextureDatabaseApp:
                 messagebox.showerror("Could not add scan results", str(error), parent=self.root)
                 return
             if new_records or new_folders:
-                self._sqlite_undo_history.append((
+                self._push_simple_sqlite_action((
                     "folder scan", "", {
                         "ids": [str(entry["id"]) for entry in new_records],
                         "folders": new_folders,
                     }, {},
                 ))
-                del self._sqlite_undo_history[:-5]
-                self._sqlite_dirty = True
             self.refresh()
             messagebox.showinfo(
                 "Scan complete",
@@ -12099,11 +12396,9 @@ class TextureDatabaseApp:
             except (OSError, ValueError, sqlite3.Error) as error:
                 messagebox.showerror("Could not read texture", str(error))
                 return
-            self._sqlite_undo_history.append(
+            self._push_simple_sqlite_action(
                 ("add texture", entry["id"], {}, {})
             )
-            del self._sqlite_undo_history[:-5]
-            self._sqlite_dirty = True
             self.refresh()
             self.table.selection_set(entry["id"])
             self.on_select()
@@ -12147,11 +12442,9 @@ class TextureDatabaseApp:
             if not added:
                 messagebox.showinfo("Folder already exists", "Enter a new folder name.")
                 return
-            self._sqlite_undo_history.append(
+            self._push_simple_sqlite_action(
                 ("create folder", name, {}, {"name": name.strip().strip("/\\")})
             )
-            del self._sqlite_undo_history[:-5]
-            self._sqlite_dirty = True
             self.refresh()
             messagebox.showinfo(
                 "Folder created",

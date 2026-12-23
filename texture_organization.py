@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import tempfile
 import threading
 import uuid
@@ -438,6 +439,105 @@ def _approved_source(
     return resolved
 
 
+def _file_identity(path: Path) -> tuple[int, int]:
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino
+
+
+def _stat_signature(path: Path) -> tuple[int, int, int, int, int, int]:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        raise
+    if not stat.S_ISREG(info.st_mode):
+        raise OrganizationError("A file changed type during recovery.")
+    return (
+        info.st_dev, info.st_ino, info.st_mode, info.st_size,
+        info.st_mtime_ns, info.st_ctime_ns,
+    )
+
+
+def _stable_file_snapshot(path: Path) -> tuple[tuple[int, int, int, int, int, int], str]:
+    before = _stat_signature(path)
+    digest = sha256_file(path)
+    after = _stat_signature(path)
+    if before != after:
+        raise OrganizationError("A file changed while it was being verified.")
+    return after, digest
+
+
+def _unlink_if_unchanged(
+    path: Path,
+    expected_signature: tuple[int, int, int, int, int, int] | list[int],
+    expected_sha256: str,
+) -> None:
+    current_signature, current_digest = _stable_file_snapshot(path)
+    if (
+        tuple(expected_signature) != current_signature
+        or current_digest != expected_sha256
+    ):
+        raise OrganizationError("The source changed immediately before removal.")
+    path.unlink()
+
+
+def _recorded_identity_matches(path: Path, row: dict[str, Any]) -> bool:
+    identity = row.get("temporary_identity")
+    if not isinstance(identity, dict):
+        return False
+    try:
+        return _file_identity(path) == (
+            int(identity["device"]), int(identity["inode"]),
+        )
+    except (KeyError, OSError, TypeError, ValueError):
+        return False
+
+
+def _restore_backup(
+    backup: Path,
+    destination: Path,
+    *,
+    expected_destination_signature: tuple[int, int, int, int, int, int] | None,
+    expected_destination_sha256: str | None,
+    backup_sha256: str,
+) -> None:
+    with tempfile.NamedTemporaryFile(
+        dir=destination.parent, prefix=f".{destination.name}.",
+        suffix=".recovering", delete=False,
+    ) as temporary_stream:
+        temporary = Path(temporary_stream.name)
+    try:
+        shutil.copy2(backup, temporary)
+        if sha256_file(temporary) != backup_sha256:
+            raise OrganizationError("The staged recovery backup did not verify.")
+        if expected_destination_signature is None:
+            try:
+                _stat_signature(destination)
+            except FileNotFoundError:
+                pass
+            else:
+                raise OrganizationError(
+                    "A destination appeared during recovery and was retained."
+                )
+            try:
+                os.link(temporary, destination)
+            except OSError as error:
+                raise OrganizationError(
+                    "Could not publish the recovery backup without replacing a destination."
+                ) from error
+        else:
+            current_signature, current_digest = _stable_file_snapshot(destination)
+            if (
+                current_signature != expected_destination_signature
+                or current_digest != expected_destination_sha256
+            ):
+                raise OrganizationError(
+                    "The destination changed during recovery and was retained."
+                )
+            os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def execute_organization_plan(
     plan: OrganizationPlan,
     *,
@@ -479,7 +579,6 @@ def execute_organization_plan(
         "files": [],
     }
     overwrite_dir = journal_dir / f"{journal_path.stem}-backup"
-    installed: list[Path] = []
     prepared: list[PlannedFile] = []
     committed = False
     journal_dir.mkdir(parents=True, exist_ok=True)
@@ -506,7 +605,7 @@ def execute_organization_plan(
                 raise OrganizationError("Organization cannot rename replacement files.")
             destination.parent.mkdir(parents=True, exist_ok=True)
             _reject_symlink_components(destination.parent, root)
-            source_hash = sha256_file(source)
+            source_signature, source_hash = _stable_file_snapshot(source)
             if item.sha256 and source_hash != item.sha256:
                 raise OrganizationError("A source file changed after planning.")
             item.sha256 = source_hash
@@ -534,6 +633,7 @@ def execute_organization_plan(
                 "source": str(source), "destination": str(destination),
                 "source_sha256": source_hash, "size": item.size, "backup": backup,
                 "backup_sha256": backup_sha256,
+                "source_identity": list(source_signature),
                 "created": not destination.exists(), "same_path": same_path,
                 "temporary_path": "",
                 "state": "pending",
@@ -552,6 +652,10 @@ def execute_organization_plan(
                     shutil.copyfile(source, temporary_path)
                     if sha256_file(temporary_path) != source_hash:
                         raise OrganizationError("Copied file contents did not verify.")
+                    temporary_stat = temporary_path.stat()
+                    row["temporary_identity"] = {
+                        "device": temporary_stat.st_dev, "inode": temporary_stat.st_ino,
+                    }
                     if backup:
                         row["temporary_path"] = str(temporary_path)
                         row["state"] = "installing"
@@ -561,7 +665,6 @@ def execute_organization_plan(
                                 "The approved destination changed before replacement."
                             )
                         os.replace(temporary_path, destination)
-                        installed.append(destination)
                     else:
                         row["temporary_path"] = str(temporary_path)
                         row["state"] = "installing"
@@ -572,7 +675,6 @@ def execute_organization_plan(
                             raise OrganizationError(
                                 "The destination appeared during the operation; review it again."
                             ) from error
-                        installed.append(destination)
                     row["state"] = "copied"
                     _atomic_write_json(journal_path, journal)
                 finally:
@@ -602,11 +704,19 @@ def execute_organization_plan(
                     row["state"] = "source_retained"
                     _atomic_write_json(journal_path, journal)
                     continue
-                if sha256_file(destination) != row["source_sha256"]:
+                try:
+                    _, destination_digest = _stable_file_snapshot(destination)
+                except (OSError, OrganizationError) as error:
+                    raise OrganizationError(
+                        "A verified destination changed; the original source was retained."
+                    ) from error
+                if destination_digest != row["source_sha256"]:
                     raise OrganizationError(
                         "A verified destination changed; the original source was retained."
                     )
-                source.unlink()
+                _unlink_if_unchanged(
+                    source, row["source_identity"], row["source_sha256"],
+                )
                 row["state"] = "source_removed"
                 _atomic_write_json(journal_path, journal)
         journal["state"] = "complete"
@@ -617,14 +727,66 @@ def execute_organization_plan(
         }
     except Exception as error:
         if not committed:
-            for path in reversed(installed):
-                path.unlink(missing_ok=True)
-            for row in reversed(journal["files"]):
-                backup = row.get("backup")
-                if backup and Path(backup).is_file():
-                    shutil.copy2(backup, row["destination"])
-            journal["state"] = "rolled_back"
-            _atomic_write_json(journal_path, journal)
+            try:
+                for row in reversed(journal["files"]):
+                    destination = Path(row["destination"])
+                    backup = Path(row["backup"]) if row.get("backup") else None
+                    if backup is not None:
+                        if not backup.is_file() or sha256_file(backup) != row["backup_sha256"]:
+                            raise OrganizationError(
+                                "The recovery backup is missing or changed; it was retained."
+                            )
+                        expected_destination_signature = None
+                        expected_destination_hash = None
+                        try:
+                            current_signature, digest = _stable_file_snapshot(destination)
+                        except FileNotFoundError:
+                            pass
+                        else:
+                            if digest == row["backup_sha256"]:
+                                continue
+                            if digest != row["source_sha256"] or (
+                                row.get("temporary_identity")
+                                and not _recorded_identity_matches(destination, row)
+                            ):
+                                raise OrganizationError(
+                                    "The destination changed and was retained during rollback."
+                                )
+                            expected_destination_signature = current_signature
+                            expected_destination_hash = digest
+                        _restore_backup(
+                            backup, destination,
+                            expected_destination_signature=expected_destination_signature,
+                            expected_destination_sha256=expected_destination_hash,
+                            backup_sha256=row["backup_sha256"],
+                        )
+                    elif row.get("created"):
+                        try:
+                            current_signature, digest = _stable_file_snapshot(destination)
+                        except FileNotFoundError:
+                            continue
+                        if (
+                            digest != row["source_sha256"]
+                            or (
+                                row.get("temporary_identity")
+                                and not _recorded_identity_matches(destination, row)
+                            )
+                        ):
+                            raise OrganizationError(
+                                "The destination changed and was retained during rollback."
+                            )
+                        _unlink_if_unchanged(
+                            destination, current_signature, row["source_sha256"],
+                        )
+                journal["state"] = "rolled_back"
+                _atomic_write_json(journal_path, journal)
+            except Exception as rollback_error:
+                journal["state"] = "recovery_required"
+                _atomic_write_json(journal_path, journal)
+                raise OrganizationError(
+                    f"{error} Rollback could not be completed safely: {rollback_error} "
+                    f"Recovery is required; see {journal_path}."
+                ) from error
         else:
             journal["state"] = "recovery_required"
             _atomic_write_json(journal_path, journal)
@@ -658,6 +820,10 @@ def recover_organization_operation(
     if action not in ("rollback", "complete"):
         raise OrganizationError("Recovery action must be rollback or complete.")
     state = payload.get("state")
+    if state in ("complete", "rolled_back") or state not in (
+        "preparing", "updating_associations", "associations_updated", "recovery_required",
+    ):
+        raise OrganizationError("This operation journal is not in a recoverable state.")
     if action == "complete" and state not in (
         "updating_associations", "associations_updated", "recovery_required",
     ):
@@ -668,6 +834,69 @@ def recover_organization_operation(
         raise OrganizationError(
             "Catalog associations are already committed; complete recovery instead."
         )
+    if payload.get("mode") not in ("copy", "move") or not isinstance(
+        payload.get("files"), list
+    ):
+        raise OrganizationError("The operation journal is incomplete or invalid.")
+
+    validated_rows = []
+    for row in payload["files"]:
+        if not isinstance(row, dict) or row.get("state") not in (
+            "pending", "installing", "copied", "source_retained", "source_removed",
+        ):
+            raise OrganizationError("The operation journal contains an invalid file state.")
+        source = Path(row["source"])
+        destination = Path(row["destination"])
+        digest = row.get("source_sha256")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise OrganizationError("The operation journal contains an invalid source hash.")
+        if not row.get("same_path"):
+            _approved_source(source, source_roots, require_file=False)
+        if not _path_is_within(destination, root):
+            raise OrganizationError("The journal destination escapes its approved directory.")
+        _reject_symlink_components(destination.parent, root)
+        if destination.is_symlink():
+            raise OrganizationError("A journal destination became a symbolic link.")
+        backup = Path(row["backup"]) if row.get("backup") else None
+        if backup is not None:
+            if not _path_is_within(backup, journal_dir):
+                raise OrganizationError("The recovery backup is outside the operation journal.")
+            _reject_symlink_components(backup, root)
+            if (
+                not backup.is_file() or
+                (row.get("backup_sha256") and sha256_file(backup) != row["backup_sha256"])
+            ):
+                raise OrganizationError("The recovery backup is missing or changed.")
+        temporary = Path(row["temporary_path"]) if row.get("temporary_path") else None
+        if temporary is not None:
+            if not _path_is_within(temporary, root):
+                raise OrganizationError("The temporary file is outside the destination directory.")
+            _reject_symlink_components(temporary, root)
+        source_signature = None
+        if action == "complete":
+            if not destination.is_file() or sha256_file(destination) != digest:
+                raise OrganizationError("The destination is incomplete and cannot be completed.")
+            if payload["mode"] == "move" and not row.get("same_path") and source.exists():
+                try:
+                    source_signature, source_digest = _stable_file_snapshot(source)
+                except (OSError, OrganizationError) as error:
+                    raise OrganizationError(
+                        "The source changed; it was retained for review."
+                    ) from error
+                recorded_source_identity = row.get("source_identity")
+                if (
+                    source_digest != digest
+                    or (
+                        recorded_source_identity is not None
+                        and tuple(recorded_source_identity) != source_signature
+                    )
+                ):
+                    raise OrganizationError("The source changed; it was retained for review.")
+        elif payload["mode"] == "move" and not source.exists():
+            if not destination.is_file() or sha256_file(destination) != digest:
+                raise OrganizationError("The move source cannot be restored safely.")
+        validated_rows.append((row, source, destination, backup, temporary, source_signature))
+
     if action == "complete" and state != "associations_updated":
         if association_callback is None:
             raise OrganizationError("Open the catalog to recover its file associations.")
@@ -686,34 +915,32 @@ def recover_organization_operation(
         association_callback(prepared, payload["mode"])
         payload["state"] = "associations_updated"
         _atomic_write_json(path, payload)
-    for row in payload.get("files", []):
-        source = Path(row["source"])
-        destination = Path(row["destination"])
-        if not row.get("same_path"):
-            _approved_source(source, source_roots, require_file=False)
-        if not _path_is_within(destination, root):
-            raise OrganizationError("The journal destination escapes its approved directory.")
-        _reject_symlink_components(destination.parent, root)
-        if destination.is_symlink():
-            raise OrganizationError("A journal destination became a symbolic link.")
-        backup = Path(row["backup"]) if row.get("backup") else None
-        if backup is not None:
-            if not _path_is_within(backup, journal_dir):
-                raise OrganizationError("The recovery backup is outside the operation journal.")
-            _reject_symlink_components(backup, root)
-        temporary = Path(row["temporary_path"]) if row.get("temporary_path") else None
-        if temporary is not None:
-            if not _path_is_within(temporary, root):
-                raise OrganizationError("The temporary file is outside the destination directory.")
-            _reject_symlink_components(temporary, root)
+    for row, source, destination, backup, temporary, source_signature in validated_rows:
         if action == "complete":
-            if not destination.is_file() or sha256_file(destination) != row["source_sha256"]:
-                raise OrganizationError("The destination is incomplete and cannot be completed.")
-            if payload.get("mode") == "move" and source.exists():
-                if sha256_file(source) != row["source_sha256"]:
-                    raise OrganizationError("The source changed; it was retained for review.")
-                source.unlink()
-            row["state"] = "source_removed" if payload.get("mode") == "move" else "copied"
+            try:
+                _, destination_digest = _stable_file_snapshot(destination)
+            except (OSError, OrganizationError) as error:
+                raise OrganizationError(
+                    "The destination changed during recovery; no source was removed."
+                ) from error
+            if destination_digest != row["source_sha256"]:
+                raise OrganizationError(
+                    "The destination changed during recovery; no source was removed."
+                )
+            if payload.get("mode") == "move" and row.get("same_path"):
+                row["state"] = "source_retained"
+            elif payload.get("mode") == "move" and source.exists():
+                expected_signature = row.get("source_identity") or source_signature
+                if expected_signature is None:
+                    raise OrganizationError("The source identity is unavailable; it was retained.")
+                _unlink_if_unchanged(
+                    source, expected_signature, row["source_sha256"],
+                )
+                row["state"] = "source_removed"
+            elif payload.get("mode") == "move":
+                row["state"] = "source_removed"
+            else:
+                row["state"] = "copied"
         else:
             if payload.get("mode") == "move" and not source.exists():
                 if not destination.is_file() or sha256_file(destination) != row["source_sha256"]:
@@ -732,7 +959,31 @@ def recover_organization_operation(
                     and sha256_file(backup) != row["backup_sha256"]
                 ):
                     raise OrganizationError("The recovery backup changed and was retained.")
-                shutil.copy2(backup, destination)
+                expected_destination_signature = None
+                expected_destination_hash = None
+                try:
+                    current_signature, current_hash = _stable_file_snapshot(destination)
+                except FileNotFoundError:
+                    pass
+                else:
+                    if current_hash == row.get("backup_sha256"):
+                        row["state"] = "rolled_back"
+                        continue
+                    if current_hash != row["source_sha256"] or (
+                        row.get("temporary_identity")
+                        and not _recorded_identity_matches(destination, row)
+                    ):
+                        raise OrganizationError(
+                            "The destination changed and was retained during recovery."
+                        )
+                    expected_destination_signature = current_signature
+                    expected_destination_hash = current_hash
+                _restore_backup(
+                    backup, destination,
+                    expected_destination_signature=expected_destination_signature,
+                    expected_destination_sha256=expected_destination_hash,
+                    backup_sha256=row.get("backup_sha256") or sha256_file(backup),
+                )
             elif row.get("created") and row.get("state") in (
                 "installing", "copied", "source_removed",
             ):
@@ -741,18 +992,18 @@ def recover_organization_operation(
                     not destination_is_ours and temporary is not None
                     and temporary.is_file() and destination.is_file()
                 ):
-                    temporary_stat = temporary.stat()
-                    destination_stat = destination.stat()
-                    destination_is_ours = (
-                        temporary_stat.st_dev == destination_stat.st_dev
-                        and temporary_stat.st_ino == destination_stat.st_ino
-                    )
+                    destination_is_ours = _file_identity(temporary) == _file_identity(destination)
+                if row.get("temporary_identity"):
+                    destination_is_ours = _recorded_identity_matches(destination, row)
                 if destination_is_ours and destination.is_file():
-                    if sha256_file(destination) != row["source_sha256"]:
+                    current_signature, current_digest = _stable_file_snapshot(destination)
+                    if current_digest != row["source_sha256"]:
                         raise OrganizationError(
                             "The destination changed and was retained during recovery."
                         )
-                    destination.unlink()
+                    _unlink_if_unchanged(
+                        destination, current_signature, row["source_sha256"],
+                    )
                 if temporary is not None:
                     temporary.unlink(missing_ok=True)
             row["state"] = "rolled_back"

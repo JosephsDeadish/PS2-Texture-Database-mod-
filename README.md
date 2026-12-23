@@ -298,13 +298,12 @@ because their historical normalization cannot be established.
   name, content hash, and readable image metadata are refreshed.
 - Use **Remove texture from database** to remove a mistaken record. This only
   removes the catalog entry; it never deletes the original texture file.
-- **Edit → Undo supported catalog change** reverses up to five recent texture
-  detail saves, removals, serial assignments, merges, completed scans, relinks,
-  folder assignments/creation, added textures, or serial-game renames in the
-  current session. Undo restores catalog records and folders, never source
-  files. The unsaved indicator reflects whether the restored catalog differs
-  from the last successfully saved catalog. Opening another database clears
-  undo history. Pending detail edits are checked before undo; if you choose to
+- **Edit → Undo supported catalog change** offers bounded, session-local undo
+  for supported edits, including SQLite texture detail and bulk documentation
+  changes. Coverage is not universal: SQLite texture removal, relinking and
+  community merges cannot currently be undone; save a backup first. Undo never
+  restores externally changed files. Opening or saving a database clears the
+  SQLite session history. Pending detail edits are checked before undo; if you
   save pending details, choose Undo again to undo that save. Undo is unavailable
   while a scan is running.
 - Alpha-channel presence is file metadata, not a prediction of game rendering.
@@ -355,6 +354,14 @@ because their historical normalization cannot be established.
   any pending texture detail edits. Backups and selected-game exports reject the
   open database and cataloged texture paths, including identifiable aliases.
   Database saves also reject cataloged texture paths.
+  SQLite backup copies are integrity- and foreign-key-checked before replacing
+  their destination. **File → Restore backup to new database** validates the
+  chosen backup, saves a safety copy of the current catalog, and restores to a
+  new file without changing the open catalog. **File → Check database
+  integrity** reports SQLite and selected association checks in the background;
+  missing local files are reported separately and are not database corruption.
+  It does not repair data. Automatic backup scheduling and retention are not yet
+  available.
   Entries are saved by game identity, folder, and filename, keeping spelling
   variants of the same serial together without changing the current view.
   Empty folders are preserved in each format. The separate readable

@@ -1605,6 +1605,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         texture_path.write_bytes(b"replacement texture")
         with (
             patch.object(app.filedialog, "askopenfilename", return_value=str(texture_path)),
+            patch.object(app.messagebox, "askyesno", return_value=True),
             patch.object(app, "_file_sha256", return_value="f" * 64),
         ):
             self.window.relink_file()
