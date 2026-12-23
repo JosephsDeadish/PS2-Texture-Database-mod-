@@ -205,7 +205,7 @@ class ReadableReportTests(unittest.TestCase):
 
 
 class TextureCatalogTests(unittest.TestCase):
-    def test_manifest_staging_reads_json_once_and_preserves_source_identity(self):
+    def test_manifest_staging_streams_json_and_preserves_source_identity(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "contribution.ps2tdb.json"
             source = Path(temporary) / "source.ps2tdb"
@@ -217,12 +217,13 @@ class TextureCatalogTests(unittest.TestCase):
                 }])
                 expected_identity = catalog._catalog_identity()
                 catalog.export_manifest(path)
-            real_load = json.load
-            with patch.object(app.json, "load", wraps=real_load) as load:
+            with patch.object(
+                app.json, "load", side_effect=AssertionError("full JSON load is forbidden")
+            ) as load:
                 with app.TextureDatabaseApp._staged_sqlite_catalog(path) as staged:
                     self.assertEqual(staged._catalog_identity(), expected_identity)
                     self.assertEqual(staged.table_count("textures"), 1)
-            self.assertEqual(load.call_count, 1)
+            load.assert_not_called()
 
             payload = json.loads(path.read_text(encoding="utf-8"))
             payload.pop("source_catalog_id")

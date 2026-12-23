@@ -5,6 +5,7 @@ import sqlite3
 import stat
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 from unittest.mock import patch
 
@@ -1484,6 +1485,47 @@ class SQLiteCatalogTests(unittest.TestCase):
             self.assertIsNone(catalog.get_texture("new"))
             self.assertNotIn("New folder", catalog.folders())
             self.assertEqual(catalog.get_texture("existing")["description"], "A test tree texture")
+
+    def test_manifest_import_streams_arrays_and_resolves_forward_references(self):
+        manifest_path = Path(self.temporary.name) / "forward-references.json"
+        first = self.record(id="first", related=[{
+            "id": "later", "relation": "variant_of",
+        }])
+        later = self.record(id="later", file_name="later.png", related=[])
+        manifest_path.write_text(
+            json.dumps({
+                "manifest_version": 1,
+                "revisions": [],
+                "textures": [first, later],
+                "folders": ["World/Trees"],
+            }),
+            encoding="utf-8",
+        )
+        with SQLiteCatalog(self.path) as catalog, patch.object(
+            json, "load", side_effect=AssertionError("full JSON load is forbidden")
+        ) as load:
+            self.assertEqual(catalog.import_manifest(manifest_path), 2)
+            load.assert_not_called()
+            self.assertEqual(catalog.table_count("texture_relationships"), 1)
+            self.assertEqual(catalog.folders(), ["World/Trees"])
+
+    def test_malformed_manifest_after_texture_array_leaves_catalog_unchanged(self):
+        manifest_path = Path(self.temporary.name) / "malformed-after-textures.json"
+        manifest_path.write_text(
+            '{"manifest_version":1,"textures":['
+            + json.dumps(self.record(id="must-not-import"))
+            + '],"folders":["Must not persist"],"contributors":[}',
+            encoding="utf-8",
+        )
+        with SQLiteCatalog(self.path) as catalog:
+            identity = catalog._catalog_identity()
+            with self.assertRaisesRegex(ValueError, "Malformed"):
+                catalog.import_manifest(
+                    manifest_path, source_identity_fallback=str(uuid.uuid4())
+                )
+            self.assertEqual(catalog.table_count("textures"), 0)
+            self.assertNotIn("Must not persist", catalog.folders())
+            self.assertEqual(catalog._catalog_identity(), identity)
 
     def test_manifest_redacts_absolute_paths_with_spaces(self):
         examples = (
