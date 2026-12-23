@@ -15,6 +15,7 @@ import os
 import tempfile
 import time
 import uuid
+from collections.abc import Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterable, Iterator
@@ -56,6 +57,160 @@ RELATIVE_PATH_RE = re.compile(
     r"(?<![\w:/\\])(?:\.\.?[\\/])?(?:[\w.-]+[\\/])+[\w.-]+\.[A-Za-z0-9]{1,10}"
     r"(?=$|[\s,;)\]—–])"
 )
+
+
+class _ManifestJSONArray(Sequence):
+    """Replayable JSON array backed by a temporary SQLite spool."""
+
+    def __init__(self, connection: sqlite3.Connection, name: str, length: int):
+        self._connection = connection
+        self._name = name
+        self._length = length
+
+    def __len__(self) -> int:
+        return self._length
+
+    def __getitem__(self, index: int | slice) -> Any:
+        if isinstance(index, slice):
+            return list(self)[index]
+        if index < 0:
+            index += self._length
+        if not 0 <= index < self._length:
+            raise IndexError(index)
+        row = self._connection.execute(
+            "SELECT payload FROM manifest_items WHERE array_name=? AND ordinal=?",
+            (self._name, index),
+        ).fetchone()
+        return json.loads(row["payload"])
+
+    def __iter__(self) -> Iterator[Any]:
+        cursor = self._connection.execute(
+            "SELECT payload FROM manifest_items WHERE array_name=? ORDER BY ordinal",
+            (self._name,),
+        )
+        for row in cursor:
+            yield json.loads(row["payload"])
+
+
+class _ManifestJSONReader:
+    """Incrementally decode top-level manifest members and spool array values."""
+
+    def __init__(self, stream: Any, spool: sqlite3.Connection):
+        self.stream = stream
+        self.spool = spool
+        self.decoder = json.JSONDecoder()
+        self.buffer = ""
+        self.position = 0
+        self.eof = False
+
+    def _fill(self) -> None:
+        if not self.eof:
+            chunk = self.stream.read(64 * 1024)
+            if chunk:
+                self.buffer += chunk
+            else:
+                self.eof = True
+
+    def _compact(self) -> None:
+        if self.position:
+            self.buffer = self.buffer[self.position:]
+            self.position = 0
+
+    def _skip_space(self) -> None:
+        while True:
+            while self.position < len(self.buffer) and self.buffer[self.position].isspace():
+                self.position += 1
+            if self.position < len(self.buffer) or self.eof:
+                return
+            self._compact()
+            self._fill()
+
+    def _peek(self) -> str:
+        self._skip_space()
+        if self.position == len(self.buffer):
+            raise ValueError("Malformed contribution manifest.")
+        return self.buffer[self.position]
+
+    def _take(self, expected: str) -> None:
+        if self._peek() != expected:
+            raise ValueError("Malformed contribution manifest.")
+        self.position += 1
+
+    def _decode(self) -> Any:
+        self._skip_space()
+        while True:
+            try:
+                value, end = self.decoder.raw_decode(self.buffer, self.position)
+                self.position = end
+                return value
+            except json.JSONDecodeError as error:
+                if self.eof:
+                    raise ValueError("Malformed contribution manifest.") from error
+                self._compact()
+                self._fill()
+
+    def _array(self, name: str) -> int:
+        self._take("[")
+        ordinal = 0
+        if self._peek() == "]":
+            self.position += 1
+            return ordinal
+        while True:
+            value = self._decode()
+            if name == "textures":
+                if not isinstance(value, dict):
+                    raise ValueError("Malformed texture record in contribution manifest.")
+                texture_id = str(value.get("id") or "").strip()
+                if not texture_id:
+                    raise ValueError("Manifest texture ids must be non-empty and unique.")
+                try:
+                    self.spool.execute(
+                        "INSERT INTO manifest_texture_ids(id) VALUES (?)", (texture_id,)
+                    )
+                except sqlite3.IntegrityError as error:
+                    raise ValueError(
+                        "Manifest texture ids must be non-empty and unique."
+                    ) from error
+            self.spool.execute(
+                "INSERT INTO manifest_items(array_name,ordinal,payload) VALUES (?,?,?)",
+                (name, ordinal, _json(value)),
+            )
+            ordinal += 1
+            delimiter = self._peek()
+            if delimiter == "]":
+                self.position += 1
+                return ordinal
+            self._take(",")
+
+    def read(self) -> tuple[dict[str, Any], dict[str, int]]:
+        scalars: dict[str, Any] = {}
+        arrays: dict[str, int] = {}
+        self._take("{")
+        if self._peek() == "}":
+            self.position += 1
+        else:
+            while True:
+                key = self._decode()
+                if not isinstance(key, str) or key in scalars or key in arrays:
+                    raise ValueError("Malformed contribution manifest.")
+                self._take(":")
+                if self._peek() == "[":
+                    arrays[key] = self._array(key)
+                else:
+                    scalars[key] = self._decode()
+                delimiter = self._peek()
+                if delimiter == "}":
+                    self.position += 1
+                    break
+                self._take(",")
+        self._skip_space()
+        if self.position != len(self.buffer) or not self.eof:
+            self._compact()
+            self._fill()
+            self._skip_space()
+        if self.position != len(self.buffer):
+            raise ValueError("Malformed contribution manifest.")
+        return scalars, arrays
 
 
 @dataclass(frozen=True)
@@ -7196,11 +7351,6 @@ class SQLiteCatalog:
     def import_manifest(
         self, filename: str | Path, *, source_identity_fallback: str | None = None,
     ) -> int:
-        with Path(filename).open(encoding="utf-8") as stream:
-            data = json.load(stream)
-        if source_identity_fallback is not None:
-            source_identity = data.get("source_catalog_id") if isinstance(data, dict) else None
-            self._set_catalog_identity(source_identity or source_identity_fallback)
         encyclopedia_fields = (
             "entity_types", "roles", "categories", "entity_relation_types", "entities",
             "entity_aliases", "entity_games", "entity_relationships", "entity_categories",
@@ -7208,128 +7358,201 @@ class SQLiteCatalog:
             "atlas_regions", "atlas_region_entities", "atlas_region_categories",
             "atlas_region_revisions", "atlas_region_fingerprints",
         )
-        if (not isinstance(data, dict) or type(data.get("manifest_version")) is not int
-                or data["manifest_version"] != MANIFEST_VERSION
-                or not isinstance(data.get("textures"), list)
-                or not isinstance(data.get("folders", []), list)
-                or not isinstance(data.get("contributors", []), list)
-                or not isinstance(data.get("revisions", []), list)
-                or any(not isinstance(data.get(field, []), list)
-                       for field in encyclopedia_fields)):
-            raise ValueError("Unsupported or malformed contribution manifest.")
-        raw_records = data["textures"]
-        if any(not isinstance(raw, dict) for raw in raw_records):
-            raise ValueError("Malformed texture record in contribution manifest.")
-        incoming_ids = {str(raw.get("id") or "").strip() for raw in raw_records}
-        if "" in incoming_ids or len(incoming_ids) != len(raw_records):
-            raise ValueError("Manifest texture ids must be non-empty and unique.")
-        if any(not isinstance(folder, str) for folder in data.get("folders", [])):
-            raise ValueError("Manifest folders must be strings.")
-        contributors_by_id: dict[str, str] = {}
-        for contributor in data.get("contributors", []):
-            if (not isinstance(contributor, dict)
-                    or not isinstance(contributor.get("id"), str)
-                    or not contributor["id"].strip()
-                    or not isinstance(contributor.get("display_name"), str)
-                    or not contributor["display_name"].strip()):
-                raise ValueError("Malformed contributor in contribution manifest.")
-            contributor_id = contributor["id"].strip()
-            display_name = contributor["display_name"].strip()
-            if contributor_id in contributors_by_id and contributors_by_id[contributor_id] != display_name:
-                raise ValueError("Contributor identity conflicts within the manifest.")
-            contributors_by_id[contributor_id] = display_name
-            existing = self.connection.execute(
-                "SELECT display_name FROM contributors WHERE id=?", (contributor_id,)
-            ).fetchone()
-            if existing and existing["display_name"] != display_name:
-                raise ValueError("Contributor identity conflicts with existing metadata.")
-        revisions_by_key: dict[tuple[str, int], tuple[Any, ...]] = {}
-        for revision in data.get("revisions", []):
-            if (not isinstance(revision, dict)
-                    or not isinstance(revision.get("texture_id"), str)
-                    or type(revision.get("revision")) is not int
-                    or revision["revision"] < 1
-                    or not isinstance(revision.get("payload"), dict)
-                    or revision.get("moderation_status", "unreviewed")
-                    not in ("unreviewed", "accepted", "rejected")
-                    or not isinstance(revision.get("created_at"), str)
-                    or (revision.get("contributor_id") is not None
-                        and not isinstance(revision.get("contributor_id"), str))):
-                raise ValueError("Malformed revision in contribution manifest.")
-            texture_id = revision["texture_id"]
-            contributor_id = revision.get("contributor_id")
-            if texture_id not in incoming_ids and self.get_texture(texture_id) is None:
-                raise ValueError("Manifest revision refers to a missing texture.")
-            if contributor_id and contributor_id not in contributors_by_id \
-                    and self.connection.execute(
-                        "SELECT 1 FROM contributors WHERE id=?", (contributor_id,)
+        with tempfile.TemporaryDirectory(prefix="ps2tdb-manifest-") as temporary:
+            spool = sqlite3.connect(Path(temporary) / "manifest.sqlite")
+            spool.row_factory = sqlite3.Row
+            try:
+                spool.execute("PRAGMA cache_size=-2048")
+                spool.execute(
+                    """CREATE TABLE manifest_items(
+                           array_name TEXT NOT NULL, ordinal INTEGER NOT NULL,
+                           payload TEXT NOT NULL, PRIMARY KEY(array_name,ordinal)
+                       )"""
+                )
+                spool.execute(
+                    "CREATE TABLE manifest_texture_ids(id TEXT PRIMARY KEY)"
+                )
+                spool.execute(
+                    "CREATE TABLE manifest_contributors(id TEXT PRIMARY KEY,display_name TEXT)"
+                )
+                spool.execute(
+                    """CREATE TABLE manifest_revisions(
+                           texture_id TEXT NOT NULL, revision INTEGER NOT NULL,
+                           contributor_id TEXT, created_at TEXT NOT NULL, payload TEXT NOT NULL,
+                           moderation_status TEXT NOT NULL,
+                           PRIMARY KEY(texture_id,revision)
+                       )"""
+                )
+                with Path(filename).open(encoding="utf-8") as stream:
+                    scalars, array_lengths = _ManifestJSONReader(stream, spool).read()
+                arrays = {
+                    name: _ManifestJSONArray(spool, name, length)
+                    for name, length in array_lengths.items()
+                }
+                for name in (
+                    "folders", "contributors", "revisions", *encyclopedia_fields,
+                ):
+                    if name not in scalars:
+                        arrays.setdefault(name, _ManifestJSONArray(spool, name, 0))
+                data = {**scalars, **arrays}
+
+                def manifest_array(name: str) -> Sequence:
+                    value = data.get(name, [])
+                    if not isinstance(value, _ManifestJSONArray):
+                        raise ValueError("Unsupported or malformed contribution manifest.")
+                    return value
+
+                if (type(data.get("manifest_version")) is not int
+                        or data["manifest_version"] != MANIFEST_VERSION
+                        or "textures" not in arrays):
+                    raise ValueError("Unsupported or malformed contribution manifest.")
+                for name in ("folders", "contributors", "revisions", *encyclopedia_fields):
+                    manifest_array(name)
+                for folder in arrays.get("folders", ()):
+                    if not isinstance(folder, str):
+                        raise ValueError("Manifest folders must be strings.")
+
+                for contributor in arrays.get("contributors", ()):
+                    if (not isinstance(contributor, dict)
+                            or not isinstance(contributor.get("id"), str)
+                            or not contributor["id"].strip()
+                            or not isinstance(contributor.get("display_name"), str)
+                            or not contributor["display_name"].strip()):
+                        raise ValueError("Malformed contributor in contribution manifest.")
+                    contributor_id = contributor["id"].strip()
+                    display_name = contributor["display_name"].strip()
+                    previous = spool.execute(
+                        "SELECT display_name FROM manifest_contributors WHERE id=?",
+                        (contributor_id,),
+                    ).fetchone()
+                    if previous and previous["display_name"] != display_name:
+                        raise ValueError("Contributor identity conflicts within the manifest.")
+                    spool.execute(
+                        "INSERT OR IGNORE INTO manifest_contributors(id,display_name) VALUES (?,?)",
+                        (contributor_id, display_name),
+                    )
+                    existing = self.connection.execute(
+                        "SELECT display_name FROM contributors WHERE id=?", (contributor_id,)
+                    ).fetchone()
+                    if existing and existing["display_name"] != display_name:
+                        raise ValueError("Contributor identity conflicts with existing metadata.")
+
+                for revision in arrays.get("revisions", ()):
+                    if (not isinstance(revision, dict)
+                            or not isinstance(revision.get("texture_id"), str)
+                            or type(revision.get("revision")) is not int
+                            or revision["revision"] < 1
+                            or not isinstance(revision.get("payload"), dict)
+                            or revision.get("moderation_status", "unreviewed")
+                            not in ("unreviewed", "accepted", "rejected")
+                            or not isinstance(revision.get("created_at"), str)
+                            or (revision.get("contributor_id") is not None
+                                and not isinstance(revision.get("contributor_id"), str))):
+                        raise ValueError("Malformed revision in contribution manifest.")
+                    texture_id = revision["texture_id"]
+                    contributor_id = revision.get("contributor_id")
+                    if (spool.execute(
+                            "SELECT 1 FROM manifest_texture_ids WHERE id=?", (texture_id,)
+                        ).fetchone() is None and self.get_texture(texture_id) is None):
+                        raise ValueError("Manifest revision refers to a missing texture.")
+                    if contributor_id and spool.execute(
+                            "SELECT 1 FROM manifest_contributors WHERE id=?", (contributor_id,)
+                    ).fetchone() is None and self.connection.execute(
+                            "SELECT 1 FROM contributors WHERE id=?", (contributor_id,)
                     ).fetchone() is None:
-                raise ValueError("Manifest revision refers to a missing contributor.")
-            revision_key = (texture_id, revision["revision"])
-            values = (
-                contributor_id, revision["created_at"],
-                _json(_portable(revision["payload"])),
-                revision.get("moderation_status", "unreviewed"),
-            )
-            previous = revisions_by_key.get(revision_key)
-            if previous is not None and previous != values:
-                raise ValueError("Revision history conflicts within the manifest.")
-            revisions_by_key[revision_key] = values
-            existing = self.connection.execute(
-                """SELECT contributor_id, created_at, payload_json, moderation_status
-                   FROM record_revisions WHERE texture_id=? AND revision=?""",
-                revision_key,
-            ).fetchone()
-            if existing:
-                existing_values = (
-                    existing["contributor_id"], existing["created_at"],
-                    _json(_portable(json.loads(existing["payload_json"]))),
-                    existing["moderation_status"],
-                )
-                if existing_values != values:
-                    raise ValueError("Revision history conflicts with existing catalog data.")
-        def records() -> Iterator[dict[str, Any]]:
-            for raw in raw_records:
-                record = dict(raw)
-                existing = self.get_texture(str(record.get("id") or ""))
-                if existing is not None:
-                    # Portable manifests omit local paths; retain the recipient's path
-                    # while checking the rest of the record for an exact idempotent import.
-                    record["path"] = existing["path"]
-                    if self._import_fingerprint(_portable(_clean_record(record))) != self._import_fingerprint(
-                        _portable(_clean_record(existing))
-                    ):
-                        raise sqlite3.IntegrityError(
-                            f"Texture record id conflicts with existing metadata: {record['id']}"
+                        raise ValueError("Manifest revision refers to a missing contributor.")
+                    values = (
+                        contributor_id, revision["created_at"],
+                        _json(_portable(revision["payload"])),
+                        revision.get("moderation_status", "unreviewed"),
+                    )
+                    try:
+                        spool.execute(
+                            """INSERT INTO manifest_revisions(
+                                   texture_id,revision,contributor_id,created_at,payload,
+                                   moderation_status
+                               ) VALUES (?,?,?,?,?,?)""",
+                            (texture_id, revision["revision"], *values),
                         )
-                    continue
-                yield record
-        with self.transaction() as connection:
-            count = self.import_records(records(), data.get("folders", []))
-            for contributor in data.get("contributors", []):
-                connection.execute(
-                    "INSERT OR IGNORE INTO contributors(id,display_name) VALUES (?,?)",
-                    (contributor["id"].strip(), contributor["display_name"].strip()),
-                )
-            for revision in data.get("revisions", []):
-                texture_id = revision["texture_id"]
-                values = revisions_by_key[(texture_id, revision["revision"])]
-                existing = connection.execute(
-                    """SELECT contributor_id, created_at, payload_json, moderation_status
-                       FROM record_revisions WHERE texture_id=? AND revision=?""",
-                    (texture_id, revision["revision"]),
-                ).fetchone()
-                if existing:
-                    continue
-                connection.execute(
-                    """INSERT INTO record_revisions(
-                           texture_id, contributor_id, revision, created_at,
-                           payload_json, moderation_status
-                       ) VALUES (?, ?, ?, ?, ?, ?)""",
-                    (texture_id, values[0], revision["revision"], *values[1:]),
-                )
-            self._import_entity_metadata(data)
-        return count
+                    except sqlite3.IntegrityError:
+                        previous = spool.execute(
+                            """SELECT contributor_id,created_at,payload,moderation_status
+                               FROM manifest_revisions WHERE texture_id=? AND revision=?""",
+                            (texture_id, revision["revision"]),
+                        ).fetchone()
+                        if tuple(previous) != values:
+                            raise ValueError("Revision history conflicts within the manifest.")
+                    existing = self.connection.execute(
+                        """SELECT contributor_id, created_at, payload_json, moderation_status
+                           FROM record_revisions WHERE texture_id=? AND revision=?""",
+                        (texture_id, revision["revision"]),
+                    ).fetchone()
+                    if existing:
+                        existing_values = (
+                            existing["contributor_id"], existing["created_at"],
+                            _json(_portable(json.loads(existing["payload_json"]))),
+                            existing["moderation_status"],
+                        )
+                        if existing_values != values:
+                            raise ValueError(
+                                "Revision history conflicts with existing catalog data."
+                            )
+
+                def records() -> Iterator[dict[str, Any]]:
+                    for raw in arrays["textures"]:
+                        record = dict(raw)
+                        existing = self.get_texture(str(record.get("id") or ""))
+                        if existing is not None:
+                            # Portable manifests omit local paths; retain the recipient's path
+                            # while checking the rest of the record for an exact idempotent import.
+                            record["path"] = existing["path"]
+                            if self._import_fingerprint(_portable(_clean_record(record))) != self._import_fingerprint(
+                                _portable(_clean_record(existing))
+                            ):
+                                raise sqlite3.IntegrityError(
+                                    "Texture record id conflicts with existing metadata: "
+                                    f"{record['id']}"
+                                )
+                            continue
+                        yield record
+
+                with self.transaction() as connection:
+                    if source_identity_fallback is not None:
+                        self._set_catalog_identity(
+                            scalars.get("source_catalog_id") or source_identity_fallback
+                        )
+                    count = self.import_records(records(), arrays.get("folders", ()))
+                    for contributor in arrays.get("contributors", ()):
+                        connection.execute(
+                            "INSERT OR IGNORE INTO contributors(id,display_name) VALUES (?,?)",
+                            (contributor["id"].strip(), contributor["display_name"].strip()),
+                        )
+                    for revision in arrays.get("revisions", ()):
+                        values = spool.execute(
+                            """SELECT contributor_id,created_at,payload,moderation_status
+                               FROM manifest_revisions WHERE texture_id=? AND revision=?""",
+                            (revision["texture_id"], revision["revision"]),
+                        ).fetchone()
+                        existing = connection.execute(
+                            """SELECT 1 FROM record_revisions
+                               WHERE texture_id=? AND revision=?""",
+                            (revision["texture_id"], revision["revision"]),
+                        ).fetchone()
+                        if existing:
+                            continue
+                        connection.execute(
+                            """INSERT INTO record_revisions(
+                                   texture_id, contributor_id, revision, created_at,
+                                   payload_json, moderation_status
+                               ) VALUES (?, ?, ?, ?, ?, ?)""",
+                            (revision["texture_id"], values["contributor_id"],
+                             revision["revision"], values["created_at"],
+                             values["payload"], values["moderation_status"]),
+                        )
+                    self._import_entity_metadata(data)
+                return count
+            finally:
+                spool.close()
 
     def _import_entity_metadata(self, data: dict[str, Any]) -> None:
         """Validate and idempotently import portable entity and classification metadata."""
