@@ -139,6 +139,41 @@ class MonitoringGuiTests(unittest.TestCase):
         self.assertEqual(report["targets"][0]["texture_id"], "metadata-only-target")
         self.assertNotIn("local_path", report["targets"][0])
 
+    def test_missing_replacement_gallery_shows_paginated_metadata_without_images(self):
+        self.window.sqlite_catalog.import_records([{
+            "id": "missing-replacement-target",
+            "game": "Gallery Test Game",
+            "game_serial": "SLUS-98765",
+            "executable_crc": "EF56AB78",
+            "region": "NTSC-U",
+            "revision": "1.00",
+            "path": "",
+            "file_name": "0000000000000002.png",
+            "pcsx2_identifier": "0000000000000002",
+            "pcsx2_identifier_explicit": True,
+            "description": "Metadata remains available without local images",
+            "tags": [],
+            "related": [],
+        }])
+        self.window._open_missing_replacement_gallery(
+            self.window.sqlite_catalog, {}, self.root,
+        )
+        self.root.update()
+        gallery = next(
+            child for child in self.root.winfo_children()
+            if isinstance(child, app.tk.Toplevel)
+            and child.title() == "Missing replacement gallery"
+        )
+        self.assertIn(
+            "missing-replacement-target",
+            self.window._gallery_entries["coverage"],
+        )
+        self.assertEqual(
+            self.window._thumbnail_generations["coverage"], 1,
+        )
+        gallery.destroy()
+        self.window._cancel_thumbnail_requests("coverage")
+
 
 if __name__ == "__main__":
     unittest.main()

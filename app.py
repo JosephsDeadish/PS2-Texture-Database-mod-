@@ -1392,7 +1392,8 @@ class TextureDatabaseApp:
         self._gallery_last_selected_id: str | None = None
         self._gallery_cards: dict[tuple[str, str], dict[str, Any]] = {}
         self._thumbnail_generations = {
-            "main": 0, "entity": 0, "main-detail": 0, "entity-detail": 0,
+            "main": 0, "entity": 0, "coverage": 0,
+            "main-detail": 0, "entity-detail": 0,
         }
         self._thumbnail_tasks: queue.Queue[tuple[Any, ...] | None] = queue.Queue(
             maxsize=MAX_GALLERY_ITEMS * 2
@@ -1405,11 +1406,12 @@ class TextureDatabaseApp:
         self._thumbnail_stop = threading.Event()
         self._thumbnail_poll_after: str | None = None
         self._thumbnail_pending: dict[str, set[str]] = {
-            "main": set(), "entity": set(), "main-detail": set(), "entity-detail": set(),
+            "main": set(), "entity": set(), "coverage": set(),
+            "main-detail": set(), "entity-detail": set(),
         }
         self._preview_messages: dict[str, str] = {}
         self._gallery_entries: dict[str, dict[str, dict[str, Any]]] = {
-            "main": {}, "entity": {},
+            "main": {}, "entity": {}, "coverage": {},
         }
         self._gallery_entity_view = False
         self._sqlite_game_filters: dict[str, tuple[str, str]] = {}
@@ -2110,6 +2112,10 @@ class TextureDatabaseApp:
                 self._encyclopedia_collection.selection_set(texture_id)
                 self._encyclopedia_collection.focus(texture_id)
                 self._encyclopedia_preview_selected()
+            return
+        if context == "coverage":
+            self._set_current_main_selection((texture_id,))
+            self.on_select()
             return
         visible = self._gallery_visible_ids
         old_selection = set(self._gallery_selection)
@@ -5154,8 +5160,10 @@ class TextureDatabaseApp:
             ),
         ).grid(row=2, column=0, sticky="w", pady=(7, 0))
         ttk.Button(
-            footer, text="Filter to targets missing replacements",
-            command=lambda: (missing_only.set(True), refresh_page(reset=True)),
+            footer, text="Open missing-replacement gallery",
+            command=lambda: self._open_missing_replacement_gallery(
+                database, selected_filters(), dialog,
+            ),
         ).grid(row=1, column=2, sticky="e", pady=(7, 0))
         filter_picker.bind("<<ComboboxSelected>>", refresh_filter_values)
         game_picker.bind("<<ComboboxSelected>>", lambda _event: refresh_page(reset=True))
@@ -5325,6 +5333,118 @@ class TextureDatabaseApp:
             self.status.set(f"Exported metadata-only coverage report with {len(records)} targets.")
         except (OSError, ValueError, sqlite3.Error) as error:
             messagebox.showerror("Coverage export failed", str(error), parent=parent)
+
+    def _open_missing_replacement_gallery(
+        self, database: SQLiteCatalog, filters: dict[str, Any], parent: Any,
+    ) -> None:
+        dialog = tk.Toplevel(parent)
+        dialog.title("Missing replacement gallery")
+        dialog.transient(parent)
+        dialog.geometry("1120x700")
+        dialog.minsize(860, 520)
+        dialog.columnconfigure(0, weight=1)
+        dialog.rowconfigure(0, weight=1)
+
+        gallery_frame = ttk.Frame(dialog)
+        gallery_frame.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
+        gallery_frame.rowconfigure(0, weight=1)
+        gallery_frame.columnconfigure(0, weight=1)
+        canvas = tk.Canvas(gallery_frame, highlightthickness=0)
+        canvas.grid(row=0, column=0, sticky="nsew")
+        scrollbar = ttk.Scrollbar(gallery_frame, orient="vertical", command=canvas.yview)
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        canvas.configure(yscrollcommand=scrollbar.set)
+        cards = tk.Frame(canvas)
+        window_id = canvas.create_window((0, 0), window=cards, anchor="nw")
+        cards.bind(
+            "<Configure>",
+            lambda _event: canvas.configure(scrollregion=canvas.bbox("all")),
+        )
+        canvas.bind(
+            "<Configure>",
+            lambda event: canvas.itemconfigure(window_id, width=event.width),
+        )
+
+        footer = ttk.Frame(dialog, padding=8)
+        footer.grid(row=1, column=0, sticky="ew")
+        footer.columnconfigure(1, weight=1)
+        page_label = tk.StringVar(value="Page 1")
+        page_number = {"value": 0}
+        page_size = 24
+        gallery_filters = {
+            key: value for key, value in filters.items()
+            if key != "missing_replacement"
+        }
+
+        def display_page(delta: int = 0) -> None:
+            page_number["value"] = max(0, page_number["value"] + delta)
+            rows, total = database.coverage_page(
+                limit=page_size,
+                offset=page_number["value"] * page_size,
+                missing_replacement=True,
+                **gallery_filters,
+            )
+            total_pages = max(1, (total + page_size - 1) // page_size)
+            if page_number["value"] >= total_pages:
+                page_number["value"] = total_pages - 1
+                rows, total = database.coverage_page(
+                    limit=page_size,
+                    offset=page_number["value"] * page_size,
+                    missing_replacement=True,
+                    **gallery_filters,
+                )
+            texture_rows: list[dict[str, Any]] = []
+            for target in rows:
+                texture = database.get_texture(target["texture_id"])
+                if texture is None:
+                    continue
+                versions = database.file_versions(target["texture_id"])
+                local_versions = [
+                    version for version in versions if version["available"]
+                ]
+                preferred = next(
+                    (
+                        version for version in local_versions
+                        if version["classification"] == "original"
+                    ),
+                    local_versions[0] if local_versions else None,
+                )
+                texture["path"] = preferred["local_path"] if preferred else ""
+                texture_rows.append(texture)
+            self._render_gallery("coverage", cards, texture_rows)
+            start = page_number["value"] * page_size + 1 if total else 0
+            end = min((page_number["value"] + 1) * page_size, total)
+            page_label.set(
+                f"Page {page_number['value'] + 1} of {total_pages} · "
+                f"Targets {start}–{end} of {total}"
+            )
+            previous_button.configure(state="normal" if page_number["value"] else "disabled")
+            next_button.configure(
+                state="normal" if page_number["value"] + 1 < total_pages else "disabled"
+            )
+
+        previous_button = ttk.Button(
+            footer, text="← Previous", command=lambda: display_page(-1),
+        )
+        previous_button.grid(row=0, column=0, sticky="w")
+        ttk.Label(footer, textvariable=page_label, anchor="center").grid(
+            row=0, column=1, sticky="ew", padx=8,
+        )
+        next_button = ttk.Button(
+            footer, text="Next →", command=lambda: display_page(1),
+        )
+        next_button.grid(row=0, column=2, sticky="e")
+        ttk.Label(
+            footer,
+            text="Cards use available local originals when present; metadata remains browsable without images.",
+        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(6, 0))
+
+        def close_gallery() -> None:
+            self._cancel_thumbnail_requests("coverage")
+            dialog.destroy()
+
+        dialog.protocol("WM_DELETE_WINDOW", close_gallery)
+        display_page()
 
     def open_organization_workspace(self) -> None:
         database = self._active_sqlite_catalog()
