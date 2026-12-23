@@ -413,6 +413,46 @@ The database stores catalog records and paths; it does not copy texture assets.
 Moving a texture later may make its saved path stale, but the catalog record
 and searchable metadata remain available so it can be relinked.
 
+## Texture organization
+
+Use **Browse → Organize textures** to create a dry-run folder plan from game
+release, category, entity hierarchy, role, interior/exterior usage, virtual
+folder, source classification, and optional tags. The plan can cover selected
+textures, the current filtered collection, a selected game release, or cataloged
+files below a local directory. Preview pages are bounded and searchable. Review
+missing and unclassified files, ambiguous classifications, same-path collisions,
+and existing identical or differing destination files before running an
+operation. Destinations can be edited without renaming the original file, and
+individual versions can be excluded. Copy is the default; move is opt-in.
+
+General-purpose exports are organization folders, not PCSX2 load directories.
+The optional **PCSX2 v2.0.0 replacements** profile preserves each exact filename
+and uses `<serial>/replacements/`; this layout is based on the [PCSX2 v2.0.0
+replacement loader source](https://github.com/PCSX2/pcsx2/blob/v2.0.0/pcsx2/GS/Renderers/HW/GSTextureReplacements.cpp#L261-L285)
+and its recursive search
+[implementation](https://github.com/PCSX2/pcsx2/blob/v2.0.0/pcsx2/GS/Renderers/HW/GSTextureReplacements.cpp#L352-L386).
+This is a version-specific claim, not a guarantee for other PCSX2 versions.
+For example, the inspected [v2.9.262 loader](https://github.com/PCSX2/pcsx2/blob/v2.9.262/pcsx2/GS/Renderers/HW/GSTextureReplacements.cpp#L410-L479)
+also recognizes serial ZIPs; this tool does not create those archives. The
+verified profile requires one selected release and does not invent replacement
+names or merge game identities.
+
+Before execution, the tool checks path components, reserved names, case-folded
+collisions, symlinks, source/destination containment, and file contents. A
+differing destination requires a separate explicit approval and retains a
+backup in the operation journal. Files are copied and verified before catalog associations
+are committed; for moves, the original is removed only after the destination
+and associations have succeeded. Incomplete-operation journals and any
+overwrite backups are stored below
+`.texture-organization-operations` inside the chosen destination and contain
+local absolute paths; do not share that internal journal directory. Community
+contributions remain metadata-only and omit these paths and image bytes.
+
+Atlas-region similarity searches cap candidate groups at 5,000 by default.
+When a result reports `candidates_truncated: true`, its
+`candidate_search_notice` says the results are not exhaustive; increase the
+candidate limit only when the additional search cost is acceptable.
+
 ## Tests
 
 Run the tests with Python's Tk support and a working display:

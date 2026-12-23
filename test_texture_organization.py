@@ -5,6 +5,7 @@ import threading
 import unittest
 from pathlib import Path
 
+from database import SQLiteCatalog
 from texture_organization import (
     OrganizationCancelled,
     OrganizationError,
@@ -232,19 +233,50 @@ class TextureOrganizationTests(unittest.TestCase):
         destination = self.destination_root / "Game" / "file.png"
         destination.parent.mkdir(parents=True)
         destination.write_bytes(source.read_bytes())
-        journal = self.destination_root / "interrupted.json"
+        journal = (
+            self.destination_root / ".texture-organization-operations" / "interrupted.json"
+        )
+        journal.parent.mkdir(parents=True)
         journal.write_text(json.dumps({
             "version": 1, "mode": "move", "state": "associations_updated",
             "destination_root": str(self.destination_root), "files": [{
                 "source": str(source), "destination": str(destination),
                 "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
                 "state": "copied", "created": True, "backup": "",
-            }],
+            }], "approved_source_roots": [str(self.source_root)],
         }), encoding="utf-8")
         result = recover_organization_operation(journal, action="complete")
         self.assertEqual(result["action"], "complete")
         self.assertFalse(source.exists())
         self.assertTrue(destination.is_file())
+
+    def test_interrupted_install_is_rolled_back_without_removing_unrelated_file(self):
+        source = self.write_source("replacement/file.png", b"moving")
+        destination = self.destination_root / "Game" / "file.png"
+        destination.parent.mkdir(parents=True)
+        temporary = destination.with_name(".file.png.installing")
+        temporary.write_bytes(source.read_bytes())
+        destination.hardlink_to(temporary)
+        journal = (
+            self.destination_root / ".texture-organization-operations" / "interrupted.json"
+        )
+        journal.parent.mkdir(parents=True)
+        journal.write_text(json.dumps({
+            "version": 1, "mode": "copy", "state": "preparing",
+            "destination_root": str(self.destination_root),
+            "approved_source_roots": [str(self.source_root)],
+            "files": [{
+                "texture_id": "texture-1", "version_id": "version-1",
+                "source": str(source), "destination": str(destination),
+                "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+                "state": "installing", "created": True, "same_path": False,
+                "temporary_path": str(temporary), "backup": "",
+            }],
+        }), encoding="utf-8")
+        recover_organization_operation(journal, action="rollback")
+        self.assertFalse(destination.exists())
+        self.assertFalse(temporary.exists())
+        self.assertTrue(source.is_file())
 
     def test_invalid_filename_and_symlink_sources_are_flagged(self):
         reserved = self.write_source("CON.png", b"reserved")
@@ -259,6 +291,235 @@ class TextureOrganizationTests(unittest.TestCase):
             self.skipTest("Symlinks are unavailable on this platform.")
         linked_plan = build_organization_plan([self.item(link)], self.destination_root)
         self.assertEqual(linked_plan.files[0].status, "unsafe")
+
+    def catalog_record(self, source: Path, texture_id: str = "catalog-texture"):
+        return {
+            "id": texture_id,
+            "game": "Catalog Game",
+            "game_serial": "SLUS-22222",
+            "executable_crc": "ABCDEF01",
+            "region": "US",
+            "revision": "1.0",
+            "path": str(source),
+            "file_name": source.name,
+            "pcsx2_identifier": source.stem,
+            "pcsx2_identifier_explicit": True,
+            "file_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+            "source_kind": "replacement",
+            "description": "Documented texture",
+            "tags": ["environment", "forest"],
+        }
+
+    def test_catalog_copy_registers_new_version_and_keeps_source_and_fingerprints(self):
+        source = self.write_source("flat/00000000ABCDEF01.png", b"catalog texture")
+        catalog_path = self.root / "copy.sqlite"
+        with SQLiteCatalog(catalog_path) as catalog:
+            catalog.import_records([self.catalog_record(source)])
+            original_version = catalog.file_versions("catalog-texture")[0]
+            with catalog.transaction() as connection:
+                catalog._insert_image_fingerprint(
+                    connection, "catalog-texture", {
+                        "algorithm": "phash64", "version": 1,
+                        "digest": "0123456789abcdef",
+                        "image_role": "replacement", "width": 16, "height": 16,
+                    }, file_version_id=original_version["id"],
+                )
+            items, total = catalog.organization_page(
+                texture_ids=["catalog-texture"],
+            )
+            self.assertEqual(total, 1)
+            plan = build_organization_plan(items, self.destination_root)
+            execute_organization_plan(
+                plan, approved_source_roots=[self.source_root],
+                association_callback=catalog.apply_organization_associations,
+            )
+            versions = catalog.file_versions("catalog-texture")
+            self.assertEqual(len(versions), 2)
+            self.assertTrue(source.is_file())
+            self.assertTrue(any(item["is_preferred"] for item in versions))
+            self.assertEqual(
+                catalog.connection.execute(
+                    """SELECT COUNT(*) FROM image_fingerprints
+                       WHERE texture_id='catalog-texture' AND file_version_id=?""",
+                    (original_version["id"],),
+                ).fetchone()[0],
+                2,
+            )
+            copied_version = next(item for item in versions if not item["is_preferred"])
+            self.assertEqual(
+                catalog.connection.execute(
+                    """SELECT COUNT(*) FROM image_fingerprints
+                       WHERE texture_id='catalog-texture' AND file_version_id=?""",
+                    (copied_version["id"],),
+                ).fetchone()[0],
+                2,
+            )
+            repeated_items, _ = catalog.organization_page(
+                texture_ids=["catalog-texture"],
+            )
+            repeated_plan = build_organization_plan(
+                repeated_items, self.destination_root,
+            )
+            self.assertTrue(all(item.status == "identical" for item in repeated_plan.files))
+            execute_organization_plan(
+                repeated_plan, approved_source_roots=[self.source_root],
+                association_callback=catalog.apply_organization_associations,
+            )
+            self.assertEqual(len(catalog.file_versions("catalog-texture")), 2)
+            manifest = self.root / "copy-manifest.json"
+            catalog.export_manifest(manifest, texture_ids=["catalog-texture"])
+            self.assertNotIn(str(source), manifest.read_text(encoding="utf-8"))
+            self.assertNotIn(str(self.destination_root), manifest.read_text(encoding="utf-8"))
+
+    def test_catalog_move_rebinds_only_the_moved_version(self):
+        source = self.write_source("flat/00000000ABCDEF02.png", b"move me")
+        untouched = self.write_source("flat/00000000ABCDEF03.png", b"other version")
+        catalog_path = self.root / "move.sqlite"
+        with SQLiteCatalog(catalog_path) as catalog:
+            catalog.import_records([
+                self.catalog_record(source, "move-texture"),
+                self.catalog_record(untouched, "untouched-texture"),
+            ])
+            original_version_id = catalog.file_versions("move-texture")[0]["id"]
+            items, _ = catalog.organization_page(texture_ids=["move-texture"])
+            plan = build_organization_plan(items, self.destination_root)
+            execute_organization_plan(
+                plan, mode="move", approved_source_roots=[self.source_root],
+                association_callback=catalog.apply_organization_associations,
+            )
+            current = catalog.get_texture("move-texture")
+            versions = catalog.file_versions("move-texture")
+            self.assertFalse(source.exists())
+            self.assertEqual(Path(current["path"]), Path(plan.files[0].destination))
+            self.assertEqual(len(versions), 1)
+            self.assertEqual(versions[0]["id"], original_version_id)
+            self.assertEqual(Path(versions[0]["local_path"]), Path(plan.files[0].destination))
+            self.assertTrue(untouched.is_file())
+            self.assertEqual(
+                catalog.get_texture("untouched-texture")["path"], str(untouched),
+            )
+
+    def test_move_to_existing_catalog_version_preserves_history_without_active_stale_paths(self):
+        source = self.write_source("flat/00000000ABCDEF05.png", b"same bytes")
+        with SQLiteCatalog(self.root / "existing-destination.sqlite") as catalog:
+            catalog.import_records([self.catalog_record(source, "existing-destination")])
+            items, _ = catalog.organization_page(
+                texture_ids=["existing-destination"],
+            )
+            first_plan = build_organization_plan(items, self.destination_root)
+            execute_organization_plan(
+                first_plan, approved_source_roots=[self.source_root],
+                association_callback=catalog.apply_organization_associations,
+            )
+            old_version_id = next(
+                item["id"] for item in catalog.file_versions("existing-destination")
+                if item["local_path"] == str(source)
+            )
+            with catalog.transaction() as connection:
+                connection.execute(
+                    """INSERT INTO atlas_regions(
+                           id,texture_id,file_version_id,image_role,layout_sha256,
+                           reference_width,reference_height,x_norm,y_norm,width_norm,
+                           height_norm,pixel_x,pixel_y,pixel_width,pixel_height,name
+                       ) VALUES('region-1','existing-destination',?,'replacement',
+                                'layout-hash',8,8,0,0,0.5,0.5,0,0,4,4,'Region')""",
+                    (old_version_id,),
+                )
+                connection.execute(
+                    """INSERT INTO atlas_region_revisions(
+                           region_id,revision,payload_json
+                       ) VALUES('region-1',1,'{}')"""
+                )
+            all_versions, _ = catalog.organization_page(
+                texture_ids=["existing-destination"],
+            )
+            move_plan = build_organization_plan(
+                all_versions, self.destination_root,
+            )
+            execute_organization_plan(
+                move_plan, mode="move", approved_source_roots=[self.source_root],
+                association_callback=catalog.apply_organization_associations,
+            )
+            versions = catalog.file_versions("existing-destination")
+            historical = next(item for item in versions if item["id"] == old_version_id)
+            preferred = next(item for item in versions if item["is_preferred"])
+            self.assertFalse(source.exists())
+            self.assertFalse(historical["available"])
+            self.assertTrue(preferred["available"])
+            self.assertEqual(
+                Path(preferred["local_path"]),
+                Path(move_plan.files[0].destination),
+            )
+            region = catalog.connection.execute(
+                "SELECT file_version_id FROM atlas_regions WHERE id='region-1'"
+            ).fetchone()
+            self.assertEqual(region["file_version_id"], preferred["id"])
+            self.assertEqual(
+                catalog.connection.execute(
+                    "SELECT COUNT(*) FROM atlas_region_revisions WHERE region_id='region-1'"
+                ).fetchone()[0],
+                1,
+            )
+
+    def test_catalog_organization_page_includes_nested_classification_metadata(self):
+        source = self.write_source("flat/00000000ABCDEF04.png")
+        with SQLiteCatalog(self.root / "metadata.sqlite") as catalog:
+            catalog.import_records([self.catalog_record(source, "metadata-texture")])
+            root_category = catalog.add_category("World")
+            child_category = catalog.add_category("Forest", parent_id=root_category)
+            catalog.set_texture_category("metadata-texture", child_category)
+            with catalog.transaction() as connection:
+                connection.execute(
+                    """INSERT INTO entities(id,entity_type_id,name)
+                       VALUES('entity-parent','builtin:location','World')"""
+                )
+                connection.execute(
+                    """INSERT INTO entities(id,entity_type_id,name)
+                       VALUES('entity-child','builtin:location','Clearing')"""
+                )
+                connection.execute(
+                    """INSERT INTO entity_relation_types(name,hierarchical,is_custom)
+                       VALUES('contains',1,0)
+                       ON CONFLICT(name) DO UPDATE SET hierarchical=1"""
+                )
+                connection.execute(
+                    """INSERT INTO entity_relationships(
+                           source_entity_id,target_entity_id,relation_type
+                       ) VALUES('entity-child','entity-parent','contains')"""
+                )
+                role_id = connection.execute(
+                    "SELECT id FROM texture_roles WHERE name='Ground'"
+                ).fetchone()["id"]
+                connection.execute(
+                    """INSERT INTO texture_entity_associations(
+                           id,texture_id,entity_id,role_id,usage_context,
+                           confirmation_status,metadata_json
+                       ) VALUES('association-1','metadata-texture','entity-child',?,
+                               'Interior','confirmed','{}')""",
+                    (role_id,),
+                )
+            items, _ = catalog.organization_page(texture_ids=["metadata-texture"])
+            item = items[0]
+            self.assertEqual(item["categories"], [["World", "Forest"]])
+            self.assertEqual(item["entities"], [["World", "Clearing"]])
+            self.assertEqual(item["roles"], ["Ground"])
+            self.assertEqual(item["usage_contexts"], ["Interior"])
+            self.assertEqual(item["tags"], ["environment", "forest"])
+
+    def test_directory_scoped_catalog_page_is_sql_paginated(self):
+        inside = self.write_source("folder/inside.png", b"in")
+        self.write_source("elsewhere/outside.png", b"out")
+        with SQLiteCatalog(self.root / "directory.sqlite") as catalog:
+            catalog.import_records([
+                self.catalog_record(inside, "inside"),
+                self.catalog_record(self.source_root / "elsewhere/outside.png", "outside"),
+            ])
+            items, total = catalog.organization_page(
+                source_directory=self.source_root / "folder", limit=1, offset=0,
+            )
+            self.assertEqual(total, 1)
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0]["id"], "inside")
 
 
 if __name__ == "__main__":

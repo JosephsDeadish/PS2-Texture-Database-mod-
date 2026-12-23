@@ -34,6 +34,14 @@ from game_identity import (
 from database import SCHEMA_VERSION, SQLiteCatalog, migrate_legacy_catalog
 from image_fingerprints import fingerprint_file
 from image_decoding import decode_image_bytes
+from texture_organization import (
+    ORGANIZATION_PRESETS,
+    OrganizationError,
+    OrganizationPlan,
+    build_organization_plan,
+    execute_organization_plan,
+    recover_organization_operation,
+)
 
 try:
     import tkinter as tk
@@ -2242,6 +2250,9 @@ class TextureDatabaseApp:
         browse_menu.add_command(label="Explore game", command=self.open_encyclopedia)
         browse_menu.add_command(label="All textures", command=self._show_texture_workspace)
         browse_menu.add_command(label="Collections", command=self.open_collections)
+        browse_menu.add_command(
+            label="Organize textures…", command=self.open_organization_workspace,
+        )
         browse_menu.add_command(label="Documentation review queue", command=self.open_unclassified)
         browse_menu.add_separator()
         browse_menu.add_command(
@@ -4129,6 +4140,670 @@ class TextureDatabaseApp:
             "Exported metadata only; local paths and image files are not included.",
             parent=parent,
         )
+
+    def open_organization_workspace(self) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            messagebox.showerror(
+                "Organization unavailable",
+                "Texture organization requires the SQLite working catalog.",
+                parent=self.root,
+            )
+            return
+        if self._detail_draft_dirty() and self._detail_id:
+            if not self._confirm_detail_draft():
+                return
+        selected_ids = list(dict.fromkeys(self._current_main_selection()))
+        visible_ids = list(dict.fromkeys(self._current_main_visible_ids()))
+        context_id = next(iter(selected_ids or visible_ids), "")
+        context_record = database.get_texture(context_id) if context_id else None
+
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Texture organization")
+        dialog.transient(self.root)
+        dialog.geometry("1160x680")
+        dialog.minsize(900, 520)
+        dialog.columnconfigure(0, weight=1)
+        dialog.rowconfigure(3, weight=1)
+
+        scope = tk.StringVar(value="Selected textures" if selected_ids else "Current filters")
+        preset = tk.StringVar(value="Game and release")
+        hierarchy = tk.StringVar(value=",".join(ORGANIZATION_PRESETS[preset.get()]))
+        profile = tk.StringVar(value="General-purpose export")
+        search = tk.StringVar(value="")
+        source_directory = tk.StringVar(value="")
+        approved_source = tk.StringVar(value="")
+        destination_root = tk.StringVar(
+            value=str(Path.home() / "PS2 Texture Organization"),
+        )
+        include_tags = tk.BooleanVar(value=False)
+        operation = tk.StringVar(value="copy")
+        summary = tk.StringVar(value="Choose a destination and generate a dry-run preview.")
+        page_label = tk.StringVar(value="Page 1")
+        page_state = {"number": 0, "total": 0}
+        state: dict[str, Any] = {
+            "items": [], "plan": None, "rows": {}, "excluded": set(),
+            "overrides": {}, "running": False, "committing": False,
+            "cancel": threading.Event(),
+            "queue": queue.Queue(maxsize=2),
+        }
+
+        def directory_picker(variable: tk.StringVar, title: str) -> None:
+            selected = filedialog.askdirectory(parent=dialog, title=title)
+            if selected:
+                variable.set(selected)
+
+        def set_preset(*_args: Any) -> None:
+            name = preset.get()
+            if name in ORGANIZATION_PRESETS:
+                hierarchy.set(",".join(ORGANIZATION_PRESETS[name]))
+
+        def filters() -> dict[str, Any]:
+            game_identity = None
+            release_id = None
+            if scope.get() == "Selected game's textures" and context_record:
+                game_identity = (
+                    context_record.get("game_serial", ""),
+                    context_record.get("executable_crc", ""),
+                )
+                release_id = context_record.get("game_id")
+            else:
+                game_identity = getattr(self, "_sqlite_game_filters", {}).get(
+                    self.game_filter.get()
+                ) if hasattr(self, "game_filter") else None
+                release_id = getattr(self, "_sqlite_release_filters", {}).get(
+                    self.release_filter.get()
+                ) if hasattr(self, "release_filter") else None
+            return {
+                "query": search.get().strip(),
+                "game_identity": game_identity,
+                "release_id": release_id,
+                "folder": (
+                    self.folder_filter.get() if hasattr(self, "folder_filter")
+                    else "All folders"
+                ),
+                "virtual_collection": getattr(self, "_virtual_collection_filter", None),
+            }
+
+        def current_rules() -> tuple[str, ...]:
+            if profile.get().startswith("PCSX2"):
+                if scope.get() != "Selected game's textures" or not context_record:
+                    raise OrganizationError(
+                        "The verified PCSX2 layout requires one explicitly selected game release."
+                    )
+                if not str(context_record.get("game_serial") or "").strip():
+                    raise OrganizationError("The selected release has no game serial.")
+                return ("pcsx2_serial", "pcsx2_replacements")
+            rules = tuple(part.strip() for part in hierarchy.get().split(",") if part.strip())
+            if include_tags.get() and "tag" not in rules:
+                rules += ("tag",)
+            return rules
+
+        def metadata_label(item: dict[str, Any]) -> str:
+            values = []
+            for key in ("categories", "entities", "roles", "usage_contexts", "tags"):
+                value = item.get(key)
+                if value:
+                    if key in ("categories", "entities"):
+                        value = "; ".join(
+                            "/".join(map(str, path)) if isinstance(path, (tuple, list))
+                            else str(path)
+                            for path in value
+                        )
+                    elif isinstance(value, (list, tuple)):
+                        value = ", ".join(map(str, value))
+                    values.append(f"{key}: {value}")
+            return " · ".join(values) or "No classification metadata"
+
+        def load_page() -> None:
+            try:
+                current_scope = scope.get()
+                if current_scope == "Selected textures":
+                    identifiers = selected_ids
+                    if not identifiers:
+                        raise OrganizationError("Select one or more textures first.")
+                    items, total = database.organization_page(
+                        texture_ids=identifiers, limit=100,
+                        offset=page_state["number"] * 100,
+                    )
+                elif current_scope == "Current page":
+                    identifiers = visible_ids
+                    if not identifiers:
+                        raise OrganizationError("The current page has no textures.")
+                    items, total = database.organization_page(
+                        texture_ids=identifiers, limit=100,
+                        offset=page_state["number"] * 100,
+                    )
+                elif current_scope == "Local directory":
+                    folder_path = source_directory.get().strip()
+                    if not folder_path:
+                        raise OrganizationError("Choose a local source directory.")
+                    items, total = database.organization_page(
+                        source_directory=folder_path, limit=100,
+                        offset=page_state["number"] * 100,
+                    )
+                else:
+                    values = filters()
+                    if current_scope == "Selected game's textures" and not context_record:
+                        raise OrganizationError("Select a texture from the game to organize.")
+                    items, total = database.organization_page(
+                        **values, limit=100, offset=page_state["number"] * 100,
+                    )
+                if current_scope in (
+                    "Selected textures", "Current page", "Local directory",
+                ) and search.get().strip():
+                    query = search.get().strip().casefold()
+                    items = [
+                        item for item in items
+                        if query in json.dumps(item, ensure_ascii=False).casefold()
+                    ]
+                state["items"] = items
+                page_state["total"] = total
+                raw_rules = current_rules()
+                if profile.get().startswith("PCSX2"):
+                    if any(
+                        item.get("game_id") != context_record.get("game_id")
+                        for item in items
+                    ):
+                        raise OrganizationError("The PCSX2 preview spans more than one release.")
+                    items = [
+                        dict(item, versions=[
+                            version for version in item.get("versions", [])
+                            if version.get("classification") == "replacement"
+                        ])
+                        for item in items
+                    ]
+                plan = build_organization_plan(
+                    items, destination_root.get().strip(),
+                    hierarchy=raw_rules,
+                    overrides=state["overrides"],
+                )
+                state["plan"] = plan
+                for child in preview.get_children():
+                    preview.delete(child)
+                for child in folder_tree.get_children():
+                    folder_tree.delete(child)
+                state["rows"] = {}
+                rows = []
+                folder_nodes: dict[str, str] = {}
+                for index, entry in enumerate(plan.files):
+                    item = next(
+                        (candidate for candidate in items
+                         if candidate.get("id") == entry.texture_id),
+                        {},
+                    )
+                    rows.append((entry, item))
+                    if entry.version_id in state["excluded"]:
+                        continue
+                    status_text = entry.status.replace("_", " ").title()
+                    details = metadata_label(item)
+                    if entry.reason:
+                        details = f"{details} — {entry.reason}"
+                    destination = entry.destination or "; ".join(entry.candidates)
+                    iid = str(index)
+                    preview.insert(
+                        "", "end", iid=iid,
+                        values=(entry.source or "(no local file)", destination,
+                                status_text, details),
+                    )
+                    state["rows"][iid] = (entry, item)
+                    candidate_destinations = (
+                        entry.candidates if entry.candidates else
+                        [entry.destination] if entry.destination else []
+                    )
+                    for candidate_destination in candidate_destinations:
+                        try:
+                            relative = Path(candidate_destination).relative_to(
+                                Path(plan.destination_root)
+                            )
+                        except ValueError:
+                            continue
+                        parent_parts = relative.parts[:-1]
+                        accumulated: list[str] = []
+                        for part in parent_parts:
+                            accumulated.append(part)
+                            key = "/".join(accumulated)
+                            if key not in folder_nodes:
+                                parent_key = "/".join(accumulated[:-1])
+                                parent_iid = folder_nodes.get(parent_key, "")
+                                folder_nodes[key] = folder_tree.insert(
+                                    parent_iid, "end", text=part, open=True,
+                                )
+                state["page_items"] = rows
+                page_label.set(
+                    f"Page {page_state['number'] + 1} of "
+                    f"{max(1, (total + 99) // 100)} · {total} records"
+                )
+                summary.set(
+                    f"Dry run · "
+                    f"{sum(entry.version_id not in state['excluded'] for entry in plan.files)} "
+                    f"included files · {plan.missing} missing · "
+                    f"{plan.unclassified} unclassified · {plan.ambiguous} ambiguous · "
+                    f"{plan.conflicts} conflicts · "
+                    f"{plan.additional_bytes:,} additional bytes"
+                )
+            except (OrganizationError, OSError, ValueError, sqlite3.Error) as error:
+                state["plan"] = None
+                summary.set(f"Preview unavailable: {error}")
+
+        header = ttk.Frame(dialog, padding=10)
+        header.grid(row=0, column=0, sticky="ew")
+        header.columnconfigure(1, weight=1)
+        ttk.Label(header, text="Scope").grid(row=0, column=0, sticky="w")
+        scope_picker = ttk.Combobox(
+            header, textvariable=scope, state="readonly", width=29,
+            values=(
+                "Selected textures", "Current page", "Current filters",
+                "Selected game's textures", "Local directory",
+            ),
+        )
+        scope_picker.grid(row=0, column=1, sticky="w", padx=(6, 14))
+        ttk.Label(header, text="Search").grid(row=0, column=2, sticky="w")
+        search_entry = ttk.Entry(header, textvariable=search, width=30)
+        search_entry.grid(row=0, column=3, sticky="ew", padx=6)
+        ttk.Button(header, text="Plan / Refresh", command=load_page).grid(
+            row=0, column=4, padx=(6, 0),
+        )
+        search_entry.bind("<Return>", lambda _event: (page_state.update(number=0), load_page()))
+        scope_picker.bind(
+            "<<ComboboxSelected>>", lambda _event: (page_state.update(number=0), load_page()),
+        )
+
+        paths = ttk.Frame(dialog, padding=(10, 0, 10, 8))
+        paths.grid(row=1, column=0, sticky="ew")
+        paths.columnconfigure(1, weight=1)
+        ttk.Label(paths, text="Source directory").grid(row=0, column=0, sticky="w")
+        ttk.Entry(paths, textvariable=source_directory).grid(
+            row=0, column=1, sticky="ew", padx=6,
+        )
+        ttk.Button(
+            paths, text="Browse…",
+            command=lambda: directory_picker(source_directory, "Choose source directory"),
+        ).grid(row=0, column=2)
+        ttk.Label(paths, text="Approved source root").grid(
+            row=1, column=0, sticky="w", pady=(5, 0),
+        )
+        ttk.Entry(paths, textvariable=approved_source).grid(
+            row=1, column=1, sticky="ew", padx=6, pady=(5, 0),
+        )
+        ttk.Button(
+            paths, text="Browse…",
+            command=lambda: directory_picker(approved_source, "Choose approved source root"),
+        ).grid(row=1, column=2, pady=(5, 0))
+        ttk.Label(paths, text="Destination").grid(
+            row=2, column=0, sticky="w", pady=(5, 0),
+        )
+        ttk.Entry(paths, textvariable=destination_root).grid(
+            row=2, column=1, sticky="ew", padx=6, pady=(5, 0),
+        )
+        ttk.Button(
+            paths, text="Browse…",
+            command=lambda: directory_picker(destination_root, "Choose destination directory"),
+        ).grid(row=2, column=2, pady=(5, 0))
+
+        options = ttk.Frame(dialog, padding=(10, 0, 10, 6))
+        options.grid(row=2, column=0, sticky="ew")
+        options.columnconfigure(3, weight=1)
+        ttk.Label(options, text="Preset").grid(row=0, column=0, sticky="w")
+        preset_picker = ttk.Combobox(
+            options, textvariable=preset, state="readonly", width=22,
+            values=tuple(ORGANIZATION_PRESETS),
+        )
+        preset_picker.grid(row=0, column=1, sticky="w", padx=(6, 12))
+        preset_picker.bind("<<ComboboxSelected>>", set_preset)
+        ttk.Label(options, text="Hierarchy (advanced, comma-separated)").grid(
+            row=0, column=2, sticky="w",
+        )
+        hierarchy_entry = ttk.Entry(options, textvariable=hierarchy, width=50)
+        hierarchy_entry.grid(row=0, column=3, sticky="ew", padx=6)
+        ttk.Checkbutton(options, text="Include tags", variable=include_tags).grid(
+            row=1, column=0, sticky="w", pady=(5, 0),
+        )
+        ttk.Label(options, text="Output").grid(
+            row=1, column=1, sticky="e", pady=(5, 0),
+        )
+        profile_picker = ttk.Combobox(
+            options, textvariable=profile, state="readonly", width=33,
+            values=(
+                "General-purpose export",
+                "PCSX2 v2.0.0 replacements (verified layout)",
+            ),
+        )
+        profile_picker.grid(row=1, column=2, sticky="w", padx=6, pady=(5, 0))
+        profile_picker.bind(
+            "<<ComboboxSelected>>", lambda _event: load_page(),
+        )
+        ttk.Label(
+            options,
+            text=(
+                "General exports are not PCSX2 load folders; the compatibility profile "
+                "targets only the source-verified v2.0.0 layout."
+            ),
+        ).grid(row=1, column=3, sticky="w", padx=(8, 0), pady=(5, 0))
+
+        table_frame = ttk.Frame(dialog, padding=(10, 0, 10, 6))
+        table_frame.grid(row=3, column=0, sticky="nsew")
+        table_frame.rowconfigure(0, weight=1)
+        table_frame.columnconfigure(0, weight=3)
+        table_frame.columnconfigure(2, weight=1)
+        preview = ttk.Treeview(
+            table_frame, columns=("source", "destination", "status", "metadata"),
+            show="headings", selectmode="extended",
+        )
+        for column, title, width in (
+            ("source", "Current local file", 245),
+            ("destination", "Proposed destination", 285),
+            ("status", "Review", 105),
+            ("metadata", "Metadata and review details", 430),
+        ):
+            preview.heading(column, text=title)
+            preview.column(column, width=width, minwidth=80, stretch=column == "metadata")
+        scroll = ttk.Scrollbar(table_frame, orient="vertical", command=preview.yview)
+        preview.configure(yscrollcommand=scroll.set)
+        preview.grid(row=0, column=0, sticky="nsew")
+        scroll.grid(row=0, column=1, sticky="ns")
+        folder_tree = ttk.Treeview(table_frame, show="tree headings", height=12)
+        folder_tree.heading("#0", text="Proposed folder tree")
+        folder_tree.column("#0", width=260, minwidth=140, stretch=True)
+        folder_scroll = ttk.Scrollbar(
+            table_frame, orient="vertical", command=folder_tree.yview,
+        )
+        folder_tree.configure(yscrollcommand=folder_scroll.set)
+        folder_tree.grid(row=0, column=2, sticky="nsew", padx=(8, 0))
+        folder_scroll.grid(row=0, column=3, sticky="ns")
+
+        def edit_destination(_event: Any) -> None:
+            selection = preview.selection()
+            if not selection:
+                return
+            entry, _item = state["rows"][selection[0]]
+            if not entry.source:
+                return
+            default = ""
+            root_text = destination_root.get().strip()
+            if entry.destination and root_text:
+                try:
+                    default = str(Path(entry.destination).relative_to(Path(root_text)))
+                except ValueError:
+                    default = ""
+            elif entry.candidates and root_text:
+                try:
+                    default = str(Path(entry.candidates[0]).relative_to(Path(root_text)))
+                except ValueError:
+                    default = ""
+            edited = simpledialog.askstring(
+                "Edit destination",
+                f"Enter a relative path. The exact filename "
+                f"{entry.filename!r} must remain unchanged.",
+                initialvalue=default,
+                parent=dialog,
+            )
+            if edited is None:
+                return
+            state["overrides"][entry.version_id or entry.source] = edited
+            load_page()
+
+        preview.bind("<Double-1>", edit_destination)
+
+        def exclude_selected() -> None:
+            for iid in preview.selection():
+                entry, _item = state["rows"][iid]
+                state["excluded"].add(entry.version_id)
+            load_page()
+
+        footer = ttk.Frame(dialog, padding=(10, 2, 10, 10))
+        footer.grid(row=4, column=0, sticky="ew")
+        footer.columnconfigure(0, weight=1)
+        ttk.Label(footer, textvariable=summary).grid(row=0, column=0, sticky="w")
+        pages = ttk.Frame(footer)
+        pages.grid(row=1, column=0, sticky="w", pady=(6, 0))
+
+        def change_page(delta: int) -> None:
+            next_page = page_state["number"] + delta
+            if next_page < 0 or next_page * 100 >= page_state["total"]:
+                return
+            page_state["number"] = next_page
+            load_page()
+
+        ttk.Button(pages, text="Previous", command=lambda: change_page(-1)).pack(side="left")
+        ttk.Label(pages, textvariable=page_label, padding=8).pack(side="left")
+        ttk.Button(pages, text="Next", command=lambda: change_page(1)).pack(side="left")
+        ttk.Button(pages, text="Exclude selected", command=exclude_selected).pack(
+            side="left", padx=(12, 0),
+        )
+        ttk.Radiobutton(footer, text="Copy (default)", variable=operation, value="copy").grid(
+            row=0, column=1, sticky="e",
+        )
+        ttk.Radiobutton(footer, text="Move", variable=operation, value="move").grid(
+            row=0, column=2, sticky="e", padx=(8, 14),
+        )
+        progress = ttk.Progressbar(footer, mode="determinate", length=160, maximum=100)
+        progress.grid(row=1, column=1, sticky="e")
+        run_button = ttk.Button(footer, text="Execute operation", command=lambda: None)
+        run_button.grid(row=1, column=2, sticky="e", padx=(8, 0))
+        cancel_button = ttk.Button(
+            footer, text="Cancel", command=state["cancel"].set, state="disabled",
+        )
+        cancel_button.grid(row=1, column=3, sticky="e", padx=(8, 0))
+        close_button = ttk.Button(footer, text="Close", command=dialog.destroy)
+        close_button.grid(row=1, column=4, sticky="e", padx=(8, 0))
+
+        def recover_last_operation() -> None:
+            journal_dir = (
+                Path(destination_root.get().strip()).expanduser()
+                / ".texture-organization-operations"
+            )
+            try:
+                pending = []
+                for journal_path in journal_dir.glob("*.json"):
+                    payload = json.loads(journal_path.read_text(encoding="utf-8"))
+                    if payload.get("state") not in ("complete", "rolled_back"):
+                        pending.append((journal_path, payload))
+                if not pending:
+                    messagebox.showinfo(
+                        "No interrupted operation",
+                        "No incomplete organization journal was found in this destination.",
+                        parent=dialog,
+                    )
+                    return
+                journal_path, payload = max(
+                    pending, key=lambda value: value[0].stat().st_mtime_ns,
+                )
+                needs_completion = payload.get("state") in (
+                    "updating_associations", "associations_updated", "recovery_required",
+                )
+                action = "complete" if needs_completion else "rollback"
+                prompt = (
+                    f"Finish the committed operation in {journal_path.name}?"
+                    if needs_completion else
+                    f"Roll back the uncommitted operation in {journal_path.name}?"
+                )
+                if not messagebox.askyesno("Recover interrupted operation", prompt, parent=dialog):
+                    return
+                with SQLiteCatalog(database.filename) as worker_catalog:
+                    result = recover_organization_operation(
+                        journal_path, action=action,
+                        association_callback=worker_catalog.apply_organization_associations,
+                    )
+                summary.set(
+                    f"Recovery {result['action']} completed · {result['files']} journal entries"
+                )
+                self.refresh()
+                load_page()
+            except (OSError, ValueError, sqlite3.Error) as error:
+                messagebox.showerror("Recovery failed", str(error), parent=dialog)
+
+        ttk.Button(
+            footer, text="Recover interrupted operation…",
+            command=recover_last_operation,
+        ).grid(row=2, column=0, sticky="w", pady=(6, 0))
+
+        def execute() -> None:
+            plan = state.get("plan")
+            if plan is None:
+                messagebox.showerror("Plan required", "Generate a valid plan first.", parent=dialog)
+                return
+            if not destination_root.get().strip():
+                messagebox.showerror(
+                    "Destination required", "Choose a destination directory.", parent=dialog,
+                )
+                return
+            if Path(plan.destination_root) != Path(
+                destination_root.get().strip()
+            ).expanduser().resolve():
+                messagebox.showerror(
+                    "Refresh the preview",
+                    "The destination changed. Generate a new plan before organizing files.",
+                    parent=dialog,
+                )
+                return
+            source_root = approved_source.get().strip()
+            if scope.get() == "Local directory" and source_directory.get().strip():
+                source_root = source_directory.get().strip()
+                approved_source.set(source_root)
+            if not source_root:
+                messagebox.showerror(
+                    "Source approval required",
+                    "Choose the source directory whose files may be organized.",
+                    parent=dialog,
+                )
+                return
+            files = [
+                entry for entry in plan.files
+                if entry.version_id not in state["excluded"]
+            ]
+            if not files:
+                messagebox.showerror("No files selected", "All preview rows are excluded.", parent=dialog)
+                return
+            if any(entry.status in ("missing", "unsafe", "unclassified", "ambiguous")
+                   for entry in files):
+                messagebox.showerror(
+                    "Review required",
+                    "Exclude or resolve every missing, unsafe, unclassified, and ambiguous row.",
+                    parent=dialog,
+                )
+                return
+            approved_overwrites: list[str] = []
+            for entry in files:
+                if entry.status == "conflict" and messagebox.askyesno(
+                    "Replace differing destination?",
+                    f"The destination already contains different data:\n\n{entry.destination}\n\n"
+                    "Replace that file? A backup will be retained in the operation journal.",
+                    parent=dialog,
+                ):
+                    approved_overwrites.append(entry.destination)
+            plan_to_run = OrganizationPlan(
+                plan.destination_root, files, plan.additional_bytes, plan.conflicts,
+                plan.missing, plan.unclassified, plan.ambiguous,
+            )
+            state["running"] = True
+            state["committing"] = False
+            state["cancel"].clear()
+            selected_mode = operation.get()
+            run_button.configure(state="disabled")
+            cancel_button.configure(state="normal")
+            progress.configure(value=0)
+            summary.set("Preparing operation…")
+
+            def progress_update(done: int, total: int) -> None:
+                try:
+                    state["queue"].put_nowait(("progress", done, total))
+                except queue.Full:
+                    try:
+                        state["queue"].get_nowait()
+                    except queue.Empty:
+                        pass
+                    try:
+                        state["queue"].put_nowait(("progress", done, total))
+                    except queue.Full:
+                        pass
+
+            def worker() -> None:
+                try:
+                    with SQLiteCatalog(database.filename) as worker_catalog:
+                        result = execute_organization_plan(
+                            plan_to_run, mode=selected_mode,
+                            approved_source_roots=[source_root],
+                            overwrite_destinations=approved_overwrites,
+                            cancel_event=state["cancel"], progress=progress_update,
+                            association_callback=worker_catalog.apply_organization_associations,
+                        )
+                    state["queue"].put(("done", result))
+                except Exception as error:
+                    state["queue"].put(("error", error))
+
+            threading.Thread(
+                target=worker, name="texture-organization", daemon=True,
+            ).start()
+
+            def poll() -> None:
+                if not dialog.winfo_exists():
+                    return
+                try:
+                    update = state["queue"].get_nowait()
+                except queue.Empty:
+                    dialog.after(100, poll)
+                    return
+                if update[0] == "progress":
+                    done, total = update[1:]
+                    progress.configure(value=100 * done / max(1, total))
+                    if done >= total:
+                        state["committing"] = True
+                        cancel_button.configure(state="disabled")
+                        summary.set(
+                            f"Files copied and verified · {done}/{total} · "
+                            "updating catalog associations"
+                        )
+                    else:
+                        summary.set(f"Organizing files · {done}/{total}")
+                    dialog.after(100, poll)
+                    return
+                state["running"] = False
+                state["committing"] = False
+                run_button.configure(state="normal")
+                cancel_button.configure(state="disabled")
+                if update[0] == "error":
+                    summary.set(f"Operation failed: {update[1]}")
+                    messagebox.showerror("Organization failed", str(update[1]), parent=dialog)
+                    return
+                result = update[1]
+                summary.set(
+                    f"Completed · {result['completed']} files · {result['mode']} · "
+                    f"journal: {Path(result['journal']).name}"
+                )
+                self.status.set(
+                    f"Texture organization complete: {result['completed']} files "
+                    f"{result['mode']}d."
+                )
+                self.refresh()
+                load_page()
+
+            dialog.after(100, poll)
+
+        run_button.configure(command=execute)
+        def close_workspace() -> None:
+            if state["running"]:
+                if state["committing"]:
+                    summary.set("Catalog commit is in progress; wait for the operation to finish.")
+                else:
+                    state["cancel"].set()
+                    summary.set("Canceling; staged files will be rolled back.")
+                return
+            dialog.destroy()
+
+        dialog.protocol("WM_DELETE_WINDOW", close_workspace)
+
+        if context_record and context_record.get("game_serial"):
+            profile_picker.configure(
+                values=(
+                    "General-purpose export",
+                    "PCSX2 v2.0.0 replacements (verified layout)",
+                )
+            )
+        else:
+            profile_picker.configure(values=("General-purpose export",))
+            profile.set("General-purpose export")
+        load_page()
 
     def generate_missing_fingerprints(self) -> None:
         database = self._active_sqlite_catalog()

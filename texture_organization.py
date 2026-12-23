@@ -125,6 +125,13 @@ def _dimension_options(item: dict[str, Any], field_name: str) -> list[list[str]]
     if field_name == "release":
         label = _safe_component(_release_label(item))
         return [[label]] if label else []
+    if field_name == "pcsx2_serial":
+        serial = _safe_component(item.get("game_serial"))
+        return [[serial]] if serial else []
+    if field_name == "pcsx2_replacements":
+        if str(item.get("classification") or "").casefold() == "replacement":
+            return [["replacements"]]
+        return []
     if field_name == "category":
         return [[_safe_component(part) for part in path if _safe_component(part)]
                 for path in _path_values(item.get("categories"))]
@@ -178,6 +185,15 @@ def _resolve_root(path: str | Path) -> Path:
     return Path(os.path.realpath(root))
 
 
+def _reject_symlink_path(path: str | Path) -> None:
+    lexical = Path(os.path.abspath(path))
+    current = Path(lexical.anchor)
+    for part in lexical.parts[1:]:
+        current = current / part
+        if current.is_symlink():
+            raise OrganizationError("Symbolic links are not allowed in operation paths.")
+
+
 def _path_is_within(path: Path, root: Path) -> bool:
     try:
         path.relative_to(root)
@@ -216,9 +232,12 @@ def build_organization_plan(
     overrides: dict[str, str | Path] | None = None,
 ) -> OrganizationPlan:
     """Build a dry-run plan without changing files or materializing image data."""
+    _reject_symlink_path(destination_root)
     root = _resolve_root(destination_root)
     rules = tuple(hierarchy)
-    allowed_rules = set(DEFAULT_HIERARCHY) | {"tag"}
+    allowed_rules = set(DEFAULT_HIERARCHY) | {
+        "tag", "pcsx2_serial", "pcsx2_replacements",
+    }
     if len(set(rules)) != len(rules) or any(rule not in allowed_rules for rule in rules):
         raise OrganizationError("Organization hierarchy contains duplicate or unsupported rules.")
     overrides = overrides or {}
@@ -293,6 +312,9 @@ def build_organization_plan(
                 if candidate.name != filename:
                     raise OrganizationError("Destination edits cannot rename replacement files.")
                 options = [list(candidate.relative_to(root).parts[:-1])]
+                if file_plan.status == "unclassified":
+                    file_plan.status = "ready"
+                    file_plan.reason = ""
             if len(options) > 1 and not override:
                 file_plan.status = "ambiguous"
                 file_plan.reason = "Multiple metadata associations suggest different folders."
@@ -315,6 +337,9 @@ def build_organization_plan(
                 files.append(file_plan)
                 continue
             file_plan.destination = str(destination)
+            if os.path.abspath(source) == os.path.abspath(destination):
+                file_plan.status = "identical"
+                file_plan.reason = "The file is already at this destination."
             path_groups.setdefault(os.path.normcase(str(destination)).casefold(), []).append(
                 file_plan
             )
@@ -324,6 +349,35 @@ def build_organization_plan(
     additional_bytes = 0
     for group in path_groups.values():
         if len(group) > 1:
+            same_target_content = (
+                len({entry.texture_id for entry in group}) == 1
+                and len({entry.sha256 for entry in group}) == 1
+            )
+            if same_target_content:
+                destination = Path(group[0].destination)
+                if destination.exists() and (
+                    destination.is_symlink() or not destination.is_file()
+                ):
+                    for entry in group:
+                        entry.status = "unsafe"
+                        entry.reason = "The shared destination is not a regular file."
+                    continue
+                if destination.is_file():
+                    if sha256_file(destination) == group[0].sha256:
+                        for entry in group:
+                            entry.status = "identical"
+                            entry.reason = "Identical content is already represented here."
+                    else:
+                        for entry in group:
+                            entry.status = "conflict"
+                            entry.reason = "A differing destination file already exists."
+                        conflicts += 1
+                else:
+                    for entry in group:
+                        entry.status = "ready"
+                        entry.reason = "Identical versions share this destination path."
+                    additional_bytes += group[0].size
+                continue
             for entry in group:
                 entry.status = "ambiguous"
                 entry.reason = "Multiple source records target the same destination."
@@ -363,7 +417,9 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     os.replace(temporary, path)
 
 
-def _approved_source(path: Path, roots: tuple[Path, ...]) -> Path:
+def _approved_source(
+    path: Path, roots: tuple[Path, ...], *, require_file: bool = True,
+) -> Path:
     lexical = Path(os.path.abspath(path))
     root_lexical = next(
         (root for root in roots if _path_is_within(lexical, root)),
@@ -377,7 +433,7 @@ def _approved_source(path: Path, roots: tuple[Path, ...]) -> Path:
         raise OrganizationError("A source file is outside the approved source directories.")
     if path.is_symlink():
         raise OrganizationError("Symbolic-link source files are not allowed.")
-    if not resolved.is_file():
+    if require_file and not resolved.is_file():
         raise OrganizationError("A planned source file is no longer available.")
     return resolved
 
@@ -400,12 +456,14 @@ def execute_organization_plan(
     """
     if mode not in ("copy", "move"):
         raise OrganizationError("Operation must be copy or move.")
+    _reject_symlink_path(plan.destination_root)
     root = Path(plan.destination_root)
-    if root.is_symlink():
-        raise OrganizationError("The destination directory cannot be a symbolic link.")
     root.mkdir(parents=True, exist_ok=True)
     root = _resolve_root(root)
-    roots = tuple(_resolve_root(path) for path in approved_source_roots)
+    source_roots = tuple(Path(path).expanduser().absolute() for path in approved_source_roots)
+    for source_root in source_roots:
+        _reject_symlink_path(source_root)
+    roots = tuple(_resolve_root(path) for path in source_roots)
     if not roots:
         raise OrganizationError("At least one approved source directory is required.")
     overwrite = {str(Path(path).absolute()) for path in overwrite_destinations}
@@ -416,22 +474,34 @@ def execute_organization_plan(
     journal_path = journal_dir / f"{uuid.uuid4().hex}.json"
     journal: dict[str, Any] = {
         "version": 1, "mode": mode, "state": "preparing",
-        "destination_root": str(root), "files": [],
+        "destination_root": str(root),
+        "approved_source_roots": [str(source_root) for source_root in roots],
+        "files": [],
     }
     overwrite_dir = journal_dir / f"{journal_path.stem}-backup"
     installed: list[Path] = []
     prepared: list[PlannedFile] = []
     committed = False
+    journal_dir.mkdir(parents=True, exist_ok=True)
+    _reject_symlink_components(journal_dir, root)
     _atomic_write_json(journal_path, journal)
     try:
         for index, item in enumerate(eligible, start=1):
             if cancel_event is not None and cancel_event.is_set():
                 raise OrganizationCancelled("Organization was cancelled.")
-            source = _approved_source(Path(item.source).expanduser(), roots)
             destination = Path(item.destination)
+            if any(part in ("", ".", "..") for part in destination.parts):
+                raise OrganizationError("The destination contains traversal components.")
             if not _path_is_within(destination, root):
                 raise OrganizationError("A destination is outside the approved destination directory.")
             _reject_symlink_components(destination.parent, root)
+            same_path = os.path.abspath(item.source) == os.path.abspath(destination)
+            if same_path:
+                source = destination
+                if not source.is_file() or source.is_symlink():
+                    raise OrganizationError("The already-organized file is no longer available.")
+            else:
+                source = _approved_source(Path(item.source).expanduser(), roots)
             if destination.name != source.name or destination.name != item.filename:
                 raise OrganizationError("Organization cannot rename replacement files.")
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -442,6 +512,7 @@ def execute_organization_plan(
             item.sha256 = source_hash
             item.size = source.stat().st_size
             backup = ""
+            backup_sha256 = ""
             if destination.exists():
                 if destination.is_symlink() or not destination.is_file():
                     raise OrganizationError("The destination exists but is not a regular file.")
@@ -451,20 +522,27 @@ def execute_organization_plan(
                     raise OrganizationError("A differing destination needs explicit approval.")
                 else:
                     overwrite_dir.mkdir(parents=True, exist_ok=True)
+                    _reject_symlink_components(overwrite_dir, root)
                     backup_path = overwrite_dir / f"{len(journal['files']):08d}.backup"
                     shutil.copy2(destination, backup_path)
                     if sha256_file(backup_path) != sha256_file(destination):
                         raise OrganizationError("Could not verify the destination backup.")
                     backup = str(backup_path)
+                    backup_sha256 = sha256_file(backup_path)
             row = {
                 "texture_id": item.texture_id, "version_id": item.version_id,
                 "source": str(source), "destination": str(destination),
                 "source_sha256": source_hash, "size": item.size, "backup": backup,
-                "created": not destination.exists(), "state": "pending",
+                "backup_sha256": backup_sha256,
+                "created": not destination.exists(), "same_path": same_path,
+                "temporary_path": "",
+                "state": "pending",
             }
             journal["files"].append(row)
             _atomic_write_json(journal_path, journal)
-            if not destination.exists() or backup:
+            if same_path:
+                pass
+            elif not destination.exists() or backup:
                 with tempfile.NamedTemporaryFile(
                     dir=destination.parent, prefix=f".{destination.name}.",
                     suffix=".organizing", delete=False,
@@ -474,8 +552,29 @@ def execute_organization_plan(
                     shutil.copyfile(source, temporary_path)
                     if sha256_file(temporary_path) != source_hash:
                         raise OrganizationError("Copied file contents did not verify.")
-                    os.replace(temporary_path, destination)
-                    installed.append(destination)
+                    if backup:
+                        row["temporary_path"] = str(temporary_path)
+                        row["state"] = "installing"
+                        _atomic_write_json(journal_path, journal)
+                        if sha256_file(destination) != sha256_file(backup):
+                            raise OrganizationError(
+                                "The approved destination changed before replacement."
+                            )
+                        os.replace(temporary_path, destination)
+                        installed.append(destination)
+                    else:
+                        row["temporary_path"] = str(temporary_path)
+                        row["state"] = "installing"
+                        _atomic_write_json(journal_path, journal)
+                        try:
+                            os.link(temporary_path, destination)
+                        except FileExistsError as error:
+                            raise OrganizationError(
+                                "The destination appeared during the operation; review it again."
+                            ) from error
+                        installed.append(destination)
+                    row["state"] = "copied"
+                    _atomic_write_json(journal_path, journal)
                 finally:
                     temporary_path.unlink(missing_ok=True)
             elif sha256_file(destination) != source_hash:
@@ -489,6 +588,8 @@ def execute_organization_plan(
         if cancel_event is not None and cancel_event.is_set():
             raise OrganizationCancelled("Organization was cancelled.")
         if association_callback is not None:
+            journal["state"] = "updating_associations"
+            _atomic_write_json(journal_path, journal)
             association_callback(prepared, mode)
         committed = True
         journal["state"] = "associations_updated"
@@ -497,6 +598,10 @@ def execute_organization_plan(
             for row in journal["files"]:
                 source = Path(row["source"])
                 destination = Path(row["destination"])
+                if row.get("same_path"):
+                    row["state"] = "source_retained"
+                    _atomic_write_json(journal_path, journal)
+                    continue
                 if sha256_file(destination) != row["source_sha256"]:
                     raise OrganizationError(
                         "A verified destination changed; the original source was retained."
@@ -510,7 +615,7 @@ def execute_organization_plan(
             "completed": len(prepared), "mode": mode, "cancelled": False,
             "journal": str(journal_path),
         }
-    except Exception:
+    except Exception as error:
         if not committed:
             for path in reversed(installed):
                 path.unlink(missing_ok=True)
@@ -523,6 +628,9 @@ def execute_organization_plan(
         else:
             journal["state"] = "recovery_required"
             _atomic_write_json(journal_path, journal)
+            raise OrganizationError(
+                f"{error} Recovery is required; see {journal_path}."
+            ) from error
         raise
 
 
@@ -530,32 +638,74 @@ def recover_organization_operation(
     journal_path: str | Path,
     *,
     action: str = "rollback",
+    association_callback: Callable[[list[PlannedFile], str], None] | None = None,
 ) -> dict[str, Any]:
     """Recover an interrupted journal by completing a move or rolling back copies."""
-    path = Path(journal_path)
+    path = Path(os.path.abspath(journal_path))
     payload = json.loads(path.read_text(encoding="utf-8"))
     if payload.get("version") != 1 or payload.get("state") == "complete":
         raise OrganizationError("This operation journal cannot be recovered.")
     root = _resolve_root(payload["destination_root"])
+    journal_dir = root / ".texture-organization-operations"
+    if path.is_symlink() or not _path_is_within(Path(os.path.abspath(path)), journal_dir):
+        raise OrganizationError("The operation journal is outside its destination directory.")
+    _reject_symlink_components(path, root)
+    source_roots = tuple(
+        _resolve_root(value) for value in payload.get("approved_source_roots", [])
+    )
+    if not source_roots:
+        raise OrganizationError("The journal does not record approved source directories.")
     if action not in ("rollback", "complete"):
         raise OrganizationError("Recovery action must be rollback or complete.")
-    if action == "complete" and payload.get("state") not in (
-        "associations_updated", "recovery_required",
+    state = payload.get("state")
+    if action == "complete" and state not in (
+        "updating_associations", "associations_updated", "recovery_required",
     ):
-        raise OrganizationError("Complete recovery requires committed catalog associations.")
-    if action == "rollback" and payload.get("state") in (
-        "associations_updated", "recovery_required",
+        raise OrganizationError("Complete recovery requires an operation ready to commit.")
+    if action == "rollback" and state in (
+        "updating_associations", "associations_updated", "recovery_required",
     ):
         raise OrganizationError(
             "Catalog associations are already committed; complete recovery instead."
         )
+    if action == "complete" and state != "associations_updated":
+        if association_callback is None:
+            raise OrganizationError("Open the catalog to recover its file associations.")
+        prepared = [
+            PlannedFile(
+                texture_id=str(row["texture_id"]),
+                version_id=str(row["version_id"]),
+                source=str(row["source"]),
+                filename=Path(row["source"]).name,
+                destination=str(row["destination"]),
+                size=int(row.get("size") or 0),
+                sha256=str(row["source_sha256"]),
+            )
+            for row in payload.get("files", [])
+        ]
+        association_callback(prepared, payload["mode"])
+        payload["state"] = "associations_updated"
+        _atomic_write_json(path, payload)
     for row in payload.get("files", []):
         source = Path(row["source"])
         destination = Path(row["destination"])
+        if not row.get("same_path"):
+            _approved_source(source, source_roots, require_file=False)
         if not _path_is_within(destination, root):
             raise OrganizationError("The journal destination escapes its approved directory.")
         _reject_symlink_components(destination.parent, root)
+        if destination.is_symlink():
+            raise OrganizationError("A journal destination became a symbolic link.")
         backup = Path(row["backup"]) if row.get("backup") else None
+        if backup is not None:
+            if not _path_is_within(backup, journal_dir):
+                raise OrganizationError("The recovery backup is outside the operation journal.")
+            _reject_symlink_components(backup, root)
+        temporary = Path(row["temporary_path"]) if row.get("temporary_path") else None
+        if temporary is not None:
+            if not _path_is_within(temporary, root):
+                raise OrganizationError("The temporary file is outside the destination directory.")
+            _reject_symlink_components(temporary, root)
         if action == "complete":
             if not destination.is_file() or sha256_file(destination) != row["source_sha256"]:
                 raise OrganizationError("The destination is incomplete and cannot be completed.")
@@ -565,18 +715,46 @@ def recover_organization_operation(
                 source.unlink()
             row["state"] = "source_removed" if payload.get("mode") == "move" else "copied"
         else:
-            if backup and backup.is_file():
-                shutil.copy2(backup, destination)
-            elif row.get("created") and row.get("state") in ("copied", "source_removed"):
-                destination.unlink(missing_ok=True)
             if payload.get("mode") == "move" and not source.exists():
                 if not destination.is_file() or sha256_file(destination) != row["source_sha256"]:
                     raise OrganizationError("The move source cannot be restored safely.")
                 source.parent.mkdir(parents=True, exist_ok=True)
+                _approved_source(source, source_roots, require_file=False)
                 shutil.copy2(destination, source)
                 if sha256_file(source) != row["source_sha256"]:
                     source.unlink(missing_ok=True)
                     raise OrganizationError("The restored move source did not verify.")
+            if backup:
+                if not backup.is_file():
+                    raise OrganizationError("The required recovery backup is missing.")
+                if (
+                    row.get("backup_sha256")
+                    and sha256_file(backup) != row["backup_sha256"]
+                ):
+                    raise OrganizationError("The recovery backup changed and was retained.")
+                shutil.copy2(backup, destination)
+            elif row.get("created") and row.get("state") in (
+                "installing", "copied", "source_removed",
+            ):
+                destination_is_ours = row.get("state") in ("copied", "source_removed")
+                if (
+                    not destination_is_ours and temporary is not None
+                    and temporary.is_file() and destination.is_file()
+                ):
+                    temporary_stat = temporary.stat()
+                    destination_stat = destination.stat()
+                    destination_is_ours = (
+                        temporary_stat.st_dev == destination_stat.st_dev
+                        and temporary_stat.st_ino == destination_stat.st_ino
+                    )
+                if destination_is_ours and destination.is_file():
+                    if sha256_file(destination) != row["source_sha256"]:
+                        raise OrganizationError(
+                            "The destination changed and was retained during recovery."
+                        )
+                    destination.unlink()
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
             row["state"] = "rolled_back"
     payload["state"] = "complete" if action == "complete" else "rolled_back"
     _atomic_write_json(path, payload)

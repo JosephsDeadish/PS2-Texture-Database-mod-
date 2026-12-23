@@ -2577,6 +2577,345 @@ class SQLiteCatalog:
             versions.append(version)
         return versions
 
+    def organization_page(
+        self,
+        *,
+        query: str = "",
+        game_identity: tuple[str, str] | None = None,
+        release_id: str | None = None,
+        folder: str = "All folders",
+        virtual_collection: tuple[str, str] | None = None,
+        texture_ids: Iterable[str] | None = None,
+        source_directory: str | Path | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Return one bounded page of catalog records and their organization metadata."""
+        if not 1 <= limit <= 500 or offset < 0:
+            raise ValueError("Organization pages must contain 1–500 rows.")
+        records: list[dict[str, Any]] = []
+        selected_versions: dict[str, dict[str, Any]] = {}
+        if source_directory is not None:
+            prefix = _path_key(str(Path(source_directory).expanduser().absolute())).rstrip("/")
+            pattern = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            pattern = pattern + "/%"
+            total = self.connection.execute(
+                """SELECT COUNT(*) FROM texture_file_versions
+                   WHERE local_path_key LIKE ? ESCAPE '\\'""",
+                (pattern,),
+            ).fetchone()[0]
+            version_rows = self.connection.execute(
+                """SELECT * FROM texture_file_versions
+                   WHERE local_path_key LIKE ? ESCAPE '\\'
+                   ORDER BY local_path_key,texture_id,id LIMIT ? OFFSET ?""",
+                (pattern, limit, offset),
+            )
+            for version_row in version_rows:
+                version = dict(version_row)
+                record = self.get_texture(version["texture_id"])
+                if record is None:
+                    continue
+                game = self.connection.execute(
+                    "SELECT title,disc_serial,region,revision FROM games WHERE id=?",
+                    (record["game_id"],),
+                ).fetchone()
+                record.update({
+                    "game": game["title"], "game_serial": game["disc_serial"],
+                    "region": game["region"], "revision": game["revision"],
+                    "versions": [version],
+                })
+                records.append(record)
+            count = int(total)
+        elif texture_ids is not None:
+            identifiers = list(dict.fromkeys(str(value) for value in texture_ids))
+            if len(identifiers) > 500:
+                raise ValueError("Organization selection is limited to 500 textures per page.")
+            count = len(identifiers)
+            selected = identifiers[offset:offset + limit]
+            for identifier in selected:
+                record = self.get_texture(identifier)
+                if record is None:
+                    continue
+                game = self.connection.execute(
+                    "SELECT title,disc_serial,region,revision FROM games WHERE id=?",
+                    (record["game_id"],),
+                ).fetchone()
+                if game is not None:
+                    record.update({
+                        "game": game["title"], "game_serial": game["disc_serial"],
+                        "region": game["region"], "revision": game["revision"],
+                    })
+                records.append(record)
+        else:
+            records, count = self.query_page(
+                query=query,
+                game_identity=game_identity,
+                release_id=release_id,
+                folder=folder,
+                virtual_collection=virtual_collection,
+                limit=limit,
+                offset=offset,
+            )
+
+        category_rows = {
+            row["id"]: dict(row) for row in self.connection.execute(
+                "SELECT id,name,parent_id FROM categories"
+            )
+        }
+
+        def category_path(category_id: str) -> list[str]:
+            names: list[str] = []
+            visited: set[str] = set()
+            current = category_rows.get(category_id)
+            while current is not None and current["id"] not in visited:
+                visited.add(current["id"])
+                names.append(current["name"])
+                current = category_rows.get(current["parent_id"])
+            return list(reversed(names))
+
+        def entity_paths(entity_id: str) -> list[list[str]]:
+            paths: list[list[str]] = []
+
+            def walk(current_id: str, names: list[str], visited: set[str]) -> None:
+                if len(paths) >= 2 or len(names) > 64:
+                    return
+                parents = self.connection.execute(
+                    """SELECT e.id,e.name FROM entity_relationships r
+                       JOIN entity_relation_types rt ON rt.name=r.relation_type
+                       JOIN entities e ON e.id=r.target_entity_id
+                       WHERE r.source_entity_id=? AND rt.hierarchical=1
+                       ORDER BY e.name COLLATE NOCASE,e.id""",
+                    (current_id,),
+                ).fetchall()
+                parents = [row for row in parents if row["id"] not in visited]
+                if not parents:
+                    paths.append(list(reversed(names)))
+                    return
+                for parent in parents:
+                    walk(parent["id"], [*names, parent["name"]], visited | {parent["id"]})
+
+            entity = self.connection.execute(
+                "SELECT name FROM entities WHERE id=?", (entity_id,)
+            ).fetchone()
+            if entity is not None:
+                walk(entity_id, [entity["name"]], {entity_id})
+            return paths
+
+        for record in records:
+            texture_id = str(record["id"])
+            if "versions" not in record:
+                record["versions"] = self.file_versions(texture_id)
+            if not record["versions"]:
+                record["versions"] = [{
+                    "id": "", "local_path": record.get("path", ""),
+                    "available": bool(record.get("path") and self._file_available(record["path"])),
+                    "file_sha256": record.get("file_sha256", ""),
+                    "file_size": record.get("file_size"),
+                    "classification": (
+                        "replacement" if record.get("source_kind") == "replacement"
+                        else "original" if record.get("source_kind") == "dump" else "unknown"
+                    ),
+                }]
+            categories = [
+                category_path(row["category_id"])
+                for row in self.connection.execute(
+                    """SELECT category_id FROM texture_categories
+                       WHERE texture_id=? ORDER BY category_id""",
+                    (texture_id,),
+                )
+            ]
+            associations = self.texture_entities(texture_id)
+            entity_ids = list(dict.fromkeys(item["entity_id"] for item in associations))
+            entities = [
+                path for entity_id in entity_ids for path in entity_paths(entity_id)
+            ]
+            record["categories"] = categories
+            record["entities"] = entities
+            record["roles"] = list(dict.fromkeys(item["role"] for item in associations))
+            record["usage_contexts"] = list(dict.fromkeys(
+                item["usage_context"] for item in associations if item["usage_context"]
+            ))
+        return records, count
+
+    def apply_organization_associations(self, files: Iterable[Any], mode: str) -> int:
+        """Register copies or move only the local version associations being organized."""
+        if mode not in ("copy", "move"):
+            raise ValueError("Organization association mode must be copy or move.")
+        moved = 0
+        with self.transaction() as connection:
+            for item in files:
+                def value(key: str) -> Any:
+                    return item.get(key) if isinstance(item, dict) else getattr(item, key)
+
+                texture_id = str(value("texture_id"))
+                version_id = str(value("version_id") or "")
+                source = str(value("source"))
+                destination = str(value("destination"))
+                if not version_id:
+                    raise ValueError("A local file version is required for organization.")
+                if Path(source).name != Path(destination).name:
+                    raise ValueError("Organization cannot rename local texture files.")
+                source_version = connection.execute(
+                    """SELECT * FROM texture_file_versions WHERE id=? AND texture_id=?""",
+                    (version_id, texture_id),
+                ).fetchone()
+                if source_version is None:
+                    raise ValueError("The local file version changed before organization.")
+                destination_key = _path_key(destination)
+                already_moved = (
+                    mode == "move"
+                    and _path_key(source_version["local_path"]) == destination_key
+                )
+                if (
+                    _path_key(source_version["local_path"]) != _path_key(source)
+                    and not already_moved
+                ):
+                    raise ValueError("The local file version path changed before organization.")
+                destination_path = Path(destination)
+                if not destination_path.is_file():
+                    raise ValueError("The organized destination is no longer available.")
+                digest = hashlib.sha256()
+                with destination_path.open("rb") as stream:
+                    while chunk := stream.read(1024 * 1024):
+                        digest.update(chunk)
+                destination_hash = digest.hexdigest()
+                if source_version["file_sha256"] and (
+                    destination_hash != source_version["file_sha256"]
+                ):
+                    raise ValueError("The organized file contents do not match the catalog.")
+                stat = destination_path.stat()
+                conflicting = connection.execute(
+                    """SELECT id,file_sha256 FROM texture_file_versions
+                       WHERE texture_id=? AND local_path_key=? AND id!=?""",
+                    (texture_id, destination_key, version_id),
+                ).fetchall()
+                if any(row["file_sha256"] != destination_hash for row in conflicting):
+                    raise ValueError("A differing version is already associated with this path.")
+
+                destination_version = connection.execute(
+                    """SELECT id FROM texture_file_versions
+                       WHERE texture_id=? AND local_path_key=? AND file_sha256=?""",
+                    (texture_id, destination_key, destination_hash),
+                ).fetchone()
+                if mode == "move" and destination_version is None:
+                    connection.execute(
+                        """UPDATE texture_file_versions SET local_path=?,local_path_key=?,
+                               file_sha256=?,file_size=?,available=1,file_mtime_ns=?,
+                               file_ctime_ns=?,file_inode=?
+                           WHERE id=? AND texture_id=?""",
+                        (
+                            destination, destination_key, destination_hash, stat.st_size,
+                            getattr(stat, "st_mtime_ns", None),
+                            getattr(stat, "st_ctime_ns", None),
+                            getattr(stat, "st_ino", None), version_id, texture_id,
+                        ),
+                    )
+                    destination_version_id = version_id
+                elif destination_version is not None:
+                    destination_version_id = destination_version["id"]
+                    if mode == "move" and destination_version_id != version_id:
+                        destination_row = connection.execute(
+                            """SELECT classification FROM texture_file_versions
+                               WHERE id=? AND texture_id=?""",
+                            (destination_version_id, texture_id),
+                        ).fetchone()
+                        if destination_row["classification"] != source_version["classification"]:
+                            raise ValueError(
+                                "The destination version has a conflicting classification."
+                            )
+                        for fingerprint_row in connection.execute(
+                            """SELECT * FROM image_fingerprints
+                               WHERE texture_id=? AND file_version_id=?""",
+                            (texture_id, version_id),
+                        ).fetchall():
+                            self._insert_image_fingerprint(
+                                connection, texture_id, {
+                                    "algorithm": fingerprint_row["algorithm"],
+                                    "version": fingerprint_row["algorithm_version"],
+                                    "digest": fingerprint_row["digest"],
+                                    "source_file_sha256": fingerprint_row["source_file_sha256"],
+                                    "image_role": fingerprint_row["image_role"],
+                                    "width": fingerprint_row["width"],
+                                    "height": fingerprint_row["height"],
+                                    "characteristics": json.loads(
+                                        fingerprint_row["characteristics_json"]
+                                    ),
+                                },
+                                file_version_id=destination_version_id,
+                            )
+                        connection.execute(
+                            """UPDATE atlas_regions SET file_version_id=?
+                               WHERE texture_id=? AND file_version_id=?""",
+                            (destination_version_id, texture_id, version_id),
+                        )
+                        connection.execute(
+                            "UPDATE texture_file_versions SET available=0 WHERE id=?",
+                            (version_id,),
+                        )
+                else:
+                    destination_version_id = uuid.uuid5(
+                        TEXTURE_ID_NAMESPACE,
+                        _json([
+                            "local-file-version", texture_id, destination_key,
+                            destination_hash,
+                        ]),
+                    ).hex
+                    columns = (
+                        "id,texture_id,local_path,local_path_key,file_sha256,"
+                        "decoded_pixel_hash,rgb_hash,alpha_hash,perceptual_hash,"
+                        "width,height,image_format,alpha,transparency_json,palette_json,"
+                        "mipmap_count,source_kind,classification,file_size,available,"
+                        "file_mtime_ns,file_ctime_ns,file_inode"
+                    )
+                    connection.execute(
+                        f"""INSERT OR IGNORE INTO texture_file_versions({columns})
+                            SELECT ?,texture_id,?,?,?,decoded_pixel_hash,rgb_hash,alpha_hash,
+                                   perceptual_hash,width,height,image_format,alpha,
+                                   transparency_json,palette_json,mipmap_count,source_kind,
+                                   classification,?,1,?,?,? FROM texture_file_versions
+                            WHERE id=? AND texture_id=?""",
+                        (
+                            destination_version_id, destination, destination_key,
+                            destination_hash, stat.st_size,
+                            getattr(stat, "st_mtime_ns", None),
+                            getattr(stat, "st_ctime_ns", None),
+                            getattr(stat, "st_ino", None), version_id, texture_id,
+                        ),
+                    )
+                    for fingerprint_row in connection.execute(
+                        """SELECT * FROM image_fingerprints
+                           WHERE texture_id=? AND file_version_id=?""",
+                        (texture_id, version_id),
+                    ).fetchall():
+                        self._insert_image_fingerprint(
+                            connection, texture_id, {
+                                "algorithm": fingerprint_row["algorithm"],
+                                "version": fingerprint_row["algorithm_version"],
+                                "digest": fingerprint_row["digest"],
+                                "source_file_sha256": fingerprint_row["source_file_sha256"],
+                                "image_role": fingerprint_row["image_role"],
+                                "width": fingerprint_row["width"],
+                                "height": fingerprint_row["height"],
+                                "characteristics": json.loads(
+                                    fingerprint_row["characteristics_json"]
+                                ),
+                            },
+                            file_version_id=destination_version_id,
+                        )
+                current = connection.execute(
+                    "SELECT local_path_key FROM textures WHERE id=?", (texture_id,)
+                ).fetchone()
+                if current is None:
+                    raise ValueError("The texture was removed before organization.")
+                if mode == "move" and current["local_path_key"] == _path_key(source):
+                    connection.execute(
+                        """UPDATE textures SET local_path=?,local_path_key=?
+                           WHERE id=?""",
+                        (destination, destination_key, texture_id),
+                    )
+                moved += 1
+        return moved
+
     def generate_missing_fingerprints(
         self,
         texture_ids: Iterable[str] | None = None,
@@ -5697,7 +6036,13 @@ class SQLiteCatalog:
             "offset": offset,
             "limit": limit,
             "candidate_count": len(groups),
+            "candidate_limit": candidate_limit,
             "candidates_truncated": truncated,
+            "candidate_search_notice": (
+                f"Candidate search stopped at {candidate_limit:,} candidates; "
+                "the returned results are not exhaustive."
+                if truncated else ""
+            ),
         }
 
     def _record_atlas_region_revision(

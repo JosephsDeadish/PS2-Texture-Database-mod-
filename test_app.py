@@ -1,6 +1,7 @@
 import copy
 from contextlib import closing
 import errno
+import hashlib
 import json
 import os
 import sqlite3
@@ -1461,6 +1462,53 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             self.window.refresh()
         query_page.assert_called_once()
         self.assertEqual(self.window.catalog.textures, [])
+
+    def test_organization_workspace_previews_cataloged_file_and_folder_tree(self):
+        source = Path(self.temporary.name) / "textures" / "00000000ABCDEF01.png"
+        source.parent.mkdir()
+        source.write_bytes(b"workspace preview")
+        self.window.sqlite_catalog.import_records([
+            self.record(
+                path=str(source), file_name=source.name,
+                file_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+                related=[],
+            )
+        ])
+        self.window.refresh()
+        self.window.table.selection_set("gui-texture-a")
+
+        self.window.open_organization_workspace()
+        self.root.update()
+        dialog = next(
+            widget for widget in self.root.winfo_children()
+            if isinstance(widget, app.tk.Toplevel)
+            and widget.title() == "Texture organization"
+        )
+        widgets = []
+
+        def collect(parent):
+            for child in parent.winfo_children():
+                widgets.append(child)
+                collect(child)
+
+        collect(dialog)
+        preview = next(
+            widget for widget in widgets
+            if isinstance(widget, app.ttk.Treeview)
+            and tuple(widget.cget("columns")) == (
+                "source", "destination", "status", "metadata",
+            )
+        )
+        folder_tree = next(
+            widget for widget in widgets
+            if isinstance(widget, app.ttk.Treeview)
+            and "Proposed folder tree" in widget.heading("#0")["text"]
+        )
+        self.assertEqual(len(preview.get_children()), 1)
+        values = preview.item(preview.get_children()[0], "values")
+        self.assertEqual(Path(values[0]).name, source.name)
+        self.assertIn("GUI Test Game", values[1])
+        self.assertTrue(folder_tree.get_children())
 
     def test_add_file_writes_sqlite_and_undo_removes_the_record(self):
         texture_path = Path(self.temporary.name) / "new.png"
