@@ -4,6 +4,7 @@ import os
 import sqlite3
 import stat
 import tempfile
+import threading
 import unittest
 import uuid
 from pathlib import Path
@@ -281,6 +282,92 @@ class SQLiteCatalogTests(unittest.TestCase):
                 "description": "history",
             })
             self.assertEqual(imported.get_texture("selected")["path"], "")
+
+    def test_manifest_export_uses_one_read_snapshot_and_streams_progress(self):
+        destination = Path(self.temporary.name) / "snapshot.ps2tdb.json"
+        progress = []
+        writer_ran = False
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([self.record(id="snapshot-original")])
+
+            def write_during_export(update):
+                nonlocal writer_ran
+                progress.append(update)
+                if update["phase"] == "textures" and not writer_ran:
+                    writer_ran = True
+                    with SQLiteCatalog(self.path) as concurrent:
+                        concurrent.import_records([
+                            self.record(
+                                id="snapshot-concurrent",
+                                game="Concurrent Game",
+                                game_serial="SLUS-99999",
+                                file_name="concurrent.png",
+                                pcsx2_identifier="concurrent",
+                                path="",
+                            )
+                        ])
+
+            self.assertEqual(
+                catalog.export_manifest(destination, progress_callback=write_during_export),
+                1,
+            )
+
+        manifest = json.loads(destination.read_text(encoding="utf-8"))
+        self.assertEqual(
+            [item["id"] for item in manifest["textures"]],
+            ["snapshot-original"],
+        )
+        self.assertTrue(any(item["phase"] == "textures" for item in progress))
+        self.assertTrue(any(item["phase"] == "folders" for item in progress))
+
+    def test_manifest_export_cancellation_preserves_destination_and_cleans_temporary(self):
+        destination = Path(self.temporary.name) / "cancelled.ps2tdb.json"
+        destination.write_text("previous export", encoding="utf-8")
+        cancel = threading.Event()
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([self.record(id="cancel-me")])
+
+            def cancel_after_texture(update):
+                if update["phase"] == "textures":
+                    cancel.set()
+
+            with self.assertRaisesRegex(InterruptedError, "canceled"):
+                catalog.export_manifest(
+                    destination,
+                    progress_callback=cancel_after_texture,
+                    cancel_event=cancel,
+                )
+
+        self.assertEqual(destination.read_text(encoding="utf-8"), "previous export")
+        self.assertEqual(
+            sorted(path.name for path in Path(self.temporary.name).iterdir()),
+            ["cancelled.ps2tdb.json", "catalog.sqlite"],
+        )
+
+    def test_scoped_manifest_cancellation_cleans_staging_and_preserves_destination(self):
+        destination = Path(self.temporary.name) / "scoped-cancel.ps2tdb.json"
+        destination.write_text("previous export", encoding="utf-8")
+        cancel = threading.Event()
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([self.record(id="scoped-cancel")])
+
+            def cancel_after_filter(update):
+                if update["phase"] == "filter":
+                    cancel.set()
+
+            with self.assertRaisesRegex(InterruptedError, "canceled"):
+                catalog.export_manifest(
+                    destination,
+                    texture_ids=("scoped-cancel",),
+                    progress_callback=cancel_after_filter,
+                    cancel_event=cancel,
+                )
+
+        self.assertEqual(destination.read_text(encoding="utf-8"), "previous export")
+        self.assertEqual(
+            sorted(path.name for path in Path(self.temporary.name).iterdir()),
+            ["catalog.sqlite", "scoped-cancel.ps2tdb.json"],
+        )
 
     def test_scoped_export_keeps_only_associated_entities_and_ancestors(self):
         sqlite_export = Path(self.temporary.name) / "scoped.sqlite"

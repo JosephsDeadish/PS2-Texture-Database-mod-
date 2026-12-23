@@ -514,7 +514,13 @@ class SQLiteCatalog:
         except OSError:
             return 0
 
-    def backup_to(self, filename: str | Path) -> None:
+    def backup_to(
+        self,
+        filename: str | Path,
+        *,
+        progress_callback: Any = None,
+        cancel_event: Any = None,
+    ) -> None:
         destination = Path(filename)
         self._require_separate_export_destination(destination)
         self._assert_no_sqlite_sidecars(destination)
@@ -527,7 +533,21 @@ class SQLiteCatalog:
         try:
             target = sqlite3.connect(staging)
             try:
-                self.connection.backup(target)
+                def report_backup_progress(
+                    _status: int, remaining_pages: int, total_pages: int
+                ) -> None:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise InterruptedError("Export canceled while creating its snapshot.")
+                    if progress_callback is not None:
+                        progress_callback({
+                            "phase": "snapshot",
+                            "completed": total_pages - remaining_pages,
+                            "total": total_pages,
+                        })
+
+                self.connection.backup(
+                    target, pages=256, progress=report_backup_progress, sleep=0.01
+                )
                 self._finalize_staged_database(target)
             finally:
                 target.close()
@@ -976,6 +996,29 @@ class SQLiteCatalog:
         nested = self.connection.in_transaction
         self.connection.execute(
             f"SAVEPOINT {savepoint}" if nested else "BEGIN IMMEDIATE"
+        )
+        try:
+            yield self.connection
+        except BaseException:
+            if nested:
+                self.connection.execute(f"ROLLBACK TO {savepoint}")
+                self.connection.execute(f"RELEASE {savepoint}")
+            else:
+                self.connection.rollback()
+            raise
+        else:
+            if nested:
+                self.connection.execute(f"RELEASE {savepoint}")
+            else:
+                self.connection.commit()
+
+    @contextmanager
+    def _read_snapshot(self) -> Iterator[sqlite3.Connection]:
+        """Keep multiple export queries on one SQLite snapshot without blocking writers."""
+        savepoint = f"catalog_read_{uuid.uuid4().hex}"
+        nested = self.connection.in_transaction
+        self.connection.execute(
+            f"SAVEPOINT {savepoint}" if nested else "BEGIN"
         )
         try:
             yield self.connection
@@ -11078,6 +11121,8 @@ class SQLiteCatalog:
         entity_ids: Iterable[str] | None = None,
         include_nested_entities: bool = False,
         include_related_entities: bool = False,
+        progress_callback: Any = None,
+        cancel_event: Any = None,
     ) -> int:
         """Export selected metadata and directly associated encyclopedia context."""
         destination = Path(filename).expanduser().resolve()
@@ -11092,7 +11137,14 @@ class SQLiteCatalog:
 
         with tempfile.TemporaryDirectory(prefix="ps2tdb-subset-") as directory:
             temporary = Path(directory) / "subset.sqlite"
-            self.backup_to(temporary)
+            self._check_export_cancelled(cancel_event)
+            if progress_callback is None and cancel_event is None:
+                self.backup_to(temporary)
+            else:
+                self.backup_to(
+                    temporary, progress_callback=progress_callback,
+                    cancel_event=cancel_event,
+                )
             with SQLiteCatalog(temporary) as subset:
                 with subset.transaction() as connection:
                     conditions: list[str] = []
@@ -11304,6 +11356,8 @@ class SQLiteCatalog:
                     )
                     if connection.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                         raise sqlite3.DatabaseError("Filtered export failed integrity check.")
+                    self._check_export_cancelled(cancel_event)
+                    self._report_export_progress(progress_callback, "filter", 1, 1)
                 count = subset.table_count("textures")
                 if destination.suffix.lower() in (".ps2tdb", ".sqlite", ".db"):
                     # Rebuild the copied file so deleted out-of-scope rows are not
@@ -11481,6 +11535,8 @@ class SQLiteCatalog:
         entity_ids: Iterable[str] | None = None,
         include_nested_entities: bool = False,
         include_related_entities: bool = False,
+        progress_callback: Any = None,
+        cancel_event: Any = None,
     ) -> int:
         destination = Path(filename)
         self._require_separate_export_destination(destination)
@@ -11502,9 +11558,14 @@ class SQLiteCatalog:
                     entity_ids=entity_ids or None,
                     include_nested_entities=include_nested_entities,
                     include_related_entities=include_related_entities,
+                    progress_callback=progress_callback,
+                    cancel_event=cancel_event,
                 )
                 with SQLiteCatalog(temporary_database) as subset:
-                    subset.export_manifest(destination)
+                    subset.export_manifest(
+                        destination, progress_callback=progress_callback,
+                        cancel_event=cancel_event,
+                    )
                 return count
             finally:
                 temporary_database.unlink(missing_ok=True)
@@ -11512,6 +11573,13 @@ class SQLiteCatalog:
                 Path(str(temporary_database) + "-shm").unlink(missing_ok=True)
         temporary: Path | None = None
         count = 0
+        self._check_export_cancelled(cancel_event)
+        snapshot_savepoint = f"manifest_read_{uuid.uuid4().hex}"
+        nested_snapshot = self.connection.in_transaction
+        self.connection.execute(
+            f"SAVEPOINT {snapshot_savepoint}" if nested_snapshot else "BEGIN"
+        )
+        snapshot_completed = False
         try:
             with tempfile.NamedTemporaryFile(
                 mode="w", encoding="utf-8", dir=destination.parent,
@@ -11524,11 +11592,14 @@ class SQLiteCatalog:
                 for index, row in enumerate(self.connection.execute(
                     "SELECT name FROM folders ORDER BY name COLLATE NOCASE"
                 )):
+                    self._check_export_cancelled(cancel_event)
                     if index:
                         stream.write(",")
                     json.dump(_portable(row["name"]), stream, ensure_ascii=False)
+                    self._report_export_progress(progress_callback, "folders", index + 1)
                 stream.write('], "textures": [')
                 for full_record in self._export_rows():
+                    self._check_export_cancelled(cancel_event)
                     if count:
                         stream.write(",")
                     record = {
@@ -11545,6 +11616,7 @@ class SQLiteCatalog:
                     }
                     json.dump(_portable(record), stream, ensure_ascii=False, separators=(",", ":"))
                     count += 1
+                    self._report_export_progress(progress_callback, "textures", count)
                 stream.write('], "contributors": [')
                 contributors = self.connection.execute(
                     """SELECT id,display_name FROM contributors
@@ -11561,9 +11633,13 @@ class SQLiteCatalog:
                        ) ORDER BY id"""
                 )
                 for index, contributor in enumerate(contributors):
+                    self._check_export_cancelled(cancel_event)
                     if index:
                         stream.write(",")
                     json.dump(dict(contributor), stream, ensure_ascii=False, separators=(",", ":"))
+                    self._report_export_progress(
+                        progress_callback, "contributors", index + 1
+                    )
                 stream.write('], "revisions": [')
                 revisions = self.connection.execute(
                     """SELECT texture_id,contributor_id,revision,created_at,
@@ -11571,20 +11647,26 @@ class SQLiteCatalog:
                        FROM record_revisions ORDER BY texture_id,revision"""
                 )
                 for index, revision in enumerate(revisions):
+                    self._check_export_cancelled(cancel_event)
                     if index:
                         stream.write(",")
                     item = dict(revision)
                     item["payload"] = _portable(json.loads(item.pop("payload_json")))
                     json.dump(_portable(item), stream, ensure_ascii=False, separators=(",", ":"))
+                    self._report_export_progress(
+                        progress_callback, "revisions", index + 1
+                    )
                 stream.write('], "entity_types": [')
                 self._write_manifest_rows(
                     stream, "entity_types",
                     "SELECT id,name,description,is_custom FROM entity_types ORDER BY id",
+                    progress_callback=progress_callback, cancel_event=cancel_event,
                 )
                 stream.write('], "roles": [')
                 self._write_manifest_rows(
                     stream, "roles",
                     "SELECT id,name,description,is_custom FROM texture_roles ORDER BY id",
+                    progress_callback=progress_callback, cancel_event=cancel_event,
                 )
                 stream.write('], "categories": [')
                 self._write_manifest_rows(
@@ -11592,12 +11674,14 @@ class SQLiteCatalog:
                     "categories",
                     "SELECT id,name,parent_id,description,is_custom FROM categories "
                     "ORDER BY parent_id,name COLLATE NOCASE",
+                    progress_callback=progress_callback, cancel_event=cancel_event,
                 )
                 stream.write('], "entity_relation_types": [')
                 self._write_manifest_rows(
                     stream, "entity_relation_types",
                     "SELECT name,hierarchical,is_custom FROM entity_relation_types "
                     "ORDER BY name COLLATE NOCASE",
+                    progress_callback=progress_callback, cancel_event=cancel_event,
                 )
                 stream.write('], "entities": [')
                 self._write_manifest_rows(
@@ -11608,12 +11692,14 @@ class SQLiteCatalog:
                        FROM entities e JOIN entity_types t ON t.id=e.entity_type_id
                        ORDER BY e.id""",
                     json_fields=("metadata_json",),
+                    progress_callback=progress_callback, cancel_event=cancel_event,
                 )
                 stream.write('], "entity_aliases": [')
                 self._write_manifest_rows(
                     stream, "entity_aliases",
                     "SELECT entity_id,alias FROM entity_aliases "
                     "ORDER BY entity_id,normalized_alias",
+                    progress_callback=progress_callback, cancel_event=cancel_event,
                 )
                 stream.write('], "entity_games": [')
                 self._write_manifest_rows(
@@ -11623,6 +11709,7 @@ class SQLiteCatalog:
                               g.region,g.revision
                        FROM entity_games eg JOIN games g ON g.id=eg.game_id
                        ORDER BY eg.entity_id,g.id""",
+                    progress_callback=progress_callback, cancel_event=cancel_event,
                 )
                 stream.write('], "entity_relationships": [')
                 self._write_manifest_rows(
@@ -11632,18 +11719,21 @@ class SQLiteCatalog:
                        FROM entity_relationships
                        ORDER BY source_entity_id,target_entity_id,relation_type""",
                     json_fields=("metadata_json",),
+                    progress_callback=progress_callback, cancel_event=cancel_event,
                 )
                 stream.write('], "entity_categories": [')
                 self._write_manifest_rows(
                     stream, "entity_categories",
                     "SELECT entity_id,category_id FROM entity_categories "
                     "ORDER BY entity_id,category_id",
+                    progress_callback=progress_callback, cancel_event=cancel_event,
                 )
                 stream.write('], "texture_categories": [')
                 self._write_manifest_rows(
                     stream, "texture_categories",
                     """SELECT texture_id,category_id,confirmation_status,contributor_id
                        FROM texture_categories ORDER BY texture_id,category_id""",
+                    progress_callback=progress_callback, cancel_event=cancel_event,
                 )
                 stream.write('], "texture_entity_associations": [')
                 self._write_manifest_rows(
@@ -11654,6 +11744,7 @@ class SQLiteCatalog:
                        FROM texture_entity_associations a
                        ORDER BY a.texture_id,a.entity_id,a.role_id,a.usage_context""",
                     json_fields=("metadata_json",),
+                    progress_callback=progress_callback, cancel_event=cancel_event,
                 )
                 stream.write('], "entity_revisions": [')
                 self._write_manifest_rows(
@@ -11664,6 +11755,7 @@ class SQLiteCatalog:
                        FROM entity_revisions ORDER BY entity_id,revision""",
                     json_fields=("payload_json",),
                     renamed_json_fields={"payload_json": "payload"},
+                    progress_callback=progress_callback, cancel_event=cancel_event,
                 )
                 stream.write('], "atlas_regions": [')
                 self._write_manifest_rows(
@@ -11682,6 +11774,7 @@ class SQLiteCatalog:
                     renamed_json_fields={
                         "compatible_layout_hashes_json": "compatible_layout_hashes",
                     },
+                    progress_callback=progress_callback, cancel_event=cancel_event,
                 )
                 stream.write('], "atlas_region_fingerprints": [')
                 self._write_manifest_rows(
@@ -11693,6 +11786,7 @@ class SQLiteCatalog:
                        ORDER BY region_id,layout_sha256,algorithm,algorithm_version""",
                     json_fields=("characteristics_json",),
                     renamed_json_fields={"characteristics_json": "characteristics"},
+                    progress_callback=progress_callback, cancel_event=cancel_event,
                 )
                 stream.write('], "atlas_region_entities": [')
                 self._write_manifest_rows(
@@ -11700,12 +11794,14 @@ class SQLiteCatalog:
                     """SELECT region_id,entity_id,role_id,usage_context,
                               confirmation_status,contributor_id
                        FROM atlas_region_entities ORDER BY region_id,entity_id,role_id""",
+                    progress_callback=progress_callback, cancel_event=cancel_event,
                 )
                 stream.write('], "atlas_region_categories": [')
                 self._write_manifest_rows(
                     stream, "atlas_region_categories",
                     """SELECT region_id,category_id,confirmation_status,contributor_id
                        FROM atlas_region_categories ORDER BY region_id,category_id""",
+                    progress_callback=progress_callback, cancel_event=cancel_event,
                 )
                 stream.write('], "atlas_region_revisions": [')
                 self._write_manifest_rows(
@@ -11715,12 +11811,26 @@ class SQLiteCatalog:
                        FROM atlas_region_revisions ORDER BY region_id,revision""",
                     json_fields=("payload_json",),
                     renamed_json_fields={"payload_json": "payload"},
+                    progress_callback=progress_callback, cancel_event=cancel_event,
                 )
                 stream.write("]}\n")
+                self._check_export_cancelled(cancel_event)
                 stream.flush()
                 os.fsync(stream.fileno())
+            self._check_export_cancelled(cancel_event)
+            if nested_snapshot:
+                self.connection.execute(f"RELEASE {snapshot_savepoint}")
+            else:
+                self.connection.commit()
+            snapshot_completed = True
             os.replace(temporary, destination)
         finally:
+            if not snapshot_completed and self.connection.in_transaction:
+                if nested_snapshot:
+                    self.connection.execute(f"ROLLBACK TO {snapshot_savepoint}")
+                    self.connection.execute(f"RELEASE {snapshot_savepoint}")
+                else:
+                    self.connection.rollback()
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
         return count
@@ -11729,9 +11839,12 @@ class SQLiteCatalog:
         self, stream: Any, _name: str, query: str, *,
         json_fields: tuple[str, ...] = (),
         renamed_json_fields: dict[str, str] | None = None,
+        progress_callback: Any = None,
+        cancel_event: Any = None,
     ) -> None:
         renamed_json_fields = renamed_json_fields or {}
         for index, row in enumerate(self.connection.execute(query)):
+            self._check_export_cancelled(cancel_event)
             if index:
                 stream.write(",")
             item = dict(row)
@@ -11741,6 +11854,23 @@ class SQLiteCatalog:
                     json.loads(value) if value is not None else {}
                 )
             json.dump(_portable(item), stream, ensure_ascii=False, separators=(",", ":"))
+            self._report_export_progress(progress_callback, _name, index + 1)
+
+    @staticmethod
+    def _check_export_cancelled(cancel_event: Any) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("Portable manifest export canceled.")
+
+    @staticmethod
+    def _report_export_progress(
+        progress_callback: Any, phase: str, completed: int, total: int | None = None
+    ) -> None:
+        if progress_callback is not None:
+            progress_callback({
+                "phase": phase,
+                "completed": completed,
+                "total": total,
+            })
 
     def table_count(self, table: str) -> int:
         allowed = {"games", "textures", "texture_hashes", "visual_assets", "texture_relationships"}
