@@ -2215,6 +2215,193 @@ class SQLiteCatalogTests(unittest.TestCase):
             )
             self.assertEqual(catalog.texture_entities("doc-valid"), [])
 
+    def test_atlas_regions_search_browse_round_trip_and_keep_exact_boundaries(self):
+        manifest = Path(self.temporary.name) / "atlas.ps2tdb.json"
+        scoped_manifest = Path(self.temporary.name) / "atlas-scoped.ps2tdb.json"
+        imported_path = Path(self.temporary.name) / "atlas-imported.ps2tdb"
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([self.record(id="atlas-texture")])
+            version = catalog.file_versions("atlas-texture")[0]
+            category_id = catalog.add_category("Forest details")
+            entity_id = catalog.create_entity(
+                "Oak tree", "Vegetation", game_identity=("serial", "SLUS-12345")
+            )
+            region_id = catalog.create_atlas_region(
+                "atlas-texture",
+                name="Canopy detail",
+                description="Tree leaves canopy",
+                reference_width=256,
+                reference_height=128,
+                x=17,
+                y=9,
+                width=51,
+                height=27,
+                file_version_id=version["id"],
+                image_role="original",
+                layout_sha256="a" * 64,
+                tags=("leaf", "foliage"),
+                category_ids=(category_id,),
+                entity_associations=({
+                    "entity_id": entity_id,
+                    "role": "Character atlas",
+                    "usage_context": "Canopy",
+                    "confirmation_status": "confirmed",
+                },),
+            )
+            region = catalog.atlas_regions("atlas-texture")[0]
+            self.assertEqual(
+                (region["pixel_x"], region["pixel_y"], region["pixel_width"],
+                 region["pixel_height"]),
+                (17, 9, 51, 27),
+            )
+            self.assertAlmostEqual(region["x_norm"], 17 / 256)
+            self.assertEqual(region["categories"][0]["id"], category_id)
+            self.assertEqual(region["entities"][0]["entity_id"], entity_id)
+            self.assertEqual(
+                catalog.search_atlas_regions("canopy tree", texture_id="atlas-texture")[0]["id"],
+                region_id,
+            )
+            self.assertEqual(catalog.query_page(query="canopy foliage", limit=10)[1], 1)
+            catalog.fts5_available = False
+            self.assertEqual(catalog.query_page(query="canopy foliage", limit=10)[1], 1)
+            catalog.fts5_available = True
+            self.assertEqual(
+                catalog.query_entity_textures(entity_id, limit=10)[0][0]["id"],
+                "atlas-texture",
+            )
+            self.assertEqual(
+                catalog.query_page(
+                    virtual_collection=("entity", entity_id), limit=10
+                )[1],
+                1,
+            )
+            self.assertEqual(
+                catalog.query_page(
+                    virtual_collection=("category", category_id), limit=10
+                )[1],
+                1,
+            )
+            catalog.export_manifest(manifest)
+            payload = json.loads(manifest.read_text(encoding="utf-8"))
+            self.assertIn("atlas_regions", payload)
+            self.assertNotIn("file_version_id", payload["atlas_regions"][0])
+            self.assertNotIn("local_path", payload["atlas_regions"][0])
+            catalog.export_manifest(scoped_manifest, texture_ids=("atlas-texture",))
+
+        with SQLiteCatalog(imported_path) as imported:
+            imported.import_manifest(manifest)
+            region = imported.atlas_regions("atlas-texture")[0]
+            self.assertEqual(region["id"], region_id)
+            self.assertEqual(
+                (region["pixel_x"], region["pixel_y"], region["pixel_width"],
+                 region["pixel_height"]),
+                (17, 9, 51, 27),
+            )
+            self.assertEqual(region["entities"][0]["name"], "Oak tree")
+        with SQLiteCatalog(Path(self.temporary.name) / "atlas-scoped-import.ps2tdb") as scoped:
+            scoped.import_manifest(scoped_manifest)
+            self.assertEqual(scoped.atlas_regions("atlas-texture")[0]["id"], region_id)
+            self.assertGreaterEqual(
+                scoped.connection.execute(
+                    "SELECT COUNT(*) FROM atlas_region_revisions WHERE region_id=?",
+                    (region_id,),
+                ).fetchone()[0],
+                1,
+            )
+
+    def test_atlas_layout_changes_require_explicit_confirmation(self):
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([self.record(id="atlas-layout")])
+            base = catalog.file_versions("atlas-layout")[0]
+            region_id = catalog.create_atlas_region(
+                "atlas-layout",
+                name="Door",
+                reference_width=256,
+                reference_height=128,
+                x=32,
+                y=16,
+                width=64,
+                height=32,
+                file_version_id=base["id"],
+                layout_sha256="a" * 64,
+            )
+            alternate = dict(self.record(
+                path=str(Path(self.temporary.name) / "alternate.png"),
+                width=512, height=256, file_sha256="f" * 64,
+            ))
+            catalog.attach_file_versions((("atlas-layout", alternate),))
+            second = next(
+                item for item in catalog.file_versions("atlas-layout")
+                if item["file_sha256"] == "f" * 64
+            )
+            pending = next(
+                item for item in catalog.atlas_regions(
+                    "atlas-layout", file_version_id=second["id"],
+                ) if item["id"] == region_id
+            )
+            self.assertTrue(pending["layout_review_required"])
+            self.assertIsNone(pending["display_bounds"])
+            catalog.confirm_atlas_region_layout(region_id, second["id"])
+            confirmed = catalog.atlas_regions(
+                "atlas-layout", file_version_id=second["id"],
+            )[0]
+            self.assertFalse(confirmed["layout_review_required"])
+            self.assertEqual(confirmed["display_bounds"], (64, 32, 128, 64))
+
+    def test_atlas_region_history_restores_edits_and_rejects_divergence(self):
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([self.record(id="atlas-history")])
+            region_id = catalog.create_atlas_region(
+                "atlas-history", name="Panel", reference_width=256,
+                reference_height=128, x=10, y=12, width=20, height=22,
+            )
+            before = catalog.atlas_region_state(region_id)
+            catalog.update_atlas_region(region_id, x=11, y=12, width=20, height=22)
+            after = catalog.atlas_region_state(region_id)
+            catalog.restore_atlas_region_state(
+                region_id, before, expected_state=after,
+            )
+            self.assertEqual(
+                catalog.atlas_regions("atlas-history")[0]["pixel_x"], 10
+            )
+            undone = catalog.atlas_region_state(region_id)
+            catalog.restore_atlas_region_state(
+                region_id, after, expected_state=undone,
+            )
+            self.assertEqual(catalog.atlas_regions("atlas-history")[0]["pixel_x"], 11)
+            catalog.update_atlas_region(region_id, name="Concurrent edit")
+            with self.assertRaisesRegex(ValueError, "changed after this action"):
+                catalog.restore_atlas_region_state(
+                    region_id, after, expected_state=after,
+                )
+
+    def test_atlas_region_merge_preserves_metadata_and_rejects_conflicts(self):
+        source_path = Path(self.temporary.name) / "atlas-source.ps2tdb"
+        with SQLiteCatalog(self.path) as target, SQLiteCatalog(source_path) as source:
+            target.import_records([self.record(id="atlas-merge")])
+            source.import_records([self.record(id="atlas-merge")])
+            region_id = source.create_atlas_region(
+                "atlas-merge", name="Window", reference_width=256,
+                reference_height=128, x=10, y=12, width=20, height=22,
+                region_id="stable-window-region",
+            )
+            target.merge_from(source)
+            self.assertEqual(target.atlas_regions("atlas-merge")[0]["id"], region_id)
+            source.update_atlas_region(region_id, name="Conflicting window")
+            with self.assertRaisesRegex(ValueError, "Atlas region metadata conflict"):
+                target.merge_from(source)
+            self.assertEqual(target.atlas_regions("atlas-merge")[0]["name"], "Window")
+
+    def test_atlas_region_rejects_out_of_reference_bounds(self):
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([self.record(id="atlas-bounds")])
+            with self.assertRaisesRegex(ValueError, "fit inside"):
+                catalog.create_atlas_region(
+                    "atlas-bounds", name="Out of bounds",
+                    reference_width=32, reference_height=16,
+                    x=30, y=0, width=4, height=4,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

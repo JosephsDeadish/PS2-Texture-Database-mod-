@@ -70,7 +70,7 @@ in memory. Schema-v1 catalogs migrate transactionally through schema versions 2
 through 7; migrations add a normalized local-path key, indexed replacement
 target lookup, explicit-vs-derived replacement identifier provenance, and
 source-scoped persistent entity identity mappings, local image-version
-fingerprints, and file-change signatures.
+fingerprints, file-change signatures, and versioned atlas-region metadata.
 Older schemas and legacy formats did not retain identifier provenance. To apply
 one consistent compatibility rule, a supplied identifier without an explicit
 provenance flag is treated as explicit, and schema-v3 rows are migrated as
@@ -135,6 +135,36 @@ evidence, and show side-by-side previews only when local images are available.
 Imported fingerprints remain searchable without their source image files.
 Similarity is evidence for manual review only: it never changes replacement
 identity, transfers classifications, or merges records.
+
+## Texture inspection and atlas regions
+
+Select a texture and use **Inspect image** to choose an available local version
+and view RGBA, RGB, alpha, or an individual color channel. The inspector
+supports checkerboard, black, white, and custom backgrounds; fit/actual-size
+views, zooming, panning, pixel RGBA readout, dimensions, format, alpha
+statistics, file hashes, and available decoded-image fingerprints. Decoding
+reads at most 8 MiB and 4 million pixels per image. Comparison uses the linked
+original dump and replacement versions, keeps zoom and pan synchronized, and
+offers an overlay without changing either source file.
+
+Use **Atlas regions** to draw, select, move, resize, hide, describe, tag, and
+classify overlapping rectangular regions. Coordinates are top-left-origin
+integer pixel boundaries (`x`, `y`, `width`, `height`) for the recorded
+reference image, plus normalized fractions for proportional projections. The
+annotation retains its image role, layout SHA-256, reference dimensions,
+confirmation status, categories, entity associations, role, usage context,
+contributor, and revision history. A region is not displayed on a different
+local image layout unless its hash matches or the user explicitly confirms
+that layout; the database never silently transfers region bounds.
+
+Region names, descriptions, tags, categories, roles, and associated entities
+participate in SQLite-backed texture search and entity/category browsing.
+Region metadata, classifications, stable IDs, and revision history round-trip
+through portable manifests and database merges. Contributions do not include
+image bytes, cropped regions, local version IDs, or local paths. Conflicting
+region identities, boundaries, or revisions stop an import/merge rather than
+overwriting existing documentation. Region edits participate in the GUI's
+transactional undo/redo history.
 
 Fingerprint algorithm version 1 uses the bundled Pillow decoder. It selects
 frame zero, applies EXIF orientation, converts to RGBA, and ignores embedded

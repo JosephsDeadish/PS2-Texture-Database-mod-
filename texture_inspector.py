@@ -1,0 +1,1047 @@
+"""Bounded local image inspection windows for the desktop catalog."""
+
+from __future__ import annotations
+
+import queue
+import sqlite3
+import threading
+from pathlib import Path
+from typing import Any
+
+from PIL import Image, ImageTk
+import tkinter as tk
+from tkinter import colorchooser, messagebox, simpledialog, ttk
+
+from image_decoding import (
+    MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, decode_local_image, inspection_mode_image,
+)
+INSPECTION_MODES = ("RGBA", "RGB", "Alpha", "Red", "Green", "Blue")
+
+
+def _label(version: dict[str, Any]) -> str:
+    role = version.get("classification", "unknown").capitalize()
+    dimensions = f"{version.get('width') or '?'}×{version.get('height') or '?'}"
+    return f"{role} · {dimensions} · {Path(version['local_path']).name}"
+
+
+class TextureInspectorWindow:
+    """Interactive zoomable inspector with local-only image and pixel inspection."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        versions: list[dict[str, Any]],
+        *,
+        on_annotate: Any = None,
+    ) -> None:
+        self.parent = parent
+        self.versions = [item for item in versions if item.get("available")]
+        self.on_annotate = on_annotate
+        self.window = tk.Toplevel(parent)
+        self.window.title("Texture inspector")
+        self.window.geometry("1000x760")
+        self.window.minsize(680, 480)
+        self._closed = False
+        self.image: Image.Image | None = None
+        self.metadata: dict[str, Any] = {}
+        self.photo: ImageTk.PhotoImage | None = None
+        self.scale = 1.0
+        self.pan_x = 0.0
+        self.pan_y = 0.0
+        self.background_color = (255, 255, 255)
+        self.image_box = (0.0, 0.0, 0.0, 0.0)
+        self._load_results: queue.Queue[tuple[int, Any]] = queue.Queue(maxsize=1)
+        self._load_generation = 0
+        self.status = tk.StringVar(value="Select an available local image version.")
+        self.image_info = tk.StringVar(value="")
+        self.mode = tk.StringVar(value="RGBA")
+        self.background = tk.StringVar(value="Checkerboard")
+        self.version = tk.StringVar()
+        self.fit = True
+        self._build()
+        self.window.protocol("WM_DELETE_WINDOW", self.close)
+        if self.versions:
+            self.version_picker.current(0)
+            self._load_version()
+
+    def _build(self) -> None:
+        controls = ttk.Frame(self.window, padding=(8, 8, 8, 4))
+        controls.pack(fill="x")
+        ttk.Label(controls, text="Local image version").pack(side="left")
+        self.version_picker = ttk.Combobox(
+            controls, textvariable=self.version, state="readonly", width=42,
+            values=[_label(item) for item in self.versions],
+        )
+        self.version_picker.pack(side="left", padx=(6, 12))
+        self.version_picker.bind("<<ComboboxSelected>>", lambda _event: self._load_version())
+        ttk.Label(controls, text="View").pack(side="left")
+        mode_picker = ttk.Combobox(
+            controls, textvariable=self.mode, state="readonly", width=9,
+            values=INSPECTION_MODES,
+        )
+        mode_picker.pack(side="left", padx=6)
+        mode_picker.bind("<<ComboboxSelected>>", lambda _event: self._draw())
+        ttk.Label(controls, text="Background").pack(side="left")
+        background_picker = ttk.Combobox(
+            controls, textvariable=self.background, state="readonly", width=13,
+            values=("Checkerboard", "Black", "White", "Custom…"),
+        )
+        background_picker.pack(side="left", padx=6)
+        background_picker.bind("<<ComboboxSelected>>", self._background_changed)
+        ttk.Button(controls, text="Fit", command=self.fit_to_view).pack(side="left", padx=3)
+        ttk.Button(controls, text="100%", command=self.actual_size).pack(side="left", padx=3)
+        ttk.Button(controls, text="Compare versions", command=self.compare).pack(side="left", padx=3)
+        if self.on_annotate:
+            ttk.Button(controls, text="Atlas regions", command=self._annotate).pack(
+                side="left", padx=3,
+            )
+        self.canvas = tk.Canvas(
+            self.window, background="#777777", highlightthickness=0, borderwidth=0,
+        )
+        self.canvas.pack(fill="both", expand=True, padx=8, pady=4)
+        self.canvas.bind("<Configure>", lambda _event: self._draw())
+        self.canvas.bind("<Button-1>", self._pixel_at)
+        self.canvas.bind("<ButtonPress-2>", self._pan_start)
+        self.canvas.bind("<B2-Motion>", self._pan_move)
+        self.canvas.bind("<MouseWheel>", self._wheel_zoom)
+        self.canvas.bind("<Button-4>", lambda event: self._zoom_at(event.x, event.y, 1.2))
+        self.canvas.bind("<Button-5>", lambda event: self._zoom_at(event.x, event.y, 1 / 1.2))
+        status = ttk.Frame(self.window)
+        status.pack(fill="x")
+        ttk.Label(status, textvariable=self.image_info, anchor="w", padding=(8, 2)).pack(fill="x")
+        ttk.Label(status, textvariable=self.status, anchor="w", padding=(8, 2)).pack(fill="x")
+
+    def _annotate(self) -> None:
+        if self.versions and self.on_annotate:
+            self.on_annotate(self.versions[self.version_picker.current()])
+
+    def close(self) -> None:
+        self._closed = True
+        self._load_generation += 1
+        if self.image is not None:
+            self.image.close()
+            self.image = None
+        self.window.destroy()
+
+    def _load_version(self) -> None:
+        selected = self.version_picker.current()
+        if selected < 0:
+            return
+        version = self.versions[selected]
+        self._load_generation += 1
+        generation = self._load_generation
+        self.status.set(f"Loading {Path(version['local_path']).name}…")
+
+        def load() -> None:
+            try:
+                result: tuple[Any, ...] = (decode_local_image(version["local_path"]), "")
+            except (OSError, ValueError, EOFError, SyntaxError, NotImplementedError,
+                    Image.DecompressionBombError) as error:
+                result = (None, str(error))
+            if self._closed or generation != self._load_generation:
+                if result[0] is not None:
+                    result[0][0].close()
+                return
+            while not self._closed:
+                try:
+                    self._load_results.put((generation, result), timeout=0.1)
+                    break
+                except queue.Full:
+                    continue
+        threading.Thread(target=load, name="texture-inspector-decode", daemon=True).start()
+        self.window.after(40, self._poll_load)
+
+    def _poll_load(self) -> None:
+        if self._closed:
+            return
+        try:
+            generation, result = self._load_results.get_nowait()
+        except queue.Empty:
+            self.window.after(40, self._poll_load)
+            return
+        if generation != self._load_generation:
+            result[0][0].close() if result[0] else None
+            self.window.after(40, self._poll_load)
+            return
+        if result[0] is None:
+            self.image_info.set("")
+            self.status.set(f"Preview unavailable: {result[1]}")
+            self.image = None
+            self.canvas.delete("image")
+            return
+        if self.image is not None:
+            self.image.close()
+        self.image, self.metadata = result[0]
+        version = self.versions[self.version_picker.current()]
+        transparency = (
+            f" · {self.metadata['transparent_pixels']:,} non-opaque pixels"
+            if self.metadata["has_alpha"] else " · no alpha channel"
+        )
+        self.image_info.set(
+            f"{version.get('classification', 'unknown').capitalize()} · "
+            f"{self.metadata['width']} × {self.metadata['height']} · "
+            f"{self.metadata['format']}{transparency} · "
+            f"SHA-256 {version.get('file_sha256') or 'unavailable'} · "
+            f"RGBA fingerprint {version.get('decoded_pixel_hash') or 'unavailable'}"
+        )
+        self.status.set("Click the image to read an RGBA pixel; middle-drag to pan.")
+        self.fit_to_view()
+
+    def _background_changed(self, _event: Any = None) -> None:
+        if self.background.get() == "Custom…":
+            selected = colorchooser.askcolor(parent=self.window, title="Preview background")
+            if selected[0]:
+                self.background_color = tuple(round(value) for value in selected[0])
+        elif self.background.get() == "Black":
+            self.background_color = (0, 0, 0)
+        else:
+            self.background_color = (255, 255, 255)
+        self._draw()
+
+    def _draw_background(self, width: int, height: int) -> None:
+        self.canvas.delete("background")
+        if self.background.get() != "Checkerboard":
+            color = "#000000" if self.background.get() == "Black" else (
+                "#ffffff" if self.background.get() == "White" else
+                "#%02x%02x%02x" % self.background_color
+            )
+            self.canvas.configure(background=color)
+            return
+        self.canvas.configure(background="#d0d0d0")
+        size = 16
+        for y in range(0, height, size):
+            for x in range(0, width, size):
+                if (x // size + y // size) % 2:
+                    self.canvas.create_rectangle(
+                        x, y, x + size, y + size, fill="#eeeeee", outline="",
+                        tags=("background",),
+                    )
+
+    def _draw(self) -> None:
+        if self._closed:
+            return
+        width, height = max(1, self.canvas.winfo_width()), max(1, self.canvas.winfo_height())
+        self._draw_background(width, height)
+        self.canvas.delete("image")
+        if self.image is None:
+            return
+        image_width, image_height = self.image.size
+        scale = min(
+            self.scale,
+            (MAX_IMAGE_PIXELS / (image_width * image_height)) ** 0.5,
+            4096 / image_width,
+            4096 / image_height,
+        )
+        rendered_width = max(1, round(image_width * scale))
+        rendered_height = max(1, round(image_height * scale))
+        self.scale = scale
+        view = inspection_mode_image(self.image, self.mode.get(), self.background_color)
+        try:
+            resampling = Image.Resampling.NEAREST if scale >= 1 else Image.Resampling.LANCZOS
+            resized = view.resize((rendered_width, rendered_height), resampling)
+            try:
+                self.photo = ImageTk.PhotoImage(resized, master=self.window)
+            finally:
+                resized.close()
+        finally:
+            view.close()
+        left = (width - rendered_width) / 2 + self.pan_x
+        top = (height - rendered_height) / 2 + self.pan_y
+        self.image_box = (left, top, rendered_width, rendered_height)
+        self.display_scale = scale
+        self.canvas.create_image(left, top, image=self.photo, anchor="nw", tags=("image",))
+        self.canvas.tag_raise("image")
+
+    def fit_to_view(self) -> None:
+        if self.image is not None:
+            width, height = max(1, self.canvas.winfo_width()), max(1, self.canvas.winfo_height())
+            self.scale = min(
+                (width - 24) / self.image.width,
+                (height - 24) / self.image.height,
+            )
+        self.pan_x = self.pan_y = 0
+        self._draw()
+
+    def actual_size(self) -> None:
+        self.scale = 1.0
+        self.pan_x = self.pan_y = 0
+        self._draw()
+
+    def _zoom_at(self, x: int, y: int, factor: float) -> None:
+        if self.image is None:
+            return
+        left, top, _width, _height = self.image_box
+        self.pan_x = x - (x - left) * factor - self.canvas.winfo_width() / 2
+        self.pan_y = y - (y - top) * factor - self.canvas.winfo_height() / 2
+        self.scale = min(16.0, max(0.02, self.scale * factor))
+        self.fit = False
+        self._draw()
+
+    def _wheel_zoom(self, event: Any) -> None:
+        self._zoom_at(event.x, event.y, 1.2 if event.delta > 0 else 1 / 1.2)
+
+    def _pan_start(self, event: Any) -> None:
+        self._pan_origin = (event.x, event.y, self.pan_x, self.pan_y)
+
+    def _pan_move(self, event: Any) -> None:
+        origin = getattr(self, "_pan_origin", None)
+        if origin is not None:
+            self.pan_x = origin[2] + event.x - origin[0]
+            self.pan_y = origin[3] + event.y - origin[1]
+            self._draw()
+
+    def _pixel_at(self, event: Any) -> None:
+        if self.image is None:
+            return
+        left, top, width, height = self.image_box
+        x = round((event.x - left) / self.display_scale)
+        y = round((event.y - top) / self.display_scale)
+        if 0 <= x < self.image.width and 0 <= y < self.image.height:
+            rgba = self.image.getpixel((x, y))
+            self.status.set(
+                f"Pixel ({x}, {y}) · RGBA ({rgba[0]}, {rgba[1]}, {rgba[2]}, {rgba[3]})"
+            )
+
+    def compare(self) -> None:
+        originals = [item for item in self.versions if item["classification"] == "original"]
+        replacements = [item for item in self.versions if item["classification"] == "replacement"]
+        if not originals or not replacements:
+            messagebox.showinfo(
+                "Comparison unavailable",
+                "Comparison needs an available original dump and replacement version.",
+                parent=self.window,
+            )
+            return
+        TextureComparisonWindow(self.window, originals[0], replacements[0])
+
+
+class TextureComparisonWindow:
+    """Compare one original and replacement with synchronized view controls."""
+
+    def __init__(
+        self, parent: tk.Misc, original: dict[str, Any], replacement: dict[str, Any],
+    ) -> None:
+        self.window = tk.Toplevel(parent)
+        self.window.title("Original and replacement comparison")
+        self.window.geometry("1100x720")
+        self.versions = (original, replacement)
+        self.images: list[Image.Image | None] = [None, None]
+        self.photos: list[ImageTk.PhotoImage | None] = [None, None]
+        self.mode = tk.StringVar(value="Side by side")
+        self.scale = 1.0
+        self.offset = [0.0, 0.0]
+        self._closed = False
+        self._load_generation = 0
+        self._load_results: queue.Queue[tuple[int, Any]] = queue.Queue(maxsize=1)
+        toolbar = ttk.Frame(self.window, padding=8)
+        toolbar.pack(fill="x")
+        ttk.Label(toolbar, text="Original dump").pack(side="left")
+        ttk.Label(toolbar, text=f"SHA-256 {original.get('file_sha256') or 'unavailable'}").pack(
+            side="left", padx=(5, 18),
+        )
+        ttk.Label(toolbar, text="Replacement").pack(side="left")
+        ttk.Label(toolbar, text=f"SHA-256 {replacement.get('file_sha256') or 'unavailable'}").pack(
+            side="left", padx=5,
+        )
+        ttk.Combobox(
+            toolbar, textvariable=self.mode, state="readonly", width=15,
+            values=("Side by side", "Overlay"),
+        ).pack(side="right")
+        self.mode.trace_add("write", lambda *_args: self._draw())
+        self.status = tk.StringVar(value="Loading local images…")
+        self.canvases = []
+        panel = ttk.Frame(self.window)
+        panel.pack(fill="both", expand=True)
+        self.labels = []
+        for index, version in enumerate(self.versions):
+            pane = ttk.Frame(panel)
+            pane.pack(side="left", fill="both", expand=True)
+            ttk.Label(
+                pane,
+                text=f"{version['classification'].capitalize()} · "
+                     f"{version.get('width') or '?'}×{version.get('height') or '?'} · "
+                     f"{Path(version['local_path']).name}",
+            ).pack(fill="x")
+            canvas = tk.Canvas(pane, background="#777777", highlightthickness=0)
+            canvas.pack(fill="both", expand=True)
+            canvas.bind("<Configure>", lambda _event: self._draw())
+            canvas.bind("<ButtonPress-2>", self._pan_start)
+            canvas.bind("<B2-Motion>", self._pan_move)
+            canvas.bind("<MouseWheel>", self._wheel_zoom)
+            self.canvases.append(canvas)
+            self.labels.append(pane)
+        self.status_label = ttk.Label(
+            self.window, textvariable=self.status, anchor="w", padding=8,
+        )
+        self.status_label.pack(fill="x")
+        self.window.protocol("WM_DELETE_WINDOW", self.close)
+        threading.Thread(target=self._load, name="texture-comparison-decode", daemon=True).start()
+        self.window.after(40, self._poll_load)
+
+    def _load(self) -> None:
+        generation = self._load_generation
+        versions = self.versions
+        try:
+            result: tuple[Any, str] = (
+                [decode_local_image(item["local_path"]) for item in versions], ""
+            )
+        except (OSError, ValueError, EOFError, SyntaxError, NotImplementedError,
+                Image.DecompressionBombError) as caught:
+            result = ([], str(caught))
+        if self._closed or generation != self._load_generation:
+            for image, _metadata in result[0]:
+                image.close()
+            return
+        while not self._closed:
+            try:
+                self._load_results.put((generation, result), timeout=0.1)
+                return
+            except queue.Full:
+                continue
+
+    def _poll_load(self) -> None:
+        if self._closed:
+            return
+        try:
+            generation, result = self._load_results.get_nowait()
+        except queue.Empty:
+            self.window.after(40, self._poll_load)
+            return
+        if generation != self._load_generation:
+            for image, _metadata in result[0]:
+                image.close()
+            self.window.after(40, self._poll_load)
+            return
+        self._loaded(result[0], result[1])
+
+    def _loaded(self, decoded: list[Any], error: str) -> None:
+        if self._closed:
+            return
+        if error:
+            self.status.set(f"Comparison unavailable: {error}")
+            return
+        self.images = [image for image, _metadata in decoded]
+        self.status.set(
+            f"Original: {self.images[0].width}×{self.images[0].height} · "
+            f"Replacement: {self.images[1].width}×{self.images[1].height} · "
+            f"RGBA fingerprints: {self.versions[0].get('decoded_pixel_hash') or 'unavailable'} / "
+            f"{self.versions[1].get('decoded_pixel_hash') or 'unavailable'}"
+        )
+        self.scale = min(
+            1.0,
+            300 / max(max(image.width, image.height) for image in self.images),
+        )
+        self._draw()
+
+    def _draw(self) -> None:
+        if self._closed or any(image is None for image in self.images):
+            return
+        overlay = self.mode.get() == "Overlay"
+        for canvas in self.canvases:
+            canvas.delete("all")
+        if overlay:
+            for pane in self.labels:
+                pane.pack_forget()
+            holder = getattr(self, "_overlay_canvas", None)
+            if holder is None:
+                self._overlay_canvas = tk.Canvas(
+                    self.window, background="#777777", highlightthickness=0,
+                )
+                self._overlay_canvas.pack(fill="both", expand=True, before=self.status_label)
+                self._overlay_canvas.bind("<ButtonPress-2>", self._pan_start)
+                self._overlay_canvas.bind("<B2-Motion>", self._pan_move)
+                self._overlay_canvas.bind("<MouseWheel>", self._wheel_zoom)
+            self._draw_overlay()
+            return
+        overlay_canvas = getattr(self, "_overlay_canvas", None)
+        if overlay_canvas is not None:
+            overlay_canvas.pack_forget()
+        for pane in self.labels:
+            pane.pack(side="left", fill="both", expand=True)
+        for index, (canvas, source) in enumerate(zip(self.canvases, self.images)):
+            self._draw_on_canvas(canvas, source, index)
+
+    def _draw_on_canvas(self, canvas: tk.Canvas, source: Image.Image, slot: int) -> None:
+        factor = min(self.scale, (MAX_IMAGE_PIXELS / (source.width * source.height)) ** 0.5)
+        width, height = max(1, round(source.width * factor)), max(1, round(source.height * factor))
+        display = source.resize((width, height), Image.Resampling.LANCZOS)
+        self.photos[slot] = ImageTk.PhotoImage(display, master=self.window)
+        display.close()
+        x = (canvas.winfo_width() - width) / 2 + self.offset[0]
+        y = (canvas.winfo_height() - height) / 2 + self.offset[1]
+        canvas.create_image(x, y, anchor="nw", image=self.photos[slot])
+
+    def _draw_overlay(self) -> None:
+        canvas = self._overlay_canvas
+        left, right = self.images
+        width = max(1, canvas.winfo_width() - 20)
+        height = max(1, canvas.winfo_height() - 20)
+        self.scale = min(self.scale, width / max(left.width, right.width),
+                         height / max(left.height, right.height))
+        size = (
+            max(1, round(max(left.width, right.width) * self.scale)),
+            max(1, round(max(left.height, right.height) * self.scale)),
+        )
+        # Center both images in one common transparent frame; differing atlas layouts remain visible.
+        layer1 = Image.new("RGBA", size, (0, 0, 0, 0))
+        layer2 = Image.new("RGBA", size, (0, 0, 0, 0))
+        for source, layer in ((left, layer1), (right, layer2)):
+            resized = source.resize(
+                (max(1, round(source.width * self.scale)),
+                 max(1, round(source.height * self.scale))),
+                Image.Resampling.LANCZOS,
+            )
+            layer.alpha_composite(
+                resized, ((size[0] - resized.width) // 2, (size[1] - resized.height) // 2),
+            )
+            resized.close()
+        blended = Image.blend(layer1, layer2, 0.5)
+        layer1.close()
+        layer2.close()
+        self.photos[0] = ImageTk.PhotoImage(blended, master=self.window)
+        blended.close()
+        canvas.delete("all")
+        canvas.create_image(
+            (canvas.winfo_width() - size[0]) / 2 + self.offset[0],
+            (canvas.winfo_height() - size[1]) / 2 + self.offset[1],
+            anchor="nw", image=self.photos[0],
+        )
+
+    def _pan_start(self, event: Any) -> None:
+        self._pan = (event.x, event.y, self.offset[0], self.offset[1])
+
+    def _pan_move(self, event: Any) -> None:
+        if hasattr(self, "_pan"):
+            self.offset = [
+                self._pan[2] + event.x - self._pan[0],
+                self._pan[3] + event.y - self._pan[1],
+            ]
+            self._draw()
+
+    def _wheel_zoom(self, event: Any) -> None:
+        self.scale = min(8.0, max(0.02, self.scale * (1.15 if event.delta > 0 else 1 / 1.15)))
+        self._draw()
+
+    def close(self) -> None:
+        self._closed = True
+        for image in self.images:
+            if image is not None:
+                image.close()
+        self.window.destroy()
+
+
+class AtlasAnnotationWindow:
+    """Rectangular, version-aware atlas documentation workspace."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        database: Any,
+        texture_id: str,
+        version: dict[str, Any],
+        *,
+        on_change: Any = None,
+        highlight_region_id: str | None = None,
+    ) -> None:
+        self.parent = parent
+        self.database = database
+        self.texture_id = texture_id
+        self.version = version
+        self.on_change = on_change
+        self.highlight_region_id = highlight_region_id
+        self.window = tk.Toplevel(parent)
+        self.window.title("Atlas regions")
+        self.window.geometry("1120x760")
+        self.window.minsize(800, 560)
+        self.image: Image.Image | None = None
+        self.photo: ImageTk.PhotoImage | None = None
+        self.scale = 1.0
+        self.origin_x = 0.0
+        self.origin_y = 0.0
+        self.regions: dict[str, dict[str, Any]] = {}
+        self._closed = False
+        self._load_results: queue.Queue[tuple[Any, str]] = queue.Queue(maxsize=1)
+        self._drawing = False
+        self._drag: tuple[float, float] | None = None
+        self._drag_region: str | None = None
+        self._drag_kind = ""
+        self._selected_region: str | None = None
+        self.status = tk.StringVar(value="Loading local reference image…")
+        self.name = tk.StringVar()
+        self.usage = tk.StringVar()
+        self.tags = tk.StringVar()
+        self.confirmation = tk.StringVar(value="unverified")
+        self.visible = tk.BooleanVar(value=True)
+        self.category_ids: dict[str, str] = {}
+        self.entity_ids: dict[str, str] = {}
+        self._build()
+        self.window.protocol("WM_DELETE_WINDOW", self.close)
+        threading.Thread(
+            target=self._load_reference, name="atlas-reference-decode", daemon=True,
+        ).start()
+        self.window.after(40, self._poll_reference)
+
+    def _build(self) -> None:
+        toolbar = ttk.Frame(self.window, padding=8)
+        toolbar.pack(fill="x")
+        ttk.Button(toolbar, text="Draw region", command=self.start_drawing).pack(side="left")
+        ttk.Button(toolbar, text="Delete region", command=self.delete_selected).pack(
+            side="left", padx=5,
+        )
+        ttk.Button(toolbar, text="Confirm selected layout", command=self.confirm_layout).pack(
+            side="left", padx=5,
+        )
+        ttk.Label(
+            toolbar,
+            text=f"{self.version.get('classification', 'unknown').capitalize()} reference · "
+                 f"{self.version.get('width') or '?'}×{self.version.get('height') or '?'}",
+        ).pack(side="right")
+        body = ttk.Panedwindow(self.window, orient="horizontal")
+        body.pack(fill="both", expand=True, padx=8)
+        canvas_frame = ttk.Frame(body)
+        self.canvas = tk.Canvas(canvas_frame, background="#262626", highlightthickness=0)
+        self.canvas.pack(fill="both", expand=True)
+        self.canvas.bind("<Configure>", lambda _event: self._draw())
+        self.canvas.bind("<ButtonPress-1>", self._mouse_down)
+        self.canvas.bind("<B1-Motion>", self._mouse_move)
+        self.canvas.bind("<ButtonRelease-1>", self._mouse_up)
+        body.add(canvas_frame, weight=3)
+        panel = ttk.Frame(body, padding=(10, 0, 0, 0))
+        body.add(panel, weight=1)
+        ttk.Label(panel, text="Regions", font=("TkDefaultFont", 11, "bold")).pack(anchor="w")
+        self.region_list = tk.Listbox(panel, height=8, exportselection=False)
+        self.region_list.pack(fill="x", pady=(4, 8))
+        self.region_list.bind("<<ListboxSelect>>", self._region_selected)
+        ttk.Label(panel, text="Name").pack(anchor="w")
+        ttk.Entry(panel, textvariable=self.name).pack(fill="x")
+        ttk.Label(panel, text="Description").pack(anchor="w", pady=(6, 0))
+        self.description = tk.Text(panel, height=4, wrap="word")
+        self.description.pack(fill="x")
+        ttk.Label(panel, text="Usage context").pack(anchor="w", pady=(6, 0))
+        ttk.Entry(panel, textvariable=self.usage).pack(fill="x")
+        ttk.Label(panel, text="Tags (comma-separated)").pack(anchor="w", pady=(6, 0))
+        ttk.Entry(panel, textvariable=self.tags).pack(fill="x")
+        ttk.Label(panel, text="Confirmation").pack(anchor="w", pady=(6, 0))
+        ttk.Combobox(
+            panel, textvariable=self.confirmation, state="readonly",
+            values=("unverified", "suggested", "confirmed"),
+        ).pack(fill="x")
+        ttk.Checkbutton(panel, text="Region visible", variable=self.visible).pack(
+            anchor="w", pady=(5, 0),
+        )
+        ttk.Label(panel, text="Categories").pack(anchor="w", pady=(6, 0))
+        self.category_list = tk.Listbox(panel, height=5, selectmode="extended", exportselection=False)
+        self.category_list.pack(fill="x")
+        for row in self.database.connection.execute(
+            "SELECT id,name FROM categories ORDER BY name COLLATE NOCASE"
+        ):
+            self.category_ids[row["name"]] = row["id"]
+            self.category_list.insert("end", row["name"])
+        ttk.Label(panel, text="Associated entity").pack(anchor="w", pady=(6, 0))
+        self.entity_ids = {}
+        self.entity_list = tk.Listbox(
+            panel, height=5, selectmode="extended", exportselection=False,
+        )
+        self.entity_list.pack(fill="x")
+        for row in self.database.connection.execute(
+            """SELECT e.id,e.name,et.name AS entity_type FROM entities e
+               JOIN entity_types et ON et.id=e.entity_type_id ORDER BY e.name COLLATE NOCASE"""
+        ):
+            label = f"{row['name']} ({row['entity_type']})"
+            self.entity_ids[label] = row["id"]
+            self.entity_list.insert("end", label)
+        ttk.Label(panel, text="Region role").pack(anchor="w", pady=(6, 0))
+        self.role = tk.StringVar(value="Unspecified")
+        role_picker = ttk.Combobox(
+            panel, textvariable=self.role, values=[
+                row["name"] for row in self.database.connection.execute(
+                    "SELECT name FROM texture_roles ORDER BY name COLLATE NOCASE"
+                )
+            ],
+        )
+        role_picker.pack(fill="x")
+        ttk.Button(panel, text="Save region details", command=self.save_metadata).pack(
+            fill="x", pady=(10, 0),
+        )
+        self.layout_warning = ttk.Label(panel, text="", wraplength=250, foreground="#a85d00")
+        self.layout_warning.pack(fill="x", pady=(8, 0))
+        ttk.Label(
+            self.window, textvariable=self.status, anchor="w", padding=(8, 5),
+        ).pack(fill="x")
+
+    def _load_reference(self) -> None:
+        try:
+            result = (decode_local_image(self.version["local_path"]), "")
+        except (OSError, ValueError, EOFError, SyntaxError, NotImplementedError,
+                Image.DecompressionBombError) as error:
+            result = (None, str(error))
+        if self._closed:
+            if result[0] is not None:
+                result[0][0].close()
+            return
+        while not self._closed:
+            try:
+                self._load_results.put(result, timeout=0.1)
+                return
+            except queue.Full:
+                continue
+
+    def _poll_reference(self) -> None:
+        if self._closed:
+            return
+        try:
+            result = self._load_results.get_nowait()
+        except queue.Empty:
+            self.window.after(40, self._poll_reference)
+            return
+        self._loaded(result)
+
+    def _loaded(self, result: tuple[Any, str]) -> None:
+        if self._closed:
+            return
+        if result[0] is None:
+            self.status.set(f"Reference image unavailable: {result[1]}")
+            return
+        self.image = result[0][0]
+        self.refresh_regions()
+        self._draw()
+
+    def refresh_regions(self) -> None:
+        self.regions = {
+            item["id"]: item for item in self.database.atlas_regions(
+                self.texture_id,
+                file_version_id=self.version.get("id"),
+            )
+        }
+        self.region_list.delete(0, "end")
+        for region in self.regions.values():
+            warning = " · review layout" if region["layout_review_required"] else ""
+            self.region_list.insert(
+                "end", f"{region['name']} [{region['pixel_width']}×{region['pixel_height']}]{warning}",
+            )
+            if region["id"] == self.highlight_region_id:
+                self.region_list.selection_clear(0, "end")
+                self.region_list.selection_set(self.region_list.size() - 1)
+                self.region_list.see(self.region_list.size() - 1)
+        if self.highlight_region_id in self.regions:
+            self._select_region(self.highlight_region_id)
+        self._draw()
+
+    def _draw(self) -> None:
+        if self._closed or self.image is None or not self.canvas.winfo_exists():
+            return
+        canvas_width = max(1, self.canvas.winfo_width())
+        canvas_height = max(1, self.canvas.winfo_height())
+        image_width, image_height = self.image.size
+        self.scale = min(
+            (canvas_width - 20) / image_width,
+            (canvas_height - 20) / image_height,
+            (MAX_IMAGE_PIXELS / (image_width * image_height)) ** 0.5,
+            4096 / image_width,
+            4096 / image_height,
+        )
+        width = max(1, round(image_width * self.scale))
+        height = max(1, round(image_height * self.scale))
+        resized = self.image.resize((width, height), Image.Resampling.LANCZOS)
+        try:
+            self.photo = ImageTk.PhotoImage(resized, master=self.window)
+        finally:
+            resized.close()
+        self.origin_x = (canvas_width - width) / 2
+        self.origin_y = (canvas_height - height) / 2
+        self.canvas.delete("all")
+        self.canvas.create_image(self.origin_x, self.origin_y, image=self.photo, anchor="nw")
+        for identifier, region in self.regions.items():
+            bounds = region["display_bounds"]
+            if not region["visible"] or bounds is None:
+                continue
+            x, y, region_width, region_height = bounds
+            coordinates = (
+                self.origin_x + x * self.scale, self.origin_y + y * self.scale,
+                self.origin_x + (x + region_width) * self.scale,
+                self.origin_y + (y + region_height) * self.scale,
+            )
+            selected = identifier == self._selected_region
+            color = "#ffda50" if selected else "#52e0a0"
+            if region["layout_review_required"]:
+                color = "#f29652"
+            self.canvas.create_rectangle(
+                *coordinates, outline=color, width=3 if selected else 2,
+                dash=(5, 3) if region["layout_review_required"] else (),
+                tags=("region", identifier),
+            )
+            self.canvas.create_text(
+                coordinates[0] + 4, coordinates[1] + 3,
+                text=region["name"], fill=color, anchor="nw", tags=("region", identifier),
+            )
+        self.status.set(
+            f"{image_width} × {image_height} · {len(self.regions)} documented regions · "
+            "drag to draw; drag a border to move or resize."
+        )
+        current = self.regions.get(self._selected_region or "")
+        if current and current["layout_review_required"]:
+            self.layout_warning.configure(
+                text="This version has a different layout. Its bounds are not drawn until you "
+                     "explicitly confirm compatibility."
+            )
+        else:
+            self.layout_warning.configure(text="")
+
+    def _canvas_pixel(self, x: float, y: float) -> tuple[int, int]:
+        assert self.image is not None
+        return (
+            round((x - self.origin_x) / self.scale),
+            round((y - self.origin_y) / self.scale),
+        )
+
+    def start_drawing(self) -> None:
+        if self.image is None:
+            return
+        self._drawing = True
+        self.status.set("Drag across the atlas to draw a new rectangular region.")
+
+    def _mouse_down(self, event: Any) -> None:
+        if self.image is None:
+            return
+        if self._drawing:
+            self._drag = (event.x, event.y)
+            self.canvas.delete("draft")
+            return
+        hit = self.canvas.find_overlapping(event.x - 3, event.y - 3, event.x + 3, event.y + 3)
+        region_id = next(
+            (tag for item in reversed(hit) for tag in self.canvas.gettags(item)
+             if tag in self.regions),
+            None,
+        )
+        if region_id is None:
+            return
+        self._select_region(region_id)
+        region = self.regions[region_id]
+        if region["layout_review_required"] or region["display_bounds"] is None:
+            self.status.set("Review and confirm this version's layout before editing its bounds.")
+            return
+        x, y, width, height = region["display_bounds"]
+        handle_x = self.origin_x + (x + width) * self.scale
+        handle_y = self.origin_y + (y + height) * self.scale
+        self._drag_kind = (
+            "resize" if abs(event.x - handle_x) <= 10 and abs(event.y - handle_y) <= 10
+            else "move"
+        )
+        self._drag_region = region_id
+        self._drag = (event.x, event.y)
+        self._drag_start_bounds = (x, y, width, height)
+
+    def _mouse_move(self, event: Any) -> None:
+        if self._drag is None:
+            return
+        if self._drawing:
+            self.canvas.delete("draft")
+            self.canvas.create_rectangle(
+                self._drag[0], self._drag[1], event.x, event.y,
+                outline="#fff45c", width=2, tags=("draft",),
+            )
+            return
+        region_id = self._drag_region
+        if region_id is None:
+            return
+        x, y, width, height = self._drag_start_bounds
+        dx = round((event.x - self._drag[0]) / self.scale)
+        dy = round((event.y - self._drag[1]) / self.scale)
+        if self._drag_kind == "move":
+            x, y = x + dx, y + dy
+        else:
+            width, height = max(1, width + dx), max(1, height + dy)
+        x = max(0, min(x, self.image.width - 1))
+        y = max(0, min(y, self.image.height - 1))
+        width = max(1, min(width, self.image.width - x))
+        height = max(1, min(height, self.image.height - y))
+        self.canvas.delete(f"preview-{region_id}")
+        self.canvas.create_rectangle(
+            self.origin_x + x * self.scale, self.origin_y + y * self.scale,
+            self.origin_x + (x + width) * self.scale,
+            self.origin_y + (y + height) * self.scale,
+            outline="#fff45c", width=3, tags=(f"preview-{region_id}",),
+        )
+
+    def _mouse_up(self, event: Any) -> None:
+        if self._drag is None or self.image is None:
+            return
+        start = self._drag
+        self._drag = None
+        if self._drawing:
+            self._drawing = False
+            x1, y1 = self._canvas_pixel(*start)
+            x2, y2 = self._canvas_pixel(event.x, event.y)
+            x, y = max(0, min(x1, x2)), max(0, min(y1, y2))
+            right, bottom = min(self.image.width, max(x1, x2)), min(
+                self.image.height, max(y1, y2),
+            )
+            width, height = right - x, bottom - y
+            if width < 1 or height < 1:
+                self.status.set("Region was too small; draw a wider rectangle.")
+                return
+            name = simpledialog.askstring("New atlas region", "Region display name:", parent=self.window)
+            if not name or not name.strip():
+                return
+            before = None
+            try:
+                region_id = self.database.create_atlas_region(
+                    self.texture_id,
+                    name=name,
+                    reference_width=self.image.width,
+                    reference_height=self.image.height,
+                    x=x, y=y, width=width, height=height,
+                    file_version_id=self.version.get("id"),
+                    image_role={
+                        "original": "original", "replacement": "replacement",
+                    }.get(self.version.get("classification"), "unknown"),
+                    layout_sha256=self.version.get("file_sha256") or "",
+                )
+                self._notify_change(region_id, before)
+            except (OSError, ValueError, sqlite3.Error) as error:
+                messagebox.showerror("Could not save region", str(error), parent=self.window)
+                return
+            self.highlight_region_id = region_id
+            self.refresh_regions()
+            return
+        region_id = self._drag_region
+        self._drag_region = None
+        if region_id is None:
+            return
+        x, y, width, height = self._drag_start_bounds
+        dx = round((event.x - start[0]) / self.scale)
+        dy = round((event.y - start[1]) / self.scale)
+        if self._drag_kind == "move":
+            x, y = x + dx, y + dy
+        else:
+            width, height = max(1, width + dx), max(1, height + dy)
+        x = max(0, min(x, self.image.width - 1))
+        y = max(0, min(y, self.image.height - 1))
+        width = max(1, min(width, self.image.width - x))
+        height = max(1, min(height, self.image.height - y))
+        region = self.regions[region_id]
+        x, y, width, height = self._reference_bounds(region, x, y, width, height)
+        self._change_region(
+            region_id,
+            lambda: self.database.update_atlas_region(
+                region_id, x=x, y=y, width=width, height=height,
+            ),
+        )
+
+    def _reference_bounds(
+        self, region: dict[str, Any], x: int, y: int, width: int, height: int,
+    ) -> tuple[int, int, int, int]:
+        assert self.image is not None
+        current_width, current_height = self.image.size
+        ref_width, ref_height = region["reference_width"], region["reference_height"]
+        left = round(x * ref_width / current_width)
+        top = round(y * ref_height / current_height)
+        right = round((x + width) * ref_width / current_width)
+        bottom = round((y + height) * ref_height / current_height)
+        left = max(0, min(left, ref_width - 1))
+        top = max(0, min(top, ref_height - 1))
+        right = max(left + 1, min(right, ref_width))
+        bottom = max(top + 1, min(bottom, ref_height))
+        return left, top, right - left, bottom - top
+
+    def _region_selected(self, _event: Any = None) -> None:
+        selected = self.region_list.curselection()
+        if selected:
+            identifier = list(self.regions)[selected[0]]
+            self._select_region(identifier)
+
+    def _select_region(self, identifier: str) -> None:
+        self._selected_region = identifier
+        region = self.regions[identifier]
+        self.name.set(region["name"])
+        self.description.delete("1.0", "end")
+        self.description.insert("1.0", region["description"])
+        self.usage.set(region["usage_context"])
+        self.tags.set(", ".join(region["tags"]))
+        self.confirmation.set(region["confirmation_status"])
+        self.visible.set(bool(region["visible"]))
+        self.category_list.selection_clear(0, "end")
+        category_names = {item["name"] for item in region["categories"]}
+        for index, category_name in enumerate(self.category_ids):
+            if category_name in category_names:
+                self.category_list.selection_set(index)
+        self.entity_list.selection_clear(0, "end")
+        if region["entities"]:
+            associated_ids = {item["entity_id"] for item in region["entities"]}
+            for index, label in enumerate(self.entity_ids):
+                if self.entity_ids[label] in associated_ids:
+                    self.entity_list.selection_set(index)
+            self.role.set(region["entities"][0]["role"])
+            self.usage.set(region["entities"][0]["usage_context"])
+        self._draw()
+
+    def _change_region(self, identifier: str, action: Any) -> None:
+        before = self.database.atlas_region_state(identifier)
+        try:
+            action()
+            self._notify_change(identifier, before)
+        except (OSError, ValueError, sqlite3.Error) as error:
+            messagebox.showerror("Could not update region", str(error), parent=self.window)
+        self.refresh_regions()
+
+    def _notify_change(self, identifier: str, before: dict[str, Any] | None) -> None:
+        if self.on_change:
+            self.on_change(identifier, before, self.database.atlas_region_state(identifier))
+
+    def save_metadata(self) -> None:
+        identifier = self._selected_region
+        if identifier is None:
+            return
+        category_ids = [
+            self.category_ids[self.category_list.get(index)]
+            for index in self.category_list.curselection()
+        ]
+        associations = []
+        associations = []
+        for index in self.entity_list.curselection():
+            label = self.entity_list.get(index)
+            associations.append({
+                "entity_id": self.entity_ids[label],
+                "role": self.role.get() or "Unspecified",
+                "usage_context": self.usage.get(),
+                "confirmation_status": self.confirmation.get(),
+            })
+        tags = [item.strip() for item in self.tags.get().split(",") if item.strip()]
+        self._change_region(
+            identifier,
+            lambda: self.database.update_atlas_region(
+                identifier,
+                name=self.name.get(),
+                description=self.description.get("1.0", "end-1c"),
+                usage_context=self.usage.get(),
+                confirmation_status=self.confirmation.get(),
+                tags=tags,
+                visible=self.visible.get(),
+                category_ids=category_ids,
+                entity_associations=associations,
+            ),
+        )
+
+    def delete_selected(self) -> None:
+        identifier = self._selected_region
+        if identifier is None:
+            return
+        self._change_region(identifier, lambda: self.database.delete_atlas_region(identifier))
+        self._selected_region = None
+
+    def confirm_layout(self) -> None:
+        identifier = self._selected_region
+        version_id = self.version.get("id")
+        if identifier is None or not version_id:
+            return
+        self._change_region(
+            identifier,
+            lambda: self.database.confirm_atlas_region_layout(identifier, version_id),
+        )
+
+    def close(self) -> None:
+        self._closed = True
+        if self.image is not None:
+            self.image.close()
+            self.image = None
+        self.window.destroy()

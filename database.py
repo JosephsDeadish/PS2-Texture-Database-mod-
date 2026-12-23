@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 MANIFEST_VERSION = 1
 HASH_FIELDS = (
     "file_sha256",
@@ -431,6 +431,9 @@ class SQLiteCatalog:
         if version == 10:
             self._migrate_v10_to_v11()
             version = 11
+        if version == 11:
+            self._migrate_v11_to_v12()
+            version = 12
         if version == SCHEMA_VERSION:
             self._validate_schema()
             self.fts5_available = self._enable_fts and self._has_fts()
@@ -555,6 +558,7 @@ class SQLiteCatalog:
         self._migrate_v8_to_v9()
         self._migrate_v9_to_v10()
         self._migrate_v10_to_v11()
+        self._migrate_v11_to_v12()
         self.fts5_available = self._create_fts() if self._enable_fts else False
 
     def _migrate_v1_to_v2(self) -> None:
@@ -880,6 +884,120 @@ class SQLiteCatalog:
                 "Could not migrate SQLite catalog schema version 10 to 11."
             ) from error
 
+    def _migrate_v11_to_v12(self) -> None:
+        try:
+            self._validate_schema(schema_version=11)
+            with self.transaction() as connection:
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS atlas_regions(
+                           id TEXT PRIMARY KEY,
+                           texture_id TEXT NOT NULL REFERENCES textures(id) ON DELETE CASCADE,
+                           file_version_id TEXT REFERENCES texture_file_versions(id)
+                             ON DELETE SET NULL,
+                           image_role TEXT NOT NULL DEFAULT 'unknown'
+                             CHECK(image_role IN ('original','replacement','unknown')),
+                           layout_sha256 TEXT NOT NULL DEFAULT '',
+                           reference_width INTEGER NOT NULL CHECK(reference_width > 0),
+                           reference_height INTEGER NOT NULL CHECK(reference_height > 0),
+                           x_norm REAL NOT NULL CHECK(x_norm >= 0 AND x_norm < 1),
+                           y_norm REAL NOT NULL CHECK(y_norm >= 0 AND y_norm < 1),
+                           width_norm REAL NOT NULL CHECK(width_norm > 0 AND width_norm <= 1),
+                           height_norm REAL NOT NULL CHECK(height_norm > 0 AND height_norm <= 1),
+                           pixel_x INTEGER NOT NULL CHECK(pixel_x >= 0),
+                           pixel_y INTEGER NOT NULL CHECK(pixel_y >= 0),
+                           pixel_width INTEGER NOT NULL CHECK(pixel_width > 0),
+                           pixel_height INTEGER NOT NULL CHECK(pixel_height > 0),
+                           name TEXT NOT NULL,
+                           description TEXT NOT NULL DEFAULT '',
+                           usage_context TEXT NOT NULL DEFAULT '',
+                           confirmation_status TEXT NOT NULL DEFAULT 'unverified'
+                             CHECK(confirmation_status IN ('confirmed','suggested','unverified')),
+                           layout_status TEXT NOT NULL DEFAULT 'review_required'
+                             CHECK(layout_status IN
+                               ('compatible','review_required','incompatible')),
+                           compatible_layout_hashes_json TEXT NOT NULL DEFAULT '[]',
+                           tags_json TEXT NOT NULL DEFAULT '[]',
+                           visible INTEGER NOT NULL DEFAULT 1 CHECK(visible IN (0,1)),
+                           contributor_id TEXT REFERENCES contributors(id) ON DELETE SET NULL,
+                           revision INTEGER NOT NULL DEFAULT 1 CHECK(revision > 0),
+                           created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                           updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                           metadata_json TEXT NOT NULL DEFAULT '{}',
+                           CHECK(pixel_x + pixel_width <= reference_width),
+                           CHECK(pixel_y + pixel_height <= reference_height),
+                           CHECK(x_norm + width_norm <= 1.000000001),
+                           CHECK(y_norm + height_norm <= 1.000000001)
+                       )"""
+                )
+                connection.execute(
+                    """CREATE INDEX IF NOT EXISTS atlas_regions_texture_idx
+                       ON atlas_regions(texture_id,visible,id)"""
+                )
+                connection.execute(
+                    """CREATE INDEX IF NOT EXISTS atlas_regions_version_idx
+                       ON atlas_regions(file_version_id,layout_sha256)"""
+                )
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS atlas_region_entities(
+                           region_id TEXT NOT NULL REFERENCES atlas_regions(id) ON DELETE CASCADE,
+                           entity_id TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+                           role_id TEXT NOT NULL REFERENCES texture_roles(id),
+                           usage_context TEXT NOT NULL DEFAULT '',
+                           confirmation_status TEXT NOT NULL DEFAULT 'unverified'
+                             CHECK(confirmation_status IN ('confirmed','suggested','unverified')),
+                           contributor_id TEXT REFERENCES contributors(id) ON DELETE SET NULL,
+                           PRIMARY KEY(region_id,entity_id,role_id,usage_context)
+                       )"""
+                )
+                connection.execute(
+                    """CREATE INDEX IF NOT EXISTS atlas_region_entities_entity_idx
+                       ON atlas_region_entities(entity_id,region_id)"""
+                )
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS atlas_region_categories(
+                           region_id TEXT NOT NULL REFERENCES atlas_regions(id) ON DELETE CASCADE,
+                           category_id TEXT NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
+                           confirmation_status TEXT NOT NULL DEFAULT 'unverified'
+                             CHECK(confirmation_status IN ('confirmed','suggested','unverified')),
+                           contributor_id TEXT REFERENCES contributors(id) ON DELETE SET NULL,
+                           PRIMARY KEY(region_id,category_id)
+                       )"""
+                )
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS atlas_region_search_terms(
+                           region_id TEXT NOT NULL REFERENCES atlas_regions(id) ON DELETE CASCADE,
+                           texture_id TEXT NOT NULL REFERENCES textures(id) ON DELETE CASCADE,
+                           term TEXT NOT NULL,
+                           PRIMARY KEY(region_id,term)
+                       )"""
+                )
+                connection.execute(
+                    """CREATE INDEX IF NOT EXISTS atlas_region_search_terms_lookup_idx
+                       ON atlas_region_search_terms(term,texture_id,region_id)"""
+                )
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS atlas_region_revisions(
+                           id INTEGER PRIMARY KEY,
+                           region_id TEXT NOT NULL,
+                           contributor_id TEXT REFERENCES contributors(id) ON DELETE SET NULL,
+                           revision INTEGER NOT NULL CHECK(revision > 0),
+                           created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                           payload_json TEXT NOT NULL,
+                           confirmation_status TEXT NOT NULL DEFAULT 'unverified'
+                             CHECK(confirmation_status IN ('confirmed','suggested','unverified')),
+                           UNIQUE(region_id,revision)
+                       )"""
+                )
+                connection.execute(
+                    """CREATE INDEX IF NOT EXISTS atlas_region_revisions_region_idx
+                       ON atlas_region_revisions(region_id,revision)"""
+                )
+                connection.execute("PRAGMA user_version=12")
+        except sqlite3.Error as error:
+            raise ValueError(
+                "Could not migrate SQLite catalog schema version 11 to 12."
+            ) from error
+
     def _set_catalog_identity(self, identity: str) -> None:
         if not isinstance(identity, str) or not re.fullmatch(
             r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-"
@@ -1170,6 +1288,30 @@ class SQLiteCatalog:
             expected["textures"].discard("local_path_key")
         if schema_version < 4:
             expected["textures"].discard("pcsx2_identifier_explicit")
+        if schema_version >= 12:
+            expected.update({
+                "atlas_regions": {
+                    "id", "texture_id", "file_version_id", "image_role", "layout_sha256",
+                    "reference_width", "reference_height", "x_norm", "y_norm", "width_norm",
+                    "height_norm", "pixel_x", "pixel_y", "pixel_width", "pixel_height",
+                    "name", "description", "usage_context", "confirmation_status",
+                    "layout_status", "compatible_layout_hashes_json", "tags_json",
+                    "visible", "contributor_id", "revision", "created_at", "updated_at",
+                    "metadata_json",
+                },
+                "atlas_region_entities": {
+                    "region_id", "entity_id", "role_id", "usage_context",
+                    "confirmation_status", "contributor_id",
+                },
+                "atlas_region_categories": {
+                    "region_id", "category_id", "confirmation_status", "contributor_id",
+                },
+                "atlas_region_search_terms": {"region_id", "texture_id", "term"},
+                "atlas_region_revisions": {
+                    "id", "region_id", "contributor_id", "revision", "created_at",
+                    "payload_json", "confirmation_status",
+                },
+            })
         for table, columns in expected.items():
             rows = self.connection.execute(f"PRAGMA table_info({table})").fetchall()
             actual = {row["name"] for row in rows}
@@ -4546,6 +4688,650 @@ class SQLiteCatalog:
             )
         ]
 
+    @staticmethod
+    def _atlas_bounds(
+        reference_width: int, reference_height: int, x: int, y: int,
+        width: int, height: int,
+    ) -> tuple[float, float, float, float]:
+        values = (reference_width, reference_height, x, y, width, height)
+        if any(type(value) is not int for value in values):
+            raise ValueError("Atlas reference dimensions and bounds must be integers.")
+        if reference_width < 1 or reference_height < 1 or width < 1 or height < 1:
+            raise ValueError("Atlas reference dimensions and region bounds must be positive.")
+        if x < 0 or y < 0 or x + width > reference_width or y + height > reference_height:
+            raise ValueError("Atlas region bounds must fit inside the reference image.")
+        return (
+            x / reference_width, y / reference_height,
+            width / reference_width, height / reference_height,
+        )
+
+    def create_atlas_region(
+        self,
+        texture_id: str,
+        *,
+        name: str,
+        reference_width: int,
+        reference_height: int,
+        x: int,
+        y: int,
+        width: int,
+        height: int,
+        file_version_id: str | None = None,
+        image_role: str = "unknown",
+        layout_sha256: str = "",
+        description: str = "",
+        usage_context: str = "",
+        confirmation_status: str = "unverified",
+        tags: Iterable[str] = (),
+        category_ids: Iterable[str] = (),
+        entity_associations: Iterable[dict[str, Any]] = (),
+        contributor_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        region_id: str | None = None,
+    ) -> str:
+        """Create a metadata-only region; pixel bounds refer exactly to its reference layout."""
+        clean_name = str(name).strip()
+        if not clean_name:
+            raise ValueError("Atlas region names must not be blank.")
+        if image_role not in ("original", "replacement", "unknown"):
+            raise ValueError("Invalid atlas image role.")
+        if confirmation_status not in ("confirmed", "suggested", "unverified"):
+            raise ValueError("Invalid atlas region confirmation status.")
+        if metadata is not None and not isinstance(metadata, dict):
+            raise ValueError("Atlas region metadata must be an object.")
+        if contributor_id and not self.connection.execute(
+            "SELECT 1 FROM contributors WHERE id=?", (contributor_id,)
+        ).fetchone():
+            raise ValueError("Register the contributor before creating an atlas region.")
+        if self._record_by_id(texture_id) is None:
+            raise ValueError("The selected texture no longer exists.")
+        if file_version_id and not self.connection.execute(
+            "SELECT 1 FROM texture_file_versions WHERE id=? AND texture_id=?",
+            (file_version_id, texture_id),
+        ).fetchone():
+            raise ValueError("The selected image version does not belong to this texture.")
+        if layout_sha256 and not re.fullmatch(r"[a-fA-F0-9]{64}", layout_sha256):
+            raise ValueError("Atlas layout SHA-256 must contain 64 hexadecimal characters.")
+        normalized = self._atlas_bounds(
+            reference_width, reference_height, x, y, width, height,
+        )
+        clean_tags = list(dict.fromkeys(
+            str(tag).strip() for tag in tags if str(tag).strip()
+        ))
+        categories = tuple(dict.fromkeys(str(item) for item in category_ids))
+        associations = tuple(dict(item) for item in entity_associations)
+        identifier = str(region_id or uuid.uuid4().hex)
+        if not identifier.strip():
+            raise ValueError("Atlas region identity must not be blank.")
+        valid_associations: list[tuple[str, str, str, str, str | None]] = []
+        for association in associations:
+            entity_id = str(association.get("entity_id") or "")
+            role = str(association.get("role") or "Unspecified").strip() or "Unspecified"
+            usage = str(association.get("usage_context") or "").strip()
+            status = str(association.get("confirmation_status") or "unverified")
+            actor = association.get("contributor_id", contributor_id)
+            if status not in ("confirmed", "suggested", "unverified"):
+                raise ValueError("Invalid region entity confirmation status.")
+            if not self.connection.execute(
+                "SELECT 1 FROM entities WHERE id=?", (entity_id,)
+            ).fetchone():
+                raise ValueError("Atlas region entity associations require an existing entity.")
+            role_row = self.connection.execute(
+                "SELECT id FROM texture_roles WHERE name=? COLLATE NOCASE", (role,)
+            ).fetchone()
+            role_id = role_row["id"] if role_row else self.add_texture_role(role)
+            if actor and not self.connection.execute(
+                "SELECT 1 FROM contributors WHERE id=?", (actor,)
+            ).fetchone():
+                raise ValueError("Register the contributor before associating an entity.")
+            valid_associations.append((entity_id, role_id, usage, status, actor))
+        with self.transaction() as connection:
+            if connection.execute(
+                "SELECT 1 FROM atlas_regions WHERE id=?", (identifier,)
+            ).fetchone():
+                raise ValueError("Atlas region identity already exists.")
+            for category_id in categories:
+                if not connection.execute(
+                    "SELECT 1 FROM categories WHERE id=?", (category_id,)
+                ).fetchone():
+                    raise ValueError("Atlas region category does not exist.")
+            connection.execute(
+                """INSERT INTO atlas_regions(
+                       id,texture_id,file_version_id,image_role,layout_sha256,
+                       reference_width,reference_height,x_norm,y_norm,width_norm,height_norm,
+                       pixel_x,pixel_y,pixel_width,pixel_height,name,description,usage_context,
+                       confirmation_status,layout_status,tags_json,contributor_id,metadata_json
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'compatible',?,?,?)""",
+                (
+                    identifier, texture_id, file_version_id, image_role,
+                    layout_sha256.lower(), reference_width, reference_height, *normalized,
+                    x, y, width, height, clean_name, str(description).strip(),
+                    str(usage_context).strip(), confirmation_status, _json(clean_tags),
+                    contributor_id, _json(_portable(metadata or {})),
+                ),
+            )
+            for category_id in categories:
+                connection.execute(
+                    """INSERT INTO atlas_region_categories(
+                           region_id,category_id,confirmation_status,contributor_id
+                       ) VALUES(?,?,?,?)""",
+                    (identifier, category_id, confirmation_status, contributor_id),
+                )
+            connection.executemany(
+                """INSERT INTO atlas_region_entities(
+                       region_id,entity_id,role_id,usage_context,confirmation_status,
+                       contributor_id
+                   ) VALUES(?,?,?,?,?,?)""",
+                (
+                    (identifier, entity_id, role_id, usage, status, actor)
+                    for entity_id, role_id, usage, status, actor in valid_associations
+                ),
+            )
+            self._refresh_atlas_region_search(connection, identifier)
+            self._record_atlas_region_revision(connection, identifier, contributor_id)
+        return identifier
+
+    def _refresh_atlas_region_search(
+        self, connection: sqlite3.Connection, region_id: str,
+    ) -> None:
+        row = connection.execute(
+            "SELECT texture_id,name,description,usage_context,tags_json FROM atlas_regions WHERE id=?",
+            (region_id,),
+        ).fetchone()
+        if row is None:
+            return
+        content = " ".join((
+            row["name"], row["description"], row["usage_context"],
+            *json.loads(row["tags_json"]),
+            *(item["name"] for item in connection.execute(
+                """SELECT DISTINCT e.name FROM atlas_region_entities re
+                   JOIN entities e ON e.id=re.entity_id WHERE re.region_id=?""",
+                (region_id,),
+            )),
+            *(item["name"] for item in connection.execute(
+                """SELECT DISTINCT r.name FROM atlas_region_entities re
+                   JOIN texture_roles r ON r.id=re.role_id WHERE re.region_id=?""",
+                (region_id,),
+            )),
+            *(item["name"] for item in connection.execute(
+                """SELECT DISTINCT c.name FROM atlas_region_categories rc
+                   JOIN categories c ON c.id=rc.category_id WHERE rc.region_id=?""",
+                (region_id,),
+            )),
+        ))
+        connection.execute(
+            "DELETE FROM atlas_region_search_terms WHERE region_id=?", (region_id,)
+        )
+        connection.executemany(
+            """INSERT OR IGNORE INTO atlas_region_search_terms(region_id,texture_id,term)
+               VALUES(?,?,?)""",
+            (
+                (region_id, row["texture_id"], term.casefold())
+                for term in TOKEN_RE.findall(content)
+            ),
+        )
+
+    def atlas_regions(
+        self,
+        texture_id: str,
+        *,
+        file_version_id: str | None = None,
+        include_hidden: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Return regions and only project bounds to a different layout after explicit confirmation."""
+        clauses = ["r.texture_id=?"]
+        params: list[Any] = [texture_id]
+        if not include_hidden:
+            clauses.append("r.visible=1")
+        rows = self.connection.execute(
+            f"""SELECT r.* FROM atlas_regions r WHERE {' AND '.join(clauses)}
+                ORDER BY r.created_at,r.id""",
+            params,
+        )
+        output = []
+        target_version = None
+        if file_version_id:
+            target_version = self.connection.execute(
+                """SELECT id,file_sha256,width,height FROM texture_file_versions
+                   WHERE id=? AND texture_id=?""",
+                (file_version_id, texture_id),
+            ).fetchone()
+        for raw in rows:
+            item = dict(raw)
+            item["tags"] = json.loads(item.pop("tags_json"))
+            item["metadata"] = json.loads(item.pop("metadata_json"))
+            item["compatible_layout_hashes"] = json.loads(
+                item.pop("compatible_layout_hashes_json")
+            )
+            item["categories"] = [
+                dict(link) for link in self.connection.execute(
+                    """SELECT c.id,c.name,rc.confirmation_status,rc.contributor_id
+                       FROM atlas_region_categories rc JOIN categories c ON c.id=rc.category_id
+                       WHERE rc.region_id=? ORDER BY c.name COLLATE NOCASE""",
+                    (item["id"],),
+                )
+            ]
+            item["entities"] = [
+                dict(link) for link in self.connection.execute(
+                    """SELECT e.id AS entity_id,e.name,e.description,r.name AS role,
+                              re.usage_context,re.confirmation_status,re.contributor_id
+                       FROM atlas_region_entities re JOIN entities e ON e.id=re.entity_id
+                       JOIN texture_roles r ON r.id=re.role_id WHERE re.region_id=?
+                       ORDER BY e.name COLLATE NOCASE,r.name COLLATE NOCASE""",
+                    (item["id"],),
+                )
+            ]
+            same_layout = target_version is None or (
+                item["file_version_id"] == target_version["id"]
+                or bool(item["layout_sha256"])
+                and item["layout_sha256"] == target_version["file_sha256"]
+            )
+            explicitly_compatible = bool(
+                target_version
+                and target_version["file_sha256"] in item["compatible_layout_hashes"]
+            )
+            active_version_matches = (
+                item["layout_status"] != "incompatible"
+                and (same_layout or explicitly_compatible)
+            )
+            target_width = (
+                (target_version["width"] or item["reference_width"])
+                if target_version and (same_layout or target_version["width"])
+                else None
+            )
+            target_height = (
+                (target_version["height"] or item["reference_height"])
+                if target_version and (same_layout or target_version["height"])
+                else None
+            )
+            if target_version and not (target_width and target_height):
+                active_version_matches = False
+            item["layout_review_required"] = not active_version_matches
+            item["display_bounds"] = (
+                (
+                    round(item["x_norm"] * target_width),
+                    round(item["y_norm"] * target_height),
+                    max(1, round(item["width_norm"] * target_width)),
+                    max(1, round(item["height_norm"] * target_height)),
+                )
+                if target_version and active_version_matches
+                and target_width and target_height
+                else (
+                    item["pixel_x"], item["pixel_y"],
+                    item["pixel_width"], item["pixel_height"],
+                )
+                if target_version is None
+                else None
+            )
+            output.append(item)
+        return output
+
+    def search_atlas_regions(
+        self, query: str, *, texture_id: str | None = None, limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        if limit < 1:
+            raise ValueError("limit must be positive.")
+        terms = list(dict.fromkeys(term.casefold() for term in TOKEN_RE.findall(query)))
+        if not terms:
+            return []
+        placeholders = ",".join("?" for _ in terms)
+        texture_clause = " AND texture_id=?" if texture_id else ""
+        parameters: list[Any] = [*terms]
+        if texture_id:
+            parameters.append(texture_id)
+        parameters.append(len(terms))
+        parameters.append(limit)
+        rows = self.connection.execute(
+            f"""SELECT region_id,texture_id FROM atlas_region_search_terms
+                WHERE term IN ({placeholders}){texture_clause}
+                GROUP BY region_id HAVING COUNT(DISTINCT term)=?
+                ORDER BY region_id LIMIT ?""",
+            parameters,
+        ).fetchall()
+        results = []
+        for row in rows:
+            region = next(
+                (item for item in self.atlas_regions(row["texture_id"])
+                 if item["id"] == row["region_id"]),
+                None,
+            )
+            if region is not None:
+                results.append(region)
+        return results
+
+    def confirm_atlas_region_layout(self, region_id: str, file_version_id: str) -> None:
+        """Explicitly permit a region's normalized bounds on one selected local image hash."""
+        with self.transaction() as connection:
+            region = connection.execute(
+                "SELECT texture_id,compatible_layout_hashes_json FROM atlas_regions WHERE id=?",
+                (region_id,),
+            ).fetchone()
+            version = connection.execute(
+                """SELECT file_sha256 FROM texture_file_versions
+                   WHERE id=? AND texture_id=(SELECT texture_id FROM atlas_regions WHERE id=?)""",
+                (file_version_id, region_id),
+            ).fetchone()
+            if region is None or version is None:
+                raise ValueError("The selected region or image version no longer exists.")
+            hashes = json.loads(region["compatible_layout_hashes_json"])
+            if version["file_sha256"] and version["file_sha256"] not in hashes:
+                hashes.append(version["file_sha256"])
+            connection.execute(
+                """UPDATE atlas_regions SET compatible_layout_hashes_json=?,
+                       revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE id=?""",
+                (_json(hashes), region_id),
+            )
+            self._record_atlas_region_revision(connection, region_id)
+
+    def set_atlas_region_classification(
+        self,
+        region_id: str,
+        *,
+        category_ids: Iterable[str] = (),
+        entity_associations: Iterable[dict[str, Any]] = (),
+        contributor_id: str | None = None,
+        _record_revision: bool = True,
+    ) -> None:
+        categories = tuple(dict.fromkeys(str(item) for item in category_ids))
+        associations = tuple(dict(item) for item in entity_associations)
+        texture = self.connection.execute(
+            """SELECT t.game_id FROM atlas_regions r JOIN textures t ON t.id=r.texture_id
+               WHERE r.id=?""",
+            (region_id,),
+        ).fetchone()
+        if texture is None:
+            raise ValueError("The selected atlas region no longer exists.")
+        clean_associations = []
+        for item in associations:
+            entity_id = str(item.get("entity_id") or "")
+            role = str(item.get("role") or "Unspecified").strip() or "Unspecified"
+            usage = str(item.get("usage_context") or "").strip()
+            status = item.get("confirmation_status", "unverified")
+            if status not in ("confirmed", "suggested", "unverified"):
+                raise ValueError("Invalid region entity confirmation status.")
+            entity = self.get_entity(entity_id)
+            if entity is None:
+                raise ValueError("The selected region entity no longer exists.")
+            entity_games = {game["id"] for game in entity["games"]}
+            if entity_games and texture["game_id"] not in entity_games:
+                raise ValueError("Choose an entity associated with the texture's game.")
+            role_row = self.connection.execute(
+                "SELECT id FROM texture_roles WHERE name=? COLLATE NOCASE", (role,)
+            ).fetchone()
+            role_id = role_row["id"] if role_row else self.add_texture_role(role)
+            clean_associations.append(
+                (entity_id, role_id, usage, status, item.get("contributor_id", contributor_id))
+            )
+        with self.transaction() as connection:
+            for category_id in categories:
+                if not connection.execute(
+                    "SELECT 1 FROM categories WHERE id=?", (category_id,)
+                ).fetchone():
+                    raise ValueError("The selected region category no longer exists.")
+            connection.execute(
+                "DELETE FROM atlas_region_categories WHERE region_id=?", (region_id,)
+            )
+            connection.execute(
+                "DELETE FROM atlas_region_entities WHERE region_id=?", (region_id,)
+            )
+            connection.executemany(
+                """INSERT INTO atlas_region_categories(
+                       region_id,category_id,confirmation_status,contributor_id
+                   ) VALUES(?,?, 'unverified', ?)""",
+                ((region_id, category_id, contributor_id) for category_id in categories),
+            )
+            connection.executemany(
+                """INSERT INTO atlas_region_entities(
+                       region_id,entity_id,role_id,usage_context,confirmation_status,
+                       contributor_id
+                   ) VALUES(?,?,?,?,?,?)""",
+                (
+                    (region_id, entity_id, role_id, usage, status, actor)
+                    for entity_id, role_id, usage, status, actor in clean_associations
+                ),
+            )
+            connection.execute(
+                """UPDATE atlas_regions SET revision=revision+1,
+                       updated_at=CURRENT_TIMESTAMP WHERE id=?""",
+                (region_id,),
+            )
+            self._refresh_atlas_region_search(connection, region_id)
+            if _record_revision:
+                self._record_atlas_region_revision(
+                    connection, region_id, contributor_id,
+                )
+
+    def update_atlas_region(self, region_id: str, **fields: Any) -> None:
+        allowed = {
+            "name", "description", "usage_context", "confirmation_status", "layout_status",
+            "tags", "visible", "metadata", "x", "y", "width", "height",
+            "category_ids", "entity_associations",
+        }
+        if set(fields) - allowed:
+            raise ValueError("Unsupported atlas region field.")
+        if "name" in fields and not str(fields["name"]).strip():
+            raise ValueError("Atlas region names must not be blank.")
+        if fields.get("confirmation_status", "unverified") not in (
+            "confirmed", "suggested", "unverified",
+        ):
+            raise ValueError("Invalid atlas region confirmation status.")
+        if fields.get("layout_status", "compatible") not in (
+            "compatible", "review_required", "incompatible",
+        ):
+            raise ValueError("Invalid atlas region layout status.")
+        if "metadata" in fields and not isinstance(fields["metadata"], dict):
+            raise ValueError("Atlas region metadata must be an object.")
+        with self.transaction() as connection:
+            row = connection.execute(
+                """SELECT reference_width,reference_height,pixel_x,pixel_y,
+                          pixel_width,pixel_height,tags_json,metadata_json
+                   FROM atlas_regions WHERE id=?""",
+                (region_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError("The selected atlas region no longer exists.")
+            updates: dict[str, Any] = {}
+            for field in ("name", "description", "usage_context", "confirmation_status",
+                          "layout_status"):
+                if field in fields:
+                    updates[field] = (
+                        str(fields[field]).strip() if field in ("name", "description", "usage_context")
+                        else fields[field]
+                    )
+            if "tags" in fields:
+                if not isinstance(fields["tags"], (list, tuple)) or any(
+                    not isinstance(tag, str) for tag in fields["tags"]
+                ):
+                    raise ValueError("Atlas region tags must be a list of strings.")
+                updates["tags_json"] = _json(list(dict.fromkeys(
+                    tag.strip() for tag in fields["tags"] if tag.strip()
+                )))
+            if "visible" in fields:
+                if type(fields["visible"]) is not bool:
+                    raise ValueError("Atlas region visibility must be boolean.")
+                updates["visible"] = int(fields["visible"])
+            if "metadata" in fields:
+                updates["metadata_json"] = _json(_portable(fields["metadata"]))
+            geometry = {
+                key: fields.get(key, row[column])
+                for key, column in (
+                    ("x", "pixel_x"), ("y", "pixel_y"),
+                    ("width", "pixel_width"), ("height", "pixel_height"),
+                )
+            }
+            if any(key in fields for key in ("x", "y", "width", "height")):
+                bounds = self._atlas_bounds(
+                    row["reference_width"], row["reference_height"],
+                    geometry["x"], geometry["y"], geometry["width"], geometry["height"],
+                )
+                updates.update({
+                    "pixel_x": geometry["x"], "pixel_y": geometry["y"],
+                    "pixel_width": geometry["width"], "pixel_height": geometry["height"],
+                    "x_norm": bounds[0], "y_norm": bounds[1],
+                    "width_norm": bounds[2], "height_norm": bounds[3],
+                })
+            if updates:
+                assignments = ",".join(f"{key}=?" for key in updates)
+                connection.execute(
+                    f"""UPDATE atlas_regions SET {assignments},
+                               revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE id=?""",
+                    (*updates.values(), region_id),
+                )
+            if "category_ids" in fields or "entity_associations" in fields:
+                self.set_atlas_region_classification(
+                    region_id,
+                    category_ids=fields.get("category_ids", ()),
+                    entity_associations=fields.get("entity_associations", ()),
+                    _record_revision=False,
+                )
+            if updates or "category_ids" in fields or "entity_associations" in fields:
+                self._refresh_atlas_region_search(connection, region_id)
+                self._record_atlas_region_revision(connection, region_id)
+
+    def delete_atlas_region(self, region_id: str) -> bool:
+        with self.transaction() as connection:
+            state = self.atlas_region_state(region_id)
+            if state is None:
+                return False
+            self._record_atlas_region_revision(
+                connection, region_id, state=state, deleted=True,
+            )
+            return connection.execute(
+                "DELETE FROM atlas_regions WHERE id=?", (region_id,)
+            ).rowcount > 0
+
+    def atlas_region_state(self, region_id: str) -> dict[str, Any] | None:
+        row = self.connection.execute(
+            "SELECT * FROM atlas_regions WHERE id=?", (region_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "region": dict(row),
+            "entities": [
+                dict(link) for link in self.connection.execute(
+                    "SELECT * FROM atlas_region_entities WHERE region_id=? "
+                    "ORDER BY entity_id,role_id,usage_context",
+                    (region_id,),
+                )
+            ],
+            "categories": [
+                dict(link) for link in self.connection.execute(
+                    "SELECT * FROM atlas_region_categories WHERE region_id=? ORDER BY category_id",
+                    (region_id,),
+                )
+            ],
+        }
+
+    def _record_atlas_region_revision(
+        self,
+        connection: sqlite3.Connection,
+        region_id: str,
+        contributor_id: str | None = None,
+        *,
+        state: dict[str, Any] | None = None,
+        deleted: bool = False,
+    ) -> None:
+        snapshot = state if state is not None else self.atlas_region_state(region_id)
+        if snapshot is None:
+            return
+        revision = connection.execute(
+            """SELECT COALESCE(MAX(revision),0)+1 FROM atlas_region_revisions
+               WHERE region_id=?""",
+            (region_id,),
+        ).fetchone()[0]
+        payload = {
+            "deleted": deleted,
+            "region": dict(snapshot["region"]),
+            "entities": snapshot["entities"],
+            "categories": snapshot["categories"],
+        }
+        payload["region"].pop("file_version_id", None)
+        status = payload["region"].get("confirmation_status", "unverified")
+        if not deleted:
+            connection.execute(
+                "UPDATE atlas_regions SET revision=? WHERE id=?", (revision, region_id)
+            )
+        connection.execute(
+            """INSERT INTO atlas_region_revisions(
+                   region_id,contributor_id,revision,payload_json,confirmation_status
+               ) VALUES(?,?,?,?,?)""",
+            (
+                region_id, contributor_id or payload["region"].get("contributor_id"),
+                revision, _json(_portable(payload)), status,
+            ),
+        )
+
+    def restore_atlas_region_state(
+        self,
+        region_id: str,
+        state: dict[str, Any] | None,
+        *,
+        expected_state: dict[str, Any] | None,
+    ) -> None:
+        """Restore one annotation atomically, rejecting edits made after the history action."""
+        with self.transaction() as connection:
+            current = self.atlas_region_state(region_id)
+            comparable_current = json.loads(_json(current)) if current is not None else None
+            comparable_expected = (
+                json.loads(_json(expected_state)) if expected_state is not None else None
+            )
+            for snapshot in (comparable_current, comparable_expected):
+                if snapshot is not None:
+                    snapshot["region"].pop("revision", None)
+                    snapshot["region"].pop("updated_at", None)
+            if comparable_current != comparable_expected:
+                raise ValueError(
+                    "The atlas region changed after this action; undo/redo was cancelled."
+                )
+            connection.execute("DELETE FROM atlas_regions WHERE id=?", (region_id,))
+            if state is None:
+                self._record_atlas_region_revision(
+                    connection, region_id, state=expected_state, deleted=True,
+                )
+                return
+            row = state.get("region")
+            entities = state.get("entities")
+            categories = state.get("categories")
+            if (not isinstance(row, dict) or row.get("id") != region_id
+                    or not isinstance(entities, list) or not isinstance(categories, list)):
+                raise ValueError("Invalid atlas region history state.")
+            fields = (
+                "id", "texture_id", "file_version_id", "image_role", "layout_sha256",
+                "reference_width", "reference_height", "x_norm", "y_norm", "width_norm",
+                "height_norm", "pixel_x", "pixel_y", "pixel_width", "pixel_height", "name",
+                "description", "usage_context", "confirmation_status", "layout_status",
+                "compatible_layout_hashes_json", "tags_json", "visible", "contributor_id",
+                "revision", "created_at", "updated_at", "metadata_json",
+            )
+            connection.execute(
+                f"INSERT INTO atlas_regions({','.join(fields)}) "
+                f"VALUES({','.join('?' for _ in fields)})",
+                tuple(row[field] for field in fields),
+            )
+            for link in entities:
+                connection.execute(
+                    """INSERT INTO atlas_region_entities(
+                           region_id,entity_id,role_id,usage_context,
+                           confirmation_status,contributor_id
+                       ) VALUES(?,?,?,?,?,?)""",
+                    tuple(link[key] for key in (
+                        "region_id", "entity_id", "role_id", "usage_context",
+                        "confirmation_status", "contributor_id",
+                    )),
+                )
+            for link in categories:
+                connection.execute(
+                    """INSERT INTO atlas_region_categories(
+                           region_id,category_id,confirmation_status,contributor_id
+                       ) VALUES(?,?,?,?)""",
+                    tuple(link[key] for key in (
+                        "region_id", "category_id", "confirmation_status", "contributor_id",
+                    )),
+                )
+            self._refresh_atlas_region_search(connection, region_id)
+            self._record_atlas_region_revision(connection, region_id)
+
     def query_entity_textures(
         self, entity_id: str, *, include_nested: bool = False,
         usage_context: str | None = None, limit: int = 100, offset: int = 0,
@@ -4564,26 +5350,41 @@ class SQLiteCatalog:
             if include_nested else
             "WITH collection_entities(id) AS (SELECT ?)"
         )
-        context_clause = " AND (? IS NULL OR a.usage_context=? )"
         count = self.connection.execute(
-            recursive + f""" SELECT COUNT(DISTINCT a.texture_id)
-                FROM texture_entity_associations a
-                JOIN collection_entities ce ON ce.id=a.entity_id
-                WHERE 1=1{context_clause}""",
+            recursive + """ SELECT COUNT(DISTINCT links.texture_id)
+                FROM (
+                    SELECT a.texture_id,a.entity_id,a.usage_context
+                    FROM texture_entity_associations a
+                    UNION ALL
+                    SELECT r.texture_id,re.entity_id,re.usage_context
+                    FROM atlas_region_entities re
+                    JOIN atlas_regions r ON r.id=re.region_id
+                ) links
+                JOIN collection_entities ce ON ce.id=links.entity_id
+                WHERE (? IS NULL OR links.usage_context=?)""",
             (entity_id, usage_context, usage_context),
         ).fetchone()[0]
         rows = self.connection.execute(
-            recursive + f""" SELECT t.*,g.title AS game,g.disc_serial AS game_serial,
+            recursive + """ , region_links(texture_id,entity_id,role_name,usage_context) AS (
+                    SELECT a.texture_id,a.entity_id,r.name,a.usage_context
+                    FROM texture_entity_associations a
+                    JOIN texture_roles r ON r.id=a.role_id
+                    UNION ALL
+                    SELECT ar.texture_id,re.entity_id,r.name,re.usage_context
+                    FROM atlas_region_entities re
+                    JOIN atlas_regions ar ON ar.id=re.region_id
+                    JOIN texture_roles r ON r.id=re.role_id
+                )
+                SELECT t.*,g.title AS game,g.disc_serial AS game_serial,
                        g.executable_crc,g.region,g.revision,
-                       GROUP_CONCAT(DISTINCT r.name) AS texture_roles,
-                       GROUP_CONCAT(DISTINCT NULLIF(a.usage_context,'')) AS usage_contexts,
-                       MAX(CASE WHEN a.entity_id=? THEN 1 ELSE 0 END) AS direct_association
-                FROM texture_entity_associations a
-                JOIN collection_entities ce ON ce.id=a.entity_id
-                JOIN textures t ON t.id=a.texture_id
+                       GROUP_CONCAT(DISTINCT links.role_name) AS texture_roles,
+                       GROUP_CONCAT(DISTINCT NULLIF(links.usage_context,'')) AS usage_contexts,
+                       MAX(CASE WHEN links.entity_id=? THEN 1 ELSE 0 END) AS direct_association
+                FROM region_links links
+                JOIN collection_entities ce ON ce.id=links.entity_id
+                JOIN textures t ON t.id=links.texture_id
                 JOIN games g ON g.id=t.game_id
-                JOIN texture_roles r ON r.id=a.role_id
-                WHERE 1=1{context_clause}
+                WHERE (? IS NULL OR links.usage_context=?)
                 GROUP BY t.id
                 ORDER BY t.description COLLATE NOCASE,t.pcsx2_filename COLLATE NOCASE,t.id
                 LIMIT ? OFFSET ?""",
@@ -4923,6 +5724,8 @@ class SQLiteCatalog:
             "entity_types", "roles", "categories", "entity_relation_types", "entities",
             "entity_aliases", "entity_games", "entity_relationships", "entity_categories",
             "texture_categories", "texture_entity_associations", "entity_revisions",
+            "atlas_regions", "atlas_region_entities", "atlas_region_categories",
+            "atlas_region_revisions",
         )
         if (not isinstance(data, dict) or type(data.get("manifest_version")) is not int
                 or data["manifest_version"] != MANIFEST_VERSION
@@ -5053,6 +5856,8 @@ class SQLiteCatalog:
             "entity_types", "roles", "categories", "entity_relation_types", "entities",
             "entity_aliases", "entity_games", "entity_relationships", "entity_categories",
             "texture_categories", "texture_entity_associations", "entity_revisions",
+            "atlas_regions", "atlas_region_entities", "atlas_region_categories",
+            "atlas_region_revisions",
         ):
             if any(not isinstance(item, dict) for item in data.get(field, [])):
                 raise ValueError(f"Malformed {field} entry in contribution manifest.")
@@ -5388,6 +6193,217 @@ class SQLiteCatalog:
 
         for entity in self.connection.execute("SELECT id FROM entities"):
             self._refresh_entity_search(self.connection, entity["id"])
+        self._import_atlas_regions(data, role_ids=role_ids, category_ids=category_ids)
+
+    def _import_atlas_regions(
+        self,
+        data: dict[str, Any],
+        *,
+        role_ids: dict[str, str],
+        category_ids: dict[str, str],
+    ) -> None:
+        regions: dict[str, dict[str, Any]] = {}
+        for item in data.get("atlas_regions", []):
+            identifier = item.get("id")
+            texture_id = item.get("texture_id")
+            if (
+                not isinstance(identifier, str) or not identifier.strip()
+                or not isinstance(texture_id, str)
+                or self.connection.execute(
+                    "SELECT 1 FROM textures WHERE id=?", (texture_id,)
+                ).fetchone() is None
+                or not isinstance(item.get("name"), str) or not item["name"].strip()
+                or type(item.get("reference_width")) is not int
+                or type(item.get("reference_height")) is not int
+                or type(item.get("pixel_x")) is not int
+                or type(item.get("pixel_y")) is not int
+                or type(item.get("pixel_width")) is not int
+                or type(item.get("pixel_height")) is not int
+                or item.get("image_role", "unknown") not in
+                    ("original", "replacement", "unknown")
+                or item.get("confirmation_status", "unverified") not in
+                    ("confirmed", "suggested", "unverified")
+                or item.get("layout_status", "review_required") not in
+                    ("compatible", "review_required", "incompatible")
+                or not isinstance(item.get("tags", []), list)
+                or any(not isinstance(tag, str) for tag in item.get("tags", []))
+                or not isinstance(item.get("compatible_layout_hashes", []), list)
+                or not isinstance(item.get("metadata", {}), dict)
+            ):
+                raise ValueError("Malformed atlas region in contribution manifest.")
+            if identifier in regions:
+                raise ValueError("Atlas region identities must be unique.")
+            normalized = self._atlas_bounds(
+                item["reference_width"], item["reference_height"],
+                item["pixel_x"], item["pixel_y"],
+                item["pixel_width"], item["pixel_height"],
+            )
+            # Normalized coordinates are validated but recomputed from exact reference pixels.
+            clean = {
+                "id": identifier,
+                "texture_id": texture_id,
+                "image_role": item.get("image_role", "unknown"),
+                "layout_sha256": str(item.get("layout_sha256") or "").lower(),
+                "reference_width": item["reference_width"],
+                "reference_height": item["reference_height"],
+                "x_norm": normalized[0], "y_norm": normalized[1],
+                "width_norm": normalized[2], "height_norm": normalized[3],
+                "pixel_x": item["pixel_x"], "pixel_y": item["pixel_y"],
+                "pixel_width": item["pixel_width"], "pixel_height": item["pixel_height"],
+                "name": item["name"].strip(),
+                "description": str(item.get("description") or "").strip(),
+                "usage_context": str(item.get("usage_context") or "").strip(),
+                "confirmation_status": item.get("confirmation_status", "unverified"),
+                "layout_status": item.get("layout_status", "review_required"),
+                "compatible_layout_hashes_json": _json(item.get("compatible_layout_hashes", [])),
+                "tags_json": _json(list(dict.fromkeys(
+                    tag.strip() for tag in item.get("tags", []) if tag.strip()
+                ))),
+                "visible": int(bool(item.get("visible", True))),
+                "contributor_id": item.get("contributor_id"),
+                "revision": item.get("revision", 1),
+                "created_at": str(item.get("created_at") or ""),
+                "updated_at": str(item.get("updated_at") or ""),
+                "metadata_json": _json(_portable(item.get("metadata", {}))),
+            }
+            if (clean["layout_sha256"] and not re.fullmatch(r"[a-f0-9]{64}", clean["layout_sha256"])
+                    or any(not re.fullmatch(r"[a-f0-9]{64}", digest)
+                           for digest in json.loads(clean["compatible_layout_hashes_json"]))):
+                raise ValueError("Atlas region layout fingerprints must be SHA-256 digests.")
+            existing = self.connection.execute(
+                """SELECT texture_id,image_role,layout_sha256,reference_width,reference_height,
+                          x_norm,y_norm,width_norm,height_norm,pixel_x,pixel_y,pixel_width,
+                          pixel_height,name,description,usage_context,confirmation_status,
+                          layout_status,compatible_layout_hashes_json,tags_json,visible,
+                          contributor_id,revision,created_at,updated_at,metadata_json
+                   FROM atlas_regions WHERE id=?""",
+                (identifier,),
+            ).fetchone()
+            comparison = tuple(clean[key] for key in list(clean)[1:])
+            if existing is not None:
+                if tuple(existing) != comparison:
+                    raise ValueError(
+                        f"Atlas region identity conflicts with existing metadata: {identifier}."
+                    )
+            else:
+                self.connection.execute(
+                    """INSERT INTO atlas_regions(
+                           id,texture_id,image_role,layout_sha256,reference_width,
+                           reference_height,x_norm,y_norm,width_norm,height_norm,pixel_x,pixel_y,
+                           pixel_width,pixel_height,name,description,usage_context,
+                           confirmation_status,layout_status,compatible_layout_hashes_json,
+                           tags_json,visible,contributor_id,revision,created_at,updated_at,
+                           metadata_json
+                       ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (identifier, *comparison),
+                )
+            regions[identifier] = item
+
+        for item in data.get("atlas_region_categories", []):
+            region_id = item.get("region_id")
+            category_id = category_ids.get(item.get("category_id"), item.get("category_id"))
+            status = item.get("confirmation_status", "unverified")
+            contributor_id = item.get("contributor_id")
+            if (region_id not in regions or not isinstance(category_id, str)
+                    or not self.connection.execute(
+                        "SELECT 1 FROM categories WHERE id=?", (category_id,)
+                    ).fetchone()
+                    or status not in ("confirmed", "suggested", "unverified")):
+                raise ValueError("Malformed atlas region category.")
+            values = (region_id, category_id, status, contributor_id)
+            existing = self.connection.execute(
+                """SELECT region_id,category_id,confirmation_status,contributor_id
+                   FROM atlas_region_categories WHERE region_id=? AND category_id=?""",
+                values[:2],
+            ).fetchone()
+            if existing and tuple(existing) != values:
+                raise ValueError("Atlas region category conflicts with existing metadata.")
+            if not existing:
+                self.connection.execute(
+                    "INSERT INTO atlas_region_categories VALUES(?,?,?,?)", values,
+                )
+
+        for item in data.get("atlas_region_entities", []):
+            region_id = item.get("region_id")
+            entity_id = item.get("entity_id")
+            role_id = role_ids.get(item.get("role_id"), item.get("role_id"))
+            usage = str(item.get("usage_context") or "")
+            status = item.get("confirmation_status", "unverified")
+            contributor_id = item.get("contributor_id")
+            if (region_id not in regions
+                    or not self.connection.execute(
+                        "SELECT 1 FROM entities WHERE id=?", (entity_id,)
+                    ).fetchone()
+                    or not self.connection.execute(
+                        "SELECT 1 FROM texture_roles WHERE id=?", (role_id,)
+                    ).fetchone()
+                    or status not in ("confirmed", "suggested", "unverified")):
+                raise ValueError("Malformed atlas region entity association.")
+            values = (region_id, entity_id, role_id, usage, status, contributor_id)
+            existing = self.connection.execute(
+                """SELECT region_id,entity_id,role_id,usage_context,
+                          confirmation_status,contributor_id FROM atlas_region_entities
+                   WHERE region_id=? AND entity_id=? AND role_id=? AND usage_context=?""",
+                values[:4],
+            ).fetchone()
+            if existing and tuple(existing) != values:
+                raise ValueError("Atlas region entity association conflicts with existing data.")
+            if not existing:
+                self.connection.execute(
+                    "INSERT INTO atlas_region_entities VALUES(?,?,?,?,?,?)", values,
+                )
+        for identifier in regions:
+            self._refresh_atlas_region_search(self.connection, identifier)
+        incoming_revisions = data.get("atlas_region_revisions", [])
+        if incoming_revisions:
+            for item in incoming_revisions:
+                region_id = item.get("region_id")
+                revision = item.get("revision")
+                payload = item.get("payload")
+                contributor_id = item.get("contributor_id")
+                status = item.get("confirmation_status", "unverified")
+                if (not isinstance(region_id, str) or not region_id
+                        or type(revision) is not int or revision < 1
+                        or not isinstance(payload, dict)
+                        or status not in ("confirmed", "suggested", "unverified")
+                        or (contributor_id is not None and not self.connection.execute(
+                            "SELECT 1 FROM contributors WHERE id=?", (contributor_id,)
+                        ).fetchone())):
+                    raise ValueError("Malformed atlas region revision.")
+                payload_json = _json(_portable(payload))
+                values = (contributor_id, item.get("created_at", ""), payload_json, status)
+                existing = self.connection.execute(
+                    """SELECT contributor_id,created_at,payload_json,confirmation_status
+                       FROM atlas_region_revisions WHERE region_id=? AND revision=?""",
+                    (region_id, revision),
+                ).fetchone()
+                if existing:
+                    if tuple(existing) != values:
+                        raise ValueError("Atlas region revision conflicts with existing history.")
+                    continue
+                self.connection.execute(
+                    """INSERT INTO atlas_region_revisions(
+                           region_id,contributor_id,revision,created_at,payload_json,
+                           confirmation_status
+                       ) VALUES(?,?,?,COALESCE(NULLIF(?,''),CURRENT_TIMESTAMP),?,?)""",
+                    (region_id, contributor_id, revision, values[1], values[2], values[3]),
+                )
+            for identifier in regions:
+                latest = self.connection.execute(
+                    """SELECT COALESCE(MAX(revision),1) FROM atlas_region_revisions
+                       WHERE region_id=?""",
+                    (identifier,),
+                ).fetchone()[0]
+                self.connection.execute(
+                    "UPDATE atlas_regions SET revision=? WHERE id=?", (latest, identifier)
+                )
+        else:
+            for identifier in regions:
+                if not self.connection.execute(
+                    "SELECT 1 FROM atlas_region_revisions WHERE region_id=? LIMIT 1",
+                    (identifier,),
+                ).fetchone():
+                    self._record_atlas_region_revision(self.connection, identifier)
 
     def _search_sql(self, query: str) -> tuple[str, list[Any]]:
         terms = list(dict.fromkeys(term.casefold() for term in TOKEN_RE.findall(query)))
@@ -5396,18 +6412,37 @@ class SQLiteCatalog:
         if self.fts5_available:
             expression = " AND ".join(f'"{term.replace(chr(34), chr(34) * 2)}"*' for term in terms)
             return (
-                "JOIN texture_search s ON s.texture_id=t.id "
-                "WHERE texture_search MATCH ?",
-                [expression],
+                """JOIN (
+                       SELECT texture_id FROM texture_search
+                       WHERE texture_search MATCH ?
+                       UNION
+                       SELECT texture_id FROM atlas_region_search_terms
+                       WHERE region_id IN (
+                           SELECT region_id FROM atlas_region_search_terms
+                           WHERE term IN (""" + ",".join("?" for _ in terms) + """)
+                           GROUP BY region_id
+                           HAVING COUNT(DISTINCT term)=?
+                       )
+                   ) matches ON matches.texture_id=t.id""",
+                [expression, *terms, len(terms)],
             )
         placeholders = ",".join("?" for _ in terms)
         return (
             f"""JOIN (
-                    SELECT texture_id FROM search_terms
-                    WHERE term IN ({placeholders})
-                    GROUP BY texture_id HAVING COUNT(DISTINCT term)=?
+                    SELECT texture_id FROM (
+                        SELECT texture_id FROM search_terms
+                        WHERE term IN ({placeholders})
+                        GROUP BY texture_id HAVING COUNT(DISTINCT term)=?
+                        UNION
+                        SELECT texture_id FROM atlas_region_search_terms
+                        WHERE region_id IN (
+                            SELECT region_id FROM atlas_region_search_terms
+                            WHERE term IN ({placeholders})
+                            GROUP BY region_id HAVING COUNT(DISTINCT term)=?
+                        )
+                    )
                 ) matches ON matches.texture_id=t.id""",
-            [*terms, len(terms)],
+            [*terms, len(terms), *terms, len(terms)],
         )
 
     def search(self, query: str = "", limit: int = 100, offset: int = 0) -> list[dict[str, Any]]:
@@ -5463,7 +6498,7 @@ class SQLiteCatalog:
         params: list[Any] = []
         search_join, search_params = self._search_sql(query)
         from_sql = "FROM textures t JOIN games g ON g.id=t.game_id"
-        if search_join and "WHERE texture_search MATCH ?" in search_join:
+        if search_join.startswith("JOIN texture_search s") and "WHERE texture_search MATCH ?" in search_join:
             from_sql += " " + search_join.split(" WHERE ", 1)[0]
             clauses.append("texture_search MATCH ?")
             params.extend(search_params)
@@ -5497,7 +6532,12 @@ class SQLiteCatalog:
                          )
                          SELECT 1 FROM texture_categories tc
                          JOIN category_tree ct ON ct.id=tc.category_id
-                         WHERE tc.texture_id=t.id)"""
+                         WHERE tc.texture_id=t.id
+                         UNION ALL
+                         SELECT 1 FROM atlas_region_categories rc
+                         JOIN atlas_regions ar ON ar.id=rc.region_id
+                         JOIN category_tree ct ON ct.id=rc.category_id
+                         WHERE ar.texture_id=t.id)"""
                 )
             elif collection_kind == "entity":
                 clauses.append(
@@ -5512,7 +6552,12 @@ class SQLiteCatalog:
                          )
                          SELECT 1 FROM texture_entity_associations a
                          JOIN entity_tree et ON et.id=a.entity_id
-                         WHERE a.texture_id=t.id)"""
+                         WHERE a.texture_id=t.id
+                         UNION ALL
+                         SELECT 1 FROM atlas_region_entities re
+                         JOIN atlas_regions ar ON ar.id=re.region_id
+                         JOIN entity_tree et ON et.id=re.entity_id
+                         WHERE ar.texture_id=t.id)"""
                 )
             elif collection_kind == "role":
                 clauses.append(
@@ -7247,6 +8292,124 @@ class SQLiteCatalog:
                 connection.execute("INSERT INTO texture_entity_associations VALUES(?,?,?,?,?,?,?,?)",
                                    values)
 
+        for row in other.connection.execute("SELECT * FROM atlas_regions ORDER BY id"):
+            target_texture_id = texture(row["texture_id"])
+            values = (
+                target_texture_id, row["image_role"], row["layout_sha256"],
+                row["reference_width"], row["reference_height"], row["x_norm"],
+                row["y_norm"], row["width_norm"], row["height_norm"],
+                row["pixel_x"], row["pixel_y"], row["pixel_width"], row["pixel_height"],
+                _portable(row["name"]), _portable(row["description"]),
+                _portable(row["usage_context"]), row["confirmation_status"],
+                row["layout_status"], row["compatible_layout_hashes_json"],
+                row["tags_json"], row["visible"], contributor(row["contributor_id"]),
+                row["revision"], row["created_at"], row["updated_at"],
+                portable_json(row["metadata_json"]),
+            )
+            existing = connection.execute(
+                """SELECT texture_id,image_role,layout_sha256,reference_width,reference_height,
+                          x_norm,y_norm,width_norm,height_norm,pixel_x,pixel_y,pixel_width,
+                          pixel_height,name,description,usage_context,confirmation_status,
+                          layout_status,compatible_layout_hashes_json,tags_json,visible,
+                          contributor_id,revision,created_at,updated_at,metadata_json
+                   FROM atlas_regions WHERE id=?""",
+                (row["id"],),
+            ).fetchone()
+            if existing:
+                if tuple(existing) != values:
+                    raise ValueError(f"Atlas region metadata conflict: {row['id']}.")
+            else:
+                connection.execute(
+                    f"""INSERT INTO atlas_regions(
+                           id,texture_id,image_role,layout_sha256,reference_width,
+                           reference_height,x_norm,y_norm,width_norm,height_norm,pixel_x,pixel_y,
+                           pixel_width,pixel_height,name,description,usage_context,
+                           confirmation_status,layout_status,compatible_layout_hashes_json,
+                           tags_json,visible,contributor_id,revision,created_at,updated_at,
+                           metadata_json
+                       ) VALUES({','.join('?' for _ in range(1 + len(values)))} )""",
+                    (row["id"], *values),
+                )
+        for row in other.connection.execute("SELECT * FROM atlas_region_categories"):
+            values = (
+                row["region_id"], category_map[row["category_id"]],
+                row["confirmation_status"], contributor(row["contributor_id"]),
+            )
+            existing = connection.execute(
+                """SELECT region_id,category_id,confirmation_status,contributor_id
+                   FROM atlas_region_categories WHERE region_id=? AND category_id=?""",
+                values[:2],
+            ).fetchone()
+            if existing and tuple(existing) != values:
+                raise ValueError("Atlas region category conflict.")
+            if not existing:
+                connection.execute(
+                    "INSERT INTO atlas_region_categories VALUES(?,?,?,?)", values,
+                )
+        for row in other.connection.execute("SELECT * FROM atlas_region_entities"):
+            entity_id = entity_map.get(row["entity_id"])
+            if entity_id is None:
+                continue
+            values = (
+                row["region_id"], entity_id,
+                vocabulary_maps["texture_roles"][row["role_id"]],
+                _portable(row["usage_context"]), row["confirmation_status"],
+                contributor(row["contributor_id"]),
+            )
+            existing = connection.execute(
+                """SELECT region_id,entity_id,role_id,usage_context,
+                          confirmation_status,contributor_id FROM atlas_region_entities
+                   WHERE region_id=? AND entity_id=? AND role_id=? AND usage_context=?""",
+                values[:4],
+            ).fetchone()
+            if existing and tuple(existing) != values:
+                raise ValueError("Atlas region entity association conflict.")
+            if not existing:
+                connection.execute(
+                    "INSERT INTO atlas_region_entities VALUES(?,?,?,?,?,?)", values,
+                )
+        for row in other.connection.execute("SELECT id FROM atlas_regions"):
+            self._refresh_atlas_region_search(connection, row["id"])
+        for row in other.connection.execute(
+            "SELECT * FROM atlas_region_revisions ORDER BY region_id,revision,id"
+        ):
+            payload = portable_json(row["payload_json"])
+            contributor_id = contributor(row["contributor_id"])
+            revision = row["revision"]
+            existing = connection.execute(
+                """SELECT contributor_id,created_at,payload_json,confirmation_status
+                   FROM atlas_region_revisions WHERE region_id=? AND revision=?""",
+                (row["region_id"], revision),
+            ).fetchone()
+            values = (
+                contributor_id, row["created_at"], payload, row["confirmation_status"],
+            )
+            if existing and tuple(existing) != values:
+                revision = connection.execute(
+                    """SELECT COALESCE(MAX(revision),0)+1 FROM atlas_region_revisions
+                       WHERE region_id=?""",
+                    (row["region_id"],),
+                ).fetchone()[0]
+                existing = None
+            if existing is None:
+                connection.execute(
+                    """INSERT INTO atlas_region_revisions(
+                           region_id,contributor_id,revision,created_at,payload_json,
+                           confirmation_status
+                       ) VALUES(?,?,?,?,?,?)""",
+                    (row["region_id"], contributor_id, revision, row["created_at"],
+                     payload, row["confirmation_status"]),
+                )
+        for row in connection.execute("SELECT id FROM atlas_regions"):
+            latest = connection.execute(
+                """SELECT COALESCE(MAX(revision),1) FROM atlas_region_revisions
+                   WHERE region_id=?""",
+                (row["id"],),
+            ).fetchone()[0]
+            connection.execute(
+                "UPDATE atlas_regions SET revision=? WHERE id=?", (latest, row["id"])
+            )
+
         for row in other.connection.execute("SELECT * FROM entity_revisions ORDER BY revision,id"):
             entity_id = entity_map.get(row["entity_id"])
             if entity_id is None:
@@ -7805,10 +8968,14 @@ class SQLiteCatalog:
                                    SELECT id FROM related"""
                             )
                         conditions.append(
-                            """t.id IN (
+                            """(t.id IN (
                                    SELECT texture_id FROM texture_entity_associations
                                    WHERE entity_id IN (SELECT id FROM subset_entities)
-                               )"""
+                               ) OR t.id IN (
+                                   SELECT r.texture_id FROM atlas_regions r
+                                   JOIN atlas_region_entities re ON re.region_id=r.id
+                                   WHERE re.entity_id IN (SELECT id FROM subset_entities)
+                               ))"""
                         )
                     if game_identities:
                         choices = []
@@ -7848,6 +9015,10 @@ class SQLiteCatalog:
                             )""",
                         parameters,
                     )
+                    connection.execute(
+                        """DELETE FROM atlas_region_revisions
+                           WHERE region_id NOT IN (SELECT id FROM atlas_regions)"""
+                    )
                     if subset.fts5_available:
                         connection.execute(
                             "DELETE FROM texture_search WHERE texture_id NOT IN "
@@ -7866,6 +9037,8 @@ class SQLiteCatalog:
                                UNION
                                SELECT entity_id FROM texture_entity_associations
                                UNION
+                               SELECT entity_id FROM atlas_region_entities
+                               UNION
                                SELECT r.target_entity_id
                                FROM entity_relationships r JOIN linked
                                  ON r.source_entity_id=linked.id
@@ -7882,6 +9055,7 @@ class SQLiteCatalog:
                                SELECT id FROM categories WHERE is_custom=0
                                UNION SELECT category_id FROM texture_categories
                                UNION SELECT category_id FROM entity_categories
+                               UNION SELECT category_id FROM atlas_region_categories
                                UNION SELECT c.parent_id FROM categories c
                                  JOIN retained r ON r.id=c.id WHERE c.parent_id IS NOT NULL
                            ) INSERT OR IGNORE INTO subset_categories SELECT id FROM retained"""
@@ -7904,7 +9078,9 @@ class SQLiteCatalog:
                         raise ValueError("Cannot safely export a cyclic category hierarchy.")
                     for table, referenced in (
                         ("entity_types", "SELECT entity_type_id FROM entities"),
-                        ("texture_roles", "SELECT role_id FROM texture_entity_associations"),
+                        ("texture_roles",
+                         "SELECT role_id FROM texture_entity_associations "
+                         "UNION SELECT role_id FROM atlas_region_entities"),
                         ("entity_relation_types", "SELECT relation_type FROM entity_relationships"),
                     ):
                         key = "name" if table == "entity_relation_types" else "id"
@@ -7937,7 +9113,19 @@ class SQLiteCatalog:
                             WHERE texture_entity_associations.contributor_id=contributors.id)
                            AND NOT EXISTS
                            (SELECT 1 FROM texture_categories
-                            WHERE texture_categories.contributor_id=contributors.id)"""
+                            WHERE texture_categories.contributor_id=contributors.id)
+                           AND NOT EXISTS
+                           (SELECT 1 FROM atlas_regions
+                            WHERE atlas_regions.contributor_id=contributors.id)
+                           AND NOT EXISTS
+                           (SELECT 1 FROM atlas_region_entities
+                            WHERE atlas_region_entities.contributor_id=contributors.id)
+                           AND NOT EXISTS
+                           (SELECT 1 FROM atlas_region_categories
+                            WHERE atlas_region_categories.contributor_id=contributors.id)
+                           AND NOT EXISTS
+                           (SELECT 1 FROM atlas_region_revisions
+                            WHERE atlas_region_revisions.contributor_id=contributors.id)"""
                     )
                     if connection.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                         raise sqlite3.DatabaseError("Filtered export failed integrity check.")
@@ -8191,6 +9379,10 @@ class SQLiteCatalog:
                            UNION SELECT contributor_id FROM entities
                            UNION SELECT contributor_id FROM texture_entity_associations
                            UNION SELECT contributor_id FROM texture_categories
+                           UNION SELECT contributor_id FROM atlas_regions
+                           UNION SELECT contributor_id FROM atlas_region_entities
+                           UNION SELECT contributor_id FROM atlas_region_categories
+                           UNION SELECT contributor_id FROM atlas_region_revisions
                        ) ORDER BY id"""
                 )
                 for index, contributor in enumerate(contributors):
@@ -8295,6 +9487,46 @@ class SQLiteCatalog:
                     """SELECT entity_id,contributor_id,revision,created_at,
                               payload_json,confirmation_status
                        FROM entity_revisions ORDER BY entity_id,revision""",
+                    json_fields=("payload_json",),
+                    renamed_json_fields={"payload_json": "payload"},
+                )
+                stream.write('], "atlas_regions": [')
+                self._write_manifest_rows(
+                    stream,
+                    "atlas_regions",
+                    """SELECT id,texture_id,image_role,layout_sha256,reference_width,
+                              reference_height,x_norm,y_norm,width_norm,height_norm,
+                              pixel_x,pixel_y,pixel_width,pixel_height,name,description,
+                              usage_context,confirmation_status,layout_status,
+                              compatible_layout_hashes_json,tags_json,visible,contributor_id,
+                              revision,created_at,updated_at,metadata_json
+                       FROM atlas_regions ORDER BY texture_id,id""",
+                    json_fields=(
+                        "compatible_layout_hashes_json", "tags_json", "metadata_json",
+                    ),
+                    renamed_json_fields={
+                        "compatible_layout_hashes_json": "compatible_layout_hashes",
+                    },
+                )
+                stream.write('], "atlas_region_entities": [')
+                self._write_manifest_rows(
+                    stream, "atlas_region_entities",
+                    """SELECT region_id,entity_id,role_id,usage_context,
+                              confirmation_status,contributor_id
+                       FROM atlas_region_entities ORDER BY region_id,entity_id,role_id""",
+                )
+                stream.write('], "atlas_region_categories": [')
+                self._write_manifest_rows(
+                    stream, "atlas_region_categories",
+                    """SELECT region_id,category_id,confirmation_status,contributor_id
+                       FROM atlas_region_categories ORDER BY region_id,category_id""",
+                )
+                stream.write('], "atlas_region_revisions": [')
+                self._write_manifest_rows(
+                    stream, "atlas_region_revisions",
+                    """SELECT region_id,contributor_id,revision,created_at,payload_json,
+                              confirmation_status
+                       FROM atlas_region_revisions ORDER BY region_id,revision""",
                     json_fields=("payload_json",),
                     renamed_json_fields={"payload_json": "payload"},
                 )

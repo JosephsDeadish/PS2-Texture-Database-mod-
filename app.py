@@ -33,6 +33,7 @@ from game_identity import (
 )
 from database import SCHEMA_VERSION, SQLiteCatalog, migrate_legacy_catalog
 from image_fingerprints import fingerprint_file
+from image_decoding import decode_image_bytes
 
 try:
     import tkinter as tk
@@ -41,6 +42,9 @@ except ModuleNotFoundError as error:
     if error.name != "tkinter":
         raise
     tk = ttk = filedialog = messagebox = simpledialog = None
+
+if tk is not None:
+    from texture_inspector import AtlasAnnotationWindow, TextureInspectorWindow
 
 
 SUPPORTED_EXTENSIONS = {
@@ -235,23 +239,23 @@ def image_metadata(path: str | Path) -> dict[str, int | bool | None]:
 
 
 def _decode_preview_bytes(data: bytes, size: int) -> tuple[bytes, dict[str, Any]]:
-    with Image.open(
-        io.BytesIO(data),
-        formats=("PNG", "GIF", "DDS", "JPEG", "BMP", "TGA", "WEBP"),
-    ) as source:
-        width, height = source.size
-        if not width or not height or width * height > MAX_THUMBNAIL_PIXELS:
-            raise ValueError("Preview skipped (image dimensions are too large).")
+    try:
+        source, metadata = decode_image_bytes(data)
+    except ValueError as error:
+        if "pixel inspection limit" in str(error):
+            raise ValueError("Preview skipped (image dimensions are too large).") from error
+        raise
+    try:
         source.thumbnail((size, size))
-        with source.convert("RGBA") as thumbnail:
-            metadata = {
-                "width": width,
-                "height": height,
-                "alpha": thumbnail.getextrema()[3][0] < 255,
-            }
-            output = io.BytesIO()
-            thumbnail.save(output, format="PNG")
-            return base64.b64encode(output.getvalue()), metadata
+        output = io.BytesIO()
+        source.save(output, format="PNG")
+        return base64.b64encode(output.getvalue()), {
+            "width": metadata["width"],
+            "height": metadata["height"],
+            "alpha": metadata["alpha"],
+        }
+    finally:
+        source.close()
 
 
 def _clean_entry(raw: dict[str, Any]) -> dict[str, Any]:
@@ -2557,6 +2561,14 @@ class TextureDatabaseApp:
         self._set_preview_canvas_text(
             self._detail_preview_canvas, "Select a texture for a local preview."
         )
+        inspection_controls = ttk.Frame(right)
+        inspection_controls.pack(fill="x", pady=(0, 8))
+        ttk.Button(
+            inspection_controls, text="Inspect image", command=self.show_texture_inspector,
+        ).pack(side="left")
+        ttk.Button(
+            inspection_controls, text="Atlas regions", command=self.show_atlas_annotations,
+        ).pack(side="left", padx=(6, 0))
         classification = ttk.LabelFrame(right, text="Classification and usage", padding=6)
         classification.pack(fill="x", pady=(0, 8))
         self._detail_classification = tk.StringVar(value="No categories or entity associations.")
@@ -6756,6 +6768,22 @@ class TextureDatabaseApp:
                 self.clear_details()
                 self.refresh()
                 return
+            if _action == "atlas region":
+                try:
+                    database.restore_atlas_region_state(
+                        before["region_id"],
+                        before["state"],
+                        expected_state=after["state"],
+                    )
+                except (ValueError, sqlite3.Error) as error:
+                    history.append((_action, texture_id, before, after))
+                    messagebox.showerror("Could not undo atlas region", str(error), parent=self.root)
+                    return
+                self._sqlite_redo_history.append((_action, texture_id, before, after))
+                self._sqlite_dirty = True
+                self.clear_details()
+                self.refresh()
+                return
             if _action == "sqlite delta":
                 token = before["token"]
                 try:
@@ -6873,7 +6901,13 @@ class TextureDatabaseApp:
             return
         action = history.pop()
         try:
-            if action[0] == "sqlite documentation":
+            if action[0] == "atlas region":
+                database.restore_atlas_region_state(
+                    action[2]["region_id"],
+                    action[3]["state"],
+                    expected_state=action[2]["state"],
+                )
+            elif action[0] == "sqlite documentation":
                 database.apply_documentation_undo(action[2]["token"], undo=False)
             else:
                 database.apply_undo_capture(action[2]["token"], undo=False)
@@ -9761,6 +9795,95 @@ class TextureDatabaseApp:
             table.selection_set(first)
             show_selection()
         search.focus_set()
+
+    def _available_inspection_versions(self) -> tuple[SQLiteCatalog, str, list[dict[str, Any]]] | None:
+        database = self._active_sqlite_catalog()
+        texture_id = self._detail_id
+        if database is None or texture_id is None:
+            messagebox.showinfo(
+                "SQLite catalog required",
+                "Image inspection requires an open SQLite catalog and selected texture.",
+                parent=self.root,
+            )
+            return None
+        versions = [item for item in database.file_versions(texture_id) if item["available"]]
+        versions.sort(key=lambda item: (
+            not item["is_preferred"],
+            {"original": 0, "replacement": 1, "unknown": 2}.get(item["classification"], 3),
+            item["local_path"].casefold(),
+        ))
+        if not versions:
+            messagebox.showinfo(
+                "No local image versions",
+                "No available local image versions are linked to this texture.",
+                parent=self.root,
+            )
+            return None
+        return database, texture_id, versions
+
+    def show_texture_inspector(self) -> None:
+        if not self._confirm_detail_draft():
+            return
+        available = self._available_inspection_versions()
+        if available is None:
+            return
+        database, texture_id, versions = available
+        TextureInspectorWindow(
+            self.root,
+            versions,
+            on_annotate=lambda version: self._show_atlas_annotations(
+                database, texture_id, version,
+            ),
+        )
+
+    def show_atlas_annotations(self) -> None:
+        if not self._confirm_detail_draft():
+            return
+        available = self._available_inspection_versions()
+        if available is None:
+            return
+        database, texture_id, versions = available
+        version = next((item for item in versions if item["is_preferred"]), versions[0])
+        self._show_atlas_annotations(database, texture_id, version)
+
+    def _show_atlas_annotations(
+        self,
+        database: SQLiteCatalog,
+        texture_id: str,
+        version: dict[str, Any],
+    ) -> None:
+        matches = database.search_atlas_regions(
+            self.search_var.get(), texture_id=texture_id, limit=1,
+        )
+        highlight = matches[0]["id"] if matches else None
+        AtlasAnnotationWindow(
+            self.root,
+            database,
+            texture_id,
+            version,
+            on_change=self._push_atlas_region_change,
+            highlight_region_id=highlight,
+        )
+
+    def _push_atlas_region_change(
+        self,
+        region_id: str,
+        before: dict[str, Any] | None,
+        after: dict[str, Any] | None,
+    ) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None or before == after:
+            return
+        self._sqlite_undo_history.append(
+            ("atlas region", "Atlas region", {"region_id": region_id, "state": before},
+             {"state": after})
+        )
+        for action in self._sqlite_redo_history:
+            self._discard_sqlite_history_action(database, action)
+        self._sqlite_redo_history.clear()
+        while len(self._sqlite_undo_history) > 50:
+            self._discard_sqlite_history_action(database, self._sqlite_undo_history.pop(0))
+        self._sqlite_dirty = True
 
     def show_local_file_versions(self) -> None:
         if not self._confirm_detail_draft():
