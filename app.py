@@ -7540,14 +7540,25 @@ class TextureDatabaseApp:
 
         def show(_event: Any = None) -> None:
             if widget._tooltip_after_id is not None:
-                widget.after_cancel(widget._tooltip_after_id)
-            widget._tooltip_after_id = widget.after(
-                550, lambda: self._show_tooltip(widget, text)
+                try:
+                    widget.after_cancel(widget._tooltip_after_id)
+                except tk.TclError:
+                    pass
+
+            def show_tooltip() -> None:
+                widget._tooltip_after_id = None
+                self._show_tooltip(widget, text)
+
+            widget._tooltip_after_id = _schedule_owned_callback(
+                widget, 550, show_tooltip
             )
 
         def hide(_event: Any = None) -> None:
             if widget._tooltip_after_id is not None:
-                widget.after_cancel(widget._tooltip_after_id)
+                try:
+                    widget.after_cancel(widget._tooltip_after_id)
+                except tk.TclError:
+                    pass
                 widget._tooltip_after_id = None
             if widget._tooltip_window is not None:
                 tooltip_windows = getattr(self, "_tooltip_windows", set())

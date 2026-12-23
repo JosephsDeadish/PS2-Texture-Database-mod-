@@ -1464,9 +1464,14 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         callbacks_run = []
         for _ in range(5):
             dialog = app.tk.Toplevel(self.root)
+            tooltip_target = app.ttk.Button(dialog, text="Tooltip target")
+            tooltip_target.pack()
+            self.window._attach_tooltip(tooltip_target, "Pending tooltip")
+            tooltip_target.event_generate("<Enter>")
             app._schedule_owned_callback(
                 dialog, 5, lambda: callbacks_run.append("destroyed dialog callback"),
             )
+            tooltip_target.destroy()
             dialog.destroy()
         finished = app.tk.BooleanVar(master=self.root, value=False)
         app._schedule_owned_callback(self.root, 30, lambda: finished.set(True))
