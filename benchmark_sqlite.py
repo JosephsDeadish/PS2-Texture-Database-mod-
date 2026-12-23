@@ -9,7 +9,9 @@ import io
 import json
 import queue
 import math
+import os
 import shutil
+import sqlite3
 import threading
 import tempfile
 import time
@@ -106,6 +108,172 @@ def synthetic_records(count: int):
             "width": 256,
             "height": 256,
         }
+
+
+def prepare_workflow_catalog(filename: Path, count: int) -> dict[str, object]:
+    """Create a reusable synthetic catalog; never replace an existing file."""
+    if count < 1:
+        raise ValueError("record count must be positive")
+    if filename.exists():
+        raise FileExistsError(filename)
+    filename.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=filename.parent, prefix=".benchmark-") as directory:
+        staged = Path(directory) / "catalog.ps2tdb"
+
+        def records():
+            for index, record in enumerate(synthetic_records(count)):
+                game = index % 1000
+                record["game_serial"] = f"SLUS-{game:05d}"
+                record["folder"] = f"Collection {index % 20}"
+                yield record
+
+        started = time.perf_counter()
+        with SQLiteCatalog(staged) as catalog:
+            imported = catalog.import_records(records())
+            entity = catalog.create_entity("Benchmark entity", "Object")
+            for index in range(min(count, 100)):
+                catalog.associate_texture(f"benchmark-{index:08d}", entity)
+        # Hard-link publication refuses to overwrite a file created concurrently.
+        os.link(staged, filename)
+        return {
+            "measurement": "synthetic catalog creation",
+            "records": imported,
+            "seconds": round(time.perf_counter() - started, 3),
+            "catalog_bytes": filename.stat().st_size,
+        }
+
+
+def run_workflow_benchmark(filename: Path, *, gui: bool = False) -> dict[str, object]:
+    """Measure operations on a private working copy of a prebuilt catalog."""
+    import app
+
+    source = filename.expanduser().resolve()
+    if not source.is_file():
+        raise FileNotFoundError(source)
+    result: dict[str, object] = {
+        "measurement": "synthetic Tk workflow" if gui else "synthetic database-only workflow",
+        "source_catalog_bytes": source.stat().st_size,
+        "operations_seconds": {},
+    }
+    times = result["operations_seconds"]
+    assert isinstance(times, dict)
+
+    def measure(name, operation):
+        started = time.perf_counter()
+        value = operation()
+        times[name] = round(time.perf_counter() - started, 6)
+        return value
+
+    rss_before = _current_rss_bytes()
+    with tempfile.TemporaryDirectory(prefix="ps2tdb-workflow-benchmark-") as directory:
+        path = Path(directory) / "working.ps2tdb"
+        with _ResourceSampler() as sampler:
+            if gui:
+                root = app.tk.Tk()
+                root.withdraw()
+                window = app.TextureDatabaseApp(root)
+                try:
+                    def open_catalog():
+                        window._install_working_database(source)
+                        window.database_path = source
+                        window.refresh()
+                        root.update()
+
+                    measure("open_and_first_page", open_catalog)
+                    database = window.sqlite_catalog
+                    result["records"] = database.table_count("textures")
+                    window.view_mode = "gallery"
+                    measure("gallery_first_page", lambda: (window.refresh(), root.update()))
+                    window.current_page = 2
+                    measure("gallery_next_page", lambda: (window.refresh(), root.update()))
+                    window.view_mode = "table"
+                    window.current_page = max(1, result["records"] // window.page_size)
+                    measure("deep_page", lambda: (window.refresh(), root.update()))
+                    measure("universal_search", lambda: database.universal_search(
+                        "scenery", limit=50, offset=0
+                    ))
+                    entity = database.search_entities("Benchmark", limit=1)[0][0]["id"]
+                    measure("entity_textures", lambda: database.query_entity_textures(entity))
+                    measure("virtual_folder", lambda: database.query_page(
+                        virtual_collection=("folder", "Collection 0")
+                    ))
+                    measure("individual_edit", lambda: database.update_texture_fields(
+                        "benchmark-00000000", {"description": "Edited benchmark"}
+                    ))
+                    window._selected_texture_ids = {
+                        f"benchmark-{index:08d}" for index in range(min(100, result["records"]))
+                    }
+
+                    def bulk_edit():
+                        token = window._capture_bulk_selection(("description",))
+                        database.update_textures_fields(
+                            database.undo_capture_texture_ids(token),
+                            {"description": "Bulk edited benchmark"},
+                        )
+                        window._push_sqlite_delta("Benchmark", token)
+
+                    measure("bulk_select_and_edit_100", bulk_edit)
+                    # Measure a queued callback delayed by a synchronous refresh.
+                    delays = []
+                    start = time.perf_counter()
+                    root.after(1, lambda: delays.append(time.perf_counter() - start))
+                    window.refresh()
+                    root.update()
+                    result["refresh_callback_delay_seconds"] = round(delays[0], 6) if delays else None
+                    measure("save", lambda: window._save_working_database(path))
+                    measure("switch_and_reopen", open_catalog)
+                finally:
+                    root.destroy()
+            else:
+                def open_catalog():
+                    with sqlite3.connect(source.as_uri() + "?mode=ro", uri=True) as original:
+                        with sqlite3.connect(path) as destination:
+                            original.backup(destination)
+                    return SQLiteCatalog(path)
+
+                database = measure("open_working_copy", open_catalog)
+                try:
+                    result["records"] = database.table_count("textures")
+                    measure("first_page", lambda: database.query_page(limit=100))
+                    measure("deep_page", lambda: database.query_page(
+                        limit=100, offset=max(0, result["records"] - 100)
+                    ))
+                    measure("universal_search", lambda: database.universal_search(
+                        "scenery", limit=50, offset=0
+                    ))
+                    entity = database.search_entities("Benchmark", limit=1)[0][0]["id"]
+                    measure("entity_textures", lambda: database.query_entity_textures(entity))
+                    measure("virtual_folder", lambda: database.query_page(
+                        virtual_collection=("folder", "Collection 0")
+                    ))
+                    measure("individual_edit", lambda: database.update_texture_fields(
+                        "benchmark-00000000", {"description": "Edited benchmark"}
+                    ))
+                    def bulk_edit():
+                        token = database.create_undo_capture(
+                            ("description",), texture_ids=(
+                                f"benchmark-{index:08d}"
+                                for index in range(min(100, result["records"]))
+                            )
+                        )
+                        database.update_textures_fields(
+                            database.undo_capture_texture_ids(token),
+                            {"description": "Bulk edited benchmark"},
+                        )
+                        database.discard_undo_capture(token)
+
+                    measure("bulk_select_and_edit_100", bulk_edit)
+                    measure("save_copy", lambda: database.backup_to(
+                        Path(directory) / "saved.ps2tdb"
+                    ))
+                finally:
+                    database.close()
+        result["rss_before_bytes"] = rss_before
+        result["peak_rss_bytes"] = sampler.peak_rss
+        result["incremental_peak_rss_bytes"] = (
+            max(0, sampler.peak_rss - rss_before) if rss_before is not None else None
+        )
+    return result
 
 
 def _manifest_benchmark_records(count: int):
@@ -649,7 +817,22 @@ if __name__ == "__main__":
     parser.add_argument("--fingerprint-records", type=int, default=0)
     parser.add_argument("--fingerprint-generation-sample", type=int, default=0)
     parser.add_argument("--manifest-export-records", type=int, default=0)
+    parser.add_argument("--prepare-workflow-catalog", type=Path)
+    parser.add_argument("--workflow-catalog", type=Path)
+    parser.add_argument("--workflow-gui", action="store_true")
     arguments = parser.parse_args()
+    if arguments.prepare_workflow_catalog and arguments.workflow_catalog:
+        parser.error("Choose dataset preparation or workflow measurement, not both.")
+    if arguments.prepare_workflow_catalog:
+        print(json.dumps(prepare_workflow_catalog(
+            arguments.prepare_workflow_catalog, arguments.records
+        ), indent=2))
+        raise SystemExit
+    if arguments.workflow_catalog:
+        print(json.dumps(run_workflow_benchmark(
+            arguments.workflow_catalog, gui=arguments.workflow_gui
+        ), indent=2))
+        raise SystemExit
     result: dict[str, object] = {"import_and_search": run(arguments.records)}
     if arguments.recognition_records:
         result["recognition"] = run_recognition(arguments.recognition_records)

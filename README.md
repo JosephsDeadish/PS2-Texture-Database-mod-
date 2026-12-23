@@ -143,6 +143,16 @@ and should not be attributed to an application change. These are small-catalog
 measurements, not a million-record or production performance claim. Run
 `python benchmark_sqlite.py --records 10000` to repeat the benchmark.
 
+For repeatable workflow measurements, prepare a synthetic catalog separately:
+`python benchmark_sqlite.py --records 100000 --prepare-workflow-catalog /path/to/benchmark.ps2tdb`.
+The command refuses to overwrite an existing file. Reuse it with
+`python benchmark_sqlite.py --workflow-catalog /path/to/benchmark.ps2tdb`,
+or add `--workflow-gui` to measure Tk workflows with a display. Operations
+use a temporary working copy, leaving the prepared catalog unchanged. Results
+distinguish process RSS from Python allocations; the Tk callback delay measures
+one synchronous refresh, not general responsiveness. The generated data and
+its small sample of entity associations are synthetic, not a real PCSX2 catalog.
+
 ## Local image fingerprints and reverse search
 
 Use **Browse → Generate missing fingerprints** to index selected textures, a

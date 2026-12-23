@@ -1535,7 +1535,15 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
                 for index in range(3)
             ])
 
+        original_init = TextureCatalog.__init__
+
+        def reject_nonempty_catalog(instance, textures=(), folders=()):
+            if textures != () or folders != ():
+                raise AssertionError("legacy catalog materialization")
+            original_init(instance)
+
         with (
+            patch.object(TextureCatalog, "__init__", reject_nonempty_catalog),
             patch.object(TextureCatalog, "load", side_effect=AssertionError("legacy load")),
             patch.object(TextureCatalog, "search", side_effect=AssertionError("legacy search")),
             patch.object(self.window, "_catalog_snapshot",
@@ -1552,6 +1560,11 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             self.window.current_page = 3
             self.window.refresh()
             self.assertEqual(len(self.window.table.get_children()), 1)
+            self.window.view_mode = "gallery"
+            self.window.refresh()
+            self.assertLessEqual(len(self.window._gallery_visible_ids), app.MAX_GALLERY_ITEMS)
+            self.window.view_mode = "table"
+            self.window.refresh()
             self.window.search_var.set("GUI Test Game")
             self.window.select_all_matching()
             database = self.window.sqlite_catalog
@@ -1819,6 +1832,8 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         with (
             patch.object(app.filedialog, "askopenfilename", return_value=str(source)),
             patch.object(self.window, "_show_database_comparison") as show_comparison,
+            patch.object(TextureCatalog, "__init__",
+                         side_effect=AssertionError("legacy catalog materialization")),
             patch.object(TextureCatalog, "load", side_effect=AssertionError("full load used")),
             patch.object(
                 self.window, "_load_catalog_contribution",
@@ -1847,6 +1862,8 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             patch.object(self.window.root, "wait_window"),
             patch.object(app.messagebox, "askyesno", return_value=True),
             patch.object(app.messagebox, "showinfo"),
+            patch.object(TextureCatalog, "__init__",
+                         side_effect=AssertionError("legacy catalog materialization")),
             patch.object(TextureCatalog, "load", side_effect=AssertionError("full load used")),
             patch.object(TextureCatalog, "save", side_effect=AssertionError("catalog rebuild used")),
             patch.object(
