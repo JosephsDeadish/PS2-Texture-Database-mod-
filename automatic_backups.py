@@ -97,7 +97,7 @@ def save_backup_settings(filename: str | Path, settings: BackupSettings) -> None
             pass
 
 
-def _verified_backups(directory: Path) -> list[Path]:
+def _verified_backups(directory: Path) -> list[tuple[int, Path, int]]:
     candidates: list[tuple[int, Path]] = []
     for path in directory.glob("ps2tdb-auto-*.ps2tdb"):
         try:
@@ -108,7 +108,7 @@ def _verified_backups(directory: Path) -> list[Path]:
         except (OSError, ValueError, RuntimeError, sqlite3.Error):
             continue
         candidates.append((stat.st_mtime_ns, path, stat.st_size))
-    candidates.sort(reverse=True)
+    candidates.sort(key=lambda candidate: (candidate[0], candidate[1].name), reverse=True)
     return candidates
 
 

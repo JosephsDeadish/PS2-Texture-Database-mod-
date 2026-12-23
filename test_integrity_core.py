@@ -141,6 +141,27 @@ class SQLiteCatalogIntegrityTests(unittest.TestCase):
         self.assertEqual(report["missing_files"]["examples"], [])
         self.assertEqual(report["integrity_check"]["errors"], [])
 
+    def test_integrity_report_detects_hierarchical_entity_cycles(self):
+        with SQLiteCatalog(self.database_path) as catalog:
+            first = catalog.create_entity("First")
+            second = catalog.create_entity("Second")
+            relation = catalog.connection.execute(
+                "SELECT name FROM entity_relation_types WHERE hierarchical=1 LIMIT 1"
+            ).fetchone()["name"]
+            catalog.connection.executemany(
+                """INSERT INTO entity_relationships(
+                       source_entity_id,target_entity_id,relation_type,metadata_json
+                   ) VALUES(?,?,?,'{}')""",
+                ((first, second, relation), (second, first, relation)),
+            )
+            catalog.connection.commit()
+
+            report = catalog.integrity_report(max_examples=10)
+
+        cycles = report["domain_checks"]["hierarchical_entity_cycles"]
+        self.assertEqual(cycles["count"], 2)
+        self.assertEqual(set(cycles["examples"]), {first, second})
+
     def test_restore_validates_and_atomically_replaces_destination(self):
         backup_path = self.root / "backup.sqlite"
         destination = self.root / "restored.sqlite"

@@ -1539,6 +1539,7 @@ class TextureDatabaseApp:
         self._pending_recovery_journals: list[tuple[Path, dict[str, Any]]] = []
         self._recovery_scan_errors: list[str] = []
         self._recovery_dialog: Any = None
+        self._recovery_detection_after: str | None = None
         self._backup_settings_path = _title_mapping_config_path().with_name(
             "automatic-backups.json"
         )
@@ -1575,7 +1576,7 @@ class TextureDatabaseApp:
         self._saved_catalog_snapshot = self._catalog_snapshot()
         self.refresh()
         self._schedule_automatic_backup_check()
-        self.root.after(100, self._detect_startup_recovery)
+        self._schedule_recovery_detection(100)
 
     def _active_sqlite_catalog(self) -> SQLiteCatalog | None:
         if getattr(self, "_sqlite_compat_override", False):
@@ -1597,6 +1598,12 @@ class TextureDatabaseApp:
             except tk.TclError:
                 pass
             self._backup_timer = None
+        if self._recovery_detection_after is not None:
+            try:
+                self.root.after_cancel(self._recovery_detection_after)
+            except tk.TclError:
+                pass
+            self._recovery_detection_after = None
         for coverage_state in self._coverage_queries:
             coverage_state["closed"] = True
             if coverage_state.get("poll_after") is not None:
@@ -5573,7 +5580,21 @@ class TextureDatabaseApp:
         _write_recovery_root_index(self._recovery_roots_path, entries)
         self._recovery_roots = entries
 
+    def _schedule_recovery_detection(self, delay_ms: int) -> None:
+        if self._recovery_detection_after is not None:
+            try:
+                self.root.after_cancel(self._recovery_detection_after)
+            except tk.TclError:
+                pass
+        try:
+            self._recovery_detection_after = self.root.after(
+                delay_ms, self._detect_startup_recovery
+            )
+        except tk.TclError:
+            self._recovery_detection_after = None
+
     def _detect_startup_recovery(self) -> None:
+        self._recovery_detection_after = None
         current_database = (
             str(self.database_path.resolve())
             if self.database_path and self.database_path.exists() else ""
@@ -9708,7 +9729,7 @@ class TextureDatabaseApp:
         self._saved_catalog_snapshot = self._catalog_snapshot()
         self._detail_id = None
         self.refresh()
-        self.root.after(50, self._detect_startup_recovery)
+        self._schedule_recovery_detection(50)
 
     def save_database(self) -> bool:
         if not self._confirm_detail_draft():

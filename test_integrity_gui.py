@@ -172,6 +172,9 @@ class BackgroundShutdownTests(unittest.TestCase):
                 "root": str(operation_root),
                 "database": str(opened_database),
             }]
+            diagnostics = self.window._recovery_journal_diagnostics(opened_database)
+            self.assertEqual(diagnostics["pending_count"], 1)
+            self.assertEqual(diagnostics["malformed_count"], 1)
             self.window._detect_startup_recovery()
             self.assertEqual(len(self.window._pending_recovery_journals), 1)
             self.assertEqual(len(self.window._recovery_scan_errors), 1)
