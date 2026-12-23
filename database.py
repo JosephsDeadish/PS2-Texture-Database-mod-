@@ -7681,18 +7681,21 @@ class SQLiteCatalog:
                 (name.strip(), int(hierarchical), int(bool(item.get("is_custom", True)))),
             )
 
+        def entity_game_identity(item: dict[str, Any]) -> dict[str, Any]:
+            return _clean_record({
+                "game": item["title"], "game_serial": item.get("disc_serial", ""),
+                "executable_crc": item.get("executable_crc", ""),
+                "region": item.get("region", ""), "revision": item.get("revision", ""),
+                "file_name": "entity-context.png",
+            })
+
         for item in data.get("entity_games", []):
             source_id = item.get("entity_id")
             title = item.get("title")
             if (not isinstance(source_id, str) or not source_id
                     or not isinstance(title, str) or not title.strip()):
                 raise ValueError("Malformed entity game association.")
-            raw_game = _clean_record({
-                "game": title, "game_serial": item.get("disc_serial", ""),
-                "executable_crc": item.get("executable_crc", ""),
-                "region": item.get("region", ""), "revision": item.get("revision", ""),
-                "file_name": "entity-context.png",
-            })
+            raw_game = entity_game_identity(item)
             game_id = self._game_id(raw_game)
             self.connection.execute(
                 """INSERT OR IGNORE INTO games(
@@ -7705,7 +7708,6 @@ class SQLiteCatalog:
                 "INSERT OR IGNORE INTO game_titles(game_id,title,normalized_title) VALUES(?,?,?)",
                 (game_id, raw_game["game"], raw_game["game"].casefold()),
             )
-            item["_resolved_game_id"] = game_id
 
         for item in data.get("entities", []):
             source_id, name, entity_type = item.get("id"), item.get("name"), item.get("entity_type")
@@ -7774,7 +7776,7 @@ class SQLiteCatalog:
                 raise ValueError("Entity game association refers to an unknown entity.")
             self.connection.execute(
                 "INSERT OR IGNORE INTO entity_games(entity_id,game_id) VALUES(?,?)",
-                (item["entity_id"], item["_resolved_game_id"]),
+                (item["entity_id"], self._game_id(entity_game_identity(item))),
             )
 
         for item in data.get("entity_categories", []):
