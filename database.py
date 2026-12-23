@@ -1012,29 +1012,6 @@ class SQLiteCatalog:
             else:
                 self.connection.commit()
 
-    @contextmanager
-    def _read_snapshot(self) -> Iterator[sqlite3.Connection]:
-        """Keep multiple export queries on one SQLite snapshot without blocking writers."""
-        savepoint = f"catalog_read_{uuid.uuid4().hex}"
-        nested = self.connection.in_transaction
-        self.connection.execute(
-            f"SAVEPOINT {savepoint}" if nested else "BEGIN"
-        )
-        try:
-            yield self.connection
-        except BaseException:
-            if nested:
-                self.connection.execute(f"ROLLBACK TO {savepoint}")
-                self.connection.execute(f"RELEASE {savepoint}")
-            else:
-                self.connection.rollback()
-            raise
-        else:
-            if nested:
-                self.connection.execute(f"RELEASE {savepoint}")
-            else:
-                self.connection.commit()
-
     def _initialize(self) -> None:
         version = self.connection.execute("PRAGMA user_version").fetchone()[0]
         if version > SCHEMA_VERSION:
