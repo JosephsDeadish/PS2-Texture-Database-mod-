@@ -2559,9 +2559,24 @@ class SQLiteCatalogTests(unittest.TestCase):
                 )
                 merged_path = Path(self.temporary.name) / "regions-merged.sqlite"
                 with SQLiteCatalog(merged_path) as merged:
+                    merged.import_records([self.record(
+                        id="atlas-fingerprint-a", path=str(original_path),
+                        file_sha256=digest, width=64, height=48,
+                    )])
+                    local_version = merged.file_versions("atlas-fingerprint-a")[0]
                     merged.merge_from(imported)
                     self.assertEqual(
                         len(merged.atlas_region_fingerprints(regions[0])), 5,
+                    )
+                    self.assertEqual(
+                        merged.atlas_region_state(regions[0])["region"]["file_version_id"],
+                        local_version["id"],
+                    )
+                    self.assertEqual(
+                        merged.generate_atlas_region_fingerprints((regions[0],))[
+                            "unchanged"
+                        ],
+                        1,
                     )
 
             with Image.new("RGBA", (64, 48), (2, 4, 6, 8)) as changed:

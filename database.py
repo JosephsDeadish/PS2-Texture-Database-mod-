@@ -6688,6 +6688,25 @@ class SQLiteCatalog:
             self._refresh_entity_search(self.connection, entity["id"])
         self._import_atlas_regions(data, role_ids=role_ids, category_ids=category_ids)
 
+    def _local_atlas_reference_version(
+        self, texture_id: str, layout_sha256: str,
+        width: int, height: int,
+    ) -> str | None:
+        if not layout_sha256:
+            return None
+        row = self.connection.execute(
+            """SELECT v.id FROM texture_file_versions v
+               JOIN textures t ON t.id=v.texture_id
+               WHERE v.texture_id=? AND v.file_sha256=? AND v.width=? AND v.height=?
+                 AND v.available=1
+               ORDER BY (v.local_path_key=t.local_path_key) DESC,
+                        CASE v.classification
+                          WHEN 'original' THEN 0 WHEN 'replacement' THEN 1 ELSE 2
+                        END,v.id LIMIT 1""",
+            (texture_id, layout_sha256, width, height),
+        ).fetchone()
+        return row["id"] if row else None
+
     def _import_atlas_regions(
         self,
         data: dict[str, Any],
@@ -6768,27 +6787,42 @@ class SQLiteCatalog:
                           x_norm,y_norm,width_norm,height_norm,pixel_x,pixel_y,pixel_width,
                           pixel_height,name,description,usage_context,confirmation_status,
                           layout_status,compatible_layout_hashes_json,tags_json,visible,
-                          contributor_id,revision,created_at,updated_at,metadata_json
+                          contributor_id,revision,created_at,updated_at,metadata_json,
+                          file_version_id
                    FROM atlas_regions WHERE id=?""",
                 (identifier,),
             ).fetchone()
             comparison = tuple(clean[key] for key in list(clean)[1:])
             if existing is not None:
-                if tuple(existing) != comparison:
+                if tuple(existing)[:-1] != comparison:
                     raise ValueError(
                         f"Atlas region identity conflicts with existing metadata: {identifier}."
                     )
+                if existing["file_version_id"] is None:
+                    local_version_id = self._local_atlas_reference_version(
+                        texture_id, clean["layout_sha256"],
+                        clean["reference_width"], clean["reference_height"],
+                    )
+                    if local_version_id:
+                        self.connection.execute(
+                            "UPDATE atlas_regions SET file_version_id=? WHERE id=?",
+                            (local_version_id, identifier),
+                        )
             else:
+                local_version_id = self._local_atlas_reference_version(
+                    texture_id, clean["layout_sha256"],
+                    clean["reference_width"], clean["reference_height"],
+                )
                 self.connection.execute(
                     """INSERT INTO atlas_regions(
-                           id,texture_id,image_role,layout_sha256,reference_width,
+                           id,file_version_id,texture_id,image_role,layout_sha256,reference_width,
                            reference_height,x_norm,y_norm,width_norm,height_norm,pixel_x,pixel_y,
                            pixel_width,pixel_height,name,description,usage_context,
                            confirmation_status,layout_status,compatible_layout_hashes_json,
                            tags_json,visible,contributor_id,revision,created_at,updated_at,
                            metadata_json
-                       ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (identifier, *comparison),
+                       ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (identifier, local_version_id, *comparison),
                 )
             regions[identifier] = item
 
@@ -8860,6 +8894,10 @@ class SQLiteCatalog:
 
         for row in other.connection.execute("SELECT * FROM atlas_regions ORDER BY id"):
             target_texture_id = texture(row["texture_id"])
+            local_version_id = self._local_atlas_reference_version(
+                target_texture_id, row["layout_sha256"],
+                row["reference_width"], row["reference_height"],
+            )
             values = (
                 target_texture_id, row["image_role"], row["layout_sha256"],
                 row["reference_width"], row["reference_height"], row["x_norm"],
@@ -8877,13 +8915,19 @@ class SQLiteCatalog:
                           x_norm,y_norm,width_norm,height_norm,pixel_x,pixel_y,pixel_width,
                           pixel_height,name,description,usage_context,confirmation_status,
                           layout_status,compatible_layout_hashes_json,tags_json,visible,
-                          contributor_id,revision,created_at,updated_at,metadata_json
+                          contributor_id,revision,created_at,updated_at,metadata_json,
+                          file_version_id
                    FROM atlas_regions WHERE id=?""",
                 (row["id"],),
             ).fetchone()
             if existing:
-                if tuple(existing) != values:
+                if tuple(existing)[:-1] != values:
                     raise ValueError(f"Atlas region metadata conflict: {row['id']}.")
+                if existing["file_version_id"] is None and local_version_id:
+                    connection.execute(
+                        "UPDATE atlas_regions SET file_version_id=? WHERE id=?",
+                        (local_version_id, row["id"]),
+                    )
             else:
                 connection.execute(
                     f"""INSERT INTO atlas_regions(
@@ -8892,9 +8936,10 @@ class SQLiteCatalog:
                            pixel_width,pixel_height,name,description,usage_context,
                            confirmation_status,layout_status,compatible_layout_hashes_json,
                            tags_json,visible,contributor_id,revision,created_at,updated_at,
+                           file_version_id,
                            metadata_json
-                       ) VALUES({','.join('?' for _ in range(1 + len(values)))} )""",
-                    (row["id"], *values),
+                       ) VALUES({','.join('?' for _ in range(2 + len(values)))} )""",
+                    (row["id"], *values[:-1], local_version_id, values[-1]),
                 )
         for row in other.connection.execute("SELECT * FROM atlas_region_categories"):
             values = (
