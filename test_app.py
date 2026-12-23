@@ -2550,6 +2550,34 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
                 for index in range(3)
             ))
 
+    def test_generic_sqlite_capture_is_dispatched_through_gui_undo_and_redo(self):
+        database = self.window.sqlite_catalog
+        database.import_records([self.record(id="generic-undo", related=[])])
+        entity = database.create_entity("Undo Entity", "Character")
+        related = database.create_entity("Related Entity", "Character")
+        token = database.create_catalog_undo_capture()
+        database.update_entity(entity, name="Changed Entity")
+        database.add_entity_relationship(entity, related, "related to")
+        category = database.add_category("Undo Test Category")
+        database.assign_entity_category(entity, category)
+        database.set_texture_category("generic-undo", category)
+        database.associate_texture("generic-undo", entity, role="Character")
+        database.add_folder("Undo/Virtual")
+        self.window._push_sqlite_catalog_capture("Grouped metadata edit", token)
+
+        with patch.object(app.messagebox, "showerror") as showerror:
+            self.window.undo_catalog_change()
+        showerror.assert_not_called()
+        self.assertEqual(database.get_entity(entity)["name"], "Undo Entity")
+        self.assertEqual(database.get_entity(entity)["relationships"], [])
+        self.assertNotIn("Undo/Virtual", database.folders())
+        with patch.object(app.messagebox, "showerror") as showerror:
+            self.window.redo_catalog_change()
+        showerror.assert_not_called()
+        self.assertEqual(database.get_entity(entity)["name"], "Changed Entity")
+        self.assertEqual(len(database.get_entity(entity)["relationships"]), 1)
+        self.assertIn("Undo/Virtual", database.folders())
+
     def test_group_correction_is_one_reversible_action_and_keeps_earlier_history(self):
         database = self.window.sqlite_catalog
         database.import_records([

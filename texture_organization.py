@@ -470,14 +470,20 @@ def _unlink_if_unchanged(
     path: Path,
     expected_signature: tuple[int, int, int, int, int, int] | list[int],
     expected_sha256: str,
-) -> None:
+) -> bool:
+    """Return whether a verified file was safely removed.
+
+    Python's portable path unlink APIs cannot atomically bind deletion to the
+    inode and contents just verified. Retaining the file is the only portable
+    behavior that cannot delete a concurrent replacement or modification.
+    """
     current_signature, current_digest = _stable_file_snapshot(path)
     if (
         tuple(expected_signature) != current_signature
         or current_digest != expected_sha256
     ):
         raise OrganizationError("The source changed immediately before removal.")
-    path.unlink()
+    return False
 
 
 def _recorded_identity_matches(path: Path, row: dict[str, Any]) -> bool:
@@ -714,16 +720,20 @@ def execute_organization_plan(
                     raise OrganizationError(
                         "A verified destination changed; the original source was retained."
                     )
-                _unlink_if_unchanged(
+                removed = _unlink_if_unchanged(
                     source, row["source_identity"], row["source_sha256"],
                 )
-                row["state"] = "source_removed"
+                row["state"] = "source_removed" if removed else "source_retained"
                 _atomic_write_json(journal_path, journal)
         journal["state"] = "complete"
         _atomic_write_json(journal_path, journal)
+        incomplete = sum(
+            row.get("state") == "source_retained" and not row.get("same_path")
+            for row in journal["files"]
+        )
         return {
             "completed": len(prepared), "mode": mode, "cancelled": False,
-            "journal": str(journal_path),
+            "journal": str(journal_path), "incomplete": incomplete,
         }
     except Exception as error:
         if not committed:
@@ -775,9 +785,12 @@ def execute_organization_plan(
                             raise OrganizationError(
                                 "The destination changed and was retained during rollback."
                             )
-                        _unlink_if_unchanged(
+                        if not _unlink_if_unchanged(
                             destination, current_signature, row["source_sha256"],
-                        )
+                        ):
+                            raise OrganizationError(
+                                "The destination was retained because safe removal is unavailable."
+                            )
                 journal["state"] = "rolled_back"
                 _atomic_write_json(journal_path, journal)
             except Exception as rollback_error:
@@ -933,10 +946,10 @@ def recover_organization_operation(
                 expected_signature = row.get("source_identity") or source_signature
                 if expected_signature is None:
                     raise OrganizationError("The source identity is unavailable; it was retained.")
-                _unlink_if_unchanged(
+                removed = _unlink_if_unchanged(
                     source, expected_signature, row["source_sha256"],
                 )
-                row["state"] = "source_removed"
+                row["state"] = "source_removed" if removed else "source_retained"
             elif payload.get("mode") == "move":
                 row["state"] = "source_removed"
             else:
@@ -1001,12 +1014,22 @@ def recover_organization_operation(
                         raise OrganizationError(
                             "The destination changed and was retained during recovery."
                         )
-                    _unlink_if_unchanged(
+                    if not _unlink_if_unchanged(
                         destination, current_signature, row["source_sha256"],
-                    )
+                    ):
+                        raise OrganizationError(
+                            "The destination was retained because safe removal is unavailable."
+                        )
                 if temporary is not None:
                     temporary.unlink(missing_ok=True)
             row["state"] = "rolled_back"
     payload["state"] = "complete" if action == "complete" else "rolled_back"
     _atomic_write_json(path, payload)
-    return {"action": action, "files": len(payload.get("files", []))}
+    return {
+        "action": action,
+        "files": len(payload.get("files", [])),
+        "incomplete": sum(
+            row.get("state") == "source_retained" and not row.get("same_path")
+            for row in payload.get("files", [])
+        ),
+    }

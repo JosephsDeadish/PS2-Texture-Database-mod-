@@ -6510,13 +6510,23 @@ class TextureDatabaseApp:
                     messagebox.showerror("Organization failed", str(update[1]), parent=dialog)
                     return
                 result = update[1]
+                incomplete = result.get("incomplete", 0)
+                outcome = (
+                    f"Completed with {incomplete} source(s) retained · "
+                    if incomplete else "Completed · "
+                )
                 summary.set(
-                    f"Completed · {result['completed']} files · {result['mode']} · "
+                    f"{outcome}{result['completed']} files · {result['mode']} · "
                     f"journal: {Path(result['journal']).name}"
                 )
                 self.status.set(
-                    f"Texture organization complete: {result['completed']} files "
-                    f"{result['mode']}d."
+                    f"Texture organization {('incomplete' if incomplete else 'complete')}: "
+                    f"{result['completed']} files {result['mode']}d"
+                    + (
+                        f"; {incomplete} source(s) retained because safe deletion "
+                        "is unavailable."
+                        if incomplete else "."
+                    )
                 )
                 self.refresh()
                 load_page()
