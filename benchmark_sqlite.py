@@ -8,6 +8,8 @@ import hashlib
 import io
 import json
 import queue
+import math
+import shutil
 import threading
 import tempfile
 import time
@@ -36,6 +38,59 @@ def process_peak_rss_bytes() -> int | None:
     return int(rss * (1024 if rss < 10**9 else 1))
 
 
+def _current_rss_bytes() -> int | None:
+    try:
+        for line in Path("/proc/self/status").read_text(encoding="ascii").splitlines():
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def _directory_bytes(path: Path) -> int:
+    total = 0
+    for item in path.rglob("*"):
+        try:
+            if item.is_file():
+                total += item.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
+class _ResourceSampler:
+    def __init__(self, directory: Path | None = None) -> None:
+        self.directory = directory
+        self.peak_rss = _current_rss_bytes() or 0
+        self.peak_directory_bytes = (
+            _directory_bytes(directory) if directory is not None else 0
+        )
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._sample, daemon=True)
+
+    def _sample(self) -> None:
+        while not self._stop.wait(0.01):
+            self.peak_rss = max(self.peak_rss, _current_rss_bytes() or 0)
+            if self.directory is not None:
+                self.peak_directory_bytes = max(
+                    self.peak_directory_bytes, _directory_bytes(self.directory)
+                )
+
+    def __enter__(self) -> "_ResourceSampler":
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._stop.set()
+        self._thread.join()
+        self.peak_rss = max(self.peak_rss, _current_rss_bytes() or 0)
+        if self.directory is not None:
+            self.peak_directory_bytes = max(
+                self.peak_directory_bytes, _directory_bytes(self.directory)
+            )
+
+
 def synthetic_records(count: int):
     for index in range(count):
         serial = f"SLUS-{index % 100000:05d}"
@@ -51,6 +106,211 @@ def synthetic_records(count: int):
             "width": 256,
             "height": 256,
         }
+
+
+def _manifest_benchmark_records(count: int):
+    for index, record in enumerate(synthetic_records(count)):
+        record["metadata"] = {"benchmark_group": index % 100}
+        record["related"] = (
+            [{"id": f"benchmark-{index - 1:08d}", "relation": "paired"}]
+            if index > 0 and index % 100 == 0 else []
+        )
+        yield record
+
+
+def run_manifest_export_benchmark(
+    count: int, *, selected_count: int = 1000
+) -> dict[str, object]:
+    """Benchmark full/scoped streaming export and reimport resource use."""
+    if count < 1 or selected_count < 1:
+        raise ValueError("record counts must be positive")
+
+    original_tempdir = tempfile.tempdir
+    with tempfile.TemporaryDirectory(prefix="ps2tdb-manifest-benchmark-") as temporary:
+        root = Path(temporary)
+        scratch = root / "scratch"
+        scratch.mkdir()
+        tempfile.tempdir = str(scratch)
+        database_path = root / "source.ps2tdb"
+        result: dict[str, object] = {"records": count, "measurements": "synthetic"}
+        try:
+            with SQLiteCatalog(database_path) as catalog:
+                started = time.perf_counter()
+                imported = catalog.import_records(_manifest_benchmark_records(count))
+                result["catalog_import_seconds"] = round(time.perf_counter() - started, 3)
+                result["records_imported"] = imported
+
+                contributor = "benchmark-contributor"
+                catalog.register_contributor(contributor, "Benchmark contributor")
+                parent = catalog.create_entity(
+                    "Benchmark parent", "Location", contributor_id=contributor
+                )
+                entity = catalog.create_entity(
+                    "Benchmark entity", "Object", contributor_id=contributor
+                )
+                catalog.add_entity_relationship(entity, parent, "part of")
+                role = catalog.add_category("Benchmark category")
+                for index in range(min(count, 100)):
+                    texture_id = f"benchmark-{index:08d}"
+                    catalog.associate_texture(
+                        texture_id, entity, role="Benchmark role",
+                        usage_context="interior", confirmation_status="confirmed",
+                        contributor_id=contributor,
+                    )
+                    catalog.set_texture_category(
+                        texture_id, role, contributor_id=contributor
+                    )
+                catalog.record_revision(
+                    "benchmark-00000000", {"description": "benchmark revision"},
+                    contributor,
+                )
+                with catalog.transaction() as connection:
+                    for index in range(0, count, 100):
+                        catalog._insert_image_fingerprint(
+                            connection,
+                            f"benchmark-{index:08d}",
+                            {
+                                "algorithm": "phash64", "version": 1,
+                                "digest": hashlib.sha256(
+                                    f"export-fingerprint-{index}".encode("ascii")
+                                ).hexdigest()[:16],
+                                "image_role": "replacement", "width": 256, "height": 256,
+                            },
+                        )
+
+                source_database_bytes = sum(
+                    path.stat().st_size for path in root.glob("source.ps2tdb*")
+                    if path.is_file()
+                )
+                selected_ids = tuple(
+                    f"benchmark-{index:08d}"
+                    for index in range(min(count, selected_count))
+                )
+                tempfile.tempdir = str(scratch)
+                for label, filters in (
+                    ("full", {}),
+                    ("scoped", {"texture_ids": selected_ids}),
+                ):
+                    export_path = root / f"{label}.ps2tdb.json"
+                    baseline = _directory_bytes(root)
+                    started = time.perf_counter()
+                    with _ResourceSampler(root) as sampler:
+                        exported = catalog.export_manifest(export_path, **filters)
+                    elapsed = time.perf_counter() - started
+                    manifest_bytes = export_path.stat().st_size
+                    result[f"{label}_export"] = {
+                        "records": exported,
+                        "seconds": round(elapsed, 3),
+                        "output_bytes": manifest_bytes,
+                        "sampled_peak_process_rss_bytes": sampler.peak_rss,
+                        "sampled_peak_extra_disk_bytes": max(
+                            0, sampler.peak_directory_bytes - baseline
+                        ),
+                        "source_catalog_bytes": source_database_bytes,
+                    }
+
+                    restore_path = root / f"{label}-restore.ps2tdb"
+                    restore_temp = root / f"{label}-import-temp"
+                    restore_temp.mkdir()
+                    tempfile.tempdir = str(restore_temp)
+                    restore_baseline = _directory_bytes(restore_temp)
+                    started = time.perf_counter()
+                    with SQLiteCatalog(restore_path) as restored:
+                        with _ResourceSampler(restore_temp) as sampler:
+                            restored_count = restored.import_manifest(export_path)
+                        import_seconds = time.perf_counter() - started
+                        if restored_count != exported or restored.table_count("textures") != exported:
+                            raise AssertionError("Manifest reimport changed the texture count.")
+                        samples = (
+                            ("benchmark-00000000",)
+                            if label == "scoped" else (
+                                "benchmark-00000000",
+                                f"benchmark-{min(count - 1, 100):08d}",
+                                f"benchmark-{count - 1:08d}",
+                            )
+                        )
+                        for texture_id in samples:
+                            original = catalog.get_texture(texture_id)
+                            copy = restored.get_texture(texture_id)
+                            if original is None or copy is None:
+                                raise AssertionError("Manifest reimport lost a sampled texture.")
+                            for key in (
+                                "game_serial", "pcsx2_identifier", "file_sha256",
+                                "decoded_pixel_hash", "tags", "metadata", "related",
+                            ):
+                                if original[key] != copy[key]:
+                                    raise AssertionError(
+                                        f"Manifest reimport changed {key} for {texture_id}."
+                                    )
+                        expected_relationships = (
+                            count if label == "full" else min(count, selected_count)
+                        )
+                        expected_relationships = max(
+                            0, (expected_relationships - 1) // 100
+                        )
+                        actual_relationships = restored.connection.execute(
+                            "SELECT COUNT(*) FROM texture_relationships"
+                        ).fetchone()[0]
+                        if actual_relationships != expected_relationships:
+                            raise AssertionError("Manifest reimport changed relationships.")
+                        scope_count = (
+                            count if label == "full" else min(count, selected_count)
+                        )
+                        expected_metadata_counts = {
+                            "texture_entity_associations": min(scope_count, 100),
+                            "texture_categories": min(scope_count, 100),
+                            "image_fingerprints": (
+                                scope_count + (scope_count + 99) // 100
+                            ),
+                            "record_revisions": 1,
+                            "entity_relationships": 1,
+                        }
+                        actual_metadata_counts = {
+                            table: restored.connection.execute(
+                                f"SELECT COUNT(*) FROM {table}"
+                            ).fetchone()[0]
+                            for table in expected_metadata_counts
+                        }
+                        if actual_metadata_counts != expected_metadata_counts:
+                            raise AssertionError(
+                                "Manifest reimport changed attributed metadata: "
+                                f"{actual_metadata_counts} != {expected_metadata_counts}"
+                            )
+                        result[f"{label}_reimport"] = {
+                            "seconds": round(import_seconds, 3),
+                            "records": restored_count,
+                            "sampled_peak_process_rss_bytes": sampler.peak_rss,
+                            "staging_spool_peak_bytes": max(
+                                0, sampler.peak_directory_bytes - restore_baseline
+                            ),
+                            "restored_catalog_bytes": sum(
+                                path.stat().st_size
+                                for path in root.glob(f"{label}-restore.ps2tdb*")
+                                if path.is_file()
+                            ),
+                            "metadata_rows": actual_metadata_counts,
+                        }
+                    export_path.unlink()
+                    for path in root.glob(f"{label}-restore.ps2tdb*"):
+                        path.unlink(missing_ok=True)
+                    restore_path.unlink(missing_ok=True)
+                    for path in restore_temp.iterdir():
+                        if path.is_dir():
+                            shutil.rmtree(path)
+                        else:
+                            path.unlink(missing_ok=True)
+                    restore_temp.rmdir()
+                    tempfile.tempdir = str(scratch)
+
+                full_bytes = int(result["full_export"]["output_bytes"])
+                spool_bytes = int(result["full_reimport"]["staging_spool_peak_bytes"])
+                restored_bytes = int(result["full_reimport"]["restored_catalog_bytes"])
+                result["fresh_import_free_space_recommendation_bytes"] = math.ceil(
+                    (full_bytes + spool_bytes + restored_bytes) * 1.2
+                )
+        finally:
+            tempfile.tempdir = original_tempdir
+    return result
 
 
 def run(count: int = 10_000) -> dict[str, int | float]:
@@ -388,6 +648,7 @@ if __name__ == "__main__":
     parser.add_argument("--gui-records", type=int, default=0)
     parser.add_argument("--fingerprint-records", type=int, default=0)
     parser.add_argument("--fingerprint-generation-sample", type=int, default=0)
+    parser.add_argument("--manifest-export-records", type=int, default=0)
     arguments = parser.parse_args()
     result: dict[str, object] = {"import_and_search": run(arguments.records)}
     if arguments.recognition_records:
@@ -401,5 +662,9 @@ if __name__ == "__main__":
     if arguments.fingerprint_generation_sample:
         result["fingerprint_generation"] = run_fingerprint_generation(
             arguments.fingerprint_generation_sample
+        )
+    if arguments.manifest_export_records:
+        result["manifest_export"] = run_manifest_export_benchmark(
+            arguments.manifest_export_records
         )
     print(json.dumps(result, indent=2))
