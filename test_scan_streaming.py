@@ -163,28 +163,44 @@ class ScanGuiIntegrationTests(unittest.TestCase):
         with patch.object(app.messagebox, "showinfo"):
             integration_threads = []
             original_integrate = app.SQLiteCatalog.integrate_scanned_records
+            integration_started = threading.Event()
+            release_integration = threading.Event()
 
             def measure_worker(*args, **kwargs):
                 integration_threads.append(threading.current_thread().name)
-                time.sleep(0.12)
+                integration_started.set()
+                if not release_integration.wait(10):
+                    raise TimeoutError("test did not release background integration")
                 return original_integrate(*args, **kwargs)
 
             timer_ticks = []
+            responsive = app.tk.BooleanVar(master=window_root, value=False)
 
             def tick():
                 timer_ticks.append(time.monotonic())
-                if window._scan_active:
+                if window._scan_active and len(timer_ticks) < 6:
                     window_root.after(2, tick)
+                elif len(timer_ticks) >= 6:
+                    responsive.set(True)
 
             window_root.after(2, tick)
             with patch.object(
                 app.SQLiteCatalog, "integrate_scanned_records", measure_worker
             ):
                 window._poll_scan_result()
-                deadline = time.monotonic() + 10
-                while window._scan_active and time.monotonic() < deadline:
-                    window_root.update()
-                    time.sleep(0.01)
+                self.assertTrue(integration_started.wait(5))
+                window_root.wait_variable(responsive)
+                release_integration.set()
+                scan_finished = app.tk.BooleanVar(master=window_root, value=False)
+
+                def check_scan_finished():
+                    if window._scan_active:
+                        window_root.after(2, check_scan_finished)
+                    else:
+                        scan_finished.set(True)
+
+                window_root.after(2, check_scan_finished)
+                window_root.wait_variable(scan_finished)
             self.assertFalse(window._scan_active, "background integration did not finish")
             self.assertEqual(integration_threads, ["texture-scan-integration"])
             self.assertGreater(len(timer_ticks), 5, "Tk callbacks stalled during integration")

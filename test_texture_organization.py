@@ -4,8 +4,10 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from database import SQLiteCatalog
+import texture_organization
 from texture_organization import (
     OrganizationCancelled,
     OrganizationError,
@@ -169,7 +171,7 @@ class TextureOrganizationTests(unittest.TestCase):
         self.assertEqual({item.status for item in plan.files}, {"ambiguous"})
         self.assertGreater(plan.ambiguous, 0)
 
-    def test_move_registers_associations_before_removing_source(self):
+    def test_move_registers_associations_but_retains_source_when_safe_unlink_is_unavailable(self):
         source = self.write_source("replacement/file.png", b"moving")
         plan = build_organization_plan([self.item(source)], self.destination_root)
         destination = Path(plan.files[0].destination)
@@ -183,8 +185,11 @@ class TextureOrganizationTests(unittest.TestCase):
             association_callback=update_associations,
         )
         self.assertEqual(observations, [("move", True, True)])
-        self.assertFalse(source.exists())
+        self.assertTrue(source.is_file())
         self.assertEqual(destination.read_bytes(), b"moving")
+        self.assertEqual(result["incomplete"], 1)
+        journal = json.loads(Path(result["journal"]).read_text(encoding="utf-8"))
+        self.assertEqual(journal["files"][0]["state"], "source_retained")
         self.assertTrue(Path(result["journal"]).is_file())
 
     def test_cancellation_and_association_failure_roll_back_staged_copy(self):
@@ -205,12 +210,14 @@ class TextureOrganizationTests(unittest.TestCase):
         def fail_update(_files, _mode):
             raise RuntimeError("simulated catalog failure")
 
-        with self.assertRaisesRegex(RuntimeError, "simulated catalog failure"):
+        with self.assertRaisesRegex(
+            OrganizationError, "simulated catalog failure.*safe removal is unavailable",
+        ):
             execute_organization_plan(
                 failed_plan, approved_source_roots=[self.source_root],
                 association_callback=fail_update,
             )
-        self.assertFalse(Path(failed_plan.files[0].destination).exists())
+        self.assertTrue(Path(failed_plan.files[0].destination).is_file())
         self.assertTrue(source.is_file())
 
     def test_overwrite_requires_explicit_destination_approval(self):
@@ -247,8 +254,10 @@ class TextureOrganizationTests(unittest.TestCase):
         }), encoding="utf-8")
         result = recover_organization_operation(journal, action="complete")
         self.assertEqual(result["action"], "complete")
-        self.assertFalse(source.exists())
+        self.assertTrue(source.is_file())
         self.assertTrue(destination.is_file())
+        recovered = json.loads(journal.read_text(encoding="utf-8"))
+        self.assertEqual(recovered["files"][0]["state"], "source_retained")
 
     def test_interrupted_install_is_rolled_back_without_removing_unrelated_file(self):
         source = self.write_source("replacement/file.png", b"moving")
@@ -273,10 +282,47 @@ class TextureOrganizationTests(unittest.TestCase):
                 "temporary_path": str(temporary), "backup": "",
             }],
         }), encoding="utf-8")
-        recover_organization_operation(journal, action="rollback")
-        self.assertFalse(destination.exists())
-        self.assertFalse(temporary.exists())
+        with self.assertRaisesRegex(OrganizationError, "safe removal is unavailable"):
+            recover_organization_operation(journal, action="rollback")
+        self.assertTrue(destination.is_file())
+        self.assertTrue(temporary.is_file())
         self.assertTrue(source.is_file())
+        recovered = json.loads(journal.read_text(encoding="utf-8"))
+        self.assertEqual(recovered["state"], "recovery_required")
+
+    def test_unlink_refuses_a_changed_source(self):
+        source = self.write_source("replacement/file.png", b"original")
+        signature, digest = texture_organization._stable_file_snapshot(source)
+        source.write_bytes(b"externally changed")
+        with self.assertRaisesRegex(OrganizationError, "changed immediately"):
+            texture_organization._unlink_if_unchanged(source, signature, digest)
+        self.assertEqual(source.read_bytes(), b"externally changed")
+
+    def test_unlink_retains_source_replaced_after_verification(self):
+        source = self.write_source("replacement/file.png", b"original")
+        signature, digest = texture_organization._stable_file_snapshot(source)
+        actual_snapshot = texture_organization._stable_file_snapshot
+
+        def snapshot_then_replace(path):
+            result = actual_snapshot(path)
+            path.write_bytes(b"concurrent replacement")
+            return result
+
+        with mock.patch.object(
+            texture_organization, "_stable_file_snapshot", side_effect=snapshot_then_replace,
+        ):
+            self.assertFalse(
+                texture_organization._unlink_if_unchanged(source, signature, digest)
+            )
+        self.assertEqual(source.read_bytes(), b"concurrent replacement")
+
+    def test_unlink_missing_source_is_not_reported_as_removed(self):
+        source = self.write_source("replacement/file.png", b"original")
+        signature, digest = texture_organization._stable_file_snapshot(source)
+        source.unlink()
+        with self.assertRaises(FileNotFoundError):
+            texture_organization._unlink_if_unchanged(source, signature, digest)
+        self.assertFalse(source.exists())
 
     def test_invalid_filename_and_symlink_sources_are_flagged(self):
         reserved = self.write_source("CON.png", b"reserved")
@@ -389,7 +435,7 @@ class TextureOrganizationTests(unittest.TestCase):
             )
             current = catalog.get_texture("move-texture")
             versions = catalog.file_versions("move-texture")
-            self.assertFalse(source.exists())
+            self.assertTrue(source.is_file())
             self.assertEqual(Path(current["path"]), Path(plan.files[0].destination))
             self.assertEqual(len(versions), 1)
             self.assertEqual(versions[0]["id"], original_version_id)
@@ -443,7 +489,7 @@ class TextureOrganizationTests(unittest.TestCase):
             versions = catalog.file_versions("existing-destination")
             historical = next(item for item in versions if item["id"] == old_version_id)
             preferred = next(item for item in versions if item["is_preferred"])
-            self.assertFalse(source.exists())
+            self.assertTrue(source.is_file())
             self.assertFalse(historical["available"])
             self.assertTrue(preferred["available"])
             self.assertEqual(

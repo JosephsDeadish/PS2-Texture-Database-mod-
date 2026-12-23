@@ -1017,6 +1017,8 @@ def recover_organization_operation(
                     if not _unlink_if_unchanged(
                         destination, current_signature, row["source_sha256"],
                     ):
+                        payload["state"] = "recovery_required"
+                        _atomic_write_json(path, payload)
                         raise OrganizationError(
                             "The destination was retained because safe removal is unavailable."
                         )
