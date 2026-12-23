@@ -5154,7 +5154,7 @@ class TextureDatabaseApp:
             ),
         ).grid(row=2, column=0, sticky="w", pady=(7, 0))
         ttk.Button(
-            footer, text="Open missing-replacement gallery",
+            footer, text="Filter to targets missing replacements",
             command=lambda: (missing_only.set(True), refresh_page(reset=True)),
         ).grid(row=1, column=2, sticky="e", pady=(7, 0))
         filter_picker.bind("<<ComboboxSelected>>", refresh_filter_values)
@@ -5185,50 +5185,132 @@ class TextureDatabaseApp:
         )
         if not filename:
             return
-        try:
-            if selected_records is not None:
-                if not selected_records:
-                    raise ValueError("Select one or more target rows to export.")
-                records = selected_records
-                metrics = {
-                    "target_count": len(records),
-                    "documented_targets": sum(bool(row["documented"]) for row in records),
-                    "undocumented_targets": sum(not bool(row["documented"]) for row in records),
-                    "known_original_targets": sum(
-                        row["original_version_count"] > 0 for row in records
-                    ),
-                    "available_original_targets": sum(
-                        row["available_original_version_count"] > 0 for row in records
-                    ),
-                    "targets_with_replacements": sum(
-                        row["available_replacement_version_count"] > 0 for row in records
-                    ),
-                    "targets_without_replacements": sum(
-                        row["available_replacement_version_count"] == 0 for row in records
-                    ),
-                    "replacements_without_original_target": sum(
-                        row["available_replacement_version_count"] > 0
-                        and row["original_version_count"] == 0 for row in records
-                    ),
-                    "targets_with_missing_versions": sum(
-                        row["missing_version_count"] > 0 for row in records
-                    ),
-                    "targets_with_multiple_replacements": sum(
-                        row["available_replacement_version_count"] > 1 for row in records
-                    ),
-                }
-            else:
-                metrics = database.coverage_summary(**filters)
-                records = []
-                offset = 0
-                while True:
-                    page_rows, total = database.coverage_page(
-                        limit=500, offset=offset, **filters,
+        if selected_records is None:
+            export_state: dict[str, Any] = {
+                "after": None, "closed": False, "result": queue.Queue(maxsize=1),
+            }
+            self._coverage_exports.append(export_state)
+            self.status.set("Preparing metadata-only coverage export…")
+
+            def export_worker() -> None:
+                catalog: SQLiteCatalog | None = None
+                temporary_path: str | None = None
+                try:
+                    catalog = SQLiteCatalog(database.filename, enable_fts=False)
+                    metrics = catalog.coverage_summary(**filters)
+                    rows, total = catalog.coverage_page(
+                        limit=500, offset=0, **filters,
                     )
-                    records.extend(page_rows)
-                    offset += len(page_rows)
-                    if not page_rows or offset >= total:
-                        break
+                    destination = Path(filename)
+                    descriptor, temporary_path = tempfile.mkstemp(
+                        prefix=f".{destination.name}.",
+                        suffix=".tmp",
+                        dir=destination.parent,
+                    )
+                    with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                        stream.write('{"format":')
+                        json.dump("ps2-texture-target-coverage-v1", stream)
+                        stream.write(',"scope_note":')
+                        json.dump(
+                            "Known catalog replacement targets only; this is not "
+                            "full-game coverage and does not indicate that PCSX2 "
+                            "loaded a replacement.",
+                            stream,
+                        )
+                        stream.write(',"summary":')
+                        json.dump(metrics, stream, ensure_ascii=False)
+                        stream.write(',"targets":[')
+                        written = 0
+                        offset = 0
+                        while rows:
+                            for record in rows:
+                                if written:
+                                    stream.write(",")
+                                json.dump(record, stream, ensure_ascii=False)
+                                written += 1
+                            offset += len(rows)
+                            if offset >= total:
+                                break
+                            rows, _ = catalog.coverage_page(
+                                limit=500, offset=offset, **filters,
+                            )
+                        stream.write("]}")
+                    os.replace(temporary_path, destination)
+                    temporary_path = None
+                    export_state["result"].put_nowait((written, None))
+                except (OSError, ValueError, sqlite3.Error) as error:
+                    try:
+                        export_state["result"].put_nowait((0, error))
+                    except queue.Full:
+                        pass
+                finally:
+                    if catalog is not None:
+                        catalog.close()
+                    if temporary_path is not None:
+                        try:
+                            os.unlink(temporary_path)
+                        except OSError:
+                            pass
+
+            def poll_export() -> None:
+                export_state["after"] = None
+                if export_state["closed"]:
+                    return
+                try:
+                    count, error = export_state["result"].get_nowait()
+                except queue.Empty:
+                    export_state["after"] = self.root.after(100, poll_export)
+                    return
+                if export_state in self._coverage_exports:
+                    self._coverage_exports.remove(export_state)
+                if error is not None:
+                    messagebox.showerror(
+                        "Coverage export failed", str(error), parent=self.root,
+                    )
+                    self.status.set("Coverage export failed.")
+                else:
+                    self.status.set(
+                        f"Exported metadata-only coverage report with {count} targets."
+                    )
+
+            threading.Thread(
+                target=export_worker,
+                name="coverage-export",
+                daemon=True,
+            ).start()
+            export_state["after"] = self.root.after(100, poll_export)
+            return
+        try:
+            if not selected_records:
+                raise ValueError("Select one or more target rows to export.")
+            records = selected_records
+            metrics = {
+                "target_count": len(records),
+                "documented_targets": sum(bool(row["documented"]) for row in records),
+                "undocumented_targets": sum(not bool(row["documented"]) for row in records),
+                "known_original_targets": sum(
+                    row["original_version_count"] > 0 for row in records
+                ),
+                "available_original_targets": sum(
+                    row["available_original_version_count"] > 0 for row in records
+                ),
+                "targets_with_replacements": sum(
+                    row["available_replacement_version_count"] > 0 for row in records
+                ),
+                "targets_without_replacements": sum(
+                    row["available_replacement_version_count"] == 0 for row in records
+                ),
+                "replacements_without_original_target": sum(
+                    row["available_replacement_version_count"] > 0
+                    and row["original_version_count"] == 0 for row in records
+                ),
+                "targets_with_missing_versions": sum(
+                    row["missing_version_count"] > 0 for row in records
+                ),
+                "targets_with_multiple_replacements": sum(
+                    row["available_replacement_version_count"] > 1 for row in records
+                ),
+            }
             payload = {
                 "format": "ps2-texture-target-coverage-v1",
                 "scope_note": (

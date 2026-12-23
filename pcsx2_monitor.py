@@ -283,6 +283,9 @@ class DirectoryMonitor:
                     self._reported_removed.discard(old_key)
                     self._candidates.pop(old_key, None)
                     continue
+                if self.events.full():
+                    self.dropped_events += 1
+                    break
                 key = (directory.root, old_path)
                 if key not in self._reported_removed:
                     if self._offer(self._event(directory, "removed", old_path)):
@@ -290,6 +293,8 @@ class DirectoryMonitor:
                         self._reported.pop(key, None)
                         self._candidates.pop(key, None)
                         enqueued += 1
+                    else:
+                        break
 
             for path in sorted(current):
                 signature = current[path]
@@ -310,9 +315,14 @@ class DirectoryMonitor:
                     "renamed" if old_path else
                     "created" if key not in self._reported else "modified"
                 )
+                if self.events.full():
+                    self.dropped_events += 1
+                    break
                 if self._offer(self._event(directory, kind, path, signature, old_path)):
                     self._reported[key] = signature
                     enqueued += 1
+                else:
+                    break
             self._snapshots[directory.root] = current
         self.poll_count += 1
         self._last_error = "; ".join(errors)

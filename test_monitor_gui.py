@@ -1,4 +1,5 @@
 import hashlib
+import json
 import tempfile
 import time
 import unittest
@@ -101,6 +102,42 @@ class MonitoringGuiTests(unittest.TestCase):
         ))
         self.assertTrue(texture_path.is_file())
         self.assertTrue(self.window._monitor_pending_review)
+
+    def test_full_coverage_export_runs_in_background_and_omits_local_paths(self):
+        destination = Path(self.temporary.name) / "coverage.json"
+        self.window.sqlite_catalog.import_records([{
+            "id": "metadata-only-target",
+            "game": "Coverage Test Game",
+            "game_serial": "SLUS-54321",
+            "executable_crc": "CD34EF56",
+            "region": "NTSC-U",
+            "revision": "1.00",
+            "path": "",
+            "file_name": "0000000000000001.png",
+            "pcsx2_identifier": "0000000000000001",
+            "pcsx2_identifier_explicit": True,
+            "description": "Catalog target without a local image",
+            "tags": [],
+            "related": [],
+        }])
+        with patch.object(
+            app.filedialog, "asksaveasfilename", return_value=str(destination),
+        ):
+            self.window._export_texture_coverage(
+                self.window.sqlite_catalog, {}, self.root,
+            )
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not destination.exists():
+            self.root.update()
+            time.sleep(0.01)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and "Exported metadata-only" not in self.window.status.get():
+            self.root.update()
+            time.sleep(0.01)
+        report = json.loads(destination.read_text(encoding="utf-8"))
+        self.assertEqual(report["summary"]["target_count"], 1)
+        self.assertEqual(report["targets"][0]["texture_id"], "metadata-only-target")
+        self.assertNotIn("local_path", report["targets"][0])
 
 
 if __name__ == "__main__":
