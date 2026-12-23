@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 import time
@@ -5,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import app
+from automatic_backups import BackupSettings, load_backup_settings
 
 
 @unittest.skipIf(app.tk is None, "Tkinter is unavailable")
@@ -109,6 +111,78 @@ class BackgroundShutdownTests(unittest.TestCase):
             )
         self.assertEqual(len(self.window._sqlite_undo_history), 8)
         self.assertTrue(self.window._sqlite_dirty)
+
+    def test_automatic_backup_runs_off_thread_and_persists_last_success(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.window._backup_settings_path = root / "automatic-backups.json"
+            self.window._backup_settings = BackupSettings(
+                enabled=False,
+                directory=str(root / "backups"),
+            )
+            with patch.object(app.messagebox, "showinfo"):
+                self.assertTrue(self.window._start_automatic_backup(manual=True))
+                deadline = time.monotonic() + 10
+                while self.window._backup_task is not None and time.monotonic() < deadline:
+                    self.root.update()
+                    time.sleep(0.01)
+            self.assertIsNone(self.window._backup_task)
+            persisted = load_backup_settings(self.window._backup_settings_path)
+            self.assertTrue(persisted.last_success_at)
+            self.assertTrue(Path(persisted.last_backup_path).is_file())
+            self.assertIn("Backup verified", self.window._backup_status)
+
+    def test_automatic_backup_settings_workspace_opens(self):
+        self.window.open_automatic_backup_settings()
+        self.root.update()
+        self.assertIn(
+            "Automatic backup settings",
+            [
+                child.title() for child in self.root.winfo_children()
+                if isinstance(child, app.tk.Toplevel)
+            ],
+        )
+
+    def test_open_database_recovery_detection_keeps_valid_journals_when_one_is_malformed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            operation_root = root / "organized"
+            journal_directory = operation_root / ".texture-organization-operations"
+            journal_directory.mkdir(parents=True)
+            good = journal_directory / "interrupted.json"
+            good.write_text(json.dumps({
+                "version": 1,
+                "mode": "copy",
+                "state": "preparing",
+                "destination_root": str(operation_root),
+                "approved_source_roots": [],
+                "files": [{
+                    "source": str(root / "source.png"),
+                    "destination": str(operation_root / "copy.png"),
+                    "state": "planned",
+                }],
+            }), encoding="utf-8")
+            (journal_directory / "unreadable.json").write_text(
+                "{broken json", encoding="utf-8",
+            )
+            opened_database = root / "catalog.ps2tdb"
+            opened_database.write_bytes(b"placeholder for path identity")
+            self.window.database_path = opened_database
+            self.window._recovery_roots = [{
+                "root": str(operation_root),
+                "database": str(opened_database),
+            }]
+            self.window._detect_startup_recovery()
+            self.assertEqual(len(self.window._pending_recovery_journals), 1)
+            self.assertEqual(len(self.window._recovery_scan_errors), 1)
+            self.assertIsNotNone(self.window._recovery_dialog)
+            self.assertIn(
+                "Interrupted organization recovery",
+                [
+                    child.title() for child in self.root.winfo_children()
+                    if isinstance(child, app.tk.Toplevel)
+                ],
+            )
 
     def test_undo_add_refuses_to_delete_later_untracked_documentation(self):
         database = self.window.sqlite_catalog

@@ -589,6 +589,145 @@ class SQLiteCatalog:
                 "examples": examples,
             }
 
+        def collect_check(name: str, query: str) -> None:
+            count = 0
+            examples: list[str] = []
+            try:
+                for row in self.connection.execute(query):
+                    count += 1
+                    if len(examples) < max_examples:
+                        examples.append(str(row[0]))
+                domain_checks[name] = {"count": count, "examples": examples}
+            except sqlite3.DatabaseError as error:
+                domain_checks[name] = {
+                    "count": 0, "examples": [],
+                    "diagnostic_error": str(error),
+                }
+
+        collect_check(
+            "hierarchical_entity_cycles",
+            """WITH RECURSIVE reach(start_id,node_id) AS (
+                   SELECT r.source_entity_id,r.target_entity_id
+                   FROM entity_relationships r
+                   JOIN entity_relation_types t ON t.name=r.relation_type
+                   WHERE t.hierarchical=1
+                   UNION
+                   SELECT reach.start_id,r.target_entity_id
+                   FROM reach
+                   JOIN entity_relationships r ON r.source_entity_id=reach.node_id
+                   JOIN entity_relation_types t ON t.name=r.relation_type
+                   WHERE t.hierarchical=1
+               )
+               SELECT DISTINCT start_id FROM reach WHERE start_id=node_id
+               ORDER BY start_id"""
+        )
+        collect_check(
+            "invalid_entity_relationships",
+            """SELECT source_entity_id || ' → ' || target_entity_id
+               FROM entity_relationships
+               WHERE source_entity_id=target_entity_id
+                  OR trim(relation_type)=''
+               ORDER BY source_entity_id,target_entity_id"""
+        )
+        collect_check(
+            "invalid_texture_entity_associations",
+            """SELECT a.id FROM texture_entity_associations a
+               LEFT JOIN textures t ON t.id=a.texture_id
+               LEFT JOIN entities e ON e.id=a.entity_id
+               LEFT JOIN texture_roles r ON r.id=a.role_id
+               WHERE t.id IS NULL OR e.id IS NULL OR r.id IS NULL
+                  OR a.confirmation_status NOT IN ('confirmed','suggested','unverified')
+               ORDER BY a.id"""
+        )
+        collect_check(
+            "invalid_community_identity_mappings",
+            """SELECT source_entity_id FROM entity_identity_mappings
+               WHERE trim(source_entity_id)='' OR trim(source_type_id)=''
+                  OR target_entity_id=''
+               ORDER BY source_entity_id"""
+        )
+        collect_check(
+            "image_fingerprint_reference_mismatches",
+            """SELECT f.id FROM image_fingerprints f
+               LEFT JOIN texture_file_versions v ON v.id=f.file_version_id
+               WHERE f.file_version_id IS NOT NULL
+                 AND (v.id IS NULL OR v.texture_id!=f.texture_id)
+               ORDER BY f.id"""
+        )
+        collect_check(
+            "preferred_preview_reference_mismatches",
+            """SELECT t.id FROM textures t
+               WHERE t.local_path_key!=''
+                 AND NOT EXISTS (
+                     SELECT 1 FROM texture_file_versions v
+                     WHERE v.texture_id=t.id AND v.local_path_key=t.local_path_key
+                 )
+               ORDER BY t.id"""
+        )
+        collect_check(
+            "atlas_region_reference_mismatches",
+            """SELECT r.id FROM atlas_regions r
+               LEFT JOIN texture_file_versions v ON v.id=r.file_version_id
+               WHERE (r.file_version_id IS NOT NULL AND
+                      (v.id IS NULL OR v.texture_id!=r.texture_id))
+                  OR r.reference_width<=0 OR r.reference_height<=0
+                  OR r.x_norm<0 OR r.y_norm<0 OR r.width_norm<=0 OR r.height_norm<=0
+                  OR r.x_norm+r.width_norm>1.000000001
+                  OR r.y_norm+r.height_norm>1.000000001
+                  OR r.pixel_x<0 OR r.pixel_y<0
+                  OR r.pixel_width<=0 OR r.pixel_height<=0
+                  OR r.pixel_x+r.pixel_width>r.reference_width
+                  OR r.pixel_y+r.pixel_height>r.reference_height
+                  OR (r.layout_sha256!='' AND
+                      (length(r.layout_sha256)!=64 OR
+                       r.layout_sha256 GLOB '*[^a-fA-F0-9]*'))
+                  OR json_valid(r.compatible_layout_hashes_json)=0
+                  OR json_valid(r.tags_json)=0
+               ORDER BY r.id"""
+        )
+
+        supported_fingerprint_algorithms = (
+            "'file_sha256','rgba_sha256','rgb_sha256','alpha_sha256',"
+            "'phash64','alpha_phash64'"
+        )
+        unsupported_fingerprints: dict[str, Any] = {}
+        for table in ("image_fingerprints", "atlas_region_fingerprints"):
+            result = {"count": 0, "examples": []}
+            try:
+                for row in self.connection.execute(
+                    f"""SELECT id FROM {table}
+                        WHERE algorithm NOT IN ({supported_fingerprint_algorithms})
+                           OR algorithm_version>1
+                        ORDER BY id"""
+                ):
+                    result["count"] += 1
+                    if len(result["examples"]) < max_examples:
+                        result["examples"].append(str(row[0]))
+            except sqlite3.DatabaseError:
+                continue
+            if result["count"]:
+                unsupported_fingerprints[table] = result
+
+        ambiguous_identities = {"count": 0, "examples": []}
+        try:
+            rows = self.connection.execute(
+                """SELECT MIN(t.id) AS example_id
+                   FROM textures t JOIN games g ON g.id=t.game_id
+                   WHERE t.source_kind='replacement'
+                   GROUP BY g.disc_serial COLLATE NOCASE,
+                            g.executable_crc COLLATE NOCASE,
+                            g.region COLLATE NOCASE,g.revision COLLATE NOCASE,
+                            t.pcsx2_identifier COLLATE NOCASE,
+                            t.pcsx2_filename COLLATE NOCASE
+                   HAVING COUNT(DISTINCT t.id)>1 ORDER BY example_id"""
+            )
+            for row in rows:
+                ambiguous_identities["count"] += 1
+                if len(ambiguous_identities["examples"]) < max_examples:
+                    ambiguous_identities["examples"].append(str(row["example_id"]))
+        except sqlite3.DatabaseError:
+            pass
+
         missing_file_count = 0
         missing_file_examples: list[dict[str, str]] = []
         file_sources = [("textures", "id", "local_path", None)]
@@ -629,6 +768,8 @@ class SQLiteCatalog:
                 "violations": foreign_key_violations,
             },
             "domain_checks": domain_checks,
+            "ambiguous_identities": ambiguous_identities,
+            "unsupported_fingerprint_metadata": unsupported_fingerprints,
             "missing_files": {
                 "count": missing_file_count,
                 "examples": missing_file_examples,

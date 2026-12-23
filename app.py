@@ -17,10 +17,12 @@ import struct
 import sys
 import tempfile
 import threading
+import time
 import uuid
 import webbrowser
 from collections import OrderedDict, deque
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Iterable, Iterator
@@ -32,6 +34,12 @@ from game_identity import (
     title_from_serial_folder,
 )
 from database import SCHEMA_VERSION, SQLiteCatalog, migrate_legacy_catalog
+from automatic_backups import (
+    BackupSettings,
+    create_automatic_backup,
+    load_backup_settings,
+    save_backup_settings,
+)
 from image_fingerprints import fingerprint_file
 from image_decoding import decode_image_bytes
 from texture_organization import (
@@ -486,6 +494,63 @@ def _save_title_mapping(titles: dict[str, str]) -> None:
 
 def _appearance_config_path() -> Path:
     return _title_mapping_config_path().with_name("appearance.json")
+
+
+def _read_recovery_root_index(filename: str | Path) -> list[dict[str, str]]:
+    try:
+        payload = json.loads(Path(filename).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return []
+    if not isinstance(payload, dict) or payload.get("version") != 1:
+        return []
+    entries = payload.get("entries")
+    if not isinstance(entries, list) or len(entries) > 256:
+        return []
+    result = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        root, database = entry.get("root"), entry.get("database")
+        if (
+            isinstance(root, str) and root and Path(root).is_absolute()
+            and isinstance(database, str) and "\x00" not in database
+        ):
+            result.append({"root": root, "database": database})
+    return result
+
+
+def _write_recovery_root_index(
+    filename: str | Path, entries: Iterable[dict[str, str]],
+) -> None:
+    path = Path(filename)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    normalized = []
+    for entry in entries:
+        root = str(Path(entry["root"]).expanduser().resolve())
+        database = entry.get("database", "")
+        normalized = [
+            value for value in normalized
+            if (value["root"], value["database"]) != (root, str(database))
+        ]
+        normalized.append({"root": root, "database": str(database)})
+    if len(normalized) > 256:
+        normalized = normalized[-256:]
+    descriptor, temporary = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent,
+    )
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump({"version": 1, "entries": normalized}, stream, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
 
 
 def _read_dark_mode() -> bool:
@@ -1467,6 +1532,25 @@ class TextureDatabaseApp:
         self._coverage_exports: list[dict[str, Any]] = []
         self._organization_states: list[dict[str, Any]] = []
         self._integrity_task: dict[str, Any] | None = None
+        self._recovery_roots_path = _title_mapping_config_path().with_name(
+            "organization-recovery-roots.json"
+        )
+        self._recovery_roots = _read_recovery_root_index(self._recovery_roots_path)
+        self._pending_recovery_journals: list[tuple[Path, dict[str, Any]]] = []
+        self._recovery_scan_errors: list[str] = []
+        self._recovery_dialog: Any = None
+        self._backup_settings_path = _title_mapping_config_path().with_name(
+            "automatic-backups.json"
+        )
+        self._backup_settings_error = ""
+        try:
+            self._backup_settings = load_backup_settings(self._backup_settings_path)
+        except ValueError as error:
+            self._backup_settings = BackupSettings()
+            self._backup_settings_error = str(error)
+        self._backup_task: dict[str, Any] | None = None
+        self._backup_timer: str | None = None
+        self._backup_status = ""
         self._monitor_fingerprint_active = False
         self._monitor_fingerprint_status = ""
         self._monitor_fingerprint_cancel = threading.Event()
@@ -1490,6 +1574,8 @@ class TextureDatabaseApp:
         self.root.bind_all("<Command-d>", self.open_quick_documentation)
         self._saved_catalog_snapshot = self._catalog_snapshot()
         self.refresh()
+        self._schedule_automatic_backup_check()
+        self.root.after(100, self._detect_startup_recovery)
 
     def _active_sqlite_catalog(self) -> SQLiteCatalog | None:
         if getattr(self, "_sqlite_compat_override", False):
@@ -1505,6 +1591,12 @@ class TextureDatabaseApp:
             except tk.TclError:
                 pass
             self._monitor_poll_after = None
+        if self._backup_timer is not None:
+            try:
+                self.root.after_cancel(self._backup_timer)
+            except tk.TclError:
+                pass
+            self._backup_timer = None
         for coverage_state in self._coverage_queries:
             coverage_state["closed"] = True
             if coverage_state.get("poll_after") is not None:
@@ -2324,6 +2416,9 @@ class TextureDatabaseApp:
         file_menu.add_command(label="Save database", command=self.save_database)
         file_menu.add_command(label="Save database as…", command=self.save_as)
         file_menu.add_command(label="Save backup copy…", command=self.save_backup)
+        file_menu.add_command(
+            label="Automatic backup settings…", command=self.open_automatic_backup_settings,
+        )
         file_menu.add_command(label="Restore backup to new database…", command=self.restore_backup)
         file_menu.add_command(label="Check database integrity…", command=self.check_database_integrity)
         file_menu.add_separator()
@@ -5462,6 +5557,278 @@ class TextureDatabaseApp:
         dialog.protocol("WM_DELETE_WINDOW", close_gallery)
         display_page()
 
+    def _remember_recovery_root(self, root: str | Path) -> None:
+        entry = {
+            "root": str(Path(root).expanduser().resolve()),
+            "database": str(self.database_path.resolve()) if self.database_path else "",
+        }
+        entries = [
+            item for item in self._recovery_roots
+            if (item["root"], item["database"])
+            != (entry["root"], entry["database"])
+        ]
+        entries.append(entry)
+        if len(entries) > 256:
+            raise OSError("The recovery index is full; remove unused roots first.")
+        _write_recovery_root_index(self._recovery_roots_path, entries)
+        self._recovery_roots = entries
+
+    def _detect_startup_recovery(self) -> None:
+        current_database = (
+            str(self.database_path.resolve())
+            if self.database_path and self.database_path.exists() else ""
+        )
+        pending: list[tuple[Path, dict[str, Any]]] = []
+        errors: list[str] = []
+        for entry in self._recovery_roots:
+            if entry["database"] not in ("", current_database):
+                continue
+            journal_directory = (
+                Path(entry["root"]) / ".texture-organization-operations"
+            )
+            try:
+                paths = sorted(journal_directory.glob("*.json"))
+            except OSError as error:
+                errors.append(f"{journal_directory}: {error}")
+                continue
+            for journal_path in paths:
+                try:
+                    payload = json.loads(journal_path.read_text(encoding="utf-8"))
+                    if (
+                        not isinstance(payload, dict)
+                        or payload.get("version") != 1
+                        or not isinstance(payload.get("files"), list)
+                    ):
+                        raise ValueError("Malformed recovery journal structure.")
+                    if payload.get("state") in ("complete", "rolled_back"):
+                        continue
+                    payload["_catalog_path"] = entry["database"]
+                    pending.append((journal_path, payload))
+                except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as error:
+                    errors.append(f"{journal_path.name}: {error}")
+        self._pending_recovery_journals = pending
+        self._recovery_scan_errors = errors
+        if pending or errors:
+            self.open_recovery_workspace()
+
+    def open_recovery_workspace(self) -> None:
+        if self._recovery_dialog is not None:
+            try:
+                if self._recovery_dialog.winfo_exists():
+                    self._recovery_dialog.lift()
+                    return
+            except tk.TclError:
+                pass
+        dialog = tk.Toplevel(self.root)
+        self._recovery_dialog = dialog
+        dialog.title("Interrupted organization recovery")
+        dialog.transient(self.root)
+        dialog.geometry("900x500")
+        dialog.minsize(700, 360)
+        dialog.columnconfigure(0, weight=1)
+        dialog.rowconfigure(1, weight=1)
+        ttk.Label(
+            dialog,
+            text=(
+                "Interrupted file operations are listed below. Inspect affected paths before "
+                "recovering; conflicting physical operations remain blocked until resolved."
+            ),
+            wraplength=850, justify="left",
+        ).grid(row=0, column=0, sticky="w", padx=12, pady=10)
+        tree = ttk.Treeview(
+            dialog, columns=("state", "files", "journal"), show="headings", height=12,
+        )
+        for column, heading, width in (
+            ("state", "Operation state", 190),
+            ("files", "Affected files", 100),
+            ("journal", "Recovery journal", 560),
+        ):
+            tree.heading(column, text=heading)
+            tree.column(column, width=width, minwidth=80)
+        tree.grid(row=1, column=0, sticky="nsew", padx=12)
+        status = tk.StringVar(value="")
+        ttk.Label(
+            dialog, textvariable=status, wraplength=850, justify="left",
+        ).grid(row=2, column=0, sticky="w", padx=12, pady=8)
+        buttons = ttk.Frame(dialog, padding=12)
+        buttons.grid(row=3, column=0, sticky="e")
+        recover_button = ttk.Button(buttons, text="Recover selected")
+        recover_button.pack(side="left", padx=(0, 8))
+        inspect_button = ttk.Button(buttons, text="Inspect affected files")
+        inspect_button.pack(side="left", padx=(0, 8))
+        defer_button = ttk.Button(buttons, text="Defer")
+        defer_button.pack(side="left")
+        task: dict[str, Any] = {"queue": queue.Queue(maxsize=1), "running": False}
+        self._recovery_scan_task = task
+
+        def refresh_rows() -> None:
+            tree.delete(*tree.get_children())
+            for index, (journal_path, payload) in enumerate(
+                self._pending_recovery_journals
+            ):
+                tree.insert(
+                    "", "end", iid=str(index),
+                    values=(
+                        payload.get("state", "unknown"),
+                        len(payload.get("files", ())),
+                        str(journal_path),
+                    ),
+                )
+            for error in self._recovery_scan_errors:
+                tree.insert(
+                    "", "end", iid=f"error-{len(tree.get_children())}",
+                    values=("Unreadable journal", "?", error),
+                )
+            if self._pending_recovery_journals or self._recovery_scan_errors:
+                tree.selection_set("0")
+                status.set(
+                    f"{len(self._pending_recovery_journals)} recoverable operation(s) found."
+                )
+            elif self._recovery_scan_errors:
+                status.set(
+                    f"{len(self._recovery_scan_errors)} journal(s) could not be inspected; "
+                    "do not delete them without reviewing the files."
+                )
+            else:
+                status.set("No interrupted organization operations remain.")
+            recover_button.configure(
+                state="normal" if self._pending_recovery_journals else "disabled"
+            )
+
+        def selected_journal() -> tuple[Path, dict[str, Any]] | None:
+            selection = tree.selection()
+            if not selection or not selection[0].isdigit():
+                return None
+            index = int(selection[0])
+            if index >= len(self._pending_recovery_journals):
+                return None
+            return self._pending_recovery_journals[index]
+
+        def inspect() -> None:
+            item = selected_journal()
+            if item is None:
+                messagebox.showinfo(
+                    "Journal details",
+                    "\n".join(self._recovery_scan_errors) or "Select a recoverable journal.",
+                    parent=dialog,
+                )
+                return
+            journal_path, payload = item
+            affected = "\n".join(
+                str(row.get("destination", row.get("source", "(unknown file)")))
+                for row in payload.get("files", ())[:30]
+                if isinstance(row, dict)
+            )
+            more = max(0, len(payload.get("files", ())) - 30)
+            expected = payload.get("_catalog_path") or (
+                "No saved catalog path is associated; completion is unavailable."
+            )
+            messagebox.showinfo(
+                "Interrupted operation details",
+                f"Journal: {journal_path}\nState: {payload.get('state')}\n"
+                f"Mode: {payload.get('mode')}\nCatalog: {expected}\n\n"
+                f"Affected destinations:\n{affected}"
+                + (f"\n…and {more} more." if more else ""),
+                parent=dialog,
+            )
+
+        def recover() -> None:
+            if task["running"]:
+                return
+            item = selected_journal()
+            if item is None:
+                return
+            journal_path, payload = item
+            action = (
+                "complete"
+                if payload.get("state") in (
+                    "updating_associations", "associations_updated", "recovery_required",
+                )
+                else "rollback"
+            )
+            if action == "complete" and not payload.get("_catalog_path"):
+                messagebox.showerror(
+                    "Catalog association unavailable",
+                    "This journal is not associated with a saved catalog. Only rollback "
+                    "can be safely offered.",
+                    parent=dialog,
+                )
+                return
+            if not messagebox.askyesno(
+                "Confirm recovery",
+                f"{'Complete' if action == 'complete' else 'Roll back'} the "
+                f"{payload.get('mode', 'unknown')} operation in {journal_path.name}?\n\n"
+                "The recovery worker verifies file identities and will retain files "
+                "that changed externally.",
+                parent=dialog,
+            ):
+                return
+            database = self._active_sqlite_catalog()
+            if database is None:
+                return
+            task["running"] = True
+            recover_button.configure(state="disabled")
+            status.set(f"Recovering operation: {action}…")
+
+            def worker() -> None:
+                try:
+                    with SQLiteCatalog(database.filename) as worker_catalog:
+                        result = recover_organization_operation(
+                            journal_path,
+                            action=action,
+                            association_callback=worker_catalog.apply_organization_associations,
+                        )
+                    task["queue"].put((result, None, journal_path))
+                except Exception as error:
+                    task["queue"].put((None, error, journal_path))
+
+            threading.Thread(
+                target=worker, name="organization-recovery", daemon=True,
+            ).start()
+
+            def poll() -> None:
+                if not dialog.winfo_exists():
+                    return
+                try:
+                    result, error, recovered_path = task["queue"].get_nowait()
+                except queue.Empty:
+                    dialog.after(100, poll)
+                    return
+                task["running"] = False
+                if error is not None:
+                    messagebox.showerror("Recovery failed", str(error), parent=dialog)
+                    refresh_rows()
+                    return
+                self._pending_recovery_journals = [
+                    row for row in self._pending_recovery_journals
+                    if row[0] != recovered_path
+                ]
+                self.status.set(
+                    f"Organization recovery {result['action']} completed "
+                    f"for {result['files']} journal entries."
+                )
+                self.refresh()
+                refresh_rows()
+
+            dialog.after(100, poll)
+
+        inspect_button.configure(command=inspect)
+        recover_button.configure(command=recover)
+
+        def defer() -> None:
+            if task["running"]:
+                return
+            self._recovery_dialog = None
+            self.status.set(
+                f"Recovery deferred · {len(self._pending_recovery_journals)} "
+                "organization operation(s) remain."
+            )
+            dialog.destroy()
+
+        defer_button.configure(command=defer)
+        dialog.protocol("WM_DELETE_WINDOW", defer)
+        refresh_rows()
+
     def open_organization_workspace(self) -> None:
         database = self._active_sqlite_catalog()
         if database is None:
@@ -5964,6 +6331,14 @@ class TextureDatabaseApp:
             if plan is None:
                 messagebox.showerror("Plan required", "Generate a valid plan first.", parent=dialog)
                 return
+            if self._pending_recovery_journals:
+                messagebox.showinfo(
+                    "Recovery required",
+                    "Resolve or defer the interrupted organization operation before "
+                    "starting another physical operation.",
+                    parent=dialog,
+                )
+                return
             if not destination_root.get().strip():
                 messagebox.showerror(
                     "Destination required", "Choose a destination directory.", parent=dialog,
@@ -6017,9 +6392,20 @@ class TextureDatabaseApp:
                 plan.destination_root, files, plan.additional_bytes, plan.conflicts,
                 plan.missing, plan.unclassified, plan.ambiguous,
             )
+            try:
+                self._remember_recovery_root(plan.destination_root)
+            except OSError as error:
+                messagebox.showerror(
+                    "Recovery tracking unavailable",
+                    f"The operation was not started because its recovery location "
+                    f"could not be recorded:\n{error}",
+                    parent=dialog,
+                )
+                return
             state["running"] = True
             state["committing"] = False
             state["cancel"].clear()
+            state["pre_backup_path"] = None
             self._organization_states.append(state)
             selected_mode = operation.get()
             run_button.configure(state="disabled")
@@ -6042,6 +6428,15 @@ class TextureDatabaseApp:
 
             def worker() -> None:
                 try:
+                    backup_settings = self._backup_settings
+                    if (
+                        backup_settings.enabled
+                        and backup_settings.before_major_operations
+                    ):
+                        backup_path, _removed = create_automatic_backup(
+                            database.filename, backup_settings,
+                        )
+                        state["pre_backup_path"] = str(backup_path)
                     with SQLiteCatalog(database.filename) as worker_catalog:
                         result = execute_organization_plan(
                             plan_to_run, mode=selected_mode,
@@ -6082,6 +6477,8 @@ class TextureDatabaseApp:
                     return
                 state["running"] = False
                 state["committing"] = False
+                if state.get("pre_backup_path"):
+                    self._record_successful_backup(state["pre_backup_path"])
                 if state in self._organization_states:
                     self._organization_states.remove(state)
                 run_button.configure(state="normal")
@@ -9311,6 +9708,7 @@ class TextureDatabaseApp:
         self._saved_catalog_snapshot = self._catalog_snapshot()
         self._detail_id = None
         self.refresh()
+        self.root.after(50, self._detect_startup_recovery)
 
     def save_database(self) -> bool:
         if not self._confirm_detail_draft():
@@ -9442,6 +9840,264 @@ class TextureDatabaseApp:
             return
         messagebox.showinfo("Backup saved", f"Saved a backup copy to:\n{filename}", parent=self.root)
 
+    def _schedule_automatic_backup_check(self) -> None:
+        if getattr(self, "_backup_timer", None) is not None:
+            return
+        self._backup_timer = self.root.after(60_000, self._check_automatic_backup)
+
+    def _record_successful_backup(self, filename: str) -> None:
+        self._backup_settings = BackupSettings(
+            **{
+                **self._backup_settings.__dict__,
+                "last_success_at": datetime.now().astimezone().isoformat(
+                    timespec="seconds"
+                ),
+                "last_backup_path": filename,
+                "last_error": "",
+            }
+        ).validated()
+        try:
+            save_backup_settings(self._backup_settings_path, self._backup_settings)
+        except (OSError, ValueError) as error:
+            self._backup_status = f"Backup verified, but settings could not be updated: {error}"
+
+    def _check_automatic_backup(self) -> None:
+        self._backup_timer = None
+        settings = self._backup_settings
+        if settings.enabled and self._backup_task is None:
+            try:
+                last_success = (
+                    datetime.fromisoformat(settings.last_success_at).timestamp()
+                    if settings.last_success_at else time.time()
+                )
+                due = time.time() - last_success >= settings.interval_minutes * 60
+            except (TypeError, ValueError, OverflowError):
+                due = True
+            if due:
+                self._start_automatic_backup()
+        self._schedule_automatic_backup_check()
+
+    def _start_automatic_backup(self, *, manual: bool = False) -> bool:
+        if self._backup_task is not None:
+            self._backup_status = "A backup is already in progress."
+            return False
+        if not self._backup_settings.directory:
+            self._backup_status = "Choose a backup directory in Automatic backup settings."
+            if manual:
+                messagebox.showerror("Backup directory required", self._backup_status,
+                                     parent=self.root)
+            return False
+        database = self._active_sqlite_catalog()
+        if database is None:
+            self._backup_status = "Automatic backups require an SQLite catalog."
+            if manual:
+                messagebox.showerror("SQLite catalog required", self._backup_status,
+                                     parent=self.root)
+            return False
+        result_queue: queue.Queue[tuple[Any, Exception | None]] = queue.Queue(maxsize=1)
+        task: dict[str, Any] = {
+            "results": result_queue, "manual": manual, "poll_after": None,
+        }
+        self._backup_task = task
+        self._backup_status = "Creating and verifying a local SQLite backup…"
+        database_filename = database.filename
+        settings = self._backup_settings
+
+        def worker() -> None:
+            try:
+                result_queue.put((create_automatic_backup(database_filename, settings), None))
+            except Exception as error:
+                result_queue.put((None, error))
+
+        def poll() -> None:
+            task["poll_after"] = None
+            if self._backup_task is not task:
+                return
+            try:
+                result, error = result_queue.get_nowait()
+            except queue.Empty:
+                task["poll_after"] = self.root.after(100, poll)
+                return
+            self._backup_task = None
+            now = datetime.now().astimezone().isoformat(timespec="seconds")
+            changes = {
+                **self._backup_settings.__dict__,
+                "last_error": str(error) if error else "",
+            }
+            if error is None:
+                backup_path, removed = result
+                changes.update(last_success_at=now, last_backup_path=str(backup_path))
+                self._backup_status = (
+                    f"Backup verified: {backup_path.name}; "
+                    f"retained {max(1, len(list(Path(settings.directory).glob('ps2tdb-auto-*.ps2tdb'))))}"
+                )
+                if removed:
+                    self._backup_status += f"; removed {len(removed)} older backup(s)"
+                if manual:
+                    messagebox.showinfo(
+                        "Automatic backup created",
+                        f"Verified backup:\n{backup_path}\n\n"
+                        f"Older backups removed by retention: {len(removed)}",
+                        parent=self.root,
+                    )
+            else:
+                self._backup_status = f"Backup failed: {error}"
+                if manual:
+                    messagebox.showerror(
+                        "Automatic backup failed", str(error), parent=self.root,
+                    )
+            try:
+                self._backup_settings = BackupSettings(**changes).validated()
+                save_backup_settings(self._backup_settings_path, self._backup_settings)
+            except (OSError, ValueError) as settings_error:
+                self._backup_status += f" (settings update failed: {settings_error})"
+            self.status.set(self._backup_status)
+
+        threading.Thread(
+            target=worker, name="automatic-catalog-backup", daemon=True,
+        ).start()
+        task["poll_after"] = self.root.after(100, poll)
+        return True
+
+    def open_automatic_backup_settings(self) -> None:
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Automatic backup settings")
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        dialog.columnconfigure(1, weight=1)
+        settings = self._backup_settings
+        enabled = tk.BooleanVar(value=settings.enabled)
+        before_major = tk.BooleanVar(value=settings.before_major_operations)
+        directory = tk.StringVar(value=settings.directory)
+        interval = tk.StringVar(value=str(settings.interval_minutes))
+        count = tk.StringVar(value=str(settings.retention_count))
+        age = tk.StringVar(value=str(settings.retention_age_days))
+        size = tk.StringVar(value=str(settings.storage_limit_mb))
+        ttk.Checkbutton(
+            dialog, text="Enable automatic local backups", variable=enabled,
+        ).grid(row=0, column=0, columnspan=3, sticky="w", padx=12, pady=(12, 8))
+        ttk.Label(dialog, text="Backup directory").grid(row=1, column=0, sticky="w", padx=12)
+        ttk.Entry(dialog, textvariable=directory, width=58).grid(
+            row=1, column=1, sticky="ew", padx=6, pady=4,
+        )
+        ttk.Button(
+            dialog, text="Browse…",
+            command=lambda: directory.set(
+                filedialog.askdirectory(parent=dialog) or directory.get()
+            ),
+        ).grid(row=1, column=2, padx=(0, 12))
+
+        for row, label, variable in (
+            (2, "Interval (minutes; 5–525600)", interval),
+            (3, "Retain at most (verified backups)", count),
+            (4, "Maximum age (days)", age),
+            (5, "Storage limit (MiB)", size),
+        ):
+            ttk.Label(dialog, text=label).grid(
+                row=row, column=0, sticky="w", padx=12, pady=4,
+            )
+            ttk.Entry(dialog, textvariable=variable, width=14).grid(
+                row=row, column=1, sticky="w", padx=6, pady=4,
+            )
+        ttk.Checkbutton(
+            dialog, text="Create a backup before major database operations",
+            variable=before_major,
+        ).grid(row=6, column=0, columnspan=3, sticky="w", padx=12, pady=8)
+        last_backup = (
+            f"Last successful backup: {settings.last_success_at or 'none'}"
+            + (f" · {settings.last_backup_path}" if settings.last_backup_path else "")
+        )
+        ttk.Label(
+            dialog, text=last_backup, wraplength=680, justify="left",
+        ).grid(row=7, column=0, columnspan=3, sticky="w", padx=12, pady=(3, 0))
+        last_status = settings.last_error or self._backup_status or self._backup_settings_error
+        ttk.Label(
+            dialog, text=last_status or "Backups are verified before retention cleanup.",
+            wraplength=680, justify="left",
+        ).grid(row=8, column=0, columnspan=3, sticky="w", padx=12, pady=(3, 8))
+
+        def save_settings() -> bool:
+            try:
+                candidate = BackupSettings(
+                    enabled=enabled.get(),
+                    directory=directory.get().strip(),
+                    interval_minutes=int(interval.get()),
+                    retention_count=int(count.get()),
+                    retention_age_days=int(age.get()),
+                    storage_limit_mb=int(size.get()),
+                    before_major_operations=before_major.get(),
+                    last_success_at=settings.last_success_at,
+                    last_backup_path=settings.last_backup_path,
+                    last_error=settings.last_error,
+                ).validated()
+                save_backup_settings(self._backup_settings_path, candidate)
+            except (OSError, ValueError) as error:
+                messagebox.showerror("Invalid backup settings", str(error), parent=dialog)
+                return False
+            self._backup_settings = candidate
+            self._backup_settings_error = ""
+            self._backup_status = (
+                "Automatic backups enabled." if candidate.enabled
+                else "Automatic backups disabled."
+            )
+            self.status.set(self._backup_status)
+            return True
+
+        buttons = ttk.Frame(dialog, padding=12)
+        buttons.grid(row=9, column=0, columnspan=3, sticky="e")
+        ttk.Button(
+            buttons, text="Create backup now",
+            command=lambda: save_settings() and self._start_automatic_backup(manual=True),
+        ).pack(side="left", padx=(0, 8))
+        ttk.Button(
+            buttons, text="Save",
+            command=lambda: save_settings() and dialog.destroy(),
+        ).pack(side="left", padx=(0, 8))
+        ttk.Button(buttons, text="Close", command=dialog.destroy).pack(side="left")
+
+    def _recovery_journal_diagnostics(self, database_filename: str | Path) -> dict[str, Any]:
+        current = str(Path(database_filename).resolve())
+        pending: list[dict[str, str]] = []
+        malformed: list[dict[str, str]] = []
+        states = {
+            "preparing", "updating_associations", "associations_updated",
+            "recovery_required", "complete", "rolled_back",
+        }
+        for entry in self._recovery_roots:
+            if entry["database"] not in ("", current):
+                continue
+            directory = Path(entry["root"]) / ".texture-organization-operations"
+            try:
+                journal_paths = directory.glob("*.json")
+                for path in journal_paths:
+                    try:
+                        data = json.loads(path.read_text(encoding="utf-8"))
+                        if (
+                            not isinstance(data, dict)
+                            or data.get("version") != 1
+                            or data.get("state") not in states
+                            or not isinstance(data.get("files"), list)
+                            or any(not isinstance(row, dict) for row in data["files"])
+                        ):
+                            raise ValueError("Invalid journal structure or state.")
+                        if data["state"] not in ("complete", "rolled_back"):
+                            pending.append({
+                                "journal": path.name,
+                                "state": str(data["state"]),
+                                "affected_files": str(len(data["files"])),
+                            })
+                    except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as error:
+                        malformed.append({"journal": path.name, "error": str(error)})
+            except OSError as error:
+                malformed.append({"journal": directory.name, "error": str(error)})
+        return {
+            "pending_count": len(pending),
+            "pending": pending[:20],
+            "malformed_count": len(malformed),
+            "malformed": malformed[:20],
+            "note": "Journal inspection is advisory; recovery revalidates every path and file.",
+        }
+
     def check_database_integrity(self) -> None:
         database = self._active_sqlite_catalog()
         if database is None:
@@ -9465,6 +10121,7 @@ class TextureDatabaseApp:
             try:
                 with SQLiteCatalog(filename) as catalog:
                     report = catalog.integrity_report()
+                report["recovery_journals"] = self._recovery_journal_diagnostics(filename)
                 result_queue.put((report, None))
             except Exception as error:
                 result_queue.put((None, error))
@@ -9639,7 +10296,27 @@ class TextureDatabaseApp:
             backup = self.database_path.with_name(
                 f"{self.database_path.name}.pre-merge-{uuid.uuid4().hex[:12]}.bak"
             )
-        current.backup_to(backup)
+        if (
+            self._backup_settings.enabled
+            and self._backup_settings.before_major_operations
+            and self._backup_settings.directory
+        ):
+            backup, _removed = create_automatic_backup(
+                current.filename, self._backup_settings,
+            )
+            self._backup_settings = BackupSettings(
+                **{
+                    **self._backup_settings.__dict__,
+                    "last_success_at": datetime.now().astimezone().isoformat(
+                        timespec="seconds"
+                    ),
+                    "last_backup_path": str(backup),
+                    "last_error": "",
+                }
+            ).validated()
+            save_backup_settings(self._backup_settings_path, self._backup_settings)
+        else:
+            current.backup_to(backup)
         self._last_merge_backup = backup
         counts = current.merge_from(imported, choices, entity_choices=entity_choices)
         self._sqlite_dirty = True
@@ -9872,6 +10549,8 @@ class TextureDatabaseApp:
                 for state in getattr(self, "_coverage_queries", ())
             )
             or getattr(self, "_integrity_task", None) is not None
+            or getattr(self, "_backup_task", None) is not None
+            or getattr(self, "_recovery_scan_task", {}).get("running", False)
         ):
             messagebox.showinfo(
                 "Background work in progress",
@@ -9911,10 +10590,18 @@ class TextureDatabaseApp:
                 parent=self.root,
             )
             return
+        if getattr(self, "_recovery_scan_task", {}).get("running", False):
+            messagebox.showinfo(
+                "Recovery in progress",
+                "Wait for organization recovery to finish before closing.",
+                parent=self.root,
+            )
+            return
         if (
             getattr(self, "_monitor_capture_active", False)
             or getattr(self, "_monitor_fingerprint_active", False)
             or getattr(self, "_coverage_exports", ())
+            or getattr(self, "_backup_task", None) is not None
         ):
             if getattr(self, "_monitor_capture_active", False):
                 self._monitor_capture_cancel.set()
@@ -9924,7 +10611,7 @@ class TextureDatabaseApp:
             messagebox.showinfo(
                 "Background work in progress",
                 "Monitoring work is paused or canceling. Wait for background tasks "
-                "and coverage exports to finish before closing.",
+                "and backup or coverage work to finish before closing.",
                 parent=self.root,
             )
             return
