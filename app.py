@@ -1519,7 +1519,7 @@ class TextureDatabaseApp:
         self._virtual_collection_filter: tuple[str, str] | None = None
         self._source_signature: tuple[str, str] | None = None
         self._undo_history: list[tuple[str, tuple[Any, Any], tuple[Any, Any]]] = []
-        self._saved_catalog_snapshot = self._catalog_snapshot()
+        self._saved_catalog_snapshot = ([], [])
         self._user_title_mapping: dict[str, str] = _read_saved_title_mapping()
         self.database_path: Path | None = None
         self._detail_id: str | None = None
@@ -1606,7 +1606,6 @@ class TextureDatabaseApp:
         self.root.bind("<Destroy>", self._cleanup_working_database_on_destroy, add="+")
         self.root.bind_all("<Control-d>", self.open_quick_documentation)
         self.root.bind_all("<Command-d>", self.open_quick_documentation)
-        self._saved_catalog_snapshot = self._catalog_snapshot()
         self.refresh()
         self._schedule_automatic_backup_check()
         self._schedule_recovery_detection(100)
@@ -9850,7 +9849,7 @@ class TextureDatabaseApp:
         self._catalog = TextureCatalog()
         self._sqlite_compat_override = False
         self._undo_history = []
-        self._saved_catalog_snapshot = self._catalog_snapshot()
+        self._saved_catalog_snapshot = ([], [])
         self._detail_id = None
         self.refresh()
         self._schedule_recovery_detection(50)
@@ -9918,7 +9917,6 @@ class TextureDatabaseApp:
         self._source_signature = self._file_signature(destination)
         self._sqlite_dirty = False
         self._discard_sqlite_undo_history()
-        self._saved_catalog_snapshot = self._catalog_snapshot()
         self.refresh()
         return True
 

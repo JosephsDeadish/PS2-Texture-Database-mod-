@@ -8894,15 +8894,15 @@ class SQLiteCatalog:
             "action_id TEXT PRIMARY KEY, fields_json TEXT NOT NULL)"
         )
         self.connection.execute(
+            "CREATE TEMP TABLE IF NOT EXISTS gui_undo_selection("
+            "action_id TEXT NOT NULL, texture_id TEXT NOT NULL, "
+            "PRIMARY KEY(action_id, texture_id))"
+        )
+        self.connection.execute(
             "INSERT INTO gui_undo_fields(action_id, fields_json) VALUES (?, ?)",
             (token, _json(selected_fields)),
         )
         if texture_ids is not None:
-            self.connection.execute(
-                "CREATE TEMP TABLE IF NOT EXISTS gui_undo_selection("
-                "action_id TEXT NOT NULL, texture_id TEXT NOT NULL, "
-                "PRIMARY KEY(action_id, texture_id))"
-            )
             self.connection.executemany(
                 "INSERT OR IGNORE INTO gui_undo_selection(action_id, texture_id) VALUES (?, ?)",
                 ((token, str(texture_id)) for texture_id in texture_ids),

@@ -1512,6 +1512,63 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.assertEqual(self.window.sqlite_catalog.table_count("textures"), 0)
         self.assertEqual(self.window.catalog.textures, [])
 
+    def test_sqlite_startup_does_not_snapshot_legacy_catalog(self):
+        root = app.tk.Tk()
+        try:
+            with patch.object(
+                TextureDatabaseApp, "_catalog_snapshot",
+                side_effect=AssertionError("legacy snapshot used"),
+            ), patch.object(
+                TextureCatalog, "load", side_effect=AssertionError("legacy loader used"),
+            ):
+                TextureDatabaseApp(root)
+        finally:
+            root.destroy()
+
+    def test_sqlite_lifecycle_browse_and_edit_do_not_materialize_legacy_catalog(self):
+        source = Path(self.temporary.name) / "source.ps2tdb"
+        destination = Path(self.temporary.name) / "saved.ps2tdb"
+        with app.SQLiteCatalog(source) as database:
+            database.import_records([
+                self.record(id=f"bounded-{index}", file_name=f"{index}.png",
+                            pcsx2_identifier=f"target-{index}", related=[])
+                for index in range(3)
+            ])
+
+        with (
+            patch.object(TextureCatalog, "load", side_effect=AssertionError("legacy load")),
+            patch.object(TextureCatalog, "search", side_effect=AssertionError("legacy search")),
+            patch.object(self.window, "_catalog_snapshot",
+                         side_effect=AssertionError("legacy snapshot")),
+            patch.object(self.window, "_load_catalog_contribution",
+                         side_effect=AssertionError("legacy contribution adapter")),
+            patch.object(app.filedialog, "askopenfilename", return_value=str(source)),
+            patch.object(self.window, "confirm_replace_catalog", return_value=True),
+        ):
+            self.window.open_database()
+            self.window.page_size = 1
+            self.window.refresh()
+            self.assertEqual(len(self.window.table.get_children()), 1)
+            self.window.current_page = 3
+            self.window.refresh()
+            self.assertEqual(len(self.window.table.get_children()), 1)
+            self.window.search_var.set("GUI Test Game")
+            self.window.select_all_matching()
+            database = self.window.sqlite_catalog
+            token = self.window._capture_bulk_selection(("description",))
+            database.update_textures_fields(
+                database.undo_capture_texture_ids(token), {"description": "Edited"},
+            )
+            self.window._push_sqlite_delta("Bulk edit", token)
+            self.window.undo_catalog_change()
+            self.window.redo_catalog_change()
+            self.assertTrue(self.window._save_working_database(destination))
+            self.window.open_database()
+            self.assertEqual(self.window.sqlite_catalog.table_count("textures"), 3)
+        with app.SQLiteCatalog(destination) as saved:
+            for index in range(3):
+                self.assertEqual(saved.get_texture(f"bounded-{index}")["description"], "Edited")
+
     def test_refresh_queries_sqlite_without_searching_compatibility_catalog(self):
         with (
             patch.object(
