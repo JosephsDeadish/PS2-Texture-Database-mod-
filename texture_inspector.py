@@ -118,6 +118,9 @@ class TextureInspectorWindow:
     def close(self) -> None:
         self._closed = True
         self._load_generation += 1
+        worker = getattr(self, "_load_thread", None)
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(timeout=1.0)
         if self.image is not None:
             self.image.close()
             self.image = None
@@ -148,7 +151,10 @@ class TextureInspectorWindow:
                     break
                 except queue.Full:
                     continue
-        threading.Thread(target=load, name="texture-inspector-decode", daemon=True).start()
+        self._load_thread = threading.Thread(
+            target=load, name="texture-inspector-decode", daemon=True,
+        )
+        self._load_thread.start()
         self.window.after(40, self._poll_load)
 
     def _poll_load(self) -> None:
@@ -396,18 +402,24 @@ class TextureComparisonWindow:
         )
         self.status_label.pack(fill="x")
         self.window.protocol("WM_DELETE_WINDOW", self.close)
-        threading.Thread(target=self._load, name="texture-comparison-decode", daemon=True).start()
+        self._load_thread = threading.Thread(
+            target=self._load, name="texture-comparison-decode", daemon=True,
+        )
+        self._load_thread.start()
         self.window.after(40, self._poll_load)
 
     def _load(self) -> None:
         generation = self._load_generation
         versions = self.versions
+        decoded = []
         try:
-            result: tuple[Any, str] = (
-                [decode_local_image(item["local_path"]) for item in versions], ""
-            )
+            for item in versions:
+                decoded.append(decode_local_image(item["local_path"]))
+            result: tuple[Any, str] = (decoded, "")
         except (OSError, ValueError, EOFError, SyntaxError, NotImplementedError,
                 Image.DecompressionBombError) as caught:
+            for image, _metadata in decoded:
+                image.close()
             result = ([], str(caught))
         if self._closed or generation != self._load_generation:
             for image, _metadata in result[0]:
@@ -439,6 +451,8 @@ class TextureComparisonWindow:
         if self._closed:
             return
         if error:
+            for image, _metadata in decoded:
+                image.close()
             self.status.set(f"Comparison unavailable: {error}")
             return
         self.images = [image for image, _metadata in decoded]
@@ -545,9 +559,14 @@ class TextureComparisonWindow:
 
     def close(self) -> None:
         self._closed = True
-        for image in self.images:
+        worker = getattr(self, "_load_thread", None)
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(timeout=1.0)
+        for index, image in enumerate(self.images):
             if image is not None:
                 image.close()
+                self.images[index] = None
+            self.photos[index] = None
         self.window.destroy()
 
 
@@ -597,9 +616,10 @@ class AtlasAnnotationWindow:
         self.entity_ids: dict[str, str] = {}
         self._build()
         self.window.protocol("WM_DELETE_WINDOW", self.close)
-        threading.Thread(
+        self._load_thread = threading.Thread(
             target=self._load_reference, name="atlas-reference-decode", daemon=True,
-        ).start()
+        )
+        self._load_thread.start()
         self.window.after(40, self._poll_reference)
 
     def _build(self) -> None:
@@ -734,18 +754,21 @@ class AtlasAnnotationWindow:
                 file_version_id=self.version.get("id"),
             )
         }
+        selected_region = (
+            self._selected_region if self._selected_region in self.regions
+            else self.highlight_region_id
+        )
         self.region_list.delete(0, "end")
-        for region in self.regions.values():
+        for index, region in enumerate(self.regions.values()):
             warning = " · review layout" if region["layout_review_required"] else ""
             self.region_list.insert(
                 "end", f"{region['name']} [{region['pixel_width']}×{region['pixel_height']}]{warning}",
             )
-            if region["id"] == self.highlight_region_id:
-                self.region_list.selection_clear(0, "end")
-                self.region_list.selection_set(self.region_list.size() - 1)
-                self.region_list.see(self.region_list.size() - 1)
-        if self.highlight_region_id in self.regions:
-            self._select_region(self.highlight_region_id)
+            if region["id"] == selected_region:
+                self.region_list.selection_set(index)
+                self.region_list.see(index)
+        if selected_region in self.regions:
+            self._select_region(selected_region)
         self._draw()
 
     def _draw(self) -> None:
@@ -923,6 +946,7 @@ class AtlasAnnotationWindow:
                 messagebox.showerror("Could not save region", str(error), parent=self.window)
                 return
             self.highlight_region_id = region_id
+            self._selected_region = region_id
             self.refresh_regions()
             return
         region_id = self._drag_region
@@ -1062,6 +1086,9 @@ class AtlasAnnotationWindow:
 
     def close(self) -> None:
         self._closed = True
+        worker = getattr(self, "_load_thread", None)
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(timeout=1.0)
         if self.image is not None:
             self.image.close()
             self.image = None

@@ -1,0 +1,378 @@
+import gc
+import hashlib
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from PIL import Image
+
+from database import SQLiteCatalog
+from texture_inspector import (
+    AtlasAnnotationWindow,
+    TextureComparisonWindow,
+    TextureInspectorWindow,
+)
+
+
+class TextureInspectorGuiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import tkinter as tk
+            tk.TkVersion
+        except (ImportError, RuntimeError) as error:
+            raise unittest.SkipTest(f"Tkinter is unavailable: {error}")
+        cls.tk = tk
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        directory = Path(self.temporary.name)
+        self.original_path = directory / "synthetic-atlas-original.png"
+        self.replacement_path = directory / "synthetic-atlas-replacement.png"
+        self.unsupported_path = directory / "unsupported-image.bin"
+        self.unsupported_path.write_bytes(b"not an image")
+
+        with Image.new("RGBA", (96, 64), (0, 0, 0, 0)) as atlas:
+            for y in range(64):
+                for x in range(96):
+                    atlas.putpixel(
+                        (x, y),
+                        (x, y * 3, 255 - x, 0 if x < 48 else 127 if y < 32 else 255),
+                    )
+            atlas.save(self.original_path)
+        with Image.new("RGBA", (64, 48), (35, 100, 220, 180)) as replacement:
+            replacement.save(self.replacement_path)
+
+        self.catalog = SQLiteCatalog(directory / "catalog.sqlite")
+        self.catalog.import_records([self._record(self.original_path, "dump")])
+        self.catalog.attach_file_versions((
+            ("atlas-target", self._record(self.replacement_path, "replacement")),
+        ))
+        self.versions = self.catalog.file_versions("atlas-target")
+        self.versions.sort(key=lambda version: version["classification"])
+        self.root = self.tk.Tk()
+        self.root.geometry("1280x900")
+        self.windows = []
+        self.addCleanup(self._close_windows)
+
+    @staticmethod
+    def _record(path: Path, source_kind: str) -> dict:
+        return {
+            "id": "atlas-target",
+            "game": "Synthetic Game",
+            "game_serial": "SLUS-00001",
+            "executable_crc": "A1B2C3D4",
+            "region": "NTSC-U",
+            "revision": "1.00",
+            "path": str(path),
+            "file_name": "000000000000ABCD.png",
+            "pcsx2_identifier": "000000000000ABCD",
+            "pcsx2_identifier_explicit": True,
+            "source_kind": source_kind,
+            "width": 96 if source_kind == "dump" else 64,
+            "height": 64 if source_kind == "dump" else 48,
+            "image_format": "png",
+            "file_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "decoded_pixel_hash": "",
+            "rgb_hash": "",
+            "alpha_hash": "",
+            "perceptual_hash": "",
+            "description": "Synthetic test atlas",
+            "tags": ["synthetic"],
+            "related": [],
+        }
+
+    def _close_windows(self):
+        for window in self.windows:
+            if not getattr(window, "_closed", True):
+                window.close()
+        for child in list(self.root.winfo_children()):
+            try:
+                child.destroy()
+            except self.tk.TclError:
+                pass
+        try:
+            self.root.destroy()
+        except self.tk.TclError:
+            pass
+        self.catalog.close()
+        gc.collect()
+
+    def _track_window(self, window):
+        self.windows.append(window)
+        return window
+
+    def _pump_until(self, predicate, timeout=5):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.root.update()
+            if predicate():
+                return
+            time.sleep(0.01)
+        self.root.update()
+        self.assertTrue(predicate(), "Timed out waiting for the Tk image worker.")
+
+    def test_inspector_channels_zoom_pan_pixel_and_backgrounds(self):
+        inspector = self._track_window(TextureInspectorWindow(self.root, self.versions))
+        self._pump_until(lambda: inspector.image is not None)
+        self.assertIn("96 × 64", inspector.image_info.get())
+        self.assertEqual(inspector.metadata["format"], "PNG")
+
+        for mode, expected in (
+            ("RGBA", (30, 60, 225, 0)),
+            ("RGB", (30, 60, 225, 255)),
+            ("Alpha", (0, 0, 0, 255)),
+            ("Red", (30, 30, 30, 255)),
+            ("Green", (60, 60, 60, 255)),
+            ("Blue", (225, 225, 225, 255)),
+        ):
+            inspector.mode.set(mode)
+            inspector._draw()
+            view = inspector.window.tk.call(
+                str(inspector.photo), "get",
+                round(30 * inspector.display_scale),
+                round(20 * inspector.display_scale),
+            )
+            color = tuple(int(component) for component in view)
+            self.assertEqual(color, expected[:3], mode)
+
+        inspector.fit_to_view()
+        self.assertLessEqual(inspector.image_box[2], inspector.canvas.winfo_width())
+        self.assertLessEqual(inspector.image_box[3], inspector.canvas.winfo_height())
+        inspector.actual_size()
+        self.assertEqual(inspector.scale, 1)
+        inspector._pixel_at(SimpleNamespace(
+            x=round(inspector.image_box[0] + 30),
+            y=round(inspector.image_box[1] + 20),
+        ))
+        self.assertIn("Pixel (30, 20) · RGBA (30, 60, 225, 0)", inspector.status.get())
+
+        x = round(inspector.image_box[0] + 30.25 * inspector.display_scale)
+        y = round(inspector.image_box[1] + 20.25 * inspector.display_scale)
+        source_point = (
+            (x - inspector.image_box[0]) / inspector.display_scale,
+            (y - inspector.image_box[1]) / inspector.display_scale,
+        )
+        inspector._zoom_at(x, y, 1.2)
+        zoomed_point = (
+            (x - inspector.image_box[0]) / inspector.display_scale,
+            (y - inspector.image_box[1]) / inspector.display_scale,
+        )
+        self.assertAlmostEqual(source_point[0], zoomed_point[0], delta=1)
+        self.assertAlmostEqual(source_point[1], zoomed_point[1], delta=1)
+        start = SimpleNamespace(x=x, y=y)
+        inspector._pan_start(start)
+        inspector._pan_move(SimpleNamespace(x=x + 17, y=y + 9))
+        self.assertGreater(inspector.pan_x, 0)
+
+        inspector._pixel_at(SimpleNamespace(x=x, y=y))
+        self.assertIn("Pixel (", inspector.status.get())
+        inspector.background.set("Black")
+        inspector._background_changed()
+        self.assertEqual(inspector.canvas.cget("background"), "#000000")
+        inspector.background.set("White")
+        inspector._background_changed()
+        self.assertEqual(inspector.canvas.cget("background"), "#ffffff")
+        inspector.background.set("Checkerboard")
+        inspector._background_changed()
+        self.assertTrue(inspector.canvas.find_withtag("background"))
+
+    def test_comparison_supports_different_layouts_overlay_and_cleanup(self):
+        before = self.original_path.read_bytes(), self.replacement_path.read_bytes()
+        original = next(item for item in self.versions if item["classification"] == "original")
+        replacement = next(item for item in self.versions if item["classification"] == "replacement")
+        comparison = self._track_window(
+            TextureComparisonWindow(self.root, original, replacement)
+        )
+        self._pump_until(lambda: all(image is not None for image in comparison.images))
+        self.assertEqual(comparison.images[0].size, (96, 64))
+        self.assertEqual(comparison.images[1].size, (64, 48))
+        comparison.mode.set("Overlay")
+        self.root.update()
+        self.assertTrue(hasattr(comparison, "_overlay_canvas"))
+        comparison.mode.set("Side by side")
+        self.root.update()
+        comparison._wheel_zoom(SimpleNamespace(delta=120))
+        self.assertGreater(comparison.scale, 0)
+        comparison.close()
+        self.assertTrue(all(image is None for image in comparison.images))
+        self.assertEqual(
+            (self.original_path.read_bytes(), self.replacement_path.read_bytes()), before,
+        )
+
+    def test_unsupported_reload_releases_previous_image_and_reports_error(self):
+        missing_path = Path(self.temporary.name) / "missing.png"
+        oversized_path = Path(self.temporary.name) / "oversized.png"
+        with Image.new("RGBA", (2049, 2000), (1, 2, 3, 255)) as oversized:
+            oversized.save(oversized_path)
+        versions = [
+            self.versions[0],
+            dict(self.versions[0], local_path=str(missing_path)),
+            dict(self.versions[0], local_path=str(self.unsupported_path)),
+            dict(self.versions[0], local_path=str(oversized_path)),
+        ]
+        inspector = self._track_window(TextureInspectorWindow(self.root, versions))
+        self._pump_until(lambda: inspector.image is not None)
+        previous = inspector.image
+        for index, expected in ((1, "No such file"), (2, "cannot identify image"),
+                                (3, "4 million pixel")):
+            inspector.version_picker.current(index)
+            inspector._load_version()
+            self._pump_until(
+                lambda: inspector.image is None and "Preview unavailable" in inspector.status.get()
+            )
+            self.assertIn(expected, inspector.status.get())
+        with self.assertRaises(ValueError):
+            previous.getpixel((0, 0))
+        self.assertIsNone(inspector.photo)
+
+    def test_atlas_gui_draw_resize_move_visibility_search_and_layout_review(self):
+        version = next(item for item in self.versions if item["classification"] == "original")
+        source_before = self.original_path.read_bytes()
+        entity_id = self.catalog.create_entity("Hero", "Character")
+        category_id = self.catalog.add_category("Portrait")
+        first_id = self.catalog.create_atlas_region(
+            "atlas-target", name="Hero head", reference_width=96, reference_height=64,
+            x=8, y=8, width=20, height=16, file_version_id=version["id"],
+            layout_sha256=version["file_sha256"] or "",
+        )
+        overlapping_id = self.catalog.create_atlas_region(
+            "atlas-target", name="Helmet", reference_width=96, reference_height=64,
+            x=18, y=12, width=16, height=16, file_version_id=version["id"],
+        )
+        window = self._track_window(AtlasAnnotationWindow(
+            self.root, self.catalog, "atlas-target", version,
+            highlight_region_id=first_id,
+        ))
+        self._pump_until(lambda: window.image is not None)
+        self.assertEqual(window._selected_region, first_id)
+
+        window.start_drawing()
+        p1 = (window.origin_x + 40 * window.scale, window.origin_y + 30 * window.scale)
+        p2 = (window.origin_x + 55 * window.scale, window.origin_y + 45 * window.scale)
+        with patch("texture_inspector.simpledialog.askstring", return_value="Cape"):
+            window.canvas.event_generate("<ButtonPress-1>", x=round(p1[0]), y=round(p1[1]))
+            window.canvas.event_generate("<B1-Motion>", x=round(p2[0]), y=round(p2[1]))
+            window.canvas.event_generate("<ButtonRelease-1>", x=round(p2[0]), y=round(p2[1]))
+            self.root.update()
+        cape = next(region for region in window.regions.values() if region["name"] == "Cape")
+        self.assertEqual(
+            (cape["pixel_x"], cape["pixel_y"], cape["pixel_width"], cape["pixel_height"]),
+            (40, 30, 15, 15),
+        )
+
+        target_index = list(window.regions).index(first_id)
+        window.region_list.selection_clear(0, "end")
+        window.region_list.selection_set(target_index)
+        window._region_selected()
+        before = window.regions[first_id]["pixel_x"]
+        bounds = window.regions[first_id]["display_bounds"]
+        center = (round(window.origin_x + (bounds[0] + 3) * window.scale),
+                  round(window.origin_y + (bounds[1] + 2) * window.scale))
+        window._mouse_down(SimpleNamespace(x=center[0], y=center[1]))
+        window._mouse_move(SimpleNamespace(x=center[0] + 12, y=center[1]))
+        window._mouse_up(SimpleNamespace(x=center[0] + 12, y=center[1]))
+        self.root.update()
+        moved = self.catalog.atlas_region_state(first_id)["region"]["pixel_x"]
+        self.assertGreater(moved, before)
+
+        window._select_region(overlapping_id)
+        selected = self.catalog.atlas_region_state(overlapping_id)["region"]
+        resize_x = round(window.origin_x + (
+            selected["pixel_x"] + selected["pixel_width"]
+        ) * window.scale)
+        resize_y = round(window.origin_y + (
+            selected["pixel_y"] + selected["pixel_height"]
+        ) * window.scale)
+        window._mouse_down(SimpleNamespace(x=resize_x, y=resize_y))
+        window._mouse_move(SimpleNamespace(x=resize_x + 8, y=resize_y + 8))
+        window._mouse_up(SimpleNamespace(x=resize_x + 8, y=resize_y + 8))
+        self.root.update()
+        resized = self.catalog.atlas_region_state(overlapping_id)["region"]
+        self.assertGreaterEqual(resized["pixel_width"], selected["pixel_width"])
+
+        window._select_region(first_id)
+        window.name.set("Hero headpiece")
+        window.usage.set("Character portrait")
+        window.tags.set("hero, head")
+        window.save_metadata()
+        self.assertEqual(self.catalog.search_atlas_regions("headpiece")[0]["id"], first_id)
+        self.assertEqual(self.catalog.search_atlas_regions("helmet")[0]["id"], overlapping_id)
+        window.category_list.selection_set(
+            list(window.category_ids.values()).index(category_id)
+        )
+        entity_label = next(
+            label for label, identifier in window.entity_ids.items()
+            if identifier == entity_id
+        )
+        window.entity_list.selection_set(list(window.entity_ids).index(entity_label))
+        window.role.set("Character portrait")
+        window.save_metadata()
+        classified = next(
+            item for item in self.catalog.atlas_regions("atlas-target")
+            if item["id"] == first_id
+        )
+        self.assertEqual(classified["entities"][0]["role"], "Character portrait")
+        self.assertEqual(classified["entities"][0]["usage_context"], "Character portrait")
+        self.assertEqual(classified["categories"][0]["name"], "Portrait")
+
+        result = self.catalog.search_atlas_regions("hero headpiece")[0]
+        navigation = self._track_window(AtlasAnnotationWindow(
+            self.root, self.catalog, result["texture_id"], version,
+            highlight_region_id=result["id"],
+        ))
+        self._pump_until(lambda: navigation.image is not None)
+        self.assertEqual(navigation._selected_region, first_id)
+
+        replacement = next(
+            item for item in self.versions if item["classification"] == "replacement"
+        )
+        replacement_editor = self._track_window(AtlasAnnotationWindow(
+            self.root, self.catalog, "atlas-target", replacement,
+            highlight_region_id=first_id,
+        ))
+        self._pump_until(lambda: replacement_editor.image is not None)
+        self.assertTrue(replacement_editor.regions[first_id]["layout_review_required"])
+        self.assertIsNone(replacement_editor.regions[first_id]["display_bounds"])
+        replacement_editor.confirm_layout()
+        projected = next(
+            item for item in self.catalog.atlas_regions(
+                "atlas-target", file_version_id=replacement["id"],
+            ) if item["id"] == first_id
+        )
+        x, y, width, height = projected["display_bounds"]
+        source = self.catalog.atlas_region_state(first_id)["region"]
+        self.assertEqual(
+            (x, y, width, height),
+            (
+                round(source["x_norm"] * replacement["width"]),
+                round(source["y_norm"] * replacement["height"]),
+                max(1, round(source["width_norm"] * replacement["width"])),
+                max(1, round(source["height_norm"] * replacement["height"])),
+            ),
+        )
+
+        window.visible.set(False)
+        window.save_metadata()
+        self.assertEqual(
+            self.catalog.atlas_region_state(first_id)["region"]["visible"], 0,
+        )
+        self.assertNotIn(first_id, {
+            region["id"] for region in self.catalog.atlas_regions(
+                "atlas-target", include_hidden=False,
+            )
+        })
+
+        pending = self.catalog.atlas_regions(
+            "atlas-target", file_version_id=replacement["id"],
+        )
+        self.assertFalse(projected["layout_review_required"])
+        window.delete_selected()
+        self.assertIsNone(self.catalog.atlas_region_state(first_id))
+        self.assertEqual(self.original_path.read_bytes(), source_before)
+if __name__ == "__main__":
+    unittest.main()
