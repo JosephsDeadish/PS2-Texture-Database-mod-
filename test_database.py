@@ -1527,6 +1527,43 @@ class SQLiteCatalogTests(unittest.TestCase):
             self.assertNotIn("Must not persist", catalog.folders())
             self.assertEqual(catalog._catalog_identity(), identity)
 
+    def test_streamed_manifest_rejects_non_json_whitespace_and_constants(self):
+        manifest_path = Path(self.temporary.name) / "non-json.json"
+        malformed = (
+            '{\u00a0"manifest_version":1,"textures":[]}',
+            '{"manifest_version":1,"textures":[],"extra":NaN}',
+            '{"manifest_version":1,"textures":[],"extra":Infinity}',
+        )
+        with SQLiteCatalog(self.path) as catalog:
+            for content in malformed:
+                with self.subTest(content=content):
+                    manifest_path.write_text(content, encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        catalog.import_manifest(manifest_path)
+            self.assertEqual(catalog.table_count("textures"), 0)
+
+    def test_streamed_manifest_resolves_nested_categories_without_loading_array(self):
+        manifest_path = Path(self.temporary.name) / "nested-categories.json"
+        manifest_path.write_text(
+            json.dumps({
+                "manifest_version": 1,
+                "textures": [],
+                "categories": [
+                    {"id": "child", "name": "Child", "parent_id": "parent"},
+                    {"id": "parent", "name": "Parent", "parent_id": None},
+                ],
+            }),
+            encoding="utf-8",
+        )
+        with SQLiteCatalog(self.path) as catalog:
+            self.assertEqual(catalog.import_manifest(manifest_path), 0)
+            self.assertEqual(
+                catalog.connection.execute(
+                    "SELECT parent_id FROM categories WHERE id='child'"
+                ).fetchone()["parent_id"],
+                "parent",
+            )
+
     def test_manifest_redacts_absolute_paths_with_spaces(self):
         examples = (
             r"Windows: C:\Users\Jane Doe\secret.png, note remains",

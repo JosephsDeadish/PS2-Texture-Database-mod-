@@ -91,6 +91,21 @@ class _ManifestJSONArray(Sequence):
         for row in cursor:
             yield json.loads(row["payload"])
 
+    def iter_unprocessed(self) -> Iterator[tuple[int, Any]]:
+        cursor = self._connection.execute(
+            """SELECT ordinal,payload FROM manifest_items
+               WHERE array_name=? AND processed=0 ORDER BY ordinal""",
+            (self._name,),
+        )
+        for row in cursor:
+            yield row["ordinal"], json.loads(row["payload"])
+
+    def mark_processed(self, ordinal: int) -> None:
+        self._connection.execute(
+            "UPDATE manifest_items SET processed=1 WHERE array_name=? AND ordinal=?",
+            (self._name, ordinal),
+        )
+
 
 class _ManifestJSONReader:
     """Incrementally decode top-level manifest members and spool array values."""
@@ -98,10 +113,14 @@ class _ManifestJSONReader:
     def __init__(self, stream: Any, spool: sqlite3.Connection):
         self.stream = stream
         self.spool = spool
-        self.decoder = json.JSONDecoder()
+        self.decoder = json.JSONDecoder(parse_constant=self._reject_constant)
         self.buffer = ""
         self.position = 0
         self.eof = False
+
+    @staticmethod
+    def _reject_constant(value: str) -> None:
+        raise ValueError(f"Invalid JSON constant in contribution manifest: {value}")
 
     def _fill(self) -> None:
         if not self.eof:
@@ -118,7 +137,8 @@ class _ManifestJSONReader:
 
     def _skip_space(self) -> None:
         while True:
-            while self.position < len(self.buffer) and self.buffer[self.position].isspace():
+            while (self.position < len(self.buffer)
+                   and self.buffer[self.position] in " \t\r\n"):
                 self.position += 1
             if self.position < len(self.buffer) or self.eof:
                 return
@@ -7366,7 +7386,8 @@ class SQLiteCatalog:
                 spool.execute(
                     """CREATE TABLE manifest_items(
                            array_name TEXT NOT NULL, ordinal INTEGER NOT NULL,
-                           payload TEXT NOT NULL, PRIMARY KEY(array_name,ordinal)
+                           payload TEXT NOT NULL, processed INTEGER NOT NULL DEFAULT 0,
+                           PRIMARY KEY(array_name,ordinal)
                        )"""
                 )
                 spool.execute(
@@ -7614,11 +7635,19 @@ class SQLiteCatalog:
             )
             role_ids[source_id] = source_id
 
-        pending = list(data.get("categories", []))
-        while pending:
-            remaining = []
+        categories = data.get("categories", [])
+        processed_categories: set[int] = set()
+        while True:
+            pending = 0
             progressed = False
-            for item in pending:
+            category_entries = (
+                categories.iter_unprocessed()
+                if isinstance(categories, _ManifestJSONArray)
+                else enumerate(categories)
+            )
+            for ordinal, item in category_entries:
+                if not isinstance(categories, _ManifestJSONArray) and ordinal in processed_categories:
+                    continue
                 source_id, name = item.get("id"), item.get("name")
                 parent_source = item.get("parent_id")
                 if (not isinstance(source_id, str) or not source_id
@@ -7629,7 +7658,7 @@ class SQLiteCatalog:
                     if not self.connection.execute(
                         "SELECT 1 FROM categories WHERE id=?", (parent_source,)
                     ).fetchone():
-                        remaining.append(item)
+                        pending += 1
                         continue
                 parent_id = category_ids.get(parent_source, parent_source)
                 existing = self.connection.execute(
@@ -7658,10 +7687,15 @@ class SQLiteCatalog:
                              int(bool(item.get("is_custom", True)))),
                         )
                         category_ids[source_id] = source_id
+                if isinstance(categories, _ManifestJSONArray):
+                    categories.mark_processed(ordinal)
+                else:
+                    processed_categories.add(ordinal)
                 progressed = True
+            if not pending:
+                break
             if not progressed:
                 raise ValueError("Category hierarchy contains missing parents or a cycle.")
-            pending = remaining
 
         for item in data.get("entity_relation_types", []):
             name = item.get("name")
