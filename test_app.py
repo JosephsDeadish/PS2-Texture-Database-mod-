@@ -914,6 +914,18 @@ class UnsavedChangesTests(unittest.TestCase):
         self.window.root.destroy.assert_called_once_with()
         self.window.save_database.assert_not_called()
 
+    def test_replacing_catalog_requires_confirmation_to_discard_undo_history(self):
+        self.window._active_sqlite_catalog = Mock(return_value=None)
+        self.window._confirm_detail_draft = Mock(return_value=True)
+        self.window._sqlite_undo_history = [("action",)]
+        self.window._sqlite_redo_history = [("redo",)]
+        self.window._organization_states = []
+        self.window._sqlite_dirty = False
+        dialog = SimpleNamespace(askyesno=Mock(return_value=False))
+        with patch.object(app, "messagebox", dialog):
+            self.assertFalse(self.window.confirm_replace_catalog())
+        dialog.askyesno.assert_called_once()
+
     def test_saving_unchanged_details_does_not_mark_catalog_dirty(self):
         entry = self.window.catalog.textures[0]
         self.window.catalog.mark_saved()
@@ -1394,7 +1406,10 @@ class BackgroundScanTests(unittest.TestCase):
             daemon=True,
         )
         thread_type.return_value.start.assert_called_once_with()
-        self.window.root.after.assert_called_once_with(100, self.window._poll_scan_result)
+        self.window.root.after.assert_called_once()
+        delay, callback = self.window.root.after.call_args.args
+        self.assertEqual(delay, 100)
+        self.assertTrue(callable(callback))
         self.assertTrue(self.window._scan_active)
         self.window.scan_button.configure.assert_called_once_with(state="disabled")
         self.window.cancel_scan_button.configure.assert_called_once_with(state="normal")
@@ -1442,6 +1457,22 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         }
         record.update(overrides)
         return record
+
+    def test_destroyed_dialog_cancels_owned_callbacks_without_tk_errors(self):
+        callback_errors = []
+        self.root.report_callback_exception = lambda *error: callback_errors.append(error)
+        callbacks_run = []
+        for _ in range(5):
+            dialog = app.tk.Toplevel(self.root)
+            app._schedule_owned_callback(
+                dialog, 5, lambda: callbacks_run.append("destroyed dialog callback"),
+            )
+            dialog.destroy()
+        finished = app.tk.BooleanVar(master=self.root, value=False)
+        app._schedule_owned_callback(self.root, 30, lambda: finished.set(True))
+        self.root.wait_variable(finished)
+        self.assertEqual(callbacks_run, [])
+        self.assertEqual(callback_errors, [])
 
     def test_new_catalog_uses_sqlite_working_database(self):
         self.assertIsInstance(self.window.sqlite_catalog, app.SQLiteCatalog)

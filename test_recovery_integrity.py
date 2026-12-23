@@ -1,10 +1,15 @@
 import hashlib
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+import app
+from database import SQLiteCatalog
 import texture_organization
 from texture_organization import (
     OrganizationError,
@@ -64,6 +69,195 @@ class OrganizationRecoveryIntegrityTests(unittest.TestCase):
             "backup": "",
             **extra,
         }
+
+    def run_terminated_process(self, source_code, expected_status, *arguments):
+        result = subprocess.run(
+            [sys.executable, "-c", source_code, *(str(argument) for argument in arguments)],
+            cwd=Path(__file__).resolve().parent,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(
+            result.returncode, expected_status,
+            f"child exit status was {result.returncode}; stderr={result.stderr}",
+        )
+
+    def assert_startup_discovers(self, journal):
+        window = app.TextureDatabaseApp.__new__(app.TextureDatabaseApp)
+        window._recovery_roots = [{"root": str(self.destination_root), "database": ""}]
+        window.database_path = None
+        window.open_recovery_workspace = Mock()
+        window._detect_startup_recovery()
+        self.assertEqual(
+            [path for path, _payload in window._pending_recovery_journals],
+            [journal],
+        )
+        window.open_recovery_workspace.assert_called_once_with()
+
+    def test_process_termination_before_and_after_database_commit(self):
+        catalog_path = self.root / "process-recovery.sqlite"
+        with SQLiteCatalog(catalog_path):
+            pass
+        before_commit = f"""
+import os, sys
+from database import SQLiteCatalog
+with SQLiteCatalog(sys.argv[1]) as catalog:
+    with catalog.transaction():
+        catalog.create_entity("uncommitted process change", "Test")
+        os._exit(71)
+"""
+        self.run_terminated_process(before_commit, 71, catalog_path)
+        with SQLiteCatalog(catalog_path) as catalog:
+            rows, total = catalog.search_entities("uncommitted process change")
+            self.assertEqual((rows, total), ([], 0))
+
+        after_commit = f"""
+import os, sys
+from database import SQLiteCatalog
+catalog = SQLiteCatalog(sys.argv[1])
+with catalog.transaction():
+    catalog.create_entity("committed process change", "Test")
+os._exit(72)
+"""
+        self.run_terminated_process(after_commit, 72, catalog_path)
+        with SQLiteCatalog(catalog_path) as catalog:
+            rows, total = catalog.search_entities("committed process change")
+            self.assertEqual(total, 1)
+            self.assertEqual(rows[0]["name"], "committed process change")
+
+    def test_process_termination_during_copy_is_discovered_and_recovered(self):
+        source = self.make_source(content=b"texture payload" * 1000)
+        child = f"""
+import os, sys
+from pathlib import Path
+import texture_organization as organization
+source = Path(sys.argv[1])
+destination_root = Path(sys.argv[2])
+def interrupt_copy(src, dst):
+    with open(src, "rb") as input_file, open(dst, "wb") as output_file:
+        output_file.write(input_file.read(32))
+        output_file.flush()
+        os.fsync(output_file.fileno())
+    os._exit(73)
+organization.shutil.copyfile = interrupt_copy
+plan = organization.build_organization_plan([{{
+    "id": "process-texture", "game": "Game", "game_serial": "SLUS-00001",
+    "versions": [{{"id": "process-version", "local_path": str(source),
+                  "available": True, "classification": "replacement"}}],
+}}], destination_root)
+organization.execute_organization_plan(
+    plan, approved_source_roots=[source.parent],
+)
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", child, str(source), str(self.destination_root)],
+            cwd=Path(__file__).resolve().parent,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(result.returncode, 73, result.stderr)
+        journal = next(
+            (self.destination_root / ".texture-organization-operations").glob("*.json")
+        )
+        payload = json.loads(journal.read_text(encoding="utf-8"))
+        temporary = Path(payload["files"][0]["temporary_path"])
+        self.assertEqual(temporary.read_bytes(), b"texture payload" * 2 + b"te")
+        self.assertEqual(source.read_bytes(), b"texture payload" * 1000)
+        self.assert_startup_discovers(journal)
+
+        recovered = recover_organization_operation(journal, action="rollback")
+        self.assertEqual(recovered["action"], "rollback")
+        self.assertTrue(source.is_file())
+        self.assertFalse(temporary.exists())
+        self.assertFalse(Path(payload["files"][0]["destination"]).exists())
+
+    def test_process_termination_immediately_before_source_removal_keeps_source(self):
+        source = self.make_source()
+        child = f"""
+import os, sys
+from pathlib import Path
+import texture_organization as organization
+source = Path(sys.argv[1])
+destination_root = Path(sys.argv[2])
+def terminate_before_unlink(*_args):
+    os._exit(74)
+organization._unlink_if_unchanged = terminate_before_unlink
+plan = organization.build_organization_plan([{{
+    "id": "process-texture", "game": "Game", "game_serial": "SLUS-00001",
+    "versions": [{{"id": "process-version", "local_path": str(source),
+                  "available": True, "classification": "replacement"}}],
+}}], destination_root)
+organization.execute_organization_plan(
+    plan, mode="move", approved_source_roots=[source.parent],
+)
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", child, str(source), str(self.destination_root)],
+            cwd=Path(__file__).resolve().parent,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(result.returncode, 74, result.stderr)
+        journal = next(
+            (self.destination_root / ".texture-organization-operations").glob("*.json")
+        )
+        self.assert_startup_discovers(journal)
+        payload = json.loads(journal.read_text(encoding="utf-8"))
+        destination = Path(payload["files"][0]["destination"])
+        self.assertEqual(source.read_bytes(), b"original")
+        recovered = recover_organization_operation(journal, action="complete")
+        self.assertEqual(recovered["incomplete"], 1)
+        self.assertEqual(source.read_bytes(), b"original")
+        self.assertEqual(destination.read_bytes(), b"original")
+
+    def test_process_termination_during_journal_replace_preserves_previous_journal(self):
+        source = self.make_source()
+        child = f"""
+import os, sys
+from pathlib import Path
+import texture_organization as organization
+source = Path(sys.argv[1])
+destination_root = Path(sys.argv[2])
+real_replace = organization.os.replace
+def interrupt_journal_replace(src, dst, *args, **kwargs):
+    destination = Path(dst)
+    if destination.suffix == ".json" and destination.exists():
+        os._exit(75)
+    return real_replace(src, dst, *args, **kwargs)
+organization.os.replace = interrupt_journal_replace
+plan = organization.build_organization_plan([{{
+    "id": "process-texture", "game": "Game", "game_serial": "SLUS-00001",
+    "versions": [{{"id": "process-version", "local_path": str(source),
+                  "available": True, "classification": "replacement"}}],
+}}], destination_root)
+organization.execute_organization_plan(
+    plan, approved_source_roots=[source.parent],
+)
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", child, str(source), str(self.destination_root)],
+            cwd=Path(__file__).resolve().parent,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(result.returncode, 75, result.stderr)
+        journal = next(
+            (self.destination_root / ".texture-organization-operations").glob("*.json")
+        )
+        payload = json.loads(journal.read_text(encoding="utf-8"))
+        self.assertEqual(payload["state"], "preparing")
+        self.assertEqual(payload["files"], [])
+        self.assertEqual(source.read_bytes(), b"original")
+        self.assert_startup_discovers(journal)
+        self.assertEqual(
+            recover_organization_operation(journal, action="rollback")["action"],
+            "rollback",
+        )
+        self.assertTrue(source.is_file())
 
     def test_rollback_retains_a_created_destination_changed_after_interruption(self):
         source = self.make_source()
@@ -263,17 +457,23 @@ class OrganizationRecoveryIntegrityTests(unittest.TestCase):
         payload = json.loads(journal.read_text(encoding="utf-8"))
         self.assertEqual(payload["files"][0]["state"], "source_retained")
 
-    def test_successful_rollback_cannot_be_retried(self):
+    def test_rollback_retains_created_destination_when_safe_unlink_is_unavailable(self):
         source = self.make_source()
         destination = self.destination_root / "organized.png"
         destination.write_bytes(source.read_bytes())
         journal = self.journal([self.row(source, destination)])
-        recover_organization_operation(journal, action="rollback")
-        self.assertFalse(destination.exists())
-
-        with self.assertRaisesRegex(OrganizationError, "not in a recoverable state"):
+        with self.assertRaisesRegex(OrganizationError, "safe removal is unavailable"):
             recover_organization_operation(journal, action="rollback")
-        with self.assertRaisesRegex(OrganizationError, "not in a recoverable state"):
+        self.assertTrue(destination.is_file())
+        self.assertTrue(source.is_file())
+        self.assertEqual(
+            json.loads(journal.read_text(encoding="utf-8"))["state"],
+            "recovery_required",
+        )
+
+        with self.assertRaisesRegex(OrganizationError, "safe removal is unavailable"):
+            recover_organization_operation(journal, action="rollback")
+        with self.assertRaisesRegex(OrganizationError, "Open the catalog"):
             recover_organization_operation(journal, action="complete")
 
     def test_failed_association_rollback_retains_destination_changed_by_callback(self):

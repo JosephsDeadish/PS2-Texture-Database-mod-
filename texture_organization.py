@@ -654,27 +654,24 @@ def execute_organization_plan(
                     suffix=".organizing", delete=False,
                 ) as temporary:
                     temporary_path = Path(temporary.name)
+                temporary_stat = temporary_path.stat()
+                row["temporary_identity"] = {
+                    "device": temporary_stat.st_dev, "inode": temporary_stat.st_ino,
+                }
+                row["temporary_path"] = str(temporary_path)
+                row["state"] = "installing"
+                _atomic_write_json(journal_path, journal)
                 try:
                     shutil.copyfile(source, temporary_path)
                     if sha256_file(temporary_path) != source_hash:
                         raise OrganizationError("Copied file contents did not verify.")
-                    temporary_stat = temporary_path.stat()
-                    row["temporary_identity"] = {
-                        "device": temporary_stat.st_dev, "inode": temporary_stat.st_ino,
-                    }
                     if backup:
-                        row["temporary_path"] = str(temporary_path)
-                        row["state"] = "installing"
-                        _atomic_write_json(journal_path, journal)
                         if sha256_file(destination) != sha256_file(backup):
                             raise OrganizationError(
                                 "The approved destination changed before replacement."
                             )
                         os.replace(temporary_path, destination)
                     else:
-                        row["temporary_path"] = str(temporary_path)
-                        row["state"] = "installing"
-                        _atomic_write_json(journal_path, journal)
                         try:
                             os.link(temporary_path, destination)
                         except FileExistsError as error:
@@ -795,6 +792,7 @@ def execute_organization_plan(
                 _atomic_write_json(journal_path, journal)
             except Exception as rollback_error:
                 journal["state"] = "recovery_required"
+                journal["recovery_from_state"] = "preparing"
                 _atomic_write_json(journal_path, journal)
                 raise OrganizationError(
                     f"{error} Rollback could not be completed safely: {rollback_error} "
@@ -841,8 +839,12 @@ def recover_organization_operation(
         "updating_associations", "associations_updated", "recovery_required",
     ):
         raise OrganizationError("Complete recovery requires an operation ready to commit.")
-    if action == "rollback" and state in (
-        "updating_associations", "associations_updated", "recovery_required",
+    if action == "rollback" and (
+        state in ("updating_associations", "associations_updated")
+        or (
+            state == "recovery_required"
+            and payload.get("recovery_from_state") != "preparing"
+        )
     ):
         raise OrganizationError(
             "Catalog associations are already committed; complete recovery instead."
@@ -1018,6 +1020,7 @@ def recover_organization_operation(
                         destination, current_signature, row["source_sha256"],
                     ):
                         payload["state"] = "recovery_required"
+                        payload["recovery_from_state"] = "preparing"
                         _atomic_write_json(path, payload)
                         raise OrganizationError(
                             "The destination was retained because safe removal is unavailable."

@@ -25,7 +25,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Iterable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 
 from PIL import Image
 
@@ -68,6 +68,39 @@ except ModuleNotFoundError as error:
 
 if tk is not None:
     from texture_inspector import AtlasAnnotationWindow, TextureInspectorWindow
+
+
+def _schedule_owned_callback(owner: Any, delay_ms: int, callback: Callable[[], None]) -> str:
+    """Schedule a Tk callback and cancel it when its owning widget is destroyed."""
+    callback_ids = getattr(owner, "_owned_after_ids", None)
+    if callback_ids is None:
+        callback_ids = set()
+        owner._owned_after_ids = callback_ids
+
+        def cancel_owned_callbacks(event: Any) -> None:
+            if event.widget is not owner:
+                return
+            for after_id in tuple(callback_ids):
+                try:
+                    owner.after_cancel(after_id)
+                except tk.TclError:
+                    pass
+            callback_ids.clear()
+
+        owner.bind("<Destroy>", cancel_owned_callbacks, add="+")
+
+    scheduled: dict[str, str] = {}
+
+    def invoke() -> None:
+        after_id = scheduled.pop("id", None)
+        if after_id is not None:
+            callback_ids.discard(after_id)
+        callback()
+
+    after_id = owner.after(delay_ms, invoke)
+    scheduled["id"] = after_id
+    callback_ids.add(after_id)
+    return after_id
 
 
 SUPPORTED_EXTENSIONS = {
@@ -1674,7 +1707,9 @@ class TextureDatabaseApp:
         ]
         for worker in self._thumbnail_threads:
             worker.start()
-        self._thumbnail_poll_after = self.root.after(60, self._poll_thumbnail_results)
+        self._thumbnail_poll_after = _schedule_owned_callback(
+            self.root, 60, self._poll_thumbnail_results
+        )
 
     def _thumbnail_worker(self) -> None:
         while not self._thumbnail_stop.is_set():
@@ -1813,7 +1848,9 @@ class TextureDatabaseApp:
             card["status"].configure(
                 text="Transparent preview" if metadata["alpha"] is True else "Preview ready"
             )
-        self._thumbnail_poll_after = self.root.after(60, self._poll_thumbnail_results)
+        self._thumbnail_poll_after = _schedule_owned_callback(
+            self.root, 60, self._poll_thumbnail_results
+        )
 
     def _stop_thumbnail_workers(self) -> None:
         stop = getattr(self, "_thumbnail_stop", None)
@@ -4739,7 +4776,9 @@ class TextureDatabaseApp:
 
     def _schedule_monitor_poll(self) -> None:
         if self._monitor_poll_after is None:
-            self._monitor_poll_after = self.root.after(200, self._poll_monitor_workspace)
+            self._monitor_poll_after = _schedule_owned_callback(
+                self.root, 200, self._poll_monitor_workspace
+            )
 
     def _poll_monitor_workspace(self) -> None:
         if self._monitor_poll_after is not None:
@@ -4829,7 +4868,7 @@ class TextureDatabaseApp:
                 self._scan_integration_results = queue.Queue()
                 self._scan_integration_progress = queue.Queue(maxsize=1)
                 self._start_scan_integration(spool, len(errors), quiet=True)
-                self.root.after(100, self._poll_scan_result)
+                _schedule_owned_callback(self.root, 100, self._poll_scan_result)
             else:
                 spool.close()
 
@@ -5149,7 +5188,7 @@ class TextureDatabaseApp:
 
         def schedule_coverage_poll() -> None:
             if not page["closed"] and page["poll_after"] is None:
-                page["poll_after"] = self.root.after(100, poll_coverage)
+                page["poll_after"] = _schedule_owned_callback(self.root, 100, poll_coverage)
 
         def poll_coverage() -> None:
             page["poll_after"] = None
@@ -5385,7 +5424,7 @@ class TextureDatabaseApp:
                 try:
                     count, error = export_state["result"].get_nowait()
                 except queue.Empty:
-                    export_state["after"] = self.root.after(100, poll_export)
+                    export_state["after"] = _schedule_owned_callback(self.root, 100, poll_export)
                     return
                 if export_state in self._coverage_exports:
                     self._coverage_exports.remove(export_state)
@@ -5404,7 +5443,7 @@ class TextureDatabaseApp:
                 name="coverage-export",
                 daemon=True,
             ).start()
-            export_state["after"] = self.root.after(100, poll_export)
+            export_state["after"] = _schedule_owned_callback(self.root, 100, poll_export)
             return
         try:
             if not selected_records:
@@ -5588,8 +5627,8 @@ class TextureDatabaseApp:
             except tk.TclError:
                 pass
         try:
-            self._recovery_detection_after = self.root.after(
-                delay_ms, self._detect_startup_recovery
+            self._recovery_detection_after = _schedule_owned_callback(
+                self.root, delay_ms, self._detect_startup_recovery
             )
         except tk.TclError:
             self._recovery_detection_after = None
@@ -5814,7 +5853,7 @@ class TextureDatabaseApp:
                 try:
                     result, error, recovered_path = task["queue"].get_nowait()
                 except queue.Empty:
-                    dialog.after(100, poll)
+                    _schedule_owned_callback(dialog, 100, poll)
                     return
                 task["running"] = False
                 if error is not None:
@@ -5832,7 +5871,7 @@ class TextureDatabaseApp:
                 self.refresh()
                 refresh_rows()
 
-            dialog.after(100, poll)
+            _schedule_owned_callback(dialog, 100, poll)
 
         inspect_button.configure(command=inspect)
         recover_button.configure(command=recover)
@@ -6481,7 +6520,7 @@ class TextureDatabaseApp:
                 try:
                     update = state["queue"].get_nowait()
                 except queue.Empty:
-                    dialog.after(100, poll)
+                    _schedule_owned_callback(dialog, 100, poll)
                     return
                 if update[0] == "progress":
                     done, total = update[1:]
@@ -6495,7 +6534,7 @@ class TextureDatabaseApp:
                         )
                     else:
                         summary.set(f"Organizing files · {done}/{total}")
-                    dialog.after(100, poll)
+                    _schedule_owned_callback(dialog, 100, poll)
                     return
                 state["running"] = False
                 state["committing"] = False
@@ -6531,7 +6570,7 @@ class TextureDatabaseApp:
                 self.refresh()
                 load_page()
 
-            dialog.after(100, poll)
+            _schedule_owned_callback(dialog, 100, poll)
 
         run_button.configure(command=execute)
         def close_workspace() -> None:
@@ -6698,7 +6737,7 @@ class TextureDatabaseApp:
                 try:
                     update = progress_queue.get_nowait()
                 except queue.Empty:
-                    dialog.after(100, poll)
+                    _schedule_owned_callback(dialog, 100, poll)
                     return
                 if len(update) == 3 and isinstance(update[0], int):
                     processed, fingerprinted, skipped = update
@@ -6706,7 +6745,7 @@ class TextureDatabaseApp:
                         text=f"Processed {processed} · fingerprinted {fingerprinted} · "
                              f"skipped {skipped}"
                     )
-                    dialog.after(100, poll)
+                    _schedule_owned_callback(dialog, 100, poll)
                     return
                 active["running"] = False
                 if update[0] == "error":
@@ -6729,7 +6768,7 @@ class TextureDatabaseApp:
                     self.refresh()
                 buttons.children["close"].configure(text="Close")
 
-            dialog.after(100, poll)
+            _schedule_owned_callback(dialog, 100, poll)
 
         ttk.Button(buttons, text="Generate", command=start_generation).pack(side="left")
         ttk.Button(buttons, text="Cancel / close", name="close", command=finish_dialog).pack(
@@ -7048,7 +7087,7 @@ class TextureDatabaseApp:
                 try:
                     item = job_queue.get_nowait()
                 except queue.Empty:
-                    dialog.after(100, poll)
+                    _schedule_owned_callback(dialog, 100, poll)
                     return
                 worker_active["value"] = False
                 search_button.configure(state="normal")
@@ -7102,7 +7141,7 @@ class TextureDatabaseApp:
                         "No match exceeded the selected threshold. Try a higher distance."
                     )
 
-            dialog.after(100, poll)
+            _schedule_owned_callback(dialog, 100, poll)
 
         dialog.bind("<Escape>", lambda _event: dialog.destroy())
         dialog.grab_set()
@@ -8435,6 +8474,10 @@ class TextureDatabaseApp:
         database = self._active_sqlite_catalog()
         if database is None:
             return False
+        if not hasattr(self, "_sqlite_undo_history"):
+            self._sqlite_undo_history = []
+        if not hasattr(self, "_sqlite_redo_history"):
+            self._sqlite_redo_history = []
         count = database.finalize_catalog_undo_capture(token)
         if not count:
             database.discard_catalog_undo_capture(token)
@@ -9934,7 +9977,9 @@ class TextureDatabaseApp:
     def _schedule_automatic_backup_check(self) -> None:
         if getattr(self, "_backup_timer", None) is not None:
             return
-        self._backup_timer = self.root.after(60_000, self._check_automatic_backup)
+        self._backup_timer = _schedule_owned_callback(
+            self.root, 60_000, self._check_automatic_backup
+        )
 
     def _record_successful_backup(self, filename: str) -> None:
         self._backup_settings = BackupSettings(
@@ -10007,7 +10052,7 @@ class TextureDatabaseApp:
             try:
                 result, error = result_queue.get_nowait()
             except queue.Empty:
-                task["poll_after"] = self.root.after(100, poll)
+                task["poll_after"] = _schedule_owned_callback(self.root, 100, poll)
                 return
             self._backup_task = None
             now = datetime.now().astimezone().isoformat(timespec="seconds")
@@ -10047,7 +10092,7 @@ class TextureDatabaseApp:
         threading.Thread(
             target=worker, name="automatic-catalog-backup", daemon=True,
         ).start()
-        task["poll_after"] = self.root.after(100, poll)
+        task["poll_after"] = _schedule_owned_callback(self.root, 100, poll)
         return True
 
     def open_automatic_backup_settings(self) -> None:
@@ -10222,7 +10267,7 @@ class TextureDatabaseApp:
             try:
                 report, error = result_queue.get_nowait()
             except queue.Empty:
-                task["poll_after"] = self.root.after(100, poll)
+                task["poll_after"] = _schedule_owned_callback(self.root, 100, poll)
                 return
             self._integrity_task = None
             if error is not None:
@@ -10261,7 +10306,7 @@ class TextureDatabaseApp:
             self.status.set(heading)
 
         threading.Thread(target=worker, name="catalog-integrity", daemon=True).start()
-        task["poll_after"] = self.root.after(100, poll)
+        task["poll_after"] = _schedule_owned_callback(self.root, 100, poll)
 
     def restore_backup(self) -> None:
         database = self._active_sqlite_catalog()
@@ -10354,7 +10399,7 @@ class TextureDatabaseApp:
             try:
                 error = result_queue.get_nowait()
             except queue.Empty:
-                task["poll_after"] = self.root.after(100, poll)
+                task["poll_after"] = _schedule_owned_callback(self.root, 100, poll)
                 return
             self._integrity_task = None
             if error is not None:
@@ -10370,7 +10415,7 @@ class TextureDatabaseApp:
             )
 
         threading.Thread(target=worker, name="catalog-restore", daemon=True).start()
-        task["poll_after"] = self.root.after(100, poll)
+        task["poll_after"] = _schedule_owned_callback(self.root, 100, poll)
 
     def _merge_sqlite_import(
         self, imported: SQLiteCatalog, choices: dict[str, dict[str, Any]] | None = None,
@@ -10659,6 +10704,16 @@ class TextureDatabaseApp:
             )
             return False
         if not self._confirm_detail_draft():
+            return False
+        history_count = len(getattr(self, "_sqlite_undo_history", ())) + len(
+            getattr(self, "_sqlite_redo_history", ())
+        )
+        if history_count and not messagebox.askyesno(
+            "Replace catalog and clear undo history",
+            f"Replacing this catalog will discard {history_count} undo/redo action(s). "
+            "Continue?",
+            parent=self.root,
+        ):
             return False
         dirty = self._sqlite_dirty if self._active_sqlite_catalog() is not None \
             else self.catalog.is_dirty
@@ -12230,7 +12285,7 @@ class TextureDatabaseApp:
                 self.scan_progress.stop()
             messagebox.showerror("Could not start folder scan", str(error), parent=self.root)
             return
-        self.root.after(100, self._poll_scan_result)
+        _schedule_owned_callback(self.root, 100, self._poll_scan_result)
 
     def cancel_scan(self) -> None:
         if not self._scan_active:
@@ -12581,7 +12636,7 @@ class TextureDatabaseApp:
                     self._scan_integration_results.get_nowait()
                 )
             except queue.Empty:
-                self.root.after(100, self._poll_scan_result)
+                _schedule_owned_callback(self.root, 100, self._poll_scan_result)
                 return
             self._finish_scan_controls()
             if error is not None:
@@ -12621,7 +12676,7 @@ class TextureDatabaseApp:
             scanned, skipped, error = self._scan_results.get_nowait()
         except queue.Empty:
             if self._scan_active:
-                self.root.after(100, self._poll_scan_result)
+                _schedule_owned_callback(self.root, 100, self._poll_scan_result)
             return
         if self._scan_cancel_event.is_set():
             if scanned is not None and not isinstance(scanned, TextureCatalog):
@@ -12644,7 +12699,7 @@ class TextureDatabaseApp:
         database = self._active_sqlite_catalog()
         if database is not None and not isinstance(scanned, TextureCatalog):
             self._start_scan_integration(scanned, skipped)
-            self.root.after(100, self._poll_scan_result)
+            _schedule_owned_callback(self.root, 100, self._poll_scan_result)
             return
         self._finish_scan_controls()
         if database is not None:
