@@ -2565,6 +2565,27 @@ class SQLiteCatalogTests(unittest.TestCase):
                     )])
                     local_version = merged.file_versions("atlas-fingerprint-a")[0]
                     merged.merge_from(imported)
+                    wrong_path = Path(self.temporary.name) / "wrong-atlas-layout.png"
+                    with Image.new("RGBA", (64, 48), (250, 1, 2, 255)) as wrong:
+                        wrong.save(wrong_path)
+                    wrong_digest = hashlib.sha256(wrong_path.read_bytes()).hexdigest()
+                    merged.attach_file_versions(((
+                        "atlas-fingerprint-a",
+                        self.record(
+                            id="atlas-fingerprint-a", path=str(wrong_path),
+                            source_kind="replacement", file_sha256=wrong_digest,
+                            width=64, height=48,
+                        ),
+                    ),))
+                    wrong_version = next(
+                        item for item in merged.file_versions("atlas-fingerprint-a")
+                        if item["file_sha256"] == wrong_digest
+                    )
+                    merged.connection.execute(
+                        "UPDATE atlas_regions SET file_version_id=? WHERE id=?",
+                        (wrong_version["id"], regions[0]),
+                    )
+                    merged.merge_from(imported)
                     self.assertEqual(
                         len(merged.atlas_region_fingerprints(regions[0])), 5,
                     )
@@ -2577,6 +2598,14 @@ class SQLiteCatalogTests(unittest.TestCase):
                             "unchanged"
                         ],
                         1,
+                    )
+                    merged.connection.execute(
+                        "UPDATE texture_file_versions SET available=0 WHERE id=?",
+                        (local_version["id"],),
+                    )
+                    merged.merge_from(imported)
+                    self.assertIsNone(
+                        merged.atlas_region_state(regions[0])["region"]["file_version_id"],
                     )
 
             with Image.new("RGBA", (64, 48), (2, 4, 6, 8)) as changed:

@@ -6698,7 +6698,7 @@ class SQLiteCatalog:
             """SELECT v.id FROM texture_file_versions v
                JOIN textures t ON t.id=v.texture_id
                WHERE v.texture_id=? AND v.file_sha256=? AND v.width=? AND v.height=?
-                 AND v.available=1
+                 AND v.available=1 AND catalog_file_available(v.local_path)=1
                ORDER BY (v.local_path_key=t.local_path_key) DESC,
                         CASE v.classification
                           WHEN 'original' THEN 0 WHEN 'replacement' THEN 1 ELSE 2
@@ -6798,12 +6798,12 @@ class SQLiteCatalog:
                     raise ValueError(
                         f"Atlas region identity conflicts with existing metadata: {identifier}."
                     )
-                if existing["file_version_id"] is None:
+                if clean["layout_sha256"]:
                     local_version_id = self._local_atlas_reference_version(
                         texture_id, clean["layout_sha256"],
                         clean["reference_width"], clean["reference_height"],
                     )
-                    if local_version_id:
+                    if existing["file_version_id"] != local_version_id:
                         self.connection.execute(
                             "UPDATE atlas_regions SET file_version_id=? WHERE id=?",
                             (local_version_id, identifier),
@@ -8923,7 +8923,7 @@ class SQLiteCatalog:
             if existing:
                 if tuple(existing)[:-1] != values:
                     raise ValueError(f"Atlas region metadata conflict: {row['id']}.")
-                if existing["file_version_id"] is None and local_version_id:
+                if row["layout_sha256"] and existing["file_version_id"] != local_version_id:
                     connection.execute(
                         "UPDATE atlas_regions SET file_version_id=? WHERE id=?",
                         (local_version_id, row["id"]),

@@ -166,6 +166,17 @@ region identities, boundaries, or revisions stop an import/merge rather than
 overwriting existing documentation. Region edits participate in the GUI's
 transactional undo/redo history.
 
+Fingerprinting remains optional. In the atlas workspace, **Fingerprint
+selected** stores compact fingerprints for that region and its confirmed
+reference layout. **Search image area** lets you choose a local image, drag a
+query rectangle, and search for exact or perceptual region matches. Results
+include their parent texture, game identity, match evidence, and navigation to
+the documented region when a matching local version is available. Similarity
+is review evidence only; it never merges records or transfers classifications.
+Search examines a bounded set of indexed candidates, and contributions contain
+fingerprint metadata only. Imported annotations link to a local image version
+only when its file hash and dimensions exactly match the recorded layout.
+
 Fingerprint algorithm version 1 uses the bundled Pillow decoder. It selects
 frame zero, applies EXIF orientation, converts to RGBA, and ignores embedded
 ICC profiles (no color-profile conversion). Exact RGBA, RGB, and alpha hashes
