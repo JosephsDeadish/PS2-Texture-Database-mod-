@@ -2622,5 +2622,157 @@ class SQLiteCatalogTests(unittest.TestCase):
             self.assertIn("changed since this version", stale["errors"][0]["error"])
 
 
+class SQLiteCatalogUndoCaptureTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.path = Path(self.temporary.name) / "catalog.sqlite"
+
+    def record(self, **overrides):
+        row = {
+            "id": "texture",
+            "game": "Undo Test Game",
+            "game_serial": "SLUS-12345",
+            "executable_crc": "AB12CD34",
+            "region": "NTSC-U",
+            "revision": "1.00",
+            "path": "",
+            "file_name": "0000000000000001.png",
+            "pcsx2_identifier": "0000000000000001",
+            "pcsx2_identifier_explicit": True,
+            "description": "documented",
+            "tags": ["initial"],
+            "related": [],
+        }
+        row.update(overrides)
+        return row
+
+    def test_entity_categories_relationships_and_folders_undo_redo(self):
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([self.record()])
+            entity = catalog.create_entity("Original", "Character")
+            related = catalog.create_entity("Related", "Character")
+            before_revisions = catalog.connection.execute(
+                "SELECT COUNT(*) FROM entity_revisions WHERE entity_id=?", (entity,)
+            ).fetchone()[0]
+
+            token = catalog.create_catalog_undo_capture()
+            catalog.update_entity(entity, name="Renamed")
+            catalog.add_entity_relationship(entity, related, "related to")
+            category = catalog.add_category("Undo Test Category")
+            catalog.assign_entity_category(entity, category)
+            catalog.set_texture_category("texture", category)
+            catalog.associate_texture("texture", entity, role="Character")
+            catalog.add_folder("Virtual/Characters")
+            self.assertGreater(catalog.finalize_catalog_undo_capture(token), 0)
+
+            self.assertEqual(catalog.get_entity(entity)["name"], "Renamed")
+            self.assertEqual(len(catalog.get_entity(entity)["relationships"]), 1)
+            self.assertIn("Virtual/Characters", catalog.folders())
+            self.assertGreater(
+                catalog.connection.execute(
+                    "SELECT COUNT(*) FROM entity_revisions WHERE entity_id=?", (entity,)
+                ).fetchone()[0],
+                before_revisions,
+            )
+
+            catalog.apply_catalog_undo_capture(token, undo=True)
+            self.assertEqual(catalog.get_entity(entity)["name"], "Original")
+            self.assertEqual(catalog.get_entity(entity)["relationships"], [])
+            self.assertNotIn(
+                "Undo Test Category", [item["name"] for item in catalog.categories()]
+            )
+            self.assertNotIn("Virtual/Characters", catalog.folders())
+            self.assertEqual(
+                catalog.connection.execute(
+                    "SELECT COUNT(*) FROM entity_revisions WHERE entity_id=?", (entity,)
+                ).fetchone()[0],
+                before_revisions + 1,
+                "undo retains the append-only entity revision history",
+            )
+
+            catalog.apply_catalog_undo_capture(token, undo=False)
+            self.assertEqual(catalog.get_entity(entity)["name"], "Renamed")
+            self.assertEqual(len(catalog.get_entity(entity)["relationships"]), 1)
+            self.assertIn("Virtual/Characters", catalog.folders())
+
+    def test_texture_removal_restores_associations_and_local_versions(self):
+        local_path = Path(self.temporary.name) / "source.png"
+        local_path.write_bytes(b"synthetic local source")
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([self.record(path=str(local_path))])
+            entity = catalog.create_entity("Character", "Character")
+            catalog.associate_texture("texture", entity, role="Character")
+            catalog.register_contributor("contributor", "Contributor")
+            catalog.record_revision("texture", {"note": "attributed"}, "contributor")
+            revisions_before = catalog.revision_history("texture")
+            versions_before = catalog.file_versions("texture")
+            token = catalog.create_catalog_undo_capture()
+            self.assertTrue(catalog.delete_texture("texture"))
+            self.assertGreater(catalog.finalize_catalog_undo_capture(token), 0)
+            self.assertIsNone(catalog.get_texture("texture"))
+
+            catalog.apply_catalog_undo_capture(token, undo=True)
+            restored = catalog.get_texture("texture")
+            self.assertEqual(restored["description"], "documented")
+            self.assertEqual(catalog.revision_history("texture"), revisions_before)
+            self.assertEqual(catalog.file_versions("texture"), versions_before)
+            self.assertTrue(local_path.is_file())
+
+            catalog.apply_catalog_undo_capture(token, undo=False)
+            self.assertIsNone(catalog.get_texture("texture"))
+            self.assertTrue(local_path.is_file())
+
+    def test_community_merge_capture_reverts_and_reapplies_imported_metadata(self):
+        source_path = Path(self.temporary.name) / "community.sqlite"
+        with SQLiteCatalog(self.path) as current, SQLiteCatalog(source_path) as imported:
+            current.import_records([self.record(id="existing")])
+            imported.import_records([
+                self.record(
+                    id="community-texture", file_name="0000000000000002.png",
+                    pcsx2_identifier="0000000000000002",
+                )
+            ])
+            contributor = imported.register_contributor("community", "Community Author")
+            entity = imported.create_entity(
+                "Community Character", "Character", contributor_id=contributor,
+            )
+            imported.associate_texture(
+                "community-texture", entity, role="Character",
+                confirmation_status="confirmed", contributor_id=contributor,
+            )
+            token = current.create_catalog_undo_capture()
+            result = current.merge_from(imported)
+            self.assertEqual(result["added"], 1)
+            self.assertGreater(current.finalize_catalog_undo_capture(token), 0)
+
+            current.apply_catalog_undo_capture(token, undo=True)
+            self.assertIsNone(current.get_texture("community-texture"))
+            self.assertIsNone(current.get_entity(entity))
+            self.assertIsNotNone(current.get_texture("existing"))
+
+            current.apply_catalog_undo_capture(token, undo=False)
+            self.assertEqual(current.get_entity(entity)["contributor_id"], contributor)
+            self.assertEqual(
+                current.connection.execute(
+                    "SELECT COUNT(*) FROM texture_entity_associations "
+                    "WHERE texture_id='community-texture' AND entity_id=?",
+                    (entity,),
+                ).fetchone()[0],
+                1,
+            )
+
+    def test_undo_refuses_intervening_catalog_changes(self):
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([self.record()])
+            token = catalog.create_catalog_undo_capture()
+            catalog.update_texture_fields("texture", {"description": "captured"})
+            catalog.finalize_catalog_undo_capture(token)
+            catalog.update_texture_fields("texture", {"description": "later edit"})
+            with self.assertRaisesRegex(ValueError, "changed after this action"):
+                catalog.apply_catalog_undo_capture(token, undo=True)
+            self.assertEqual(catalog.get_texture("texture")["description"], "later edit")
+
+
 if __name__ == "__main__":
     unittest.main()

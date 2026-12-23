@@ -7196,6 +7196,7 @@ class TextureDatabaseApp:
         name = self._encyclopedia_name.get().strip()
         entity_type = self._encyclopedia_type.get().strip() or "Other"
         aliases = self._encyclopedia_aliases.get().split(",")
+        token = database.create_catalog_undo_capture()
         try:
             identity = self._encyclopedia_selected_game_identity()
             with database.transaction():
@@ -7214,7 +7215,7 @@ class TextureDatabaseApp:
                     choice = self._encyclopedia_game.get()
                     if choice != "(Keep existing associations)":
                         database.set_entity_game_identity(entity_id, identity)
-            self._sqlite_dirty = True
+            self._push_sqlite_catalog_capture("Save entity", token)
             self._encyclopedia_search(reset=True)
             entity = database.get_entity(entity_id)
             self._encyclopedia_entity_info.set(
@@ -7226,6 +7227,7 @@ class TextureDatabaseApp:
             self._encyclopedia_clean_editor_state = self._encyclopedia_editor_state()
             return True
         except (ValueError, sqlite3.Error) as error:
+            database.discard_catalog_undo_capture(token)
             messagebox.showerror("Could not save entity", str(error), parent=self.root)
             return False
 
@@ -7235,12 +7237,16 @@ class TextureDatabaseApp:
         category_id = self._encyclopedia_category_ids.get(self._encyclopedia_category.get())
         if database is None or entity_id is None or category_id is None:
             return
+        token = database.create_catalog_undo_capture()
         try:
             if database.assign_entity_category(entity_id, category_id):
-                self._sqlite_dirty = True
+                self._push_sqlite_catalog_capture("Assign entity category", token)
                 self._encyclopedia_open_entity(entity_id, remember=False)
                 self.refresh()
+            else:
+                database.discard_catalog_undo_capture(token)
         except (ValueError, sqlite3.Error) as error:
+            database.discard_catalog_undo_capture(token)
             messagebox.showerror("Could not assign category", str(error), parent=self.root)
 
     def _encyclopedia_classify_selected_texture(self) -> None:
@@ -7254,11 +7260,13 @@ class TextureDatabaseApp:
                 parent=self.root,
             )
             return
+        token = database.create_catalog_undo_capture()
         try:
             database.set_texture_category(entry["id"], category_id)
-            self._sqlite_dirty = True
+            self._push_sqlite_catalog_capture("Classify texture", token)
             self.refresh()
         except (ValueError, sqlite3.Error) as error:
+            database.discard_catalog_undo_capture(token)
             messagebox.showerror(
                 "Could not classify texture", str(error), parent=self.root
             )
@@ -7275,12 +7283,16 @@ class TextureDatabaseApp:
                 parent=self.root,
             )
             return
+        token = database.create_catalog_undo_capture()
         try:
             if database.add_entity_relationship(entity_id, target_id, relation):
-                self._sqlite_dirty = True
+                self._push_sqlite_catalog_capture("Add entity relationship", token)
                 self._encyclopedia_open_entity(entity_id, remember=False)
                 self.refresh()
+            else:
+                database.discard_catalog_undo_capture(token)
         except (ValueError, sqlite3.Error) as error:
+            database.discard_catalog_undo_capture(token)
             messagebox.showerror(
                 "Could not add relationship", str(error), parent=self.root
             )
@@ -7296,6 +7308,7 @@ class TextureDatabaseApp:
                 parent=self.root,
             )
             return
+        token = database.create_catalog_undo_capture()
         try:
             database.associate_texture(
                 entry["id"], entity_id,
@@ -7303,11 +7316,12 @@ class TextureDatabaseApp:
                 usage_context=self._encyclopedia_usage.get(),
                 confirmation_status="confirmed",
             )
-            self._sqlite_dirty = True
+            self._push_sqlite_catalog_capture("Link texture to entity", token)
             self._encyclopedia_load_collection(reset=True)
             self._encyclopedia_search()
             self.refresh()
         except (ValueError, sqlite3.Error) as error:
+            database.discard_catalog_undo_capture(token)
             messagebox.showerror(
                 "Could not link texture", str(error), parent=self.root
             )
@@ -8407,6 +8421,27 @@ class TextureDatabaseApp:
             self._discard_sqlite_history_action(database, self._sqlite_undo_history.pop(0))
         self._sqlite_dirty = True
 
+    def _push_sqlite_catalog_capture(self, label: str, token: str) -> bool:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            return False
+        count = database.finalize_catalog_undo_capture(token)
+        if not count:
+            database.discard_catalog_undo_capture(token)
+            return False
+        self._sqlite_undo_history.append(
+            ("sqlite catalog", label, {"token": token}, {})
+        )
+        for action in self._sqlite_redo_history:
+            self._discard_sqlite_history_action(database, action)
+        self._sqlite_redo_history.clear()
+        while len(self._sqlite_undo_history) > 50:
+            self._discard_sqlite_history_action(
+                database, self._sqlite_undo_history.pop(0)
+            )
+        self._sqlite_dirty = True
+        return True
+
     def _push_simple_sqlite_action(self, action: tuple[str, str, dict[str, Any], dict[str, Any]]) -> None:
         database = self._active_sqlite_catalog()
         if database is None:
@@ -8429,6 +8464,8 @@ class TextureDatabaseApp:
     def _discard_sqlite_history_action(database: SQLiteCatalog, action: tuple[Any, ...]) -> None:
         if action[0] == "sqlite delta":
             database.discard_undo_capture(action[2]["token"])
+        elif action[0] == "sqlite catalog":
+            database.discard_catalog_undo_capture(action[2]["token"])
         elif action[0] == "sqlite documentation":
             database.discard_documentation_undo_capture(action[2]["token"])
         elif action[0] == "recognition scan":
@@ -8955,6 +8992,7 @@ class TextureDatabaseApp:
         name = simpledialog.askstring("Create category", "Category name:", parent=self.root)
         if not name or not name.strip():
             return
+        token = database.create_catalog_undo_capture()
         try:
             identifier = database.add_category(
                 name.strip(), parent_id=by_label.get(category.get().strip())
@@ -8970,8 +9008,9 @@ class TextureDatabaseApp:
                 labels.append(label)
             picker.configure(values=labels)
             category.set(next(label for label, item_id in by_label.items() if item_id == identifier))
-            self._sqlite_dirty = True
+            self._push_sqlite_catalog_capture("Create category", token)
         except (ValueError, sqlite3.Error) as error:
+            database.discard_catalog_undo_capture(token)
             messagebox.showerror("Could not create category", str(error), parent=self.root)
 
     def _quick_document_create_entity(
@@ -8981,6 +9020,7 @@ class TextureDatabaseApp:
         name = simpledialog.askstring("Create entity", "Entity name:", parent=self.root)
         if not name or not name.strip():
             return
+        token = database.create_catalog_undo_capture()
         try:
             identifier = database.create_entity(
                 name.strip(), entity_type.get().strip() or "Other",
@@ -8997,8 +9037,9 @@ class TextureDatabaseApp:
                 labels.append(label)
             picker.configure(values=labels)
             entity.set(next(label for label, item_id in by_label.items() if item_id == identifier))
-            self._sqlite_dirty = True
+            self._push_sqlite_catalog_capture("Create entity", token)
         except (ValueError, sqlite3.Error) as error:
+            database.discard_catalog_undo_capture(token)
             messagebox.showerror("Could not create entity", str(error), parent=self.root)
 
     def _quick_document_apply_all(
@@ -9234,6 +9275,21 @@ class TextureDatabaseApp:
                 self.clear_details()
                 self.refresh()
                 return
+            if _action == "sqlite catalog":
+                token = before["token"]
+                try:
+                    database.apply_catalog_undo_capture(token, undo=True)
+                except (ValueError, sqlite3.Error) as error:
+                    history.append((_action, texture_id, before, after))
+                    messagebox.showerror(
+                        "Could not undo catalog change", str(error), parent=self.root
+                    )
+                    return
+                self._sqlite_redo_history.append((_action, texture_id, before, after))
+                self._sqlite_dirty = True
+                self.clear_details()
+                self.refresh()
+                return
             if _action == "sqlite documentation":
                 token = before["token"]
                 try:
@@ -9373,6 +9429,8 @@ class TextureDatabaseApp:
                 )
             elif action[0] == "sqlite documentation":
                 database.apply_documentation_undo(action[2]["token"], undo=False)
+            elif action[0] == "sqlite catalog":
+                database.apply_catalog_undo_capture(action[2]["token"], undo=False)
             else:
                 database.apply_undo_capture(action[2]["token"], undo=False)
         except (ValueError, sqlite3.Error) as error:
@@ -9541,26 +9599,25 @@ class TextureDatabaseApp:
             messagebox.showinfo("Select a texture", "Select a texture to remove from this database.")
             return
         database = self._active_sqlite_catalog()
-        recovery_notice = (
-            " This removal cannot be undone. Save a backup copy first if you may need "
-            "to restore the documentation."
-            if database is not None else ""
-        )
         if not messagebox.askyesno(
             "Remove texture",
             f'Remove "{entry["file_name"]}" from this database?\n\n'
-            f"The original file will not be deleted.{recovery_notice}",
+            "The original file will not be deleted. This catalog removal can be undone.",
             parent=self.root,
         ):
             return
         if database is not None:
+            token = database.create_catalog_undo_capture()
             try:
                 removed = database.delete_texture(entry["id"])
-            except sqlite3.Error as error:
+            except (ValueError, sqlite3.Error) as error:
+                database.discard_catalog_undo_capture(token)
                 messagebox.showerror("Could not remove texture", str(error), parent=self.root)
                 return
             if removed:
-                self._sqlite_dirty = True
+                self._push_sqlite_catalog_capture("Remove texture", token)
+            else:
+                database.discard_catalog_undo_capture(token)
             self.clear_details()
             self.refresh()
             return
@@ -9587,11 +9644,12 @@ class TextureDatabaseApp:
         if database is not None:
             if not messagebox.askyesno(
                 "Relink texture",
-                "Relinking this local file cannot be undone. Save a backup copy first "
-                "if you may need to restore its current associations. Continue?",
+                "This changes only the catalog's local file association and can be undone. "
+                "The files themselves are not changed. Continue?",
                 parent=self.root,
             ):
                 return
+            token = database.create_catalog_undo_capture()
             try:
                 path = Path(filename).expanduser().resolve()
                 stat = path.stat()
@@ -9607,9 +9665,10 @@ class TextureDatabaseApp:
                     },
                 )
             except (OSError, ValueError, sqlite3.Error) as error:
+                database.discard_catalog_undo_capture(token)
                 messagebox.showerror("Could not relink texture", str(error), parent=self.root)
                 return
-            self._sqlite_dirty = True
+            self._push_sqlite_catalog_capture("Relink local file", token)
             self.refresh()
             if self.table.exists(entry["id"]):
                 self.table.selection_set(entry["id"])
@@ -10344,8 +10403,13 @@ class TextureDatabaseApp:
         else:
             current.backup_to(backup)
         self._last_merge_backup = backup
-        counts = current.merge_from(imported, choices, entity_choices=entity_choices)
-        self._sqlite_dirty = True
+        token = current.create_catalog_undo_capture()
+        try:
+            counts = current.merge_from(imported, choices, entity_choices=entity_choices)
+            self._push_sqlite_catalog_capture("Import and merge community catalog", token)
+        except Exception:
+            current.discard_catalog_undo_capture(token)
+            raise
         return counts, backup
 
     @staticmethod
@@ -12823,14 +12887,18 @@ class TextureDatabaseApp:
                     parent=dialog,
                 )
                 return
+            token = self.sqlite_catalog.create_catalog_undo_capture()
             try:
                 linked = self.sqlite_catalog.attach_file_versions(associations)
             except (OSError, ValueError, sqlite3.Error) as error:
+                self.sqlite_catalog.discard_catalog_undo_capture(token)
                 messagebox.showerror("Could not link local files", str(error), parent=dialog)
                 return
             if linked:
-                self._sqlite_dirty = True
+                self._push_sqlite_catalog_capture("Link reviewed local files", token)
                 self.refresh()
+            else:
+                self.sqlite_catalog.discard_catalog_undo_capture(token)
             for row in rows:
                 if target_id in {
                     item["texture_id"] for item in json.loads(row["evidence_json"])
@@ -13046,14 +13114,16 @@ class TextureDatabaseApp:
             selected = table.selection()
             if not selected:
                 return
+            token = database.create_catalog_undo_capture()
             try:
                 database.set_preferred_file_version(texture_id, version_ids[selected[0]])
             except (OSError, ValueError, sqlite3.Error) as error:
+                database.discard_catalog_undo_capture(token)
                 messagebox.showerror(
                     "Could not select preview", str(error), parent=dialog
                 )
                 return
-            self._sqlite_dirty = True
+            self._push_sqlite_catalog_capture("Select preferred local image", token)
             self.refresh()
             dialog.destroy()
 
@@ -13147,17 +13217,18 @@ class TextureDatabaseApp:
             return
         database = self._active_sqlite_catalog()
         if database is not None:
+            token = database.create_catalog_undo_capture()
             try:
                 added = database.add_folder(name)
             except ValueError as error:
+                database.discard_catalog_undo_capture(token)
                 messagebox.showerror("Could not create folder", str(error), parent=self.root)
                 return
             if not added:
+                database.discard_catalog_undo_capture(token)
                 messagebox.showinfo("Folder already exists", "Enter a new folder name.")
                 return
-            self._push_simple_sqlite_action(
-                ("create folder", name, {}, {"name": name.strip().strip("/\\")})
-            )
+            self._push_sqlite_catalog_capture("Create virtual folder", token)
             self.refresh()
             messagebox.showinfo(
                 "Folder created",

@@ -8283,6 +8283,288 @@ class SQLiteCatalog:
                 raise ValueError("The selected texture is no longer in this catalog.")
             return self._update_merged_record(connection, current, normalized, choices, None)
 
+    @staticmethod
+    def _undo_quote_identifier(value: str) -> str:
+        return '"' + value.replace('"', '""') + '"'
+
+    def _ensure_catalog_undo_capture(self) -> None:
+        self.connection.execute(
+            "CREATE TEMP TABLE IF NOT EXISTS gui_catalog_undo_active(token TEXT NOT NULL)"
+        )
+        if not self.connection.execute(
+            "SELECT 1 FROM temp.gui_catalog_undo_active LIMIT 1"
+        ).fetchone():
+            self.connection.execute(
+                "INSERT INTO temp.gui_catalog_undo_active(token) VALUES('')"
+            )
+        self.connection.execute(
+            """CREATE TEMP TABLE IF NOT EXISTS gui_catalog_undo_rows(
+                   sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                   token TEXT NOT NULL, table_name TEXT NOT NULL, key_json TEXT NOT NULL,
+                   before_json TEXT, after_json TEXT,
+                   UNIQUE(token,table_name,key_json)
+               )"""
+        )
+        for table in self.connection.execute("PRAGMA table_list").fetchall():
+            name = table["name"]
+            if (
+                table["schema"] != "main" or table["type"] != "table"
+                or name.startswith("sqlite_")
+                or name.startswith(("scan_undo_", "documentation_undo_"))
+            ):
+                continue
+            quoted = self._undo_quote_identifier(name)
+            columns_info = list(self.connection.execute(f"PRAGMA main.table_info({quoted})"))
+            columns = [row["name"] for row in columns_info]
+            if not columns:
+                continue
+            rowid_table = not bool(table["wr"])
+            key_columns = [
+                row["name"] for row in sorted(columns_info, key=lambda row: row["pk"])
+                if row["pk"]
+            ]
+            old_key = (
+                "json_array(OLD.rowid)" if rowid_table else
+                "json_array(" + ",".join(
+                    f"OLD.{self._undo_quote_identifier(column)}" for column in key_columns
+                ) + ")"
+            )
+            new_key = (
+                "json_array(NEW.rowid)" if rowid_table else
+                "json_array(" + ",".join(
+                    f"NEW.{self._undo_quote_identifier(column)}" for column in key_columns
+                ) + ")"
+            )
+
+            def image(prefix: str) -> str:
+                arguments = []
+                for column in columns:
+                    label = column.replace("'", "''")
+                    arguments.extend((
+                        f"'{label}'", f"{prefix}.{self._undo_quote_identifier(column)}",
+                    ))
+                return "json_object(" + ",".join(arguments) + ")"
+
+            old_json, new_json = image("OLD"), image("NEW")
+            suffix = uuid.uuid5(uuid.NAMESPACE_URL, name).hex[:16]
+            audit_deletions_only = name in (
+                "record_revisions", "entity_revisions", "atlas_region_revisions",
+            )
+            operations = ("delete",) if audit_deletions_only else (
+                "insert", "update", "delete",
+            )
+            for operation in operations:
+                cases = ("same", "old", "new") if operation == "update" else ("row",)
+                for case in cases:
+                    trigger_name = self._undo_quote_identifier(
+                        f"gui_catalog_undo_{suffix}_{operation}_{case}"
+                    )
+                    if operation == "insert":
+                        row_key, before, after = new_key, "NULL", new_json
+                    elif operation == "delete":
+                        row_key, before, after = old_key, old_json, "NULL"
+                    elif case == "same":
+                        row_key, before, after = old_key, old_json, new_json
+                    elif case == "old":
+                        row_key, before, after = old_key, old_json, "NULL"
+                    else:
+                        row_key, before, after = new_key, "NULL", new_json
+                    condition = ""
+                    if operation == "update":
+                        identities = [("rowid", "rowid")] if rowid_table else [
+                            (column, column) for column in key_columns
+                        ]
+                        changed = " OR ".join(
+                            f"OLD.{self._undo_quote_identifier(old)} IS NOT "
+                            f"NEW.{self._undo_quote_identifier(new)}"
+                            for old, new in identities
+                        )
+                        condition = (
+                            f" WHEN NOT ({changed})" if case == "same"
+                            else f" WHEN ({changed})"
+                        )
+                    table_literal = name.replace("'", "''")
+                    body = f"""
+                        INSERT INTO gui_catalog_undo_rows(
+                            token,table_name,key_json,before_json,after_json
+                        )
+                        SELECT active.token,'{table_literal}',{row_key},{before},{after}
+                        FROM gui_catalog_undo_active AS active
+                        WHERE active.token!=''
+                        ON CONFLICT(token,table_name,key_json) DO UPDATE
+                            SET after_json=excluded.after_json
+                    """
+                    self.connection.execute(
+                        f"""CREATE TEMP TRIGGER IF NOT EXISTS {trigger_name}
+                            AFTER {operation.upper()} ON main.{quoted}{condition}
+                            BEGIN {body}; END"""
+                    )
+        self.connection.commit()
+
+    def create_catalog_undo_capture(self) -> str:
+        """Start disk-backed row-delta recording for one catalog mutation."""
+        self._ensure_catalog_undo_capture()
+        token = uuid.uuid4().hex
+        self.connection.execute(
+            "UPDATE temp.gui_catalog_undo_active SET token=?", (token,)
+        )
+        self.connection.commit()
+        return token
+
+    def finalize_catalog_undo_capture(self, token: str) -> int:
+        self._ensure_catalog_undo_capture()
+        active = self.connection.execute(
+            "SELECT token FROM temp.gui_catalog_undo_active LIMIT 1"
+        ).fetchone()
+        if active is None or active["token"] != token:
+            raise ValueError("The catalog undo capture is no longer active.")
+        self.connection.execute("UPDATE temp.gui_catalog_undo_active SET token=''")
+        self.connection.execute(
+            """DELETE FROM temp.gui_catalog_undo_rows
+               WHERE token=? AND before_json IS after_json""",
+            (token,),
+        )
+        count = int(self.connection.execute(
+            "SELECT COUNT(*) FROM temp.gui_catalog_undo_rows WHERE token=?", (token,)
+        ).fetchone()[0])
+        self.connection.commit()
+        return count
+
+    def apply_catalog_undo_capture(self, token: str, *, undo: bool) -> int:
+        """Replay row deltas atomically, rejecting intervening changes."""
+        self._ensure_catalog_undo_capture()
+        self.connection.execute("UPDATE temp.gui_catalog_undo_active SET token=''")
+        self.connection.commit()
+        if not self.connection.execute(
+            "SELECT 1 FROM temp.gui_catalog_undo_rows WHERE token=? LIMIT 1", (token,)
+        ).fetchone():
+            raise ValueError("The catalog undo action has no remaining changes.")
+        table_cache: dict[str, tuple[list[str], bool, list[str], bool]] = {}
+
+        def metadata(name: str) -> tuple[list[str], bool, list[str], bool]:
+            if name not in table_cache:
+                quoted = self._undo_quote_identifier(name)
+                info = list(self.connection.execute(f"PRAGMA main.table_info({quoted})"))
+                table = next(
+                    row for row in self.connection.execute("PRAGMA table_list")
+                    if row["schema"] == "main" and row["name"] == name
+                )
+                rowid_table = not bool(table["wr"])
+                primary_key = [
+                    row["name"] for row in sorted(info, key=lambda row: row["pk"])
+                    if row["pk"]
+                ]
+                integer_primary_key = rowid_table and any(
+                    row["pk"] == 1 and row["type"].strip().upper() == "INTEGER"
+                    for row in info
+                )
+                table_cache[name] = (
+                    [row["name"] for row in info], rowid_table,
+                    primary_key, integer_primary_key,
+                )
+            return table_cache[name]
+
+        def find_row(
+            name: str, key: list[Any],
+            table_info: tuple[list[str], bool, list[str], bool],
+        ) -> dict[str, Any] | None:
+            _columns, rowid_table, primary_key, _integer_primary_key = table_info
+            quoted = self._undo_quote_identifier(name)
+            if rowid_table:
+                where, values = "rowid=?", (key[0],)
+            else:
+                where = " AND ".join(
+                    f"{self._undo_quote_identifier(column)} IS ?"
+                    for column in primary_key
+                )
+                values = tuple(key)
+            row = self.connection.execute(
+                f"SELECT * FROM main.{quoted} WHERE {where}", values
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+        def write_row(
+            name: str, key: list[Any], target: dict[str, Any] | None,
+            current: dict[str, Any] | None,
+            table_info: tuple[list[str], bool, list[str], bool],
+        ) -> None:
+            columns, rowid_table, primary_key, integer_primary_key = table_info
+            quoted = self._undo_quote_identifier(name)
+            if rowid_table:
+                where, key_values = "rowid=?", (key[0],)
+            else:
+                where = " AND ".join(
+                    f"{self._undo_quote_identifier(column)} IS ?"
+                    for column in primary_key
+                )
+                key_values = tuple(key)
+            if target is None:
+                if current is not None:
+                    self.connection.execute(
+                        f"DELETE FROM main.{quoted} WHERE {where}", key_values
+                    )
+                return
+            if current is not None:
+                assignments = ",".join(
+                    f"{self._undo_quote_identifier(column)}=?" for column in columns
+                )
+                self.connection.execute(
+                    f"UPDATE main.{quoted} SET {assignments} WHERE {where}",
+                    tuple(target[column] for column in columns) + tuple(key_values),
+                )
+                return
+            insert_columns = list(columns)
+            if rowid_table and not integer_primary_key:
+                insert_columns.insert(0, "rowid")
+                target = {"rowid": key[0], **target}
+            names = ",".join(self._undo_quote_identifier(column) for column in insert_columns)
+            placeholders = ",".join("?" for _column in insert_columns)
+            self.connection.execute(
+                f"INSERT INTO main.{quoted}({names}) VALUES({placeholders})",
+                tuple(target[column] for column in insert_columns),
+            )
+
+        cursor = self.connection.execute(
+            """SELECT table_name,key_json,before_json,after_json
+               FROM temp.gui_catalog_undo_rows WHERE token=? ORDER BY sequence""",
+            (token,),
+        )
+        with self.transaction() as connection:
+            connection.execute("PRAGMA defer_foreign_keys=ON")
+            while batch := cursor.fetchmany(100):
+                for row in batch:
+                    table_info = metadata(row["table_name"])
+                    key = json.loads(row["key_json"])
+                    expected_json = row["after_json"] if undo else row["before_json"]
+                    expected = json.loads(expected_json) if expected_json is not None else None
+                    if find_row(row["table_name"], key, table_info) != expected:
+                        raise ValueError(
+                            "The catalog changed after this action; undo/redo was cancelled."
+                        )
+            order = "DESC" if undo else "ASC"
+            cursor = self.connection.execute(
+                """SELECT table_name,key_json,before_json,after_json
+                   FROM temp.gui_catalog_undo_rows WHERE token=? ORDER BY sequence """ + order,
+                (token,),
+            )
+            count = 0
+            while batch := cursor.fetchmany(100):
+                for row in batch:
+                    table_info = metadata(row["table_name"])
+                    key = json.loads(row["key_json"])
+                    target_json = row["before_json"] if undo else row["after_json"]
+                    target = json.loads(target_json) if target_json is not None else None
+                    current = find_row(row["table_name"], key, table_info)
+                    write_row(row["table_name"], key, target, current, table_info)
+                    count += 1
+        return count
+
+    def discard_catalog_undo_capture(self, token: str) -> None:
+        self.connection.execute(
+            "DELETE FROM temp.gui_catalog_undo_rows WHERE token=?", (token,)
+        )
+        self.connection.commit()
+
     def create_undo_capture(
         self,
         fields: Iterable[str],
