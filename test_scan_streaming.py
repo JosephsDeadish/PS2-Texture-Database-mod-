@@ -10,6 +10,21 @@ from app import TextureCatalog
 
 
 class StreamingScanTests(unittest.TestCase):
+    def test_single_file_scan_reuses_metadata_and_preserves_target_filename(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / "replacements" / "00000000ABCDEF01.png"
+            path.parent.mkdir()
+            path.write_bytes(b"synthetic texture data")
+            record = TextureCatalog.scan_path_entry(
+                path, root, "SLUS-12345", source_kind="replacement",
+            )
+        self.assertEqual(record["file_name"], "00000000ABCDEF01.png")
+        self.assertEqual(record["pcsx2_identifier"], "00000000ABCDEF01")
+        self.assertEqual(record["game_serial"], "SLUS-12345")
+        self.assertEqual(record["source_kind"], "replacement")
+        self.assertFalse(record["scan_identity_conflict"])
+
     def test_flat_folder_accepts_selected_serial_and_keeps_equal_content(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

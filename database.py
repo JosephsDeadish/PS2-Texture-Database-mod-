@@ -2577,6 +2577,199 @@ class SQLiteCatalog:
             versions.append(version)
         return versions
 
+    @staticmethod
+    def _coverage_cte() -> str:
+        return """WITH target_coverage AS (
+            SELECT MIN(t.id) AS texture_id,t.game_id,g.title AS game,
+                   g.disc_serial AS game_serial,g.executable_crc,g.region,g.revision,
+                   MIN(t.pcsx2_identifier) AS pcsx2_identifier,
+                   MIN(t.pcsx2_filename) AS pcsx2_filename,
+                   COUNT(DISTINCT CASE WHEN v.classification='original'
+                                       THEN v.id END) AS original_version_count,
+                   COUNT(DISTINCT CASE WHEN v.classification='replacement'
+                                       THEN v.id END) AS replacement_version_count,
+                   COUNT(DISTINCT CASE
+                       WHEN v.classification='original' AND v.available=1
+                         AND catalog_file_available(v.local_path)=1 THEN v.id END)
+                       AS available_original_version_count,
+                   COUNT(DISTINCT CASE
+                       WHEN v.classification='replacement' AND v.available=1
+                         AND catalog_file_available(v.local_path)=1 THEN v.id END)
+                       AS available_replacement_version_count,
+                   COUNT(DISTINCT CASE
+                       WHEN v.id IS NOT NULL AND (v.available=0
+                         OR catalog_file_available(v.local_path)=0) THEN v.id END)
+                       AS missing_version_count,
+                   MAX(CASE WHEN TRIM(t.description)!=''
+                         OR json_array_length(t.tags_json)>0
+                         OR EXISTS(SELECT 1 FROM texture_categories tc
+                                   WHERE tc.texture_id=t.id)
+                         OR EXISTS(SELECT 1 FROM texture_entity_associations ea
+                                   WHERE ea.texture_id=t.id)
+                       THEN 1 ELSE 0 END) AS documented
+            FROM textures t JOIN games g ON g.id=t.game_id
+            LEFT JOIN texture_file_versions v ON v.texture_id=t.id
+            GROUP BY t.game_id,t.pcsx2_identifier COLLATE NOCASE,
+                     t.pcsx2_filename COLLATE NOCASE
+        )"""
+
+    def _coverage_where(
+        self,
+        *,
+        query: str = "",
+        game_identity: tuple[str, str] | None = None,
+        release_id: str | None = None,
+        entity_id: str | None = None,
+        category_id: str | None = None,
+        role: str | None = None,
+        usage_context: str | None = None,
+        virtual_folder: str | None = None,
+        tag: str | None = None,
+        missing_replacement: bool = False,
+    ) -> tuple[str, list[Any]]:
+        clauses: list[str] = []
+        parameters: list[Any] = []
+        if game_identity is not None:
+            kind, value = game_identity
+            if kind == "serial":
+                clauses.append("c.game_serial=?")
+            elif kind == "name":
+                clauses.append("c.game_serial='' AND c.game=?")
+            else:
+                raise ValueError("Invalid game identity.")
+            parameters.append(value)
+        if release_id:
+            clauses.append("c.game_id=?")
+            parameters.append(release_id)
+        if missing_replacement:
+            clauses.append("c.available_replacement_version_count=0")
+
+        def target_exists(condition: str, values: Iterable[Any]) -> None:
+            clauses.append(
+                """EXISTS(SELECT 1 FROM textures ct WHERE ct.game_id=c.game_id
+                   AND ct.pcsx2_identifier=c.pcsx2_identifier COLLATE NOCASE
+                   AND ct.pcsx2_filename=c.pcsx2_filename COLLATE NOCASE
+                   AND """ + condition + ")"
+            )
+            parameters.extend(values)
+
+        if entity_id:
+            target_exists(
+                """EXISTS(
+                     WITH RECURSIVE entity_tree(id) AS (
+                       SELECT ? UNION
+                       SELECT r.source_entity_id FROM entity_relationships r
+                       JOIN entity_tree p ON r.target_entity_id=p.id
+                       JOIN entity_relation_types rt ON rt.name=r.relation_type
+                       WHERE rt.hierarchical=1
+                     )
+                     SELECT 1 FROM texture_entity_associations ea
+                     JOIN entity_tree et ON et.id=ea.entity_id
+                     WHERE ea.texture_id=ct.id
+                   )""",
+                (entity_id,),
+            )
+        if category_id:
+            target_exists(
+                """EXISTS(
+                     WITH RECURSIVE category_tree(id) AS (
+                       SELECT ? UNION ALL
+                       SELECT child.id FROM categories child
+                       JOIN category_tree parent ON child.parent_id=parent.id
+                     )
+                     SELECT 1 FROM texture_categories tc
+                     JOIN category_tree tree ON tree.id=tc.category_id
+                     WHERE tc.texture_id=ct.id
+                   )""",
+                (category_id,),
+            )
+        if role:
+            target_exists(
+                """EXISTS(SELECT 1 FROM texture_entity_associations ea
+                   JOIN texture_roles r ON r.id=ea.role_id
+                   WHERE ea.texture_id=ct.id AND r.name=? COLLATE NOCASE)""",
+                (role,),
+            )
+        if usage_context:
+            target_exists(
+                """EXISTS(SELECT 1 FROM texture_entity_associations ea
+                   WHERE ea.texture_id=ct.id AND ea.usage_context=? COLLATE NOCASE)""",
+                (usage_context,),
+            )
+        if virtual_folder:
+            target_exists("ct.folder=? COLLATE NOCASE", (virtual_folder,))
+        if tag:
+            target_exists(
+                """EXISTS(SELECT 1 FROM json_each(ct.tags_json) j
+                   WHERE j.type='text' AND j.value=? COLLATE NOCASE)""",
+                (tag,),
+            )
+        search_join, search_params = self._search_sql(query)
+        if search_join:
+            clauses.append(
+                """EXISTS(SELECT 1 FROM textures t JOIN games g ON g.id=t.game_id """
+                + search_join + """ WHERE t.game_id=c.game_id
+                     AND t.pcsx2_identifier=c.pcsx2_identifier COLLATE NOCASE
+                     AND t.pcsx2_filename=c.pcsx2_filename COLLATE NOCASE)"""
+            )
+            parameters.extend(search_params)
+        where = " WHERE " + " AND ".join(f"({item})" for item in clauses) if clauses else ""
+        return where, parameters
+
+    def coverage_summary(self, **filters: Any) -> dict[str, int]:
+        """Return distinct replacement-target coverage counts from SQLite."""
+        where, parameters = self._coverage_where(**filters)
+        row = self.connection.execute(
+            self._coverage_cte() + """ SELECT
+                COUNT(*) AS target_count,
+                COALESCE(SUM(documented),0) AS documented_targets,
+                COALESCE(SUM(CASE WHEN documented=0 THEN 1 ELSE 0 END),0)
+                    AS undocumented_targets,
+                COALESCE(SUM(CASE WHEN original_version_count>0 THEN 1 ELSE 0 END),0)
+                    AS known_original_targets,
+                COALESCE(SUM(CASE WHEN available_original_version_count>0 THEN 1 ELSE 0 END),0)
+                    AS available_original_targets,
+                COALESCE(SUM(CASE WHEN available_replacement_version_count>0 THEN 1 ELSE 0 END),0)
+                    AS targets_with_replacements,
+                COALESCE(SUM(CASE WHEN available_replacement_version_count=0 THEN 1 ELSE 0 END),0)
+                    AS targets_without_replacements,
+                COALESCE(SUM(CASE WHEN available_replacement_version_count>0
+                                  AND original_version_count=0 THEN 1 ELSE 0 END),0)
+                    AS replacements_without_original_target,
+                COALESCE(SUM(CASE WHEN missing_version_count>0 THEN 1 ELSE 0 END),0)
+                    AS targets_with_missing_versions,
+                COALESCE(SUM(CASE WHEN available_replacement_version_count>1
+                                  THEN 1 ELSE 0 END),0)
+                    AS targets_with_multiple_replacements
+                FROM target_coverage c""" + where,
+            parameters,
+        ).fetchone()
+        return {key: int(row[key]) for key in row.keys()}
+
+    def coverage_page(
+        self,
+        *,
+        limit: int = 100,
+        offset: int = 0,
+        **filters: Any,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Return one deterministic page of distinct target identities and local coverage."""
+        if not 1 <= limit <= 500 or offset < 0:
+            raise ValueError("Coverage pages must contain 1–500 rows.")
+        where, parameters = self._coverage_where(**filters)
+        count = int(self.connection.execute(
+            self._coverage_cte() + " SELECT COUNT(*) FROM target_coverage c" + where,
+            parameters,
+        ).fetchone()[0])
+        rows = self.connection.execute(
+            self._coverage_cte() + """ SELECT c.* FROM target_coverage c""" + where +
+            """ ORDER BY c.game COLLATE NOCASE,c.game_serial COLLATE NOCASE,
+                        c.pcsx2_identifier COLLATE NOCASE,c.pcsx2_filename COLLATE NOCASE,
+                        c.texture_id LIMIT ? OFFSET ?""",
+            [*parameters, limit, offset],
+        )
+        return [dict(row) for row in rows], count
+
     def organization_page(
         self,
         *,

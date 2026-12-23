@@ -19,7 +19,7 @@ import tempfile
 import threading
 import uuid
 import webbrowser
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -41,6 +41,13 @@ from texture_organization import (
     build_organization_plan,
     execute_organization_plan,
     recover_organization_operation,
+)
+from pcsx2_monitor import (
+    DirectoryMonitor,
+    MonitorEvent,
+    MonitoredDirectory,
+    load_directories,
+    save_directories,
 )
 
 try:
@@ -885,6 +892,69 @@ class TextureCatalog:
         }
 
     @staticmethod
+    def scan_path_entry(
+        filename: str | Path,
+        root: str | Path,
+        game: str,
+        *,
+        title_suggestions: dict[str, str] | None = None,
+        source_kind: str | None = None,
+    ) -> dict[str, Any]:
+        """Create one scan record for a stable local texture file."""
+        root_path = Path(root).expanduser().resolve()
+        path = Path(filename).expanduser()
+        try:
+            path = path.resolve(strict=True)
+            path.relative_to(root_path)
+        except (OSError, ValueError) as error:
+            raise ValueError("The scanned file is outside its selected directory.") from error
+        if not path.is_file() or path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+            raise ValueError("The selected file is not a supported texture image.")
+        if Path(filename).is_symlink():
+            raise ValueError("Symbolic-link texture files are not scanned.")
+        catalog_titles = dict(title_suggestions or {})
+        before = path.stat()
+        metadata = image_metadata(path)
+        digest = _file_sha256(path)
+        stat = path.stat()
+        if (
+            before.st_size, before.st_mtime_ns, before.st_ctime_ns,
+            getattr(before, "st_ino", 0),
+        ) != (
+            stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns,
+            getattr(stat, "st_ino", 0),
+        ):
+            raise OSError("The texture is still being written.")
+        folder = path.parent.relative_to(root_path).as_posix()
+        path_serials = extract_serials(str(path.parent))
+        selected_serial = extract_serial(game)
+        serial = extract_serial(path.parent)
+        identity_conflict = len(path_serials) > 1 or bool(
+            serial and selected_serial and serial != selected_serial
+        )
+        if not identity_conflict:
+            serial = serial or selected_serial
+        texture_game = (
+            (_suggest_game_title(serial, path.parent, catalog_titles) or "Unassigned")
+            if game == AUTO_DETECT_GAME else game
+        )
+        entry = _clean_entry({
+            "game": texture_game,
+            "game_serial": serial or "",
+            "source_kind": source_kind or classify_folder(path.parent) or "",
+            "path": str(path),
+            "file_name": path.name,
+            "description": _guess_description(path, root_path),
+            "tags": [],
+            "folder": "" if folder == "." else folder,
+            **metadata,
+            "file_size": stat.st_size,
+            "sha256": digest,
+        })
+        entry["scan_identity_conflict"] = identity_conflict
+        return entry
+
+    @staticmethod
     def scan_entries(
         root: str | Path, game: str, include_replacements: bool = False,
         title_suggestions: dict[str, str] | None = None,
@@ -911,37 +981,11 @@ class TextureCatalog:
                         or (source_kind == "replacement" and not include_replacements)):
                     skipped[0] += 1
                     continue
-                stat = path.stat()
-                metadata = image_metadata(path)
-                folder = path.parent.relative_to(root_path).as_posix()
-                path_serials = extract_serials(str(path.parent))
-                selected_serial = extract_serial(game)
-                serial = extract_serial(path.parent)
-                identity_conflict = len(path_serials) > 1 or bool(
-                    serial and selected_serial and serial != selected_serial
+                yield TextureCatalog.scan_path_entry(
+                    path, root_path, game, title_suggestions=catalog_titles,
+                    source_kind=source_kind,
                 )
-                if not identity_conflict:
-                    serial = serial or selected_serial
-                texture_game = (
-                    (_suggest_game_title(serial, path.parent, catalog_titles) or "Unassigned")
-                    if game == AUTO_DETECT_GAME else game
-                )
-                entry = _clean_entry({
-                    "game": texture_game,
-                    "game_serial": serial or "",
-                    "source_kind": source_kind,
-                    "path": str(path.resolve()),
-                    "file_name": path.name,
-                    "description": _guess_description(path, root_path),
-                    "tags": [],
-                    "folder": "" if folder == "." else folder,
-                    **metadata,
-                    "file_size": stat.st_size,
-                    "sha256": _file_sha256(path),
-                })
-                entry["scan_identity_conflict"] = identity_conflict
-                yield entry
-            except OSError:
+            except (OSError, ValueError):
                 skipped[0] += 1
 
     def scan(
@@ -1389,6 +1433,26 @@ class TextureDatabaseApp:
         self._scan_phase = ""
         self._scan_progress_dialog: Any = None
         self._scan_review_filename: str | None = None
+        self._monitor_config_file = _title_mapping_config_path().with_name(
+            "monitored-directories.json"
+        )
+        self._monitor_settings_error = ""
+        try:
+            monitored_directories = load_directories(self._monitor_config_file)
+        except ValueError as error:
+            monitored_directories = []
+            self._monitor_settings_error = str(error)
+        self._directory_monitor = DirectoryMonitor(monitored_directories)
+        self._monitor_activity: deque[tuple[MonitorEvent, str]] = deque(maxlen=500)
+        self._monitor_pending_events: deque[MonitorEvent] = deque(maxlen=256)
+        self._monitor_capture_results: queue.Queue[tuple[Any, list[MonitorEvent], list[str]]] = (
+            queue.Queue(maxsize=1)
+        )
+        self._monitor_capture_active = False
+        self._monitor_import_batch: list[MonitorEvent] | None = None
+        self._monitor_pending_review: str | None = None
+        self._monitor_workspace: dict[str, Any] | None = None
+        self._monitor_poll_after: str | None = None
         self._scan_cancel_event = threading.Event()
         self._comparison_texts: set[Any] = set()
         self.page_size = 100
@@ -1412,6 +1476,10 @@ class TextureDatabaseApp:
     def _cleanup_working_database_on_destroy(self, event: Any) -> None:
         if event.widget is not self.root:
             return
+        try:
+            self._directory_monitor.stop()
+        except TimeoutError:
+            pass
         self._stop_thumbnail_workers()
         database = getattr(self, "sqlite_catalog", None)
         if database is not None:
@@ -1419,6 +1487,9 @@ class TextureDatabaseApp:
         review_filename = getattr(self, "_scan_review_filename", None)
         if review_filename:
             self._remove_scan_review_database(review_filename)
+        pending_review = getattr(self, "_monitor_pending_review", None)
+        if pending_review and pending_review != review_filename:
+            self._remove_scan_review_database(pending_review)
         temporary = getattr(self, "_sqlite_working_directory", None)
         if temporary is not None:
             temporary.cleanup()
@@ -2252,6 +2323,12 @@ class TextureDatabaseApp:
         browse_menu.add_command(label="Collections", command=self.open_collections)
         browse_menu.add_command(
             label="Organize textures…", command=self.open_organization_workspace,
+        )
+        browse_menu.add_command(
+            label="Live PCSX2 monitoring…", command=self.open_monitoring_workspace,
+        )
+        browse_menu.add_command(
+            label="Replacement coverage…", command=self.open_texture_coverage,
         )
         browse_menu.add_command(label="Documentation review queue", command=self.open_unclassified)
         browse_menu.add_separator()
@@ -4140,6 +4217,759 @@ class TextureDatabaseApp:
             "Exported metadata only; local paths and image files are not included.",
             parent=parent,
         )
+
+    def _save_monitored_directories(self) -> None:
+        save_directories(self._monitor_config_file, self._directory_monitor.directories)
+        self._directory_monitor.set_directories(self._directory_monitor.directories)
+
+    def open_monitoring_workspace(self) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            messagebox.showerror(
+                "Monitoring unavailable",
+                "Live monitoring requires the SQLite working catalog.",
+                parent=self.root,
+            )
+            return
+        existing = self._monitor_workspace
+        if existing and existing.get("dialog") is not None:
+            try:
+                if existing["dialog"].winfo_exists():
+                    existing["dialog"].deiconify()
+                    existing["dialog"].lift()
+                    return
+            except tk.TclError:
+                pass
+
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Live PCSX2 texture monitoring")
+        dialog.geometry("1050x650")
+        dialog.minsize(820, 500)
+        dialog.transient(self.root)
+        dialog.columnconfigure(0, weight=1)
+        dialog.rowconfigure(2, weight=1)
+        state: dict[str, Any] = {
+            "dialog": dialog, "directories": None, "events": None,
+            "status": None, "selected_events": {},
+        }
+        self._monitor_workspace = state
+
+        header = ttk.Frame(dialog, padding=10)
+        header.grid(row=0, column=0, sticky="ew")
+        header.columnconfigure(0, weight=1)
+        ttk.Label(
+            header,
+            text=(
+                "Local, read-only directory polling. Files are never changed; "
+                "stable arrivals use the existing recognition and review pipeline."
+            ),
+            wraplength=900, justify="left",
+        ).grid(row=0, column=0, sticky="w")
+        status = ttk.Label(header, text="Stopped")
+        status.grid(row=1, column=0, sticky="w", pady=(6, 0))
+        state["status"] = status
+
+        directory_frame = ttk.LabelFrame(
+            dialog, text="Monitored local directories and explicit release associations",
+            padding=8,
+        )
+        directory_frame.grid(row=1, column=0, sticky="ew", padx=10, pady=(0, 8))
+        directory_frame.columnconfigure(0, weight=1)
+        directories = ttk.Treeview(
+            directory_frame, columns=("release", "kind", "root"),
+            show="headings", height=4, selectmode="extended",
+        )
+        for column, title, width in (
+            ("release", "Game / release", 300),
+            ("kind", "Directory content", 130),
+            ("root", "Local directory", 540),
+        ):
+            directories.heading(column, text=title)
+            directories.column(column, width=width, minwidth=100, stretch=column == "root")
+        directories.grid(row=0, column=0, sticky="ew")
+        state["directories"] = directories
+        directory_buttons = ttk.Frame(directory_frame)
+        directory_buttons.grid(row=1, column=0, sticky="w", pady=(6, 0))
+
+        events_frame = ttk.LabelFrame(
+            dialog, text="Recent discovered, changed, renamed, and missing files",
+            padding=8,
+        )
+        events_frame.grid(row=2, column=0, sticky="nsew", padx=10, pady=(0, 8))
+        events_frame.rowconfigure(0, weight=1)
+        events_frame.columnconfigure(0, weight=1)
+        events = ttk.Treeview(
+            events_frame, columns=("time", "event", "release", "path"),
+            show="headings", height=10, selectmode="browse",
+        )
+        for column, title, width in (
+            ("time", "Detected", 135), ("event", "Activity", 130),
+            ("release", "Game / release", 250), ("path", "Local file", 520),
+        ):
+            events.heading(column, text=title)
+            events.column(column, width=width, minwidth=80, stretch=column == "path")
+        events.grid(row=0, column=0, sticky="nsew")
+        event_scroll = ttk.Scrollbar(events_frame, orient="vertical", command=events.yview)
+        events.configure(yscrollcommand=event_scroll.set)
+        event_scroll.grid(row=0, column=1, sticky="ns")
+        state["events"] = events
+        state["selected_events"] = {}
+        events.bind("<Double-1>", lambda _event: self._open_monitored_event(events))
+
+        controls = ttk.Frame(dialog, padding=(10, 0, 10, 10))
+        controls.grid(row=3, column=0, sticky="ew")
+        controls.columnconfigure(0, weight=1)
+        ttk.Label(
+            controls,
+            text=(
+                "Coverage is based on locally available versions and documented targets, "
+                "not proof that PCSX2 loaded a replacement."
+            ),
+            wraplength=820, justify="left",
+        ).grid(row=0, column=0, sticky="w")
+        buttons = ttk.Frame(controls)
+        buttons.grid(row=1, column=0, sticky="w", pady=(7, 0))
+
+        def refresh_directories() -> None:
+            for child in directories.get_children():
+                directories.delete(child)
+            for item in self._directory_monitor.directories:
+                release = " · ".join(
+                    part for part in (
+                        item.game_title, item.game_serial, item.region,
+                        f"Rev {item.revision}" if item.revision else "",
+                    ) if part
+                )
+                directories.insert(
+                    "", "end", iid=item.root,
+                    values=(release or "(unassociated)", item.classification, item.root),
+                )
+
+        def add_directory() -> None:
+            add_dialog = tk.Toplevel(dialog)
+            add_dialog.title("Add monitored directory")
+            add_dialog.transient(dialog)
+            add_dialog.resizable(False, False)
+            add_dialog.columnconfigure(1, weight=1)
+            releases = database.game_release_choices()
+            if not releases:
+                messagebox.showerror(
+                    "No game releases",
+                    "Import or catalog a game release before associating a monitored directory.",
+                    parent=dialog,
+                )
+                add_dialog.destroy()
+                return
+            release_labels = [row["label"] for row in releases]
+            release_map = {row["label"]: row for row in releases}
+            root_var = tk.StringVar()
+            release_var = tk.StringVar(value=release_labels[0])
+            kind_var = tk.StringVar(value="Original dump")
+            ttk.Label(add_dialog, text="Directory").grid(
+                row=0, column=0, sticky="w", padx=10, pady=8,
+            )
+            ttk.Entry(add_dialog, textvariable=root_var, width=68).grid(
+                row=0, column=1, sticky="ew", padx=6, pady=8,
+            )
+            ttk.Button(
+                add_dialog, text="Browse…",
+                command=lambda: root_var.set(
+                    filedialog.askdirectory(parent=add_dialog) or root_var.get()
+                ),
+            ).grid(row=0, column=2, padx=(0, 10), pady=8)
+            ttk.Label(add_dialog, text="Explicit game / release").grid(
+                row=1, column=0, sticky="w", padx=10, pady=6,
+            )
+            ttk.Combobox(
+                add_dialog, textvariable=release_var, values=release_labels,
+                state="readonly", width=68,
+            ).grid(row=1, column=1, columnspan=2, sticky="ew", padx=6, pady=6)
+            ttk.Label(add_dialog, text="Directory role").grid(
+                row=2, column=0, sticky="w", padx=10, pady=6,
+            )
+            ttk.Combobox(
+                add_dialog, textvariable=kind_var,
+                values=("Original dump", "Replacement"), state="readonly", width=20,
+            ).grid(row=2, column=1, sticky="w", padx=6, pady=6)
+
+            def commit_directory() -> None:
+                selected = release_map.get(release_var.get())
+                path = Path(root_var.get().strip()).expanduser()
+                if selected is None or not root_var.get().strip():
+                    messagebox.showerror(
+                        "Directory and release required",
+                        "Choose a directory and an explicit game release.",
+                        parent=add_dialog,
+                    )
+                    return
+                try:
+                    item = MonitoredDirectory(
+                        root=str(path), game_id=selected["id"],
+                        game_title=selected["title"],
+                        game_serial=selected["disc_serial"],
+                        executable_crc=selected["executable_crc"],
+                        region=selected["region"], revision=selected["revision"],
+                        classification=(
+                            "replacement" if kind_var.get() == "Replacement" else "dump"
+                        ),
+                    ).normalized()
+                    current = list(self._directory_monitor.directories)
+                    if any(existing.root == item.root for existing in current):
+                        raise ValueError("That directory is already monitored.")
+                    current.append(item)
+                    self._directory_monitor.set_directories(current)
+                    self._save_monitored_directories()
+                except (OSError, ValueError) as error:
+                    messagebox.showerror("Could not add directory", str(error), parent=add_dialog)
+                    return
+                refresh_directories()
+                add_dialog.destroy()
+
+            ttk.Button(add_dialog, text="Add directory", command=commit_directory).grid(
+                row=3, column=2, sticky="e", padx=10, pady=10,
+            )
+
+        def remove_directories() -> None:
+            roots = set(directories.selection())
+            if not roots:
+                return
+            remaining = [
+                item for item in self._directory_monitor.directories if item.root not in roots
+            ]
+            self._directory_monitor.set_directories(remaining)
+            try:
+                self._save_monitored_directories()
+            except (OSError, ValueError) as error:
+                messagebox.showerror("Could not save monitored directories", str(error), parent=dialog)
+            refresh_directories()
+
+        def start_monitoring() -> None:
+            if not self._directory_monitor.directories:
+                messagebox.showerror(
+                    "No monitored directories",
+                    "Add at least one local directory with an explicit game release.",
+                    parent=dialog,
+                )
+                return
+            self._directory_monitor.start()
+            self._schedule_monitor_poll()
+
+        def pause_monitoring() -> None:
+            self._directory_monitor.pause()
+
+        def resume_monitoring() -> None:
+            self._directory_monitor.resume()
+            self._schedule_monitor_poll()
+
+        def stop_monitoring() -> None:
+            try:
+                self._directory_monitor.stop()
+            except TimeoutError as error:
+                messagebox.showerror("Could not stop monitoring", str(error), parent=dialog)
+
+        def open_review() -> None:
+            filename = self._monitor_pending_review
+            if filename and Path(filename).is_file():
+                self._monitor_pending_review = None
+                self._show_scan_review_dialog(filename)
+            else:
+                messagebox.showinfo(
+                    "No pending review",
+                    "No newly discovered or uncertain monitored files are waiting for review.",
+                    parent=dialog,
+                )
+
+        ttk.Button(directory_buttons, text="Add directory…", command=add_directory).pack(
+            side="left",
+        )
+        ttk.Button(directory_buttons, text="Remove selected", command=remove_directories).pack(
+            side="left", padx=6,
+        )
+        ttk.Button(buttons, text="Start", command=start_monitoring).pack(side="left")
+        ttk.Button(buttons, text="Pause", command=pause_monitoring).pack(side="left", padx=5)
+        ttk.Button(buttons, text="Resume", command=resume_monitoring).pack(side="left")
+        ttk.Button(buttons, text="Stop", command=stop_monitoring).pack(side="left", padx=5)
+        ttk.Button(
+            buttons, text="Reconcile now", command=self._directory_monitor.reconcile,
+        ).pack(side="left")
+        ttk.Button(buttons, text="Open review queue", command=open_review).pack(
+            side="left", padx=5,
+        )
+        ttk.Button(buttons, text="Replacement coverage…", command=self.open_texture_coverage).pack(
+            side="left",
+        )
+
+        def close_workspace() -> None:
+            state["dialog"] = None
+            dialog.destroy()
+            if self._directory_monitor.running:
+                self._schedule_monitor_poll()
+
+        dialog.protocol("WM_DELETE_WINDOW", close_workspace)
+        refresh_directories()
+        if self._monitor_settings_error:
+            status.configure(text=f"Settings warning: {self._monitor_settings_error}")
+        self._schedule_monitor_poll()
+
+    def _schedule_monitor_poll(self) -> None:
+        if self._monitor_poll_after is None:
+            self._monitor_poll_after = self.root.after(200, self._poll_monitor_workspace)
+
+    def _poll_monitor_workspace(self) -> None:
+        self._monitor_poll_after = None
+        state = self._monitor_workspace
+        while len(self._monitor_pending_events) < self._monitor_pending_events.maxlen:
+            try:
+                event = self._directory_monitor.events.get_nowait()
+            except queue.Empty:
+                break
+            self._monitor_activity.append((event, "Pending recognition"))
+            self._monitor_pending_events.append(event)
+
+        if not self._monitor_capture_active and self._monitor_pending_events and not self._scan_active:
+            batch: list[MonitorEvent] = []
+            while self._monitor_pending_events and len(batch) < 32:
+                batch.append(self._monitor_pending_events.popleft())
+            self._monitor_capture_active = True
+
+            def capture() -> None:
+                spool = tempfile.TemporaryFile(mode="w+t", encoding="utf-8")
+                errors: list[str] = []
+                scanned_events = []
+                for event in batch:
+                    if event.kind == "removed":
+                        continue
+                    try:
+                        game = event.game_serial or event.game_title
+                        entry = TextureCatalog.scan_path_entry(
+                            event.path, event.root, game,
+                            source_kind=event.classification,
+                        )
+                        if not entry.get("scan_identity_conflict"):
+                            entry.update({
+                                "game": event.game_title or entry["game"],
+                                "game_serial": event.game_serial or entry["game_serial"],
+                                "executable_crc": event.executable_crc,
+                                "region": event.region, "revision": event.revision,
+                            })
+                        spool.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                        scanned_events.append(event)
+                    except (OSError, ValueError) as error:
+                        errors.append(f"{event.path}: {error}")
+                        if "still being written" in str(error):
+                            self._directory_monitor.retry(event)
+                spool.seek(0)
+                self._monitor_capture_results.put((spool, scanned_events, errors))
+
+            threading.Thread(
+                target=capture, name="pcsx2-monitor-recognition", daemon=True,
+            ).start()
+
+        try:
+            spool, scanned_events, errors = self._monitor_capture_results.get_nowait()
+        except queue.Empty:
+            spool = None
+            scanned_events = []
+            errors = []
+        if spool is not None:
+            self._monitor_capture_active = False
+            for error in errors:
+                self.status.set(f"Monitoring read warning: {error}")
+            if scanned_events and not self._scan_active:
+                self._monitor_import_batch = scanned_events
+                self._scan_active = True
+                self._scan_phase = "scanning"
+                self._scan_cancel_event = threading.Event()
+                self._scan_integration_results = queue.Queue()
+                self._scan_integration_progress = queue.Queue(maxsize=1)
+                self._start_scan_integration(spool, len(errors))
+                self.root.after(100, self._poll_scan_result)
+            else:
+                spool.close()
+
+        if state and state.get("dialog") is not None:
+            try:
+                dialog = state["dialog"]
+                if dialog.winfo_exists():
+                    directories = state["directories"]
+                    if directories is not None:
+                        current_roots = {
+                            self._directory_monitor.directories[index].root
+                            for index in range(len(self._directory_monitor.directories))
+                        }
+                        shown_roots = set(directories.get_children())
+                        if current_roots != shown_roots:
+                            for child in shown_roots:
+                                directories.delete(child)
+                            for item in self._directory_monitor.directories:
+                                release = " · ".join(
+                                    part for part in (
+                                        item.game_title, item.game_serial, item.region,
+                                        f"Rev {item.revision}" if item.revision else "",
+                                    ) if part
+                                )
+                                directories.insert(
+                                    "", "end", iid=item.root,
+                                    values=(release, item.classification, item.root),
+                                )
+                    event_table = state["events"]
+                    for child in event_table.get_children():
+                        event_table.delete(child)
+                    state["selected_events"] = {}
+                    activity = list(self._monitor_activity)[-100:]
+                    for index, (event, outcome) in enumerate(reversed(activity)):
+                        event_table.insert(
+                            "", "end", iid=str(index),
+                            values=(
+                                time.strftime("%H:%M:%S", time.localtime(event.detected_at)),
+                                f"{event.kind.title()} · {outcome}",
+                                f"{event.game_title} {event.game_serial}".strip(),
+                                event.path,
+                            ),
+                        )
+                        state["selected_events"][str(index)] = event
+                    if self._directory_monitor.running:
+                        monitor_status = "Paused" if self._directory_monitor.paused else "Monitoring"
+                    else:
+                        monitor_status = "Stopped"
+                    state["status"].configure(
+                        text=(
+                            f"{monitor_status} · {len(self._directory_monitor.directories)} directories · "
+                            f"queue {self._directory_monitor.events.qsize()}/"
+                            f"{self._directory_monitor.events.maxsize} · "
+                            f"missed/retried {self._directory_monitor.dropped_events} · "
+                            f"review pending {'yes' if self._monitor_pending_review else 'no'}"
+                            + (
+                                f" · error: {self._directory_monitor.last_error}"
+                                if self._directory_monitor.last_error else ""
+                            )
+                        )
+                    )
+            except tk.TclError:
+                state["dialog"] = None
+
+        if (
+            self._directory_monitor.running or self._monitor_pending_events
+            or self._monitor_capture_active or not self._monitor_capture_results.empty()
+        ):
+            self._schedule_monitor_poll()
+
+    def _open_monitored_event(self, table: Any) -> None:
+        state = self._monitor_workspace or {}
+        selection = table.selection()
+        event = state.get("selected_events", {}).get(selection[0]) if selection else None
+        if event is None:
+            return
+        database = self._active_sqlite_catalog()
+        if database is None:
+            return
+        row = database.connection.execute(
+            """SELECT texture_id FROM texture_file_versions
+               WHERE local_path=? ORDER BY available DESC,id LIMIT 1""",
+            (event.path,),
+        ).fetchone()
+        if row is not None:
+            self.search_var.set("")
+            if hasattr(self, "game_filter"):
+                self.game_filter.set("All games")
+            self.refresh()
+            self._set_current_main_selection((row["texture_id"],))
+            self.on_select()
+            return
+        if self._monitor_pending_review:
+            filename = self._monitor_pending_review
+            self._monitor_pending_review = None
+            self._show_scan_review_dialog(filename)
+
+    def open_texture_coverage(self) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            messagebox.showerror(
+                "Coverage unavailable",
+                "Replacement coverage requires the SQLite catalog.",
+                parent=self.root,
+            )
+            return
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Replacement target coverage")
+        dialog.geometry("1120x680")
+        dialog.minsize(860, 520)
+        dialog.transient(self.root)
+        dialog.columnconfigure(0, weight=1)
+        dialog.rowconfigure(2, weight=1)
+
+        summary_text = tk.StringVar()
+        game_choices = database.game_choices()
+        game_labels = ["All games", *(label for label, _identity in game_choices)]
+        game_map = {label: identity for label, identity in game_choices}
+        game_var = tk.StringVar(value="All games")
+        search_var = tk.StringVar()
+        filter_kind = tk.StringVar(value="All classifications")
+        value_var = tk.StringVar()
+        missing_only = tk.BooleanVar(value=False)
+        page = {"offset": 0, "total": 0, "records": []}
+        row_ids: dict[str, str] = {}
+        header = ttk.Frame(dialog, padding=10)
+        header.grid(row=0, column=0, sticky="ew")
+        header.columnconfigure(5, weight=1)
+        ttk.Label(header, text="Game").grid(row=0, column=0, sticky="w")
+        game_picker = ttk.Combobox(
+            header, textvariable=game_var, values=game_labels,
+            state="readonly", width=28,
+        )
+        game_picker.grid(row=0, column=1, padx=6)
+        ttk.Label(header, text="Search").grid(row=0, column=2, sticky="w")
+        ttk.Entry(header, textvariable=search_var, width=24).grid(row=0, column=3, padx=6)
+        filter_picker = ttk.Combobox(
+            header, textvariable=filter_kind, state="readonly", width=21,
+            values=(
+                "All classifications", "Entity", "Category", "Role",
+                "Usage context", "Virtual folder", "Tag",
+            ),
+        )
+        filter_picker.grid(row=0, column=4, padx=6)
+        value_picker = ttk.Combobox(header, textvariable=value_var, state="readonly", width=24)
+        value_picker.grid(row=0, column=5, sticky="ew", padx=6)
+        ttk.Checkbutton(
+            header, text="Missing replacements only", variable=missing_only,
+        ).grid(row=0, column=6, padx=6)
+        ttk.Button(header, text="Apply", command=lambda: refresh_page(reset=True)).grid(
+            row=0, column=7,
+        )
+
+        summary = ttk.Label(
+            dialog, textvariable=summary_text, padding=(10, 0, 10, 8),
+            wraplength=1080, justify="left",
+        )
+        summary.grid(row=1, column=0, sticky="ew")
+        table_frame = ttk.Frame(dialog, padding=(10, 0, 10, 8))
+        table_frame.grid(row=2, column=0, sticky="nsew")
+        table_frame.rowconfigure(0, weight=1)
+        table_frame.columnconfigure(0, weight=1)
+        table = ttk.Treeview(
+            table_frame,
+            columns=("game", "target", "original", "replacement", "versions", "documentation"),
+            show="headings", selectmode="browse",
+        )
+        for column, title, width in (
+            ("game", "Game / release", 250), ("target", "Replacement target", 260),
+            ("original", "Originals", 90), ("replacement", "Replacements", 105),
+            ("versions", "Missing versions", 110), ("documentation", "Documentation", 130),
+        ):
+            table.heading(column, text=title)
+            table.column(column, width=width, minwidth=70, stretch=column == "target")
+        table.grid(row=0, column=0, sticky="nsew")
+        table_scroll = ttk.Scrollbar(table_frame, orient="vertical", command=table.yview)
+        table.configure(yscrollcommand=table_scroll.set)
+        table_scroll.grid(row=0, column=1, sticky="ns")
+        footer = ttk.Frame(dialog, padding=(10, 0, 10, 10))
+        footer.grid(row=3, column=0, sticky="ew")
+        footer.columnconfigure(1, weight=1)
+        page_label = ttk.Label(footer, text="")
+        page_label.grid(row=0, column=1)
+
+        def selected_filters() -> dict[str, Any]:
+            filters: dict[str, Any] = {
+                "query": search_var.get().strip(),
+                "missing_replacement": missing_only.get(),
+            }
+            if game_var.get() != "All games":
+                filters["game_identity"] = game_map[game_var.get()]
+            kind = filter_kind.get()
+            value = value_var.get()
+            if kind == "Entity" and value:
+                filters["entity_id"] = value_map.get(value, "")
+            elif kind == "Category" and value:
+                filters["category_id"] = value_map.get(value, "")
+            elif kind == "Role" and value:
+                filters["role"] = value
+            elif kind == "Usage context" and value:
+                filters["usage_context"] = value
+            elif kind == "Virtual folder" and value:
+                filters["virtual_folder"] = value
+            elif kind == "Tag" and value:
+                filters["tag"] = value
+            return filters
+
+        value_map: dict[str, str] = {}
+
+        def refresh_filter_values(*_args: Any) -> None:
+            kind = filter_kind.get()
+            values: list[str] = []
+            value_map.clear()
+            if kind == "Entity":
+                rows, _count = database.search_entities("", limit=250)
+                for row in rows:
+                    label = f"{row['name']} [{row['id'][:8]}]"
+                    values.append(label)
+                    value_map[label] = row["id"]
+            elif kind == "Category":
+                for row in database.categories():
+                    label = f"{row['name']} [{row['id'][:8]}]"
+                    values.append(label)
+                    value_map[label] = row["id"]
+            elif kind == "Role":
+                values = [
+                    row["name"] for row in database.connection.execute(
+                        "SELECT name FROM texture_roles ORDER BY name COLLATE NOCASE LIMIT 500"
+                    )
+                ]
+            elif kind == "Usage context":
+                values = [
+                    row["usage_context"] for row in database.connection.execute(
+                        """SELECT DISTINCT usage_context FROM texture_entity_associations
+                           WHERE usage_context!='' ORDER BY usage_context COLLATE NOCASE LIMIT 500"""
+                    )
+                ]
+            elif kind == "Virtual folder":
+                values = database.folders()[:500]
+            elif kind == "Tag":
+                values = [
+                    row["value"] for row in database.connection.execute(
+                        """SELECT DISTINCT j.value FROM textures t,json_each(t.tags_json) j
+                           WHERE j.type='text' ORDER BY j.value COLLATE NOCASE LIMIT 500"""
+                    )
+                ]
+            value_picker.configure(values=values)
+            value_var.set("")
+            value_picker.configure(
+                state="readonly" if values else "disabled",
+            )
+
+        def refresh_summary() -> None:
+            try:
+                metrics = database.coverage_summary(**selected_filters())
+                summary_text.set(
+                    f"{metrics['targets_with_replacements']} of {metrics['target_count']} "
+                    f"known target identities have locally available replacement images · "
+                    f"{metrics['known_original_targets']} targets have local original-dump history, "
+                    f"{metrics['available_original_targets']} have available originals · "
+                    f"{metrics['targets_without_replacements']} lack available replacements · "
+                    f"{metrics['replacements_without_original_target']} replacement targets lack "
+                    f"a recognized original · {metrics['targets_with_multiple_replacements']} "
+                    f"have multiple replacement versions · {metrics['documented_targets']} "
+                    f"documented / {metrics['undocumented_targets']} undocumented. "
+                    "These counts cover known catalog targets, not every texture in a game; "
+                    "a file existing here does not prove PCSX2 loaded it."
+                )
+            except (ValueError, sqlite3.Error) as error:
+                summary_text.set(f"Coverage query unavailable: {error}")
+
+        def refresh_page(reset: bool = False) -> None:
+            if reset:
+                page["offset"] = 0
+            try:
+                records, total = database.coverage_page(
+                    limit=100, offset=page["offset"], **selected_filters(),
+                )
+                page["records"], page["total"] = records, total
+                row_ids.clear()
+                for child in table.get_children():
+                    table.delete(child)
+                for index, record in enumerate(records):
+                    iid = str(index)
+                    table.insert(
+                        "", "end", iid=iid,
+                        values=(
+                            f"{record['game']} · {record['game_serial']} · "
+                            f"{record['region']} · {record['revision']}",
+                            f"{record['pcsx2_identifier']} · {record['pcsx2_filename']}",
+                            f"{record['available_original_version_count']} available / "
+                            f"{record['original_version_count']} known",
+                            f"{record['available_replacement_version_count']} available / "
+                            f"{record['replacement_version_count']} known",
+                            record["missing_version_count"],
+                            "Documented" if record["documented"] else "Needs review",
+                        ),
+                    )
+                    row_ids[iid] = record["texture_id"]
+                page_label.configure(
+                    text=f"Page {page['offset'] // 100 + 1} of "
+                    f"{max(1, (total + 99) // 100)} · {total} targets"
+                )
+                refresh_summary()
+            except (ValueError, sqlite3.Error) as error:
+                summary_text.set(f"Coverage page unavailable: {error}")
+
+        def change_page(delta: int) -> None:
+            next_offset = page["offset"] + delta * 100
+            if next_offset < 0 or next_offset >= page["total"]:
+                return
+            page["offset"] = next_offset
+            refresh_page()
+
+        def open_selected() -> None:
+            selection = table.selection()
+            texture_id = row_ids.get(selection[0]) if selection else None
+            if not texture_id:
+                return
+            if hasattr(self, "game_filter"):
+                self.game_filter.set("All games")
+            if hasattr(self, "folder_filter"):
+                self.folder_filter.set("All folders")
+            self.search_var.set("")
+            self.refresh()
+            self._set_current_main_selection((texture_id,))
+            self.on_select()
+
+        ttk.Button(footer, text="← Previous", command=lambda: change_page(-1)).grid(
+            row=0, column=0, sticky="w",
+        )
+        ttk.Button(footer, text="Next →", command=lambda: change_page(1)).grid(
+            row=0, column=2, sticky="e",
+        )
+        ttk.Button(footer, text="Open documentation", command=open_selected).grid(
+            row=1, column=0, sticky="w", pady=(7, 0),
+        )
+        ttk.Button(
+            footer, text="Export metadata report…",
+            command=lambda: self._export_texture_coverage(database, selected_filters(), dialog),
+        ).grid(row=1, column=1, sticky="w", pady=(7, 0))
+        ttk.Button(
+            footer, text="Open missing-replacement gallery",
+            command=lambda: (missing_only.set(True), refresh_page(reset=True)),
+        ).grid(row=1, column=2, sticky="e", pady=(7, 0))
+        filter_picker.bind("<<ComboboxSelected>>", refresh_filter_values)
+        game_picker.bind("<<ComboboxSelected>>", lambda _event: refresh_page(reset=True))
+        search_var.trace_add("write", lambda *_args: None)
+        refresh_filter_values()
+        refresh_page(reset=True)
+
+    def _export_texture_coverage(
+        self, database: SQLiteCatalog, filters: dict[str, Any], parent: Any,
+    ) -> None:
+        filename = filedialog.asksaveasfilename(
+            parent=parent, title="Export metadata-only coverage report",
+            defaultextension=".json", filetypes=(("JSON report", "*.json"),),
+        )
+        if not filename:
+            return
+        try:
+            metrics = database.coverage_summary(**filters)
+            records = []
+            offset = 0
+            while True:
+                page_rows, total = database.coverage_page(
+                    limit=500, offset=offset, **filters,
+                )
+                records.extend(page_rows)
+                offset += len(page_rows)
+                if not page_rows or offset >= total:
+                    break
+            payload = {
+                "format": "ps2-texture-target-coverage-v1",
+                "scope_note": (
+                    "Known catalog replacement targets only; this is not full-game coverage "
+                    "and does not indicate that PCSX2 loaded a replacement."
+                ),
+                "summary": metrics,
+                "targets": records,
+            }
+            with open(filename, "w", encoding="utf-8") as stream:
+                json.dump(payload, stream, ensure_ascii=False, indent=2)
+            self.status.set(f"Exported metadata-only coverage report with {len(records)} targets.")
+        except (OSError, ValueError, sqlite3.Error) as error:
+            messagebox.showerror("Coverage export failed", str(error), parent=parent)
 
     def open_organization_workspace(self) -> None:
         database = self._active_sqlite_catalog()
@@ -10059,7 +10889,7 @@ class TextureDatabaseApp:
             self.scan_button.configure(state="normal")
 
     def _complete_scan_integration(
-        self, result: Any, skipped: int, review_filename: str | None
+        self, result: Any, skipped: int, review_filename: str | None, *, quiet: bool = False,
     ) -> None:
         database = self._active_sqlite_catalog()
         if database is None:
@@ -10081,19 +10911,31 @@ class TextureDatabaseApp:
             f"linked {result.linked}; ambiguous {result.ambiguous}; "
             f"undocumented {result.imported}."
         )
-        messagebox.showinfo(
-            "Scan complete",
-            f"Scanned {result.total_scanned}; matched {result.recognized}; "
-            f"linked {result.linked}; ambiguous {result.ambiguous}; "
-            f"undocumented {result.imported}; conflicting {result.conflicts}; "
-            f"skipped {result.skipped + skipped}; local versions added "
-            f"{result.versions_added}.\n\n"
-            "Uncertain matches were not accepted automatically. Existing catalog metadata "
-            "and available local files were preserved.",
-            parent=self.root,
-        )
+        if not quiet:
+            messagebox.showinfo(
+                "Scan complete",
+                f"Scanned {result.total_scanned}; matched {result.recognized}; "
+                f"linked {result.linked}; ambiguous {result.ambiguous}; "
+                f"undocumented {result.imported}; conflicting {result.conflicts}; "
+                f"skipped {result.skipped + skipped}; local versions added "
+                f"{result.versions_added}.\n\n"
+                "Uncertain matches were not accepted automatically. Existing catalog metadata "
+                "and available local files were preserved.",
+                parent=self.root,
+            )
         if review_filename and result.total_scanned:
-            self._show_scan_review_dialog(review_filename)
+            if quiet:
+                self._monitor_pending_review = review_filename
+            else:
+                self._show_scan_review_dialog(review_filename)
+        if quiet and self._monitor_import_batch:
+            event = self._monitor_import_batch[-1]
+            self._monitor_activity.append((
+                event,
+                f"Matched {result.recognized}; new/review {result.imported}; "
+                f"ambiguous {result.ambiguous}; versions {result.versions_added}",
+            ))
+            self._monitor_import_batch = None
 
     def _poll_scan_result(self) -> None:
         if getattr(self, "_scan_phase", "") == "integrating":
@@ -10123,13 +10965,26 @@ class TextureDatabaseApp:
             if error is not None:
                 if isinstance(error, InterruptedError) or self._scan_cancel_event.is_set():
                     self.status.set("Scan canceled. SQLite changes were rolled back.")
+                    if self._monitor_import_batch:
+                        self._monitor_activity.append((
+                            self._monitor_import_batch[-1], "Canceled; database changes rolled back",
+                        ))
+                        self._monitor_import_batch = None
                     return
                 self.status.set(f"Could not add scan results: {error}")
-                messagebox.showerror(
-                    "Could not add scan results", str(error), parent=self.root
-                )
+                monitor_batch = bool(self._monitor_import_batch)
+                if monitor_batch:
+                    self._monitor_activity.append((
+                        self._monitor_import_batch[-1], f"Recognition failed: {error}",
+                    ))
+                    self._monitor_import_batch = None
+                if not monitor_batch:
+                    messagebox.showerror("Could not add scan results", str(error), parent=self.root)
                 return
-            self._complete_scan_integration(result, skipped, review_filename)
+            self._complete_scan_integration(
+                result, skipped, review_filename,
+                quiet=bool(self._monitor_import_batch),
+            )
             return
 
         processed = 0
