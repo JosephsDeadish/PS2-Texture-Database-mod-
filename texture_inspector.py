@@ -164,9 +164,14 @@ class TextureInspectorWindow:
             self.window.after(40, self._poll_load)
             return
         if result[0] is None:
+            if self.image is not None:
+                self.image.close()
+                self.image = None
+            self.photo = None
+            self.metadata = {}
+            self.image_box = (0.0, 0.0, 0.0, 0.0)
             self.image_info.set("")
             self.status.set(f"Preview unavailable: {result[1]}")
-            self.image = None
             self.canvas.delete("image")
             return
         if self.image is not None:
@@ -271,9 +276,25 @@ class TextureInspectorWindow:
         if self.image is None:
             return
         left, top, _width, _height = self.image_box
-        self.pan_x = x - (x - left) * factor - self.canvas.winfo_width() / 2
-        self.pan_y = y - (y - top) * factor - self.canvas.winfo_height() / 2
+        source_x = (x - left) / self.display_scale
+        source_y = (y - top) / self.display_scale
         self.scale = min(16.0, max(0.02, self.scale * factor))
+        self.scale = min(
+            self.scale,
+            (MAX_IMAGE_PIXELS / (self.image.width * self.image.height)) ** 0.5,
+            4096 / self.image.width,
+            4096 / self.image.height,
+        )
+        rendered_width = max(1, round(self.image.width * self.scale))
+        rendered_height = max(1, round(self.image.height * self.scale))
+        self.pan_x = (
+            x - source_x * self.scale
+            - (self.canvas.winfo_width() - rendered_width) / 2
+        )
+        self.pan_y = (
+            y - source_y * self.scale
+            - (self.canvas.winfo_height() - rendered_height) / 2
+        )
         self.fit = False
         self._draw()
 
