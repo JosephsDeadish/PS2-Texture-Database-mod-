@@ -2721,9 +2721,22 @@ class TextureDatabaseApp:
     def _gallery_card_click(self, context: str, texture_id: str, event: Any) -> None:
         if context == "entity":
             if self._encyclopedia_collection.exists(texture_id):
-                self._encyclopedia_collection.selection_set(texture_id)
+                table = self._encyclopedia_collection
+                visible = list(table.get_children())
+                anchor = getattr(self, "_encyclopedia_last_selected_id", None)
+                if event.state & 0x0001 and anchor in visible:
+                    first, last = sorted((visible.index(anchor), visible.index(texture_id)))
+                    table.selection_set(*visible[first:last + 1])
+                elif event.state & 0x0004:
+                    if texture_id in table.selection():
+                        table.selection_remove(texture_id)
+                    else:
+                        table.selection_add(texture_id)
+                else:
+                    table.selection_set(texture_id)
+                self._encyclopedia_last_selected_id = texture_id
                 self._encyclopedia_collection.focus(texture_id)
-                self._encyclopedia_preview_selected()
+                self._encyclopedia_texture_selected()
             return
         if context == "coverage":
             self._set_current_main_selection((texture_id,))
@@ -2784,7 +2797,7 @@ class TextureDatabaseApp:
         if self._encyclopedia_collection.exists(texture_id):
             self._encyclopedia_collection.selection_set(texture_id)
             self._encyclopedia_collection.focus(texture_id)
-        self._encyclopedia_select_main_texture()
+        self._encyclopedia_texture_selected()
 
     def _gallery_context_menu(self, event: Any, texture_id: str, context: str = "main") -> str:
         entry = self._gallery_entries[context].get(texture_id)
@@ -3314,6 +3327,7 @@ class TextureDatabaseApp:
         pane = ttk.Panedwindow(self.root, orient="horizontal")
         pane.pack(fill="both", expand=True, padx=10, pady=8)
         left = ttk.Frame(pane)
+        self._texture_list_pane = left
         details = ttk.Frame(pane)
         pane.add(left, weight=3)
         pane.add(details, weight=1)
@@ -4472,6 +4486,7 @@ class TextureDatabaseApp:
         encyclopedia = getattr(self, "_encyclopedia_window", None)
         if encyclopedia is not None:
             encyclopedia.pack_forget()
+        self._encyclopedia_inspector_active = False
         self._universal_search_frame.pack_forget()
         self._texture_actions_frame.pack_forget()
         for widget in self._texture_workspace_widgets:
@@ -5176,7 +5191,10 @@ class TextureDatabaseApp:
 
         searchbar = ttk.Frame(window, padding=8)
         searchbar.pack(fill="x")
-        ttk.Button(searchbar, text="← All textures", command=self._show_texture_workspace).pack(
+        ttk.Button(
+            searchbar, text="← All textures",
+            command=lambda: self._workspace_navigate(self._navigate_gallery, "Gallery"),
+        ).pack(
             side="left", padx=(0, 8)
         )
         ttk.Label(searchbar, text="Search entities").pack(side="left")
@@ -5511,7 +5529,7 @@ class TextureDatabaseApp:
         self._encyclopedia_collection.pack(side="left", fill="both", expand=True)
         collection_scroll.pack(side="right", fill="y")
         self._encyclopedia_collection.bind(
-            "<<TreeviewSelect>>", self._encyclopedia_preview_selected
+            "<<TreeviewSelect>>", self._encyclopedia_texture_selected
         )
         self._encyclopedia_collection.bind(
             "<Double-1>", self._encyclopedia_select_main_texture
@@ -5559,7 +5577,6 @@ class TextureDatabaseApp:
             "<Button-5>", lambda _event: entity_gallery_canvas.yview_scroll(1, "units")
         )
         preview_frame = ttk.LabelFrame(collection_pane, text="Preview", padding=5)
-        collection_pane.add(preview_frame, weight=1)
         self._encyclopedia_preview = tk.Canvas(
             preview_frame, height=180, highlightthickness=0, borderwidth=0,
             background="#171c24" if self.dark_mode.get() else "#f4f6fa",
@@ -5605,7 +5622,14 @@ class TextureDatabaseApp:
         self._texture_actions_frame.pack_forget()
         for widget in self._texture_workspace_widgets:
             widget.pack_forget()
-        self._encyclopedia_window.pack(fill="both", expand=True, before=self.status_label)
+        if str(self._texture_list_pane) in self._workspace_pane.panes():
+            self._workspace_pane.forget(self._texture_list_pane)
+        self._workspace_pane.pack(
+            side="right", fill="y", padx=10, pady=8, before=self.status_label,
+        )
+        self._encyclopedia_window.pack(
+            fill="both", expand=True, before=self.status_label,
+        )
         self.workspace_title.set("Encyclopedia")
         self._update_workspace_nav_selection("Encyclopedia")
         self.status.set("Encyclopedia · browse entities and their associated textures")
@@ -5615,6 +5639,9 @@ class TextureDatabaseApp:
         encyclopedia = getattr(self, "_encyclopedia_window", None)
         if encyclopedia is not None:
             encyclopedia.pack_forget()
+        self._encyclopedia_inspector_active = False
+        if str(self._texture_list_pane) not in self._workspace_pane.panes():
+            self._workspace_pane.insert(0, self._texture_list_pane, weight=3)
         self._universal_search_frame.pack_forget()
         if not self._texture_actions_frame.winfo_manager():
             before = (
@@ -5625,7 +5652,7 @@ class TextureDatabaseApp:
         searchbar, filters, pane = self._texture_workspace_widgets
         searchbar.pack(fill="x", before=self.status_label)
         filters.pack(fill="x", before=self.status_label)
-        pane.pack(fill="both", expand=True, padx=10, pady=8)
+        pane.pack(side="top", fill="both", expand=True, padx=10, pady=8)
         title = "Gallery" if self.view_mode == "gallery" else "Textures"
         self.workspace_title.set(title)
         self._update_workspace_nav_selection(title)
@@ -5636,6 +5663,7 @@ class TextureDatabaseApp:
         encyclopedia = getattr(self, "_encyclopedia_window", None)
         if encyclopedia is not None:
             encyclopedia.pack_forget()
+        self._encyclopedia_inspector_active = False
         self._texture_actions_frame.pack_forget()
         for widget in self._texture_workspace_widgets:
             widget.pack_forget()
@@ -5813,6 +5841,12 @@ class TextureDatabaseApp:
         if entity is None:
             return
         previous = self._encyclopedia_entity_id
+        if (
+            previous != entity_id
+            and getattr(self, "_encyclopedia_inspector_active", False)
+            and not self._confirm_detail_draft()
+        ):
+            return
         if confirm_editor_changes and not self._encyclopedia_confirm_editor_changes():
             if previous is not None:
                 index = next(
@@ -8940,6 +8974,22 @@ class TextureDatabaseApp:
         entity_id = getattr(self, "_encyclopedia_entity_id", None)
         if database is None or entity_id is None:
             return
+        if (
+            getattr(self, "_encyclopedia_inspector_active", False)
+            and not self._confirm_detail_draft()
+        ):
+            previous = getattr(self, "_encyclopedia_collection_filter_state", None)
+            if previous is not None:
+                nested, context, role, offset = previous
+                self._encyclopedia_nested.set(nested)
+                self._encyclopedia_context.set(context)
+                self._encyclopedia_role_filter.set(role)
+                self._encyclopedia_collection_offset = offset
+            return
+        selected_id = (
+            self._detail_id if getattr(self, "_encyclopedia_inspector_active", False)
+            else None
+        )
         self._cancel_thumbnail_requests("entity-detail")
         self._encyclopedia_preview_image = None
         self._set_preview_canvas_text(
@@ -8988,6 +9038,15 @@ class TextureDatabaseApp:
             f"{count:,} textures"
         )
         self._encyclopedia_collection_rows = {row["id"]: row for row in rows}
+        self._encyclopedia_collection_filter_state = (
+            self._encyclopedia_nested.get(), self._encyclopedia_context.get(),
+            self._encyclopedia_role_filter.get(), self._encyclopedia_collection_offset,
+        )
+        if selected_id and table.exists(selected_id):
+            table.selection_set(selected_id)
+        elif selected_id:
+            self.clear_details()
+            self._encyclopedia_inspector_active = False
         if self._gallery_entity_view:
             selected = set(self._encyclopedia_collection.selection())
             self._render_gallery(
@@ -9028,6 +9087,23 @@ class TextureDatabaseApp:
         self._queue_local_preview(
             "entity-detail", entry["id"], Path(entry["path"]), 240,
         )
+
+    def _encyclopedia_texture_selected(self, _event: Any = None) -> None:
+        self._encyclopedia_preview_selected()
+        selection = self._encyclopedia_collection.selection()
+        if not selection or not self._encyclopedia_window.winfo_manager():
+            return
+        if not getattr(self, "_encyclopedia_inspector_active", False):
+            if self._detail_draft_dirty() and not self._confirm_detail_draft():
+                self._encyclopedia_collection.selection_remove(*selection)
+                return
+            self._encyclopedia_inspector_active = True
+        self.on_select()
+        selected = set(self._encyclopedia_collection.selection())
+        for texture_id in self._encyclopedia_collection.get_children():
+            card = self._gallery_cards.get(("entity", texture_id))
+            if card:
+                self._style_gallery_card(card, texture_id in selected)
 
     def _encyclopedia_select_main_texture(self, _event: Any = None) -> None:
         selection = self._encyclopedia_collection.selection()
@@ -9421,7 +9497,10 @@ class TextureDatabaseApp:
     def _set_texture_workspace_status(self, text: str) -> None:
         self._texture_workspace_status = text
         pane = getattr(self, "_workspace_pane", None)
-        if pane is None or pane.winfo_manager():
+        encyclopedia = getattr(self, "_encyclopedia_window", None)
+        if (pane is None or pane.winfo_manager()) and not (
+            encyclopedia is not None and encyclopedia.winfo_manager()
+        ):
             self.status.set(text)
 
     def refresh(self) -> None:
@@ -9556,9 +9635,11 @@ class TextureDatabaseApp:
         self, database: SQLiteCatalog, request: dict[str, Any], result: dict[str, Any],
     ) -> None:
         page_results = result["page_results"]
-        if self._detail_draft_dirty() and self._detail_id not in {
+        if not getattr(self, "_encyclopedia_inspector_active", False) and (
+            self._detail_draft_dirty() and self._detail_id not in {
             entry["id"] for entry in page_results
-        }:
+            }
+        ):
             if not self._confirm_detail_draft():
                 self._refreshing_table = False
                 self._restore_view_state()
@@ -9620,7 +9701,7 @@ class TextureDatabaseApp:
         ]
         if retained:
             self.table.selection_add(*retained)
-        elif selected:
+        elif selected and not getattr(self, "_encyclopedia_inspector_active", False):
             self.clear_details()
         if getattr(self, "view_mode", "table") == "gallery":
             self.table.grid_remove()
@@ -9929,8 +10010,8 @@ class TextureDatabaseApp:
             return
         texture_id = self._detail_id
         self.clear_details()
-        if self.table.exists(texture_id):
-            self.table.selection_set(texture_id)
+        if texture_id in self._current_main_visible_ids():
+            self._set_current_main_selection((texture_id,))
             self.on_select()
 
     def _save_detail_and_next(self) -> None:
@@ -10080,6 +10161,8 @@ class TextureDatabaseApp:
         return "break"
 
     def _current_main_selection(self) -> list[str]:
+        if getattr(self, "_encyclopedia_inspector_active", False):
+            return list(self._encyclopedia_collection.selection())
         if getattr(self, "view_mode", "table") == "gallery":
             selected = [
                 texture_id for texture_id in self._gallery_visible_ids
@@ -10093,12 +10176,25 @@ class TextureDatabaseApp:
         return list(self.table.selection())
 
     def _current_main_visible_ids(self) -> list[str]:
+        if getattr(self, "_encyclopedia_inspector_active", False):
+            return list(self._encyclopedia_collection.get_children())
         if getattr(self, "view_mode", "table") == "gallery":
             return list(getattr(self, "_gallery_visible_ids", []))
         return list(self.table.get_children())
 
     def _set_current_main_selection(self, texture_ids: Iterable[str]) -> None:
         selected = set(texture_ids)
+        if getattr(self, "_encyclopedia_inspector_active", False):
+            table = self._encyclopedia_collection
+            table.selection_remove(*table.selection())
+            visible = [texture_id for texture_id in selected if table.exists(texture_id)]
+            if visible:
+                table.selection_set(*visible)
+            for texture_id in table.get_children():
+                card = self._gallery_cards.get(("entity", texture_id))
+                if card:
+                    self._style_gallery_card(card, texture_id in selected)
+            return
         if getattr(self, "view_mode", "table") == "gallery":
             self._gallery_selection = selected.intersection(self._gallery_visible_ids)
             for texture_id in self._gallery_visible_ids:
@@ -10123,7 +10219,7 @@ class TextureDatabaseApp:
     def on_select(self, _event: Any = None) -> None:
         if self._active_sqlite_catalog() is not None and not getattr(
             self, "_refreshing_table", False
-        ):
+        ) and not getattr(self, "_encyclopedia_inspector_active", False):
             visible = set(self._current_main_visible_ids())
             chosen = set(self._current_main_selection())
             prospective = (self._selected_texture_ids - visible) | chosen
@@ -10545,7 +10641,9 @@ class TextureDatabaseApp:
             return "break"
         if not self._confirm_detail_draft():
             return "break"
-        if self._select_all_matching:
+        if getattr(self, "_encyclopedia_inspector_active", False):
+            chosen = self._current_main_selection()
+        elif self._select_all_matching:
             count = self._matching_texture_count()
             if count > MAX_MANUAL_BULK_SELECTION:
                 messagebox.showinfo(
@@ -11587,8 +11685,8 @@ class TextureDatabaseApp:
         self._detail_id = None
         self._detail_baseline = None
         self.refresh()
-        if self.table.exists(entry["id"]):
-            self.table.selection_set(entry["id"])
+        if entry["id"] in self._current_main_visible_ids():
+            self._set_current_main_selection((entry["id"],))
             self.on_select()
         return True
 
@@ -11726,8 +11824,8 @@ class TextureDatabaseApp:
         self._detail_id = None
         self._detail_baseline = None
         self.refresh()
-        if self.table.exists(entry["id"]):
-            self.table.selection_set(entry["id"])
+        if entry["id"] in self._current_main_visible_ids():
+            self._set_current_main_selection((entry["id"],))
             self.on_select()
         return True
 

@@ -3505,6 +3505,77 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.assertEqual(self.window._workspace_forward_history, forward_before)
         self.assertEqual(self.window._encyclopedia_entity_id, entity)
 
+    def test_entity_gallery_selects_shared_inspector_and_saves_next(self):
+        database = self.window.sqlite_catalog
+        directory = Path(self.temporary.name) / "entity-inspector"
+        directory.mkdir()
+        records = []
+        entity = database.create_entity("Spyro", "Character")
+        for index, role in enumerate(("Body", "Head", "Wings")):
+            path = directory / f"{index}.png"
+            write_test_png(path)
+            records.append(self.record(
+                id=f"spyro-{index}", file_name=path.name, path=str(path),
+                pcsx2_identifier=f"spyro-{index}", description=role, related=[],
+            ))
+        database.import_records(records)
+        for index, role in enumerate(("Body", "Head", "Wings")):
+            database.associate_texture(
+                f"spyro-{index}", entity, role=role,
+                confirmation_status="unverified",
+            )
+        self.window.open_encyclopedia()
+        self.window._encyclopedia_open_entity(entity)
+        if not self.window._gallery_entity_view:
+            self.window._encyclopedia_toggle_gallery()
+        self.root.update()
+        card = self.window._gallery_cards[("entity", "spyro-0")]
+        card["canvas"].event_generate("<Button-1>")
+        self.root.update()
+        self.assertEqual(self.window._detail_id, "spyro-0")
+        self.assertTrue(
+            self.window._workspace_inspector.winfo_ismapped(),
+            (self.window._workspace_pane.panes(), self.window._workspace_pane.pack_info(),
+             self.window._workspace_pane.winfo_geometry(),
+             self.window._workspace_inspector.winfo_geometry()),
+        )
+        self.assertTrue(self.window._encyclopedia_window.winfo_ismapped())
+        self.assertEqual(self.window.detail_vars["description"].get(), "Body")
+        self.window.detail_vars["display_name"].set("Spyro body")
+        self.window.save_detail_next_button.invoke()
+        self.root.update()
+        self.assertEqual(
+            database.get_texture("spyro-0")["metadata"]["display_name"], "Spyro body",
+        )
+        self.assertEqual(self.window._detail_id, "spyro-1")
+        self.window.detail_vars["description"].set("Unsaved edit")
+        self.window._encyclopedia_context.set("Exterior")
+        with patch.object(app.messagebox, "askyesnocancel", return_value=None):
+            self.window._encyclopedia_load_collection(reset=True)
+        self.assertEqual(self.window._detail_id, "spyro-1")
+        self.assertEqual(self.window.detail_vars["description"].get(), "Unsaved edit")
+        self.assertEqual(self.window._encyclopedia_context.get(), "All uses")
+        self.window.discard_detail_button.invoke()
+        self.assertEqual(self.window.detail_vars["description"].get(), "Head")
+        self.window._gallery_cards[("entity", "spyro-2")]["canvas"].event_generate(
+            "<Button-1>", state=0x0004,
+        )
+        self.root.update()
+        self.assertEqual(
+            set(self.window._encyclopedia_collection.selection()),
+            {"spyro-1", "spyro-2"},
+        )
+        self.window.more_documentation_button.invoke()
+        dialog = next(
+            child for child in self.root.winfo_children()
+            if isinstance(child, app.tk.Toplevel)
+            and child.title() == "Quick documentation"
+        )
+        wrapper = dialog.winfo_children()[0]
+        header = wrapper.grid_slaves(row=0, column=0)[0].cget("textvariable")
+        self.assertIn("of 2", self.root.getvar(header))
+        dialog.destroy()
+
     def test_entity_navigation_preserves_or_resolves_unsaved_entity_edits(self):
         database = self.window.sqlite_catalog
         first = database.create_entity("First place", "Location")
