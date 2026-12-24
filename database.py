@@ -4753,7 +4753,7 @@ class SQLiteCatalog:
                    GROUP BY f.name
                    UNION ALL
                    SELECT 'folder','','','(Unfiled)',COUNT(*)
-                   FROM textures WHERE folder='' HAVING COUNT(*)>0
+                   FROM textures WHERE folder='' GROUP BY folder HAVING COUNT(*)>0
                    ORDER BY label COLLATE NOCASE"""
             )
         ]
@@ -4818,7 +4818,7 @@ class SQLiteCatalog:
             FROM folders f LEFT JOIN textures t ON t.folder=f.name GROUP BY f.name
             UNION ALL
             SELECT 0,'folder','','','(Unfiled)',COUNT(*)
-            FROM textures WHERE folder='' HAVING COUNT(*)>0
+            FROM textures WHERE folder='' GROUP BY folder HAVING COUNT(*)>0
             UNION ALL
             SELECT 1,'category',c.id,'',
                    CASE WHEN p.name IS NULL THEN c.name ELSE p.name||' / '||c.name END,
