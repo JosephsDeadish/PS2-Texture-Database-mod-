@@ -9973,17 +9973,17 @@ class TextureDatabaseApp:
         dialog.resizable(False, False)
         frame = ttk.Frame(dialog, padding=16)
         frame.pack(fill="both", expand=True)
-        status = tk.StringVar(
-            master=dialog,
-            value="Checking for external changes…" if unchanged else "Preparing a verified snapshot…",
+        status = ttk.Label(
+            frame,
+            text="Checking for external changes…" if unchanged else "Preparing a verified snapshot…",
         )
-        ttk.Label(frame, textvariable=status).pack(anchor="w")
+        status.pack(anchor="w")
         bar = ttk.Progressbar(frame, mode="determinate", length=320)
         bar.pack(fill="x", pady=(8, 8))
 
         def request_cancel() -> None:
             cancel.set()
-            status.set("Cancel requested; waiting for a safe stopping point…")
+            status.configure(text="Cancel requested; waiting for a safe stopping point…")
 
         ttk.Button(frame, text="Cancel", command=request_cancel).pack(anchor="e")
         dialog.protocol("WM_DELETE_WINDOW", request_cancel)
@@ -10059,11 +10059,11 @@ class TextureDatabaseApp:
                     if update.get("phase") == "snapshot":
                         total = update.get("total", 0)
                         bar.configure(maximum=max(1, total), value=update.get("completed", 0))
-                        status.set("Copying and verifying the database snapshot…")
+                        status.configure(text="Copying and verifying the database snapshot…")
                     elif update.get("phase") == "validation":
-                        status.set("Verifying database integrity and relationships…")
+                        status.configure(text="Verifying database integrity and relationships…")
                     else:
-                        status.set("Checking and publishing the saved database…")
+                        status.configure(text="Checking and publishing the saved database…")
             except queue.Empty:
                 pass
             try:
