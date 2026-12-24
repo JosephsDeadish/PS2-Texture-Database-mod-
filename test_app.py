@@ -1449,6 +1449,12 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
+        preferences_patch = patch(
+            "app._workspace_preferences_path",
+            return_value=Path(self.temporary.name) / "workspace-preferences.json",
+        )
+        preferences_patch.start()
+        self.addCleanup(preferences_patch.stop)
         try:
             self.root = app.tk.Tk()
         except app.tk.TclError as error:
@@ -1505,6 +1511,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             return
         from PIL import ImageGrab
 
+        self.root.event_generate("<Motion>", x=5, y=5, warp=True)
         self.root.update()
         for _ in range(10):
             time.sleep(0.05)
@@ -3451,7 +3458,12 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.window._gallery_cards[("entity", "Spyro-Body")]["canvas"].event_generate(
             "<Button-1>"
         )
+        time.sleep(0.1)
         self.root.update()
+        self.assertEqual(len(self.window._encyclopedia_panes.panes()), 2)
+        self.assertGreaterEqual(
+            self.window._encyclopedia_panes.sashpos(0), 240,
+        )
         self.window.detail_tabs.select(self.window.detail_edit_tab)
         self._acceptance_screenshot("spyro-gallery-inspector")
         collection = self.window._encyclopedia_collection
@@ -3462,7 +3474,8 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
 
         self.window._encyclopedia_role_filter.set("All roles")
         self.window._encyclopedia_open_entity(entities["Tor's House"])
-        self.assertEqual(self.window._encyclopedia_list.curselection(), ())
+        self.assertEqual(self.window._encyclopedia_search_var.get(), "Tor's House")
+        self.assertTrue(self.window._encyclopedia_list.curselection())
         self.window._encyclopedia_context.set("Exterior")
         self.window._encyclopedia_load_collection(reset=True)
         self.assertEqual(
@@ -3497,6 +3510,19 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.assertEqual(database.get_texture("Tor's House-Roof")["description"], "Roof")
         self.window.redo_catalog_change()
         self.assertEqual(database.get_texture("Tor's House-Roof")["description"], "Documented roof")
+        collection.selection_set(
+            ("Tor's Farm-Terrain", "Tor's Farm-Vegetation"),
+        )
+        self.window.open_quick_documentation()
+        self.root.update()
+        batch_dialog = next(
+            child for child in self.root.winfo_children()
+            if isinstance(child, app.tk.Toplevel)
+            and child.title() == "Quick documentation"
+        )
+        self._acceptance_screenshot("multi-selection")
+        batch_dialog.destroy()
+        self.root.update()
         catalog_path = Path(self.temporary.name) / "synthetic.ps2tdb"
         self.assertTrue(self.window._save_working_database(catalog_path))
         with app.SQLiteCatalog(catalog_path) as reopened:
@@ -3939,14 +3965,33 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.assertIs(self.window._encyclopedia_window.master, self.root)
         self.assertTrue(self.window._encyclopedia_window.winfo_ismapped())
         self.assertFalse(self.window._encyclopedia_fields.winfo_ismapped())
+        self.window._encyclopedia_search_var.set("Building")
+        self.window._encyclopedia_search(reset=True)
         self.window._encyclopedia_open_entity(parent)
         self.window._encyclopedia_open_entity(child)
         self.assertEqual(self.window._encyclopedia_navigation, [parent])
-        self.window._encyclopedia_breadcrumbs.winfo_children()[0].invoke()
+        history_buttons = [
+            widget for widget in self.window._encyclopedia_breadcrumbs.winfo_children()
+            if isinstance(widget, app.ttk.Button)
+        ]
+        self.assertEqual(history_buttons[0].cget("text"), "Building")
+        history_buttons[0].invoke()
         self.assertEqual(self.window._encyclopedia_entity_id, parent)
         self.window._encyclopedia_open_entity(child)
         self.window._encyclopedia_go_back()
         self.assertEqual(self.window._encyclopedia_entity_id, parent)
+        self.assertEqual(self.window._encyclopedia_search_var.get(), "Building")
+        self.window._toggle_encyclopedia_results()
+        self.assertNotIn(
+            str(self.window._encyclopedia_listing_frame),
+            self.window._encyclopedia_panes.panes(),
+        )
+        self.assertFalse(self.window._workspace_preferences["entity_results_visible"])
+        self.window._toggle_encyclopedia_results()
+        self.assertIn(
+            str(self.window._encyclopedia_listing_frame),
+            self.window._encyclopedia_panes.panes(),
+        )
         self.window._encyclopedia_toggle_edit()
         self.root.update()
         self.assertTrue(self.window._encyclopedia_fields.winfo_ismapped())

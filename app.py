@@ -545,6 +545,8 @@ def _read_workspace_preferences() -> dict[str, Any]:
         preferences["sidebar_visible"] = payload["sidebar_visible"]
     if type(payload.get("inspector_visible")) is bool:
         preferences["inspector_visible"] = payload["inspector_visible"]
+    if type(payload.get("entity_results_visible")) is bool:
+        preferences["entity_results_visible"] = payload["entity_results_visible"]
     if type(payload.get("show_gallery_metadata")) is bool:
         preferences["show_gallery_metadata"] = payload["show_gallery_metadata"]
     if payload.get("view_mode") in {"gallery", "table"}:
@@ -558,10 +560,14 @@ def _read_workspace_preferences() -> dict[str, Any]:
         and re.fullmatch(r"\d{3,5}x\d{3,5}[+-]\d{1,5}[+-]\d{1,5}", geometry)
     ):
         preferences["window_geometry"] = geometry
-    for key in ("sidebar_width", "inspector_width"):
+    for key in ("sidebar_width", "inspector_width", "entity_results_width"):
         value = payload.get(key)
-        if type(value) is int and 120 <= value <= 900:
+        minimum = 180 if key == "entity_results_width" else 120
+        if type(value) is int and minimum <= value <= 900:
             preferences[key] = value
+    inspector_tab = payload.get("inspector_tab")
+    if inspector_tab in {"Details", "Edit", "Versions", "Advanced"}:
+        preferences["inspector_tab"] = inspector_tab
     recent_games = payload.get("recent_games")
     if isinstance(recent_games, list):
         preferences["recent_games"] = [
@@ -1579,6 +1585,12 @@ class TextureDatabaseApp:
         )
         self._workspace_inspector_visible = self._workspace_preferences.get(
             "inspector_visible", True
+        )
+        self._encyclopedia_results_visible = self._workspace_preferences.get(
+            "entity_results_visible", True
+        )
+        self._encyclopedia_results_width = self._workspace_preferences.get(
+            "entity_results_width", 280
         )
         self._gallery_visible_ids: list[str] = []
         self._gallery_selection: set[str] = set()
@@ -3088,12 +3100,16 @@ class TextureDatabaseApp:
         ).pack(side="left", padx=(5, 0))
 
         self._texture_actions_frame = ttk.Frame(self.root, padding=(10, 4))
+        self._texture_actions_primary = ttk.Frame(self._texture_actions_frame)
+        self._texture_actions_primary.pack(fill="x")
+        self._texture_actions_options = ttk.Frame(self._texture_actions_frame)
+        self._texture_actions_options.pack(fill="x", pady=(3, 0))
         self.scan_button = ttk.Button(
-            self._texture_actions_frame, text="Scan folder…", command=self.scan_folder,
+            self._texture_actions_primary, text="Scan folder…", command=self.scan_folder,
         )
         self.scan_button.pack(side="left")
         self.cancel_scan_button = ttk.Button(
-            self._texture_actions_frame, text="Cancel", command=self.cancel_scan,
+            self._texture_actions_primary, text="Cancel", command=self.cancel_scan,
             state="disabled",
         )
         self.cancel_scan_button.pack(side="left", padx=(4, 0))
@@ -3102,7 +3118,7 @@ class TextureDatabaseApp:
             "Stop the active scan; partial results will not be added.",
         )
         self.scan_progress = ttk.Progressbar(
-            self._texture_actions_frame, mode="indeterminate", length=72,
+            self._texture_actions_primary, mode="indeterminate", length=72,
         )
         self.scan_progress.pack(side="left", padx=(8, 6))
         self._attach_tooltip(
@@ -3110,7 +3126,7 @@ class TextureDatabaseApp:
             "Shows activity while scanning; the status bar reports files processed.",
         )
         self.quick_document_button = ttk.Button(
-            self._texture_actions_frame, text="Document selection",
+            self._texture_actions_primary, text="Document selection",
             command=self.open_quick_documentation,
         )
         self.quick_document_button.pack(side="left", padx=(12, 0))
@@ -3120,7 +3136,7 @@ class TextureDatabaseApp:
             "Document the selected texture(s): name, description, categories, entities, roles, tags and folders. Ctrl+D.",
         )
         self.gallery_button = ttk.Button(
-            self._texture_actions_frame,
+            self._texture_actions_primary,
             text="Table view" if self.view_mode == "gallery" else "Gallery view",
             command=self._toggle_gallery_view,
         )
@@ -3131,16 +3147,16 @@ class TextureDatabaseApp:
         )
         self.gallery_metadata_var = tk.BooleanVar(value=self.show_gallery_metadata)
         self.gallery_metadata_check = ttk.Checkbutton(
-            self._texture_actions_frame, text="Show details",
+            self._texture_actions_options, text="Show details",
             variable=self.gallery_metadata_var, command=self._toggle_gallery_metadata,
         )
         self.gallery_metadata_check.pack(side="left", padx=(8, 2))
-        ttk.Label(self._texture_actions_frame, text="Thumbnail").pack(
+        ttk.Label(self._texture_actions_options, text="Thumbnail").pack(
             side="left", padx=(8, 3),
         )
         self.thumbnail_size_value = tk.StringVar(value=f"{self.thumbnail_size}px")
         self.thumbnail_size_picker = ttk.Scale(
-            self._texture_actions_frame,
+            self._texture_actions_options,
             from_=min(THUMBNAIL_SIZE_OPTIONS),
             to=max(THUMBNAIL_SIZE_OPTIONS),
             command=self._change_thumbnail_size,
@@ -3149,14 +3165,14 @@ class TextureDatabaseApp:
         self.thumbnail_size_picker.set(self.thumbnail_size)
         self.thumbnail_size_picker.pack(side="left")
         ttk.Label(
-            self._texture_actions_frame, textvariable=self.thumbnail_size_value,
+            self._texture_actions_options, textvariable=self.thumbnail_size_value,
         ).pack(side="left", padx=(2, 0))
         self._attach_tooltip(
             self.thumbnail_size_picker,
             "Choose the maximum gallery thumbnail size in pixels.",
         )
         self.inspector_toggle_button = ttk.Button(
-            self._texture_actions_frame, text="Hide inspector",
+            self._texture_actions_primary, text="Hide inspector",
             command=self._toggle_workspace_inspector,
         )
         self.inspector_toggle_button.pack(side="left", padx=(8, 0))
@@ -3245,11 +3261,11 @@ class TextureDatabaseApp:
             self.navigation_toggle_button.configure(text="☰")
 
         ttk.Label(
-            self._texture_actions_frame, text="Scan options:",
+            self._texture_actions_options, text="Scan options:",
         ).pack(side="left", padx=(10, 2))
         self.include_replacements = tk.BooleanVar(value=False)
         replacements = ttk.Checkbutton(
-            self._texture_actions_frame, text="Replacements",
+            self._texture_actions_options, text="Replacements",
             variable=self.include_replacements,
         )
         replacements.pack(side="left", padx=(2, 2))
@@ -3258,7 +3274,7 @@ class TextureDatabaseApp:
         )
         self.dumps_only = tk.BooleanVar(value=False)
         dumps_only = ttk.Checkbutton(
-            self._texture_actions_frame, text="Dumps only", variable=self.dumps_only,
+            self._texture_actions_options, text="Dumps only", variable=self.dumps_only,
         )
         dumps_only.pack(side="left", padx=(2, 2))
         self._attach_tooltip(
@@ -3353,6 +3369,35 @@ class TextureDatabaseApp:
             "<Configure>",
             lambda event: self._preview_canvas_resized(event, "main-detail"),
         )
+        self._detail_action_bar = ttk.Frame(preview_header)
+        self._detail_action_bar.pack(fill="x", pady=(5, 0))
+        self._detail_action_bar.columnconfigure((0, 1), weight=1)
+        self.save_detail_button = ttk.Button(
+            self._detail_action_bar, text="Save documentation",
+            command=self.save_details,
+        )
+        self.save_detail_button.grid(row=0, column=0, sticky="ew", padx=(0, 3), pady=2)
+        self.save_detail_next_button = ttk.Button(
+            self._detail_action_bar, text="Save and next →",
+            command=self._save_detail_and_next,
+        )
+        self.save_detail_next_button.grid(row=0, column=1, sticky="ew", padx=(3, 0), pady=2)
+        self.discard_detail_button = ttk.Button(
+            self._detail_action_bar, text="Discard changes",
+            command=self._discard_detail_draft,
+        )
+        self.discard_detail_button.grid(row=1, column=0, sticky="ew", padx=(0, 3), pady=2)
+        self.more_documentation_button = ttk.Button(
+            self._detail_action_bar, text="Batch / presets…",
+            command=self.open_quick_documentation,
+        )
+        self.more_documentation_button.grid(row=1, column=1, sticky="ew", padx=(3, 0), pady=2)
+        self._detail_action_buttons = (
+            self.save_detail_button, self.save_detail_next_button,
+            self.discard_detail_button, self.more_documentation_button,
+        )
+        for button in self._detail_action_buttons:
+            button.state(["disabled"])
         self._detail_preview_image = None
         self._set_preview_canvas_text(
             self._detail_preview_canvas, "Select a texture for a local preview."
@@ -3383,6 +3428,10 @@ class TextureDatabaseApp:
             (self.detail_advanced_tab, "Advanced"),
         ):
             self.detail_tabs.add(tab, text=title)
+        self.detail_tabs.bind(
+            "<<NotebookTabChanged>>", lambda _event: self._save_workspace_preferences(),
+            add="+",
+        )
         columns = ("game", "file", "size", "alpha", "file_status", "folder")
         self.column_labels = {
             "game": "Game",
@@ -3739,41 +3788,6 @@ class TextureDatabaseApp:
             if name == "role":
                 self.detail_role_picker = picker
             self._bind_copy_menu(picker, editable=name != "confirmation_status")
-        documentation_actions = ttk.Frame(documentation)
-        documentation_actions.pack(
-            fill="x", pady=(0, 6), before=documentation.winfo_children()[0],
-        )
-        primary_actions = ttk.Frame(documentation_actions)
-        primary_actions.pack(fill="x")
-        secondary_actions = ttk.Frame(documentation_actions)
-        secondary_actions.pack(fill="x", pady=(4, 0))
-        self.save_detail_button = ttk.Button(
-            primary_actions, text="Save documentation",
-            command=self.save_details,
-        )
-        self.save_detail_button.pack(side="left")
-        self.save_detail_next_button = ttk.Button(
-            primary_actions, text="Save and next →",
-            command=self._save_detail_and_next,
-        )
-        self.save_detail_next_button.pack(side="left", padx=5)
-        self.discard_detail_button = ttk.Button(
-            secondary_actions, text="Discard changes",
-            command=self._discard_detail_draft,
-        )
-        self.discard_detail_button.pack(side="left")
-        self.more_documentation_button = ttk.Button(
-            secondary_actions, text="More fields / batch…",
-            command=self.open_quick_documentation,
-        )
-        self.more_documentation_button.pack(side="left", padx=(5, 0))
-        self._detail_action_buttons = (
-            self.save_detail_button, self.save_detail_next_button,
-            self.discard_detail_button, self.more_documentation_button,
-        )
-        for button in self._detail_action_buttons:
-            button.state(["disabled"])
-
         ttk.Label(
             self.detail_advanced_tab, text="Quick folder assignment",
         ).pack(anchor="w")
@@ -4386,6 +4400,20 @@ class TextureDatabaseApp:
                 "window_geometry": geometry,
                 "sidebar_width": getattr(self, "_workspace_sidebar_width", 176),
                 "inspector_width": max(120, min(900, int(inspector_width))),
+                "entity_results_visible": getattr(
+                    self, "_encyclopedia_results_visible", True,
+                ),
+                "entity_results_width": max(
+                    180, min(
+                        900, int(getattr(self, "_encyclopedia_results_width", 320)),
+                    ),
+                ),
+                "inspector_tab": (
+                    self.detail_tabs.tab(self.detail_tabs.select(), "text")
+                    if getattr(self, "detail_tabs", None) is not None
+                    and self.detail_tabs.select() else
+                    preferences_before_save.get("inspector_tab", "Edit")
+                ),
                 "recent_games": getattr(self, "_recent_games", [])[:5],
             }
             _write_workspace_preferences(preferences)
@@ -4402,6 +4430,19 @@ class TextureDatabaseApp:
                 self._workspace_pane.sashpos(0, position)
             except tk.TclError:
                 return
+        preferred_tab = self._workspace_preferences.get("inspector_tab", "Edit")
+        if preferred_tab in {"Details", "Edit", "Versions", "Advanced"}:
+            try:
+                self.detail_tabs.select(
+                    next(
+                        tab for tab in self.detail_tabs.tabs()
+                        if self.detail_tabs.tab(tab, "text") == preferred_tab
+                    )
+                )
+            except (StopIteration, tk.TclError, AttributeError):
+                pass
+        if getattr(self, "_encyclopedia_panes", None) is not None:
+            _schedule_owned_callback(self.root, 0, self._restore_entity_results_split)
 
     def _refresh_workspace_overview(self) -> None:
         database = self._active_sqlite_catalog()
@@ -4468,6 +4509,8 @@ class TextureDatabaseApp:
         self._workspace_sidebar_width = 176
         self._workspace_sidebar_visible = True
         self._workspace_inspector_visible = True
+        self._encyclopedia_results_visible = True
+        self._encyclopedia_results_width = 320
         self.show_gallery_metadata = False
         self.gallery_metadata_var.set(False)
         self.thumbnail_size = 144
@@ -4484,6 +4527,13 @@ class TextureDatabaseApp:
         if len(self._workspace_pane.panes()) == 1:
             self._workspace_pane.add(self._workspace_inspector, weight=1)
         self.inspector_toggle_button.configure(text="Hide inspector")
+        if getattr(self, "_encyclopedia_listing_frame", None) is not None:
+            if str(self._encyclopedia_listing_frame) not in self._encyclopedia_panes.panes():
+                self._encyclopedia_panes.insert(
+                    0, self._encyclopedia_listing_frame, weight=1,
+                )
+            self._encyclopedia_results_toggle_button.configure(text="Hide results")
+            _schedule_owned_callback(self.root, 0, self._restore_entity_results_split)
         self.gallery_button.configure(text="Table view")
         self.root.geometry(f"{min(1280, self.root.winfo_screenwidth())}x"
                            f"{min(760, self.root.winfo_screenheight())}+0+0")
@@ -5184,6 +5234,7 @@ class TextureDatabaseApp:
         self._encyclopedia_collection_offset = 0
         self._encyclopedia_related_offset = 0
         self._encyclopedia_navigation = []
+        self._encyclopedia_navigation_queries: list[str] = []
         self._encyclopedia_entities = []
         self._encyclopedia_game_choices = database.game_choices()
         self._encyclopedia_game_identities = {}
@@ -5200,12 +5251,6 @@ class TextureDatabaseApp:
 
         searchbar = ttk.Frame(window, padding=8)
         searchbar.pack(fill="x")
-        ttk.Button(
-            searchbar, text="← All textures",
-            command=lambda: self._workspace_navigate(self._navigate_gallery, "Gallery"),
-        ).pack(
-            side="left", padx=(0, 8)
-        )
         ttk.Label(searchbar, text="Search entities").pack(side="left")
         self._encyclopedia_search_var = tk.StringVar()
         search_entry = ttk.Entry(searchbar, textvariable=self._encyclopedia_search_var)
@@ -5276,10 +5321,35 @@ class TextureDatabaseApp:
 
         panes = ttk.Panedwindow(window, orient="horizontal")
         panes.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        self._encyclopedia_panes = panes
         listing = ttk.Frame(panes, padding=6)
         right = ttk.Frame(panes, padding=6)
         panes.add(listing, weight=1)
         panes.add(right, weight=3)
+        self._encyclopedia_listing_frame = listing
+        self._encyclopedia_detail_frame = right
+        self._encyclopedia_results_toggle_button = ttk.Button(
+            searchbar,
+            text="Hide results" if self._encyclopedia_results_visible else "Show results",
+            command=self._toggle_encyclopedia_results,
+        )
+        self._encyclopedia_results_toggle_button.pack(side="right", padx=(8, 0))
+        listing_heading = ttk.Frame(listing)
+        listing_heading.pack(fill="x", pady=(0, 4))
+        ttk.Label(
+            listing_heading, text="Entity search results",
+            font=("TkDefaultFont", 10, "bold"),
+        ).pack(side="left")
+        self._encyclopedia_results_count = tk.StringVar(value="0 matches")
+        ttk.Label(
+            listing_heading, textvariable=self._encyclopedia_results_count,
+            style="Hint.TLabel",
+        ).pack(side="right")
+        panes.bind("<ButtonRelease-1>", self._encyclopedia_results_resized, add="+")
+        if not self._encyclopedia_results_visible:
+            panes.forget(listing)
+        else:
+            _schedule_owned_callback(self.root, 50, self._restore_entity_results_split)
         self._encyclopedia_list = tk.Listbox(listing, exportselection=False)
         if self.dark_mode.get():
             self._encyclopedia_list.configure(
@@ -5335,12 +5405,20 @@ class TextureDatabaseApp:
             ("Aliases (comma separated)", self._encyclopedia_aliases),
         )
         for row, (label, variable) in enumerate(entity_fields):
-            ttk.Label(fields, text=label).grid(row=row, column=0, sticky="w", padx=(0, 8), pady=3)
             if label == "Type":
+                self._encyclopedia_type_label = ttk.Label(
+                    fields, text="Existing entity type",
+                )
+                self._encyclopedia_type_label.grid(
+                    row=row, column=0, sticky="w", padx=(0, 8), pady=3,
+                )
                 control = ttk.Combobox(
                     fields, textvariable=variable, values=self._encyclopedia_entity_types,
                 )
             else:
+                ttk.Label(fields, text=label).grid(
+                    row=row, column=0, sticky="w", padx=(0, 8), pady=3,
+                )
                 control = ttk.Entry(fields, textvariable=variable)
             control.grid(row=row, column=1, sticky="ew", pady=3)
             self._attach_tooltip(control, f"Entity {label.lower()}.")
@@ -5426,7 +5504,10 @@ class TextureDatabaseApp:
         navigation = ttk.Frame(right)
         self._encyclopedia_navigation_frame = navigation
         navigation.pack(fill="x", pady=(5, 0))
-        ttk.Button(navigation, text="← Back", command=self._encyclopedia_go_back).pack(side="left")
+        ttk.Button(
+            navigation, text="← Previous entity",
+            command=self._encyclopedia_go_back,
+        ).pack(side="left")
         self._encyclopedia_related_list = ttk.Combobox(navigation, state="readonly")
         self._encyclopedia_related_list.pack(side="left", fill="x", expand=True, padx=4)
         self._encyclopedia_related_list.bind(
@@ -5642,6 +5723,7 @@ class TextureDatabaseApp:
         self.workspace_title.set("Encyclopedia")
         self._update_workspace_nav_selection("Encyclopedia")
         self.status.set("Encyclopedia · browse entities and their associated textures")
+        _schedule_owned_callback(self.root, 0, self._restore_entity_results_split)
 
     def _show_texture_workspace(self) -> None:
         self._workspace_overview.pack_forget()
@@ -5694,6 +5776,63 @@ class TextureDatabaseApp:
             text="Done editing" if self._encyclopedia_editing else "Edit entity"
         )
 
+    def _toggle_encyclopedia_results(self) -> None:
+        panes = getattr(self, "_encyclopedia_panes", None)
+        listing = getattr(self, "_encyclopedia_listing_frame", None)
+        right = getattr(self, "_encyclopedia_detail_frame", None)
+        if panes is None or listing is None or right is None:
+            return
+        listing_path = str(listing)
+        if self._encyclopedia_results_visible and listing_path in panes.panes():
+            if len(panes.panes()) > 1:
+                try:
+                    self._encyclopedia_results_width = max(180, int(panes.sashpos(0)))
+                except (tk.TclError, ValueError):
+                    pass
+            panes.forget(listing)
+            self._encyclopedia_results_visible = False
+            self._encyclopedia_results_toggle_button.configure(text="Show results")
+        else:
+            if listing_path not in panes.panes():
+                panes.insert(0, listing, weight=1)
+            self._encyclopedia_results_visible = True
+            self._encyclopedia_results_toggle_button.configure(text="Hide results")
+            _schedule_owned_callback(self.root, 0, self._restore_entity_results_split)
+        self._save_workspace_preferences()
+
+    def _restore_entity_results_split(self) -> None:
+        panes = getattr(self, "_encyclopedia_panes", None)
+        listing = getattr(self, "_encyclopedia_listing_frame", None)
+        if (
+            panes is None or listing is None or not self._encyclopedia_results_visible
+            or str(listing) not in panes.panes() or len(panes.panes()) < 2
+        ):
+            return
+        available = panes.winfo_width()
+        if available < 400 and panes.winfo_ismapped():
+            _schedule_owned_callback(self.root, 50, self._restore_entity_results_split)
+            return
+        position = max(
+            180, min(max(180, available - 360), self._encyclopedia_results_width),
+        )
+        try:
+            panes.sashpos(0, position)
+        except tk.TclError:
+            return
+
+    def _encyclopedia_results_resized(self, _event: Any = None) -> None:
+        panes = getattr(self, "_encyclopedia_panes", None)
+        if (
+            panes is None or not self._encyclopedia_results_visible
+            or len(panes.panes()) < 2
+        ):
+            return
+        try:
+            self._encyclopedia_results_width = max(180, int(panes.sashpos(0)))
+        except (tk.TclError, ValueError):
+            return
+        self._save_workspace_preferences()
+
     def _encyclopedia_update_breadcrumbs(self) -> None:
         database = self._active_sqlite_catalog()
         for child in self._encyclopedia_breadcrumbs.winfo_children():
@@ -5702,6 +5841,12 @@ class TextureDatabaseApp:
             return
         history = self._encyclopedia_navigation
         start = max(0, len(history) - 5)
+        if history:
+            ttk.Label(
+                self._encyclopedia_breadcrumbs,
+                text="Recently visited (not a hierarchy):",
+                style="Hint.TLabel",
+            ).pack(side="left", padx=(0, 5))
         for index in range(start, len(history)):
             entity = database.get_entity(history[index], include_relationships=False)
             if entity is not None:
@@ -5709,14 +5854,19 @@ class TextureDatabaseApp:
                     self._encyclopedia_breadcrumbs, text=entity["name"],
                     command=lambda position=index: self._encyclopedia_visit_history(position),
                 ).pack(side="left", padx=(0, 3))
-                ttk.Label(self._encyclopedia_breadcrumbs, text="›").pack(side="left")
-        ttk.Label(self._encyclopedia_breadcrumbs, text=self._encyclopedia_name.get()).pack(side="left")
 
     def _encyclopedia_visit_history(self, index: int) -> None:
         entity_id = self._encyclopedia_navigation[index]
         if not self._encyclopedia_confirm_editor_changes():
             return
+        query = (
+            self._encyclopedia_navigation_queries[index]
+            if index < len(self._encyclopedia_navigation_queries) else ""
+        )
         del self._encyclopedia_navigation[index:]
+        del self._encyclopedia_navigation_queries[index:]
+        self._encyclopedia_search_var.set(query)
+        self._encyclopedia_search(reset=True)
         self._encyclopedia_open_entity(
             entity_id, remember=False, confirm_editor_changes=False,
         )
@@ -5775,6 +5925,9 @@ class TextureDatabaseApp:
             offset=self._encyclopedia_entity_offset,
         )
         self._encyclopedia_entities = rows
+        self._encyclopedia_results_count.set(
+            f"{total:,} match{'es' if total != 1 else ''}"
+        )
         self._encyclopedia_list.delete(0, "end")
         for entity in rows:
             self._encyclopedia_list.insert(
@@ -5867,13 +6020,31 @@ class TextureDatabaseApp:
         if confirm_editor_changes and not self._encyclopedia_confirm_editor_changes():
             self._encyclopedia_sync_entity_selection(previous)
             return
+        previous_query = self._encyclopedia_search_var.get().strip()
         if remember and previous is not None and previous != entity_id:
             self._encyclopedia_navigation.append(previous)
+            self._encyclopedia_navigation_queries.append(previous_query)
             del self._encyclopedia_navigation[:-100]
+            del self._encyclopedia_navigation_queries[:-100]
+        if remember:
+            rows = getattr(self, "_encyclopedia_entities", [])
+            if not any(row["id"] == entity_id for row in rows):
+                self._encyclopedia_search_var.set(entity["name"])
+                self._encyclopedia_search(reset=True)
+                rows = getattr(self, "_encyclopedia_entities", [])
+                if not any(row["id"] == entity_id for row in rows):
+                    for variable in (
+                        self._encyclopedia_game_filter,
+                        self._encyclopedia_category_filter,
+                        self._encyclopedia_type_filter,
+                    ):
+                        variable.set("")
+                    self._encyclopedia_search(reset=True)
         self._encyclopedia_entity_id = entity["id"]
         self._encyclopedia_sync_entity_selection(entity["id"])
         self._encyclopedia_name.set(entity["name"])
         self._encyclopedia_type.set(entity["entity_type"])
+        self._encyclopedia_type_label.configure(text="Existing entity type")
         self._encyclopedia_description.set(entity["description"])
         self._encyclopedia_aliases.set(", ".join(entity["aliases"]))
         self._encyclopedia_game.set("(Keep existing associations)")
@@ -8801,6 +8972,12 @@ class TextureDatabaseApp:
             if not self._encyclopedia_confirm_editor_changes():
                 return
             entity_id = self._encyclopedia_navigation.pop()
+            query = (
+                self._encyclopedia_navigation_queries.pop()
+                if self._encyclopedia_navigation_queries else ""
+            )
+            self._encyclopedia_search_var.set(query)
+            self._encyclopedia_search(reset=True)
             self._encyclopedia_open_entity(
                 entity_id, remember=False, confirm_editor_changes=False,
             )
@@ -8814,6 +8991,7 @@ class TextureDatabaseApp:
             self._encyclopedia_toggle_edit()
         self._encyclopedia_name.set("")
         self._encyclopedia_type.set("Other")
+        self._encyclopedia_type_label.configure(text="New entity type")
         self._encyclopedia_description.set("")
         self._encyclopedia_aliases.set("")
         self._encyclopedia_game.set("(No game association)")
@@ -10712,8 +10890,8 @@ class TextureDatabaseApp:
         dialog = tk.Toplevel(self.root)
         dialog.title("Quick documentation")
         dialog.transient(self.root)
-        dialog.geometry("1000x650")
-        dialog.minsize(1000, 650)
+        dialog.geometry("920x630")
+        dialog.minsize(820, 560)
         dialog.grab_set()
         current_index = 0
         category_choices = database.categories()
@@ -10756,13 +10934,18 @@ class TextureDatabaseApp:
         wrapper.pack(fill="both", expand=True)
         header = tk.StringVar()
         ttk.Label(wrapper, textvariable=header, font=("TkDefaultFont", 11, "bold")).grid(
-            row=0, column=0, columnspan=3, sticky="w", pady=(0, 8)
+            row=0, column=0, columnspan=3, sticky="w", pady=(0, 4)
         )
         ttk.Label(
             wrapper,
             text="Blank/unchanged fields are preserved. Classifications are additive; physical filenames never change.",
             wraplength=570,
         ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(0, 10))
+        selection_summary = tk.StringVar()
+        ttk.Label(
+            wrapper, textvariable=selection_summary, style="Hint.TLabel",
+            wraplength=780, justify="left",
+        ).grid(row=2, column=0, columnspan=3, sticky="w", pady=(0, 5))
 
         display_name = tk.StringVar()
         description = tk.StringVar()
@@ -10802,7 +10985,7 @@ class TextureDatabaseApp:
             "tags": "Tags (comma-separated)",
             "folder": "Virtual folder",
         }
-        for row, field in enumerate(value_vars, start=2):
+        for row, field in enumerate(value_vars, start=3):
             ttk.Label(wrapper, text=labels[field]).grid(
                 row=row, column=0, sticky="w", pady=3
             )
@@ -10816,7 +10999,7 @@ class TextureDatabaseApp:
             ).grid(row=row, column=2, sticky="ew", pady=3)
             operations[field] = operation
 
-        row = 6
+        row = 7
         ttk.Label(wrapper, text="Category").grid(row=row, column=0, sticky="w", pady=3)
         category_labels = refresh_category_choices()
         category_labels_by_id = {value: key for key, value in categories_by_label.items()}
@@ -11005,6 +11188,16 @@ class TextureDatabaseApp:
             header.set(
                 f"Texture {index + 1} of {len(ordered_ids)} · {record['game']} · "
                 f"{record['file_name']}"
+            )
+            sample_names = []
+            for selected_id in ordered_ids[:5]:
+                selected_record = database.get_texture(selected_id)
+                if selected_record is not None:
+                    sample_names.append(selected_record["file_name"])
+            remainder = len(ordered_ids) - len(sample_names)
+            selection_summary.set(
+                f"Selected ({len(ordered_ids)}): {', '.join(sample_names)}"
+                + (f", and {remainder} more" if remainder > 0 else "")
             )
             display_name.set((record.get("metadata") or {}).get("display_name", ""))
             description.set(record["description"])

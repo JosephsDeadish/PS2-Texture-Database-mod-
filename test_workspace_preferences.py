@@ -26,6 +26,9 @@ class WorkspacePreferenceTests(unittest.TestCase):
             "window_geometry": "1440x900+0+30",
             "sidebar_width": 220,
             "inspector_width": 410,
+            "entity_results_visible": False,
+            "entity_results_width": 300,
+            "inspector_tab": "Versions",
             "recent_games": [{"id": "game-1", "title": "Game", "serial": "SLUS-00000"}],
         }
 
