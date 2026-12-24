@@ -547,6 +547,10 @@ def _read_workspace_preferences() -> dict[str, Any]:
         preferences["inspector_visible"] = payload["inspector_visible"]
     if type(payload.get("entity_results_visible")) is bool:
         preferences["entity_results_visible"] = payload["entity_results_visible"]
+    if type(payload.get("texture_filters_visible")) is bool:
+        preferences["texture_filters_visible"] = payload["texture_filters_visible"]
+    if type(payload.get("toolbar_options_visible")) is bool:
+        preferences["toolbar_options_visible"] = payload["toolbar_options_visible"]
     if type(payload.get("show_gallery_metadata")) is bool:
         preferences["show_gallery_metadata"] = payload["show_gallery_metadata"]
     if payload.get("view_mode") in {"gallery", "table"}:
@@ -1588,6 +1592,12 @@ class TextureDatabaseApp:
         )
         self._encyclopedia_results_visible = self._workspace_preferences.get(
             "entity_results_visible", True
+        )
+        self._texture_filters_visible = self._workspace_preferences.get(
+            "texture_filters_visible", False
+        )
+        self._toolbar_options_visible = self._workspace_preferences.get(
+            "toolbar_options_visible", False
         )
         self._encyclopedia_results_width = self._workspace_preferences.get(
             "entity_results_width", 280
@@ -3035,6 +3045,7 @@ class TextureDatabaseApp:
             command=self.support_creator,
         )
         menu.add_cascade(label="Help", menu=help_menu)
+        self._theme_menus = (menu, file_menu, edit_menu, help_menu, self.copy_menu)
         self.root.config(menu=menu)
 
         toolbar = ttk.Frame(self.root, padding=(10, 10, 10, 4))
@@ -3094,6 +3105,7 @@ class TextureDatabaseApp:
         )
         ttk.Button(
             catalog_searchbar, text="Search", command=self.run_universal_search,
+            style="Accent.TButton",
         ).pack(side="left")
         ttk.Button(
             catalog_searchbar, text="Clear", command=self.clear_universal_search,
@@ -3103,9 +3115,9 @@ class TextureDatabaseApp:
         self._texture_actions_primary = ttk.Frame(self._texture_actions_frame)
         self._texture_actions_primary.pack(fill="x")
         self._texture_actions_options = ttk.Frame(self._texture_actions_frame)
-        self._texture_actions_options.pack(fill="x", pady=(3, 0))
         self.scan_button = ttk.Button(
             self._texture_actions_primary, text="Scan folder…", command=self.scan_folder,
+            style="Accent.TButton",
         )
         self.scan_button.pack(side="left")
         self.cancel_scan_button = ttk.Button(
@@ -3128,6 +3140,7 @@ class TextureDatabaseApp:
         self.quick_document_button = ttk.Button(
             self._texture_actions_primary, text="Document selection",
             command=self.open_quick_documentation,
+            style="Accent.TButton",
         )
         self.quick_document_button.pack(side="left", padx=(12, 0))
         self.quick_document_button.state(["disabled"])
@@ -3176,10 +3189,22 @@ class TextureDatabaseApp:
             command=self._toggle_workspace_inspector,
         )
         self.inspector_toggle_button.pack(side="left", padx=(8, 0))
+        self.toolbar_options_button = ttk.Button(
+            self._texture_actions_primary,
+            text="View options ▾" if not self._toolbar_options_visible else "View options ▴",
+            command=self._toggle_toolbar_options,
+        )
+        self.toolbar_options_button.pack(side="right")
+        if self._toolbar_options_visible:
+            self._texture_actions_options.pack(fill="x", pady=(3, 0))
         self._texture_actions_frame.pack(fill="x")
         self._attach_tooltip(
             self.gallery_metadata_check,
             "Show filenames, dimensions, image characteristics, and usage metadata.",
+        )
+        self._attach_tooltip(
+            self.toolbar_options_button,
+            "Show or hide thumbnail, metadata and local scanning options.",
         )
 
         self._workspace_sidebar = ttk.Frame(self.root, padding=(8, 8), style="Sidebar.TFrame")
@@ -3309,7 +3334,7 @@ class TextureDatabaseApp:
         )
 
         filters = ttk.Frame(self.root, padding=(10, 0, 10, 4))
-        filters.pack(fill="x")
+        self._texture_filters_frame = filters
         ttk.Label(filters, text="Game").pack(side="left")
         self.game_filter = ttk.Combobox(filters, state="readonly", width=18)
         self.game_filter.pack(side="left", padx=(8, 0))
@@ -3342,6 +3367,16 @@ class TextureDatabaseApp:
         self.dimension_filter.bind("<<ComboboxSelected>>", lambda _event: self.reset_page())
         self._attach_tooltip(self.dimension_filter, "Filter textures by shape: square, landscape, portrait, or unknown.")
         self._bind_copy_menu(self.dimension_filter)
+        self.texture_filters_button = ttk.Button(
+            searchbar,
+            text="Filters ▴" if self._texture_filters_visible else "Filters ▾",
+            command=self._toggle_texture_filters,
+        )
+        self.texture_filters_button.pack(side="left", padx=(8, 0))
+        self._attach_tooltip(
+            self.texture_filters_button,
+            "Show or hide game, release, folder and dimensions filters.",
+        )
 
         pane = ttk.Panedwindow(self.root, orient="horizontal")
         pane.pack(fill="both", expand=True, padx=10, pady=8)
@@ -3878,7 +3913,7 @@ class TextureDatabaseApp:
         self.remove_texture_button.state(["disabled"])
         self._bind_detail_scrolling(self.detail_canvas)
 
-        self._texture_workspace_widgets = (searchbar, filters, pane)
+        self._texture_workspace_widgets = (searchbar, pane)
         self.status = tk.StringVar()
         self.status_label = ttk.Label(
             self.root, textvariable=self.status, relief="sunken", anchor="w", padding=(8, 4)
@@ -4367,6 +4402,28 @@ class TextureDatabaseApp:
             self.inspector_toggle_button.configure(text="Hide inspector")
         self._save_workspace_preferences()
 
+    def _toggle_toolbar_options(self) -> None:
+        self._toolbar_options_visible = not self._toolbar_options_visible
+        if self._toolbar_options_visible:
+            self._texture_actions_options.pack(fill="x", pady=(3, 0))
+        else:
+            self._texture_actions_options.pack_forget()
+        self.toolbar_options_button.configure(
+            text="View options ▴" if self._toolbar_options_visible else "View options ▾"
+        )
+        self._save_workspace_preferences()
+
+    def _toggle_texture_filters(self) -> None:
+        self._texture_filters_visible = not self._texture_filters_visible
+        if self._texture_filters_visible:
+            self._texture_filters_frame.pack(fill="x", before=self._texture_list_pane)
+        else:
+            self._texture_filters_frame.pack_forget()
+        self.texture_filters_button.configure(
+            text="Filters ▴" if self._texture_filters_visible else "Filters ▾"
+        )
+        self._save_workspace_preferences()
+
     def _toggle_gallery_metadata(self) -> None:
         self.show_gallery_metadata = self.gallery_metadata_var.get()
         self._save_workspace_preferences()
@@ -4394,6 +4451,12 @@ class TextureDatabaseApp:
             preferences = {
                 "sidebar_visible": getattr(self, "_workspace_sidebar_visible", True),
                 "inspector_visible": getattr(self, "_workspace_inspector_visible", True),
+                "texture_filters_visible": getattr(
+                    self, "_texture_filters_visible", False,
+                ),
+                "toolbar_options_visible": getattr(
+                    self, "_toolbar_options_visible", False,
+                ),
                 "show_gallery_metadata": getattr(self, "show_gallery_metadata", False),
                 "view_mode": getattr(self, "view_mode", "gallery"),
                 "thumbnail_size": getattr(self, "thumbnail_size", 144),
@@ -4518,6 +4581,12 @@ class TextureDatabaseApp:
         self.thumbnail_size_value.set("144px")
         self.view_mode = "gallery"
         self._gallery_entity_view = True
+        self._texture_filters_visible = False
+        self._texture_filters_frame.pack_forget()
+        self.texture_filters_button.configure(text="Filters ▾")
+        self._toolbar_options_visible = False
+        self._texture_actions_options.pack_forget()
+        self.toolbar_options_button.configure(text="View options ▾")
         self._workspace_sidebar.pack(side="left", fill="y", before=self.status_label)
         self._sidebar_resize_handle.pack(side="left", fill="y", before=self.status_label)
         self._workspace_sidebar.configure(width=self._workspace_sidebar_width)
@@ -4550,6 +4619,7 @@ class TextureDatabaseApp:
         self._texture_actions_frame.pack_forget()
         for widget in self._texture_workspace_widgets:
             widget.pack_forget()
+        self._texture_filters_frame.pack_forget()
         self._workspace_overview.pack(
             fill="both", expand=True, before=self.status_label,
         )
@@ -5732,6 +5802,7 @@ class TextureDatabaseApp:
         self._texture_actions_frame.pack_forget()
         for widget in self._texture_workspace_widgets:
             widget.pack_forget()
+        self._texture_filters_frame.pack_forget()
         if str(self._texture_list_pane) in self._workspace_pane.panes():
             self._workspace_pane.forget(self._texture_list_pane)
         self._workspace_pane.pack(
@@ -5760,9 +5831,12 @@ class TextureDatabaseApp:
                 if self._workspace_sidebar.winfo_manager() else self.status_label
             )
             self._texture_actions_frame.pack(fill="x", before=before)
-        searchbar, filters, pane = self._texture_workspace_widgets
+        searchbar, pane = self._texture_workspace_widgets
         searchbar.pack(fill="x", before=self.status_label)
-        filters.pack(fill="x", before=self.status_label)
+        if self._texture_filters_visible:
+            self._texture_filters_frame.pack(fill="x", before=pane)
+        else:
+            self._texture_filters_frame.pack_forget()
         pane.pack(side="top", fill="both", expand=True, padx=10, pady=8)
         title = "Gallery" if self.view_mode == "gallery" else "Textures"
         self.workspace_title.set(title)
@@ -5778,6 +5852,7 @@ class TextureDatabaseApp:
         self._texture_actions_frame.pack_forget()
         for widget in self._texture_workspace_widgets:
             widget.pack_forget()
+        self._texture_filters_frame.pack_forget()
         self._universal_search_frame.pack(
             fill="both", expand=True, padx=10, pady=8, before=self.status_label,
         )
@@ -9597,6 +9672,28 @@ class TextureDatabaseApp:
                                         selectforeground=foreground)
         self.copy_menu.configure(background=field, foreground=foreground,
                                  activebackground=selected, activeforeground=foreground)
+        for option, value in (
+            ("*Menu.background", surface),
+            ("*Menu.foreground", foreground),
+            ("*Menu.activeBackground", selected),
+            ("*Menu.activeForeground", foreground),
+            ("*Menu.disabledForeground", muted),
+            ("*TCombobox*Listbox.background", field),
+            ("*TCombobox*Listbox.foreground", foreground),
+            ("*TCombobox*Listbox.selectBackground", selected),
+            ("*TCombobox*Listbox.selectForeground", foreground),
+        ):
+            self.root.option_add(option, value)
+        for menu in getattr(self, "_theme_menus", ()):
+            try:
+                menu.configure(
+                    background=surface, foreground=foreground,
+                    activebackground=selected, activeforeground=foreground,
+                    disabledforeground=muted, selectcolor=accent,
+                    borderwidth=0, relief="flat",
+                )
+            except tk.TclError:
+                continue
         self.style.configure(".", background=background, foreground=foreground)
         self.style.configure("Hint.TLabel", foreground=muted)
         self.style.configure(
@@ -9617,7 +9714,7 @@ class TextureDatabaseApp:
         self.style.configure("TLabelframe.Label", background=background, foreground=foreground)
         self.style.configure(
             "TButton", background=field, foreground=foreground, bordercolor=border,
-            padding=(10, 6), relief="flat",
+            padding=(8, 4), relief="flat", focusthickness=1,
         )
         self.style.map(
             "TButton", background=[("active", selected), ("pressed", selected)],
@@ -9640,7 +9737,8 @@ class TextureDatabaseApp:
         self.style.configure("Gallery.TLabel", background=surface, foreground=foreground)
         self.style.configure(
             "Accent.TButton", background=accent, foreground="#ffffff",
-            padding=(11, 7), borderwidth=0, relief="flat",
+            padding=(9, 5), borderwidth=0, relief="flat",
+            font=("TkDefaultFont", 10, "bold"),
         )
         self.style.map(
             "Accent.TButton",
@@ -9648,10 +9746,18 @@ class TextureDatabaseApp:
                         ("pressed", "#36589f" if not dark else "#4f79b7")],
             foreground=[("disabled", muted), ("active", "#ffffff")],
         )
-        self.style.configure("TEntry", fieldbackground=field, foreground=foreground)
+        self.style.configure(
+            "TEntry", fieldbackground=field, foreground=foreground, padding=(6, 4),
+        )
         self.style.map("TEntry", fieldbackground=[("readonly", field)])
         self.style.configure("TCombobox", fieldbackground=field, foreground=foreground)
-        self.style.map("TCombobox", fieldbackground=[("readonly", field)])
+        self.style.map(
+            "TCombobox",
+            fieldbackground=[("readonly", field), ("disabled", background)],
+            foreground=[("readonly", foreground), ("disabled", muted)],
+            selectbackground=[("readonly", selected)],
+            selectforeground=[("readonly", foreground)],
+        )
         self.style.configure(
             "Treeview", background=field, fieldbackground=field, foreground=foreground,
             rowheight=25, bordercolor=border,
@@ -9671,7 +9777,12 @@ class TextureDatabaseApp:
         )
         self.style.configure(
             "TScrollbar", background=background, troughcolor=background,
-            bordercolor=background, arrowcolor=muted,
+            bordercolor=background, arrowcolor=muted, relief="flat",
+        )
+        self.style.map(
+            "TScrollbar",
+            background=[("active", selected), ("pressed", accent)],
+            arrowcolor=[("active", foreground)],
         )
         self.style.configure("TScale", background=background, troughcolor=field)
         self.style.map("Treeview", background=[("selected", selected)], foreground=[("selected", foreground)])

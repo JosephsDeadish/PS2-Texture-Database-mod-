@@ -20,6 +20,8 @@ class WorkspacePreferenceTests(unittest.TestCase):
         preferences = {
             "sidebar_visible": False,
             "inspector_visible": True,
+            "texture_filters_visible": False,
+            "toolbar_options_visible": True,
             "show_gallery_metadata": True,
             "view_mode": "gallery",
             "thumbnail_size": 224,
@@ -42,6 +44,8 @@ class WorkspacePreferenceTests(unittest.TestCase):
         self.path.write_text(json.dumps({
             "version": 1,
             "sidebar_visible": "false",
+            "texture_filters_visible": "false",
+            "toolbar_options_visible": 1,
             "view_mode": "unrecognized",
             "thumbnail_size": True,
             "window_geometry": "1x999999999+999999+999999",
@@ -85,3 +89,40 @@ class DefaultGalleryGuiTests(unittest.TestCase):
         self.assertEqual(window.view_mode, "gallery")
         self.assertTrue(window._texture_actions_frame.winfo_ismapped())
         self.assertEqual(window.gallery_button.cget("text"), "Table view")
+
+    def test_texture_toolbar_filters_and_options_are_collapsible_and_persistent(self):
+        try:
+            root = app.tk.Tk()
+        except app.tk.TclError as error:
+            self.skipTest(f"Tk display is unavailable: {error}")
+        self.addCleanup(root.destroy)
+        with patch("app._read_workspace_preferences", return_value={}), \
+                patch("app._write_workspace_preferences") as write_preferences:
+            window = app.TextureDatabaseApp(root)
+
+        def cleanup_window():
+            window._stop_thumbnail_workers()
+            window.sqlite_catalog.close()
+            window._sqlite_working_directory.cleanup()
+
+        self.addCleanup(cleanup_window)
+        window._show_texture_workspace()
+        root.update_idletasks()
+        self.assertFalse(window._texture_filters_frame.winfo_ismapped())
+        self.assertFalse(window._texture_actions_options.winfo_ismapped())
+
+        window._toggle_texture_filters()
+        window._toggle_toolbar_options()
+        root.update_idletasks()
+        self.assertTrue(window._texture_filters_frame.winfo_ismapped())
+        self.assertTrue(window._texture_actions_options.winfo_ismapped())
+        self.assertIsNotNone(write_preferences.call_args)
+        saved = write_preferences.call_args.args[0]
+        self.assertTrue(saved["texture_filters_visible"])
+        self.assertTrue(saved["toolbar_options_visible"])
+
+        window._toggle_texture_filters()
+        window._toggle_toolbar_options()
+        root.update_idletasks()
+        self.assertFalse(window._texture_filters_frame.winfo_ismapped())
+        self.assertFalse(window._texture_actions_options.winfo_ismapped())
