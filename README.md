@@ -38,10 +38,12 @@ Windows, Linux, and macOS:
 The app and Python/Tk runtime are bundled; Python and third-party packages are
 not needed on the test computer. Builds are unsigned, so the operating system
 may show its usual first-run security warning. Linux builds require a compatible
-system display environment and system libraries, and may not run on older
-distributions. The macOS build targets the architecture of GitHub's macOS
-runner. These CI artifacts are temporary (kept for 90 days), so download them
-while the workflow run is available.
+system display environment and system libraries. The Linux artifact is built
+on Ubuntu 22.04 to support distributions with glibc 2.35 or newer; an older
+target distribution may not satisfy its runtime library requirements. The
+macOS build targets the architecture of GitHub's macOS runner. These CI
+artifacts are temporary (kept for 90 days), so download them while the workflow
+run is available.
 
 The upper-right dark-mode button remembers your choice between launches. The
 appearance preference is stored separately from catalogs in `appearance.json`

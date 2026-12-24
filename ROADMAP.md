@@ -116,11 +116,15 @@ separately.
   an earlier run crashed in a different SQLite save test. Neither native
   crash has a stack trace that identifies a repository-level cause.
 - The Windows and macOS build steps were skipped in run 51649848852 because
-  the workflow stopped those jobs after test failures. The workflow now keeps
-  packaging and artifact upload independent of the test result while retaining
-  a failing overall status; a run for the updated workflow is still required.
-- The Linux artifact from run 51649848852 has not yet been smoke-tested.
-  Windows packaged create/open/browse/edit/save/reopen validation remains
+  the workflow stopped those jobs after test failures. Packaging and artifact
+  upload are now independent of the test result while preserving a failing
+  overall status; a run for the updated workflow is still required.
+- The Linux artifact from run 51649848852 failed to launch on the local Linux
+  host because bundled Tcl requires GLIBC_2.42, which the host does not provide.
+  The Linux runner is now pinned to Ubuntu 22.04 and the README records the
+  glibc 2.35 baseline; rebuilding and smoke-testing this artifact remains
+  required.
+- Windows packaged create/open/browse/edit/save/reopen validation remains
   required; no release-readiness claim is supported.
 
 ## Future enhancements
