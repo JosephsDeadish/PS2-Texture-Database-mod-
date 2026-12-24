@@ -30,8 +30,17 @@ separately.
 - Existing project tests cover release identity, metadata merging, local image
   handling, GUI browsing, workspace preferences, and offline cover helpers.
   Compilation and `git diff --check` also passed for the current change.
-- GitHub Actions run 51642519806 passed Linux tests and produced a Linux
-  package artifact; the packaged executable has not yet been smoke-tested.
+- GitHub Actions run 51659723237 passed all 553 Linux tests under Xvfb and
+  produced Windows, macOS, and Linux application artifacts. The Linux
+  executable was launched under Xvfb and used to create and open a SQLite
+  catalog, scan a local fixture, browse and edit its texture documentation,
+  save, and reopen the catalog with the edited name preserved. The Windows and
+  macOS artifacts were built but have not been smoke-tested:
+  [Windows artifact](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51659723237/artifacts/17798458168),
+  [macOS artifact](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51659723237/artifacts/17798486037),
+  [Linux artifact](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51659723237/artifacts/17797991926).
+- A screenshot of the reopened, populated Linux packaged catalog is available:
+  [Linux packaged catalog](https://github.com/user-attachments/assets/f76a90a1-d27d-4260-9f58-4225bfc5352f).
 - Populated Linux screenshots have been captured and uploaded for the game
   library, game overview, Spyro entity browsing, texture inspection,
   Tor's House interior/exterior, Tor's Farm nested collections, batch
@@ -82,8 +91,9 @@ separately.
 - UI layout, light/dark themes, and saved preferences are implemented. A
   populated-interface review at 1280×720 and 1920×1080, including Windows
   scaling at 100%, 125%, and 150%, has not been completed.
-- Linux and macOS build definitions exist, but their packaged applications
-  still need launch and catalog persistence smoke tests.
+- Linux packaged launch and catalog persistence passed the populated-fixture
+  smoke test above. Windows and macOS packaged launch and catalog persistence
+  still need native smoke tests.
 
 ## Not started
 
@@ -106,23 +116,22 @@ separately.
   builds are unsigned and may trigger operating-system first-run warnings.
 - A passing source test suite does not establish successful cross-platform
   packaging or packaged application behavior.
-- GitHub Actions run 51651059831 builds and uploads Windows, macOS, and Linux
-  packages even when test steps fail. Windows still reports 13 failures and 5
-  errors (path spelling, GUI lifecycle, monitoring, fingerprints, recovery,
-  and filesystem timing); macOS still exits with SIGBUS during
-  `test_database_switch_cancels_worker_and_discards_old_catalog_results`.
-  Neither native crash has a stack trace that identifies a repository-level
-  cause.
+- GitHub Actions run 51659723237 uploaded all three platform artifacts but
+  failed overall because native Windows and macOS test jobs failed. Windows
+  reports 13 failures and 5 errors among 553 tests, including Windows path
+  alias differences, temporary SQLite working-file cleanup/locking,
+  monitoring and filesystem timing, and a perceptual-hash mismatch. macOS
+  exits with SIGBUS during
+  `test_database_switch_cancels_worker_and_discards_old_catalog_results`;
+  no native stack trace identifies its cause.
 - The Ubuntu 22.04 test step in run 51651059831 found two collection queries
   rejected by its older SQLite because they used `HAVING` without `GROUP BY`.
-  Both queries now include grouping, and the full local suite passes; this fix
-  still needs a Linux CI rerun.
+  Both queries now include grouping, and the full 553-test suite passes both
+  locally and in run 51659723237.
 - An earlier package built on `ubuntu-latest` failed to launch on the local
   Linux host because bundled Tcl required GLIBC_2.42. Linux packaging is now
-  pinned to Ubuntu 22.04 and the README records the glibc 2.35 baseline. The
-  Ubuntu 22.04 package was built, but its artifact could not be downloaded in
-  this environment due to a DNS failure, so packaged startup remains
-  unverified.
+  pinned to Ubuntu 22.04 and the README records the glibc 2.35 baseline; the
+  Ubuntu 22.04 artifact now passes the Linux packaged catalog smoke test.
 - Windows packaged create/open/browse/edit/save/reopen validation remains
   required; no release-readiness claim is supported.
 
