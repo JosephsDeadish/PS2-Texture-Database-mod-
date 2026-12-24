@@ -1943,6 +1943,37 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.assertEqual(database.get_texture("concurrent-row")["game"], "AfterEdit")
         self.assertEqual(self.window.table.get_children(), ())
 
+    def test_refresh_retries_when_metadata_changes_without_an_explicit_refresh(self):
+        database = self.window.sqlite_catalog
+        database.import_records([
+            self.record(id="unrefreshed-row", game="BeforeEdit", related=[]),
+        ])
+        query_started = threading.Event()
+        release_query = threading.Event()
+        original_query_page = app.SQLiteCatalog.query_page
+        query_values = []
+
+        def blocked_query(reader, **options):
+            query_values.append(options["query"])
+            if options["query"] == "BeforeEdit" and not query_started.is_set():
+                query_started.set()
+                release_query.wait(2)
+            return original_query_page(reader, **options)
+
+        with patch.object(app.SQLiteCatalog, "query_page", blocked_query):
+            self.window.search_var.set("BeforeEdit")
+            self._pump_until(query_started.is_set)
+            database.update_texture_fields("unrefreshed-row", {"game": "AfterEdit"})
+            release_query.set()
+            self._pump_until(
+                lambda: self.window._sqlite_query_task is None
+                and self.window._sqlite_query_pending is None
+                and self.window._sqlite_search_debounce_after is None
+            )
+        self.assertEqual(database.get_texture("unrefreshed-row")["game"], "AfterEdit")
+        self.assertEqual(self.window.table.get_children(), ())
+        self.assertGreaterEqual(query_values.count("BeforeEdit"), 2)
+
     def test_shutdown_interrupts_and_joins_refresh_worker(self):
         database = self.window.sqlite_catalog
         database.import_records([self.record(id="closing-row", related=[])])

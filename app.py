@@ -1680,6 +1680,8 @@ class TextureDatabaseApp:
 
     def _fire_sqlite_search_debounce(self) -> None:
         self._sqlite_search_debounce_after = None
+        if self._sqlite_query_pending is not None:
+            self._sqlite_query_pending["debounce_fired_at"] = time.perf_counter()
         self._start_pending_sqlite_refresh()
 
     def _request_sqlite_refresh(self, *, debounce_ms: int = 0) -> None:
@@ -1696,6 +1698,11 @@ class TextureDatabaseApp:
         request = {
             "generation": self._sqlite_query_generation,
             "filename": database.filename,
+            "requested_at": time.perf_counter(),
+            "mutation_marker": (
+                database.connection.total_changes,
+                database.connection.execute("PRAGMA data_version").fetchone()[0],
+            ),
             "query": self.search_var.get(),
             "game_filter": self.game_filter.get(),
             "release_filter": self.release_filter.get(),
@@ -1757,32 +1764,49 @@ class TextureDatabaseApp:
             result = None
             error: Exception | None = None
             reader: SQLiteCatalog | None = None
+            task["worker_started_at"] = time.perf_counter()
+            task["worker_stages"] = {}
+
+            def timed_stage(name: str, operation: Any, *args: Any, **kwargs: Any) -> Any:
+                started = time.perf_counter()
+                try:
+                    return operation(*args, **kwargs)
+                finally:
+                    task["worker_stages"][name] = (
+                        task["worker_stages"].get(name, 0.0)
+                        + time.perf_counter() - started
+                    )
+
             try:
                 if task["cancel"].is_set():
                     return
-                reader = SQLiteCatalog.open_reader(task["filename"])
+                reader = timed_stage(
+                    "open_reader", SQLiteCatalog.open_reader, task["filename"],
+                )
                 task["connection"] = reader.connection
                 reader.connection.set_progress_handler(
                     lambda: int(task["cancel"].is_set()), 1000,
                 )
                 reader.connection.execute("BEGIN")
-                choices = reader.game_choices()
+                choices = timed_stage("game_choices", reader.game_choices)
                 game_filters = dict(choices)
                 selected_game = task["game_filter"]
                 if selected_game != "All games" and selected_game not in game_filters:
                     selected_game = "All games"
                 game_identity = game_filters.get(selected_game)
-                releases = reader.game_release_choices(game_identity)
+                releases = timed_stage(
+                    "game_release_choices", reader.game_release_choices, game_identity,
+                )
                 release_filters = {item["label"]: item["id"] for item in releases}
                 selected_release = task["release_filter"]
                 if selected_release != "All releases" and selected_release not in release_filters:
                     selected_release = "All releases"
-                folders = reader.folders()
+                folders = timed_stage("folders", reader.folders)
                 selected_folder = task["folder_filter"]
                 if selected_folder not in ("All folders", UNFILED_LABEL) and selected_folder not in folders:
                     selected_folder = "All folders"
                 page_size = task["page_size"]
-                page, count = reader.query_page(
+                page, count = timed_stage("query_page", reader.query_page,
                     query=task["query"],
                     game_identity=game_identity,
                     release_id=release_filters.get(selected_release),
@@ -1801,7 +1825,7 @@ class TextureDatabaseApp:
                 last_page = max(1, (count + page_size - 1) // page_size)
                 page_number = min(task["page"], last_page)
                 if page_number != task["page"]:
-                    page, count = reader.query_page(
+                    page, count = timed_stage("query_page", reader.query_page,
                         query=task["query"],
                         game_identity=game_identity,
                         release_id=release_filters.get(selected_release),
@@ -1829,7 +1853,9 @@ class TextureDatabaseApp:
                         "page_size": page_size,
                         "page_results": page,
                         "result_count": count,
-                        "texture_count": reader.table_count("textures"),
+                        "texture_count": timed_stage(
+                            "table_count", reader.table_count, "textures",
+                        ),
                     }
             except Exception as caught:
                 if not task["cancel"].is_set():
@@ -1842,6 +1868,7 @@ class TextureDatabaseApp:
                     for directory in task.get("cleanup_directories", ()):
                         directory.cleanup()
                 try:
+                    task["result_ready_at"] = time.perf_counter()
                     self._sqlite_query_results.put_nowait((task, result, error))
                 except queue.Full:
                     pass
@@ -1849,6 +1876,7 @@ class TextureDatabaseApp:
 
         thread = threading.Thread(target=worker, name="sqlite-texture-query", daemon=True)
         task["thread"] = thread
+        task["thread_started_at"] = time.perf_counter()
         thread.start()
         if request.get("debounce_ms", 0) == 0 and task["complete"].wait(0.025):
             self._poll_sqlite_query()
@@ -1862,23 +1890,39 @@ class TextureDatabaseApp:
         except queue.Empty:
             self._schedule_sqlite_query_poll()
         else:
+            task["result_polled_at"] = time.perf_counter()
             if task is self._sqlite_query_task:
                 self._sqlite_query_task = None
                 database = self._active_sqlite_catalog()
+                current_marker = (
+                    (
+                        database.connection.total_changes,
+                        database.connection.execute(
+                            "PRAGMA data_version"
+                        ).fetchone()[0],
+                    )
+                    if database is not None else None
+                )
                 if (
                     not task["cancel"].is_set()
                     and task["generation"] == self._sqlite_query_generation
                     and database is not None
                     and Path(database.filename) == Path(task["filename"])
                 ):
-                    if error is not None:
+                    if task["mutation_marker"] != current_marker:
+                        self.refresh()
+                    elif error is not None:
                         self._refreshing_table = False
                         self.status.set("Could not load catalog results.")
                         messagebox.showerror(
                             "Could not refresh catalog", str(error), parent=self.root,
                         )
                     elif result is not None:
-                        self._apply_sqlite_refresh_result(database, task, result)
+                        task["apply_started_at"] = time.perf_counter()
+                        try:
+                            self._apply_sqlite_refresh_result(database, task, result)
+                        finally:
+                            task["apply_finished_at"] = time.perf_counter()
             remaining: list[tuple[threading.Thread, tempfile.TemporaryDirectory[str]]] = []
             for worker, directory in self._sqlite_retired_working_directories:
                 if worker.is_alive():

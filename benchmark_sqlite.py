@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import hashlib
 import io
 import json
@@ -832,8 +833,30 @@ def run_ui_query_responsiveness(
     original_directory = window._sqlite_working_directory
     query_timings: list[dict[str, object]] = []
     apply_timings: list[float] = []
+    refresh_timings: list[dict[str, object]] = []
+    callback_timings: deque[dict[str, object]] = deque(maxlen=4096)
+    active_case_rss: list[int] | None = None
     original_query_page = SQLiteCatalog.query_page
     original_apply = window._apply_sqlite_refresh_result
+    original_after = tk.Misc.after
+
+    def profiled_after(widget: Any, delay: Any, function: Any = None, *args: Any):
+        if function is None:
+            return original_after(widget, delay)
+
+        def timed_callback(*callback_args: Any) -> Any:
+            started = time.perf_counter()
+            try:
+                return function(*callback_args)
+            finally:
+                callback_timings.append({
+                    "callback": getattr(function, "__name__", type(function).__name__),
+                    "seconds": time.perf_counter() - started,
+                })
+
+        return original_after(widget, delay, timed_callback, *args)
+
+    tk.Misc.after = profiled_after
 
     def wait_for_refresh(timeout: float = 30.0) -> None:
         deadline = time.monotonic() + timeout
@@ -851,6 +874,7 @@ def run_ui_query_responsiveness(
 
     try:
         wait_for_refresh()
+        measurement_start_rss = _current_rss_bytes()
         original_database.close()
         original_directory.cleanup()
         window.sqlite_catalog = SQLiteCatalog(source)
@@ -871,11 +895,55 @@ def run_ui_query_responsiveness(
         SQLiteCatalog.query_page = timed_query
 
         def timed_apply(*args: object, **kwargs: object) -> None:
+            request = args[1] if len(args) > 1 and isinstance(args[1], dict) else {}
             started = time.perf_counter()
             try:
                 original_apply(*args, **kwargs)
             finally:
-                apply_timings.append(time.perf_counter() - started)
+                duration = time.perf_counter() - started
+                apply_timings.append(duration)
+                refresh_timings.append({
+                    "requested_debounce_seconds": request.get("debounce_ms", 0) / 1000,
+                    "debounce_callback_delay_seconds": (
+                        request.get("debounce_fired_at", 0)
+                        - request["requested_at"]
+                        - request.get("debounce_ms", 0) / 1000
+                        if request.get("debounce_fired_at") and request.get("requested_at")
+                        else None
+                    ),
+                    "request_to_worker_start_seconds": (
+                        request.get("worker_started_at", 0) - request["requested_at"]
+                        if request.get("worker_started_at") else None
+                    ),
+                    "thread_start_to_worker_seconds": (
+                        request.get("worker_started_at", 0)
+                        - request["thread_started_at"]
+                        if request.get("worker_started_at")
+                        and request.get("thread_started_at") else None
+                    ),
+                    "debounce_callback_to_worker_start_seconds": (
+                        request.get("worker_started_at", 0)
+                        - request["debounce_fired_at"]
+                        if request.get("worker_started_at")
+                        and request.get("debounce_fired_at") else None
+                    ),
+                    "worker_stages_seconds": dict(request.get("worker_stages", {})),
+                    "worker_result_to_tk_poll_seconds": (
+                        request.get("result_polled_at", 0) - request["result_ready_at"]
+                        if request.get("result_polled_at")
+                        and request.get("result_ready_at") else None
+                    ),
+                    "tk_poll_to_apply_seconds": (
+                        request.get("apply_started_at", 0) - request["result_polled_at"]
+                        if request.get("apply_started_at")
+                        and request.get("result_polled_at") else None
+                    ),
+                    "result_application_seconds": duration,
+                    "request_to_apply_complete_seconds": (
+                        started + duration - request["requested_at"]
+                        if request.get("requested_at") else None
+                    ),
+                })
 
         window._apply_sqlite_refresh_result = timed_apply
         window.refresh()
@@ -887,23 +955,34 @@ def run_ui_query_responsiveness(
         next_due = [time.perf_counter() + period]
 
         def heartbeat() -> None:
+            nonlocal active_case_rss
             now = time.perf_counter()
             heartbeat_delays.append(max(0.0, now - next_due[0]) * 1000)
             next_due[0] += period
-            peak_rss[0] = max(peak_rss[0], _current_rss_bytes() or 0)
+            current_rss = _current_rss_bytes() or 0
+            peak_rss[0] = max(peak_rss[0], current_rss)
+            if active_case_rss is not None:
+                active_case_rss[0] = max(active_case_rss[0], current_rss)
             delay_ms = max(1, round((next_due[0] - time.perf_counter()) * 1000))
             root.after(delay_ms, heartbeat)
 
         root.after(5, heartbeat)
 
         def measure(name: str, prepare: Any) -> dict[str, object]:
+            nonlocal active_case_rss
             query_timings.clear()
             apply_timings.clear()
+            refresh_timings.clear()
             first_heartbeat = len(heartbeat_delays)
             rss_before = _current_rss_bytes() or 0
+            active_case_rss = [rss_before]
+            callbacks_before = len(callback_timings)
             started = time.perf_counter()
             prepare()
             wait_for_refresh(timeout=120.0)
+            idle_started = time.perf_counter()
+            root.update_idletasks()
+            idle_seconds = time.perf_counter() - idle_started
             root.update()
             delays = heartbeat_delays[first_heartbeat:]
             ordered = sorted(delays)
@@ -913,6 +992,13 @@ def run_ui_query_responsiveness(
                 "query_page_seconds": [item["seconds"] for item in query_timings],
                 "query_calls": len(query_timings),
                 "ui_result_application_seconds": apply_timings[:],
+                "refresh_phase_timings": refresh_timings[:],
+                "post_application_idle_seconds": idle_seconds,
+                "slowest_tk_callbacks": sorted(
+                    list(callback_timings)[callbacks_before:],
+                    key=lambda item: item["seconds"],
+                    reverse=True,
+                )[:10],
                 "visible_records": len(
                     window._gallery_visible_ids
                     if window.view_mode == "gallery"
@@ -925,7 +1011,13 @@ def run_ui_query_responsiveness(
                     "max": max(delays, default=0),
                     "samples": len(delays),
                 },
-                "sampled_rss_peak_delta_bytes": max(0, peak_rss[0] - rss_before),
+                "run_sampled_rss_peak_bytes": peak_rss[0],
+                "case_sampled_rss_peak_bytes": active_case_rss[0],
+                "case_sampled_rss_peak_delta_bytes": max(
+                    0, active_case_rss[0] - rss_before,
+                ),
+                "sqlite_result_queue_depth": window._sqlite_query_results.qsize(),
+                "thumbnail_cache_items": len(window._thumbnail_cache),
             }
 
         cases: dict[str, object] = {}
@@ -959,6 +1051,18 @@ def run_ui_query_responsiveness(
         cases["rapid_search_changes"] = measure(
             "rapid_search_changes", rapid_search_changes,
         )
+
+        def repeated_searches() -> None:
+            for query in (
+                broad_query, selective_query, f"{broad_query} 1",
+                f"{broad_query} 10", selective_query,
+            ):
+                window.search_var.set(query)
+                wait_for_refresh(timeout=120.0)
+
+        cases["repeated_searches"] = measure(
+            "repeated_searches", repeated_searches,
+        )
         database_bytes = sum(
             item.stat().st_size
             for item in source.parent.glob(source.name + "*")
@@ -969,12 +1073,14 @@ def run_ui_query_responsiveness(
             "database": str(source),
             "database_bytes_including_sidecars": database_bytes,
             "texture_records": window.sqlite_catalog.table_count("textures"),
+            "process_rss_at_measurement_start_bytes": measurement_start_rss,
             "process_peak_rss_bytes": process_peak_rss_bytes(),
             "sampled_process_rss_peak_bytes": peak_rss[0],
             "cases": cases,
         }
     finally:
         SQLiteCatalog.query_page = original_query_page
+        tk.Misc.after = original_after
         window._stop_thumbnail_workers()
         window.sqlite_catalog.close()
         root.destroy()
