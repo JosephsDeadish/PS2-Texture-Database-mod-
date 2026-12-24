@@ -45,6 +45,7 @@ separately.
   [Tor's House exterior](https://github.com/user-attachments/assets/361ab9c7-dbd4-431f-8e34-b93421179d31),
   [Tor's Farm nested collections](https://github.com/user-attachments/assets/41689b40-9011-40dc-a9a4-3035c7bf36c6),
   [texture browser](https://github.com/user-attachments/assets/76de1885-bd62-459d-b632-f4b638a481f9),
+  [quick documentation](https://github.com/user-attachments/assets/f090e215-4f3d-49d3-a8c7-147da32b1d60),
   [batch documentation](https://github.com/user-attachments/assets/f90fc646-1fc0-4fc3-9e0d-2de4ec144e83),
   [community merge review](https://github.com/user-attachments/assets/a08fb4a6-5852-4d74-8efb-0e6ebe8b98ac).
 
@@ -90,9 +91,6 @@ separately.
   including replacement-directory rescans that preserve confirmed metadata.
 - A release-grade Windows packaged-app smoke test that creates, opens, browses,
   edits, saves, and reopens a SQLite catalog.
-- Accessible, populated screenshots for all requested pages, including
-  integrated quick documentation, batch documentation, and community merge
-  review.
 - Visual verification of all specified display dimensions, scaling factors,
   and both themes.
 
@@ -108,22 +106,23 @@ separately.
   builds are unsigned and may trigger operating-system first-run warnings.
 - A passing source test suite does not establish successful cross-platform
   packaging or packaged application behavior.
-- GitHub Actions run 51649848852 passes Linux tests and creates a Linux
-  artifact, but the Windows test job still fails (13 failures and 5 errors),
-  including path spelling, GUI lifecycle, monitoring, image-fingerprint,
-  recovery, and filesystem timing cases. The macOS test process terminates
-  with SIGBUS during `test_database_switch_cancels_worker_and_discards_old_catalog_results`;
-  an earlier run crashed in a different SQLite save test. Neither native
-  crash has a stack trace that identifies a repository-level cause.
-- The Windows and macOS build steps were skipped in run 51649848852 because
-  the workflow stopped those jobs after test failures. Packaging and artifact
-  upload are now independent of the test result while preserving a failing
-  overall status; a run for the updated workflow is still required.
-- The Linux artifact from run 51649848852 failed to launch on the local Linux
-  host because bundled Tcl requires GLIBC_2.42, which the host does not provide.
-  The Linux runner is now pinned to Ubuntu 22.04 and the README records the
-  glibc 2.35 baseline; rebuilding and smoke-testing this artifact remains
-  required.
+- GitHub Actions run 51651059831 builds and uploads Windows, macOS, and Linux
+  packages even when test steps fail. Windows still reports 13 failures and 5
+  errors (path spelling, GUI lifecycle, monitoring, fingerprints, recovery,
+  and filesystem timing); macOS still exits with SIGBUS during
+  `test_database_switch_cancels_worker_and_discards_old_catalog_results`.
+  Neither native crash has a stack trace that identifies a repository-level
+  cause.
+- The Ubuntu 22.04 test step in run 51651059831 found two collection queries
+  rejected by its older SQLite because they used `HAVING` without `GROUP BY`.
+  Both queries now include grouping, and the full local suite passes; this fix
+  still needs a Linux CI rerun.
+- An earlier package built on `ubuntu-latest` failed to launch on the local
+  Linux host because bundled Tcl required GLIBC_2.42. Linux packaging is now
+  pinned to Ubuntu 22.04 and the README records the glibc 2.35 baseline. The
+  Ubuntu 22.04 package was built, but its artifact could not be downloaded in
+  this environment due to a DNS failure, so packaged startup remains
+  unverified.
 - Windows packaged create/open/browse/edit/save/reopen validation remains
   required; no release-readiness claim is supported.
 

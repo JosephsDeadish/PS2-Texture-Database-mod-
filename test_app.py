@@ -4690,6 +4690,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             and widget.grid_info().get("row") == 12
         )
         self.assertEqual(status.get(), "unverified")
+        self._acceptance_screenshot("quick-documentation")
         dialog.destroy()
 
     def test_quick_documentation_dialog_applies_shared_and_individual_fields(self):
