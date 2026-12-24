@@ -111,18 +111,19 @@ class DefaultGalleryGuiTests(unittest.TestCase):
         self.assertFalse(window._texture_filters_frame.winfo_ismapped())
         self.assertFalse(window._texture_actions_options.winfo_ismapped())
 
-        window._toggle_texture_filters()
-        window._toggle_toolbar_options()
-        root.update_idletasks()
-        self.assertTrue(window._texture_filters_frame.winfo_ismapped())
-        self.assertTrue(window._texture_actions_options.winfo_ismapped())
-        self.assertIsNotNone(write_preferences.call_args)
-        saved = write_preferences.call_args.args[0]
-        self.assertTrue(saved["texture_filters_visible"])
-        self.assertTrue(saved["toolbar_options_visible"])
+        with patch("app._write_workspace_preferences") as write_preferences:
+            window._toggle_texture_filters()
+            window._toggle_toolbar_options()
+            root.update_idletasks()
+            self.assertTrue(window._texture_filters_frame.winfo_ismapped())
+            self.assertTrue(window._texture_actions_options.winfo_ismapped())
+            self.assertIsNotNone(write_preferences.call_args)
+            saved = write_preferences.call_args.args[0]
+            self.assertTrue(saved["texture_filters_visible"])
+            self.assertTrue(saved["toolbar_options_visible"])
 
-        window._toggle_texture_filters()
-        window._toggle_toolbar_options()
-        root.update_idletasks()
-        self.assertFalse(window._texture_filters_frame.winfo_ismapped())
-        self.assertFalse(window._texture_actions_options.winfo_ismapped())
+            window._toggle_texture_filters()
+            window._toggle_toolbar_options()
+            root.update_idletasks()
+            self.assertFalse(window._texture_filters_frame.winfo_ismapped())
+            self.assertFalse(window._texture_actions_options.winfo_ismapped())

@@ -4416,7 +4416,7 @@ class TextureDatabaseApp:
     def _toggle_texture_filters(self) -> None:
         self._texture_filters_visible = not self._texture_filters_visible
         if self._texture_filters_visible:
-            self._texture_filters_frame.pack(fill="x", before=self._texture_list_pane)
+            self._texture_filters_frame.pack(fill="x", before=self._workspace_pane)
         else:
             self._texture_filters_frame.pack_forget()
         self.texture_filters_button.configure(
