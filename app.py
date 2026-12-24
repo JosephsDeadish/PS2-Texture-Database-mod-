@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import urllib.parse
 import uuid
 import webbrowser
@@ -17412,7 +17413,20 @@ def main() -> None:
     if tk is None:
         raise RuntimeError("Tk support is required to launch the desktop app. Install Python with Tk support.")
     root = tk.Tk()
-    TextureDatabaseApp(root)
+    application = TextureDatabaseApp(root)
+    if "--packaged-smoke-test" in sys.argv:
+        try:
+            from packaged_windows_smoke import run_packaged_smoke
+
+            run_packaged_smoke(root, application)
+        except BaseException:
+            log_path = os.environ.get("PS2TDB_PACKAGED_SMOKE_LOG")
+            if log_path:
+                with open(log_path, "a", encoding="utf-8") as stream:
+                    stream.write(traceback.format_exc())
+            root.destroy()
+            raise SystemExit(1)
+        return
     root.mainloop()
 
 

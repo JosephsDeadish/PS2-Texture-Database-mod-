@@ -5,6 +5,15 @@ on:
     branches: ["**"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      target_platform:
+        description: Platform to validate when manually dispatching this workflow
+        required: true
+        type: choice
+        options:
+          - windows
+          - all
+        default: windows
 
 permissions:
   contents: read
@@ -13,6 +22,7 @@ jobs:
   build:
     name: Build (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
+    if: github.event_name != 'workflow_dispatch' || inputs.target_platform == 'all' || matrix.platform == inputs.target_platform
     strategy:
       fail-fast: false
       matrix:
@@ -66,45 +76,34 @@ jobs:
         if: always() && !cancelled() && runner.os == 'Windows' && steps.build-windows.outcome == 'success'
         shell: pwsh
         run: |
-          $app = Start-Process -FilePath "dist/PS2TextureDatabase.exe" -PassThru
+          $log = Join-Path $env:RUNNER_TEMP "ps2tdb-packaged-smoke.log"
+          Remove-Item $log -ErrorAction SilentlyContinue
+          $env:PS2TDB_PACKAGED_SMOKE_LOG = $log
+          $app = Start-Process -FilePath "dist/PS2TextureDatabase.exe" `
+            -ArgumentList "--packaged-smoke-test" -PassThru
           try {
-            $deadline = (Get-Date).AddSeconds(30)
-            do {
+            $deadline = (Get-Date).AddMinutes(3)
+            while (-not $app.HasExited -and (Get-Date) -lt $deadline) {
               $app.Refresh()
-              if ($app.HasExited) {
-                throw "The packaged application exited during startup with code $($app.ExitCode)."
-              }
-              if ($app.MainWindowHandle -ne [IntPtr]::Zero) {
-                break
-              }
               Start-Sleep -Milliseconds 250
-            } while ((Get-Date) -lt $deadline)
-
-            if ($app.MainWindowHandle -eq [IntPtr]::Zero -or
-                $app.MainWindowTitle -ne "PS2 Texture Database") {
-              throw "The packaged application did not expose its expected Tk window."
             }
-
-            Add-Type @"
-          using System;
-          using System.Runtime.InteropServices;
-          public static class WindowMessages {
-              [DllImport("user32.dll", SetLastError = true)]
-              public static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
-          }
-          "@
-            if (-not [WindowMessages]::PostMessage(
-                $app.MainWindowHandle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)) {
-              throw "Could not request a normal close for the packaged application."
-            }
-            if (-not $app.WaitForExit(15000)) {
-              throw "The packaged application did not shut down after WM_CLOSE."
+            if (-not $app.HasExited) {
+              throw "The packaged application smoke test exceeded three minutes."
             }
             if ($app.ExitCode -ne 0) {
-              throw "The packaged application exited with code $($app.ExitCode)."
+              if (Test-Path $log) { Get-Content $log }
+              throw "The packaged application smoke test exited with code $($app.ExitCode)."
+            }
+            if (-not (Test-Path $log)) {
+              throw "The packaged application did not produce its smoke-test report."
+            }
+            Get-Content $log
+            if ((Get-Content $log -Raw) -notmatch "PASS: clean application shutdown") {
+              throw "The packaged application smoke test did not complete all checks."
             }
           }
           finally {
+            Remove-Item Env:PS2TDB_PACKAGED_SMOKE_LOG -ErrorAction SilentlyContinue
             if (-not $app.HasExited) {
               Stop-Process -Id $app.Id -Force
             }
