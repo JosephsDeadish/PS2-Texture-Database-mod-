@@ -1499,6 +1499,19 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             time.sleep(0.005)
         self.fail("Timed out waiting for the SQLite refresh worker.")
 
+    def _acceptance_screenshot(self, name):
+        destination = os.environ.get("PS2TDB_ACCEPTANCE_SCREENSHOTS")
+        if not destination:
+            return
+        from PIL import ImageGrab
+
+        self.root.update()
+        for _ in range(10):
+            time.sleep(0.05)
+            self.root.update()
+        with ImageGrab.grab() as screenshot:
+            screenshot.save(Path(destination) / f"{name}.png")
+
     def test_destroyed_dialog_cancels_owned_callbacks_without_tk_errors(self):
         callback_errors = []
         self.root.report_callback_exception = lambda *error: callback_errors.append(error)
@@ -3368,6 +3381,8 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.assertEqual(collection.get_children(), ("interior",))
 
     def test_synthetic_entity_gallery_roles_contexts_and_nested_associations(self):
+        if os.environ.get("PS2TDB_ACCEPTANCE_GEOMETRY"):
+            self.root.geometry(os.environ["PS2TDB_ACCEPTANCE_GEOMETRY"] + "+0+0")
         database = self.window.sqlite_catalog
         directory = Path(self.temporary.name) / "synthetic-encyclopedia"
         directory.mkdir()
@@ -3391,10 +3406,19 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             for role in roles:
                 identifier = f"{group}-{role}"
                 path = directory / (identifier.replace("/", "-") + ".png")
-                write_test_png(path)
+                index = len(records)
+                with Image.new(
+                    "RGB", (168, 168),
+                    ((41 * index + 70) % 256, (71 * index + 100) % 256,
+                     (97 * index + 130) % 256),
+                ) as image:
+                    for pixel in range(168):
+                        image.putpixel((pixel, pixel), (255, 255, 255))
+                    image.save(path)
                 records.append(self.record(
                     id=identifier, file_name=path.name, path=str(path),
                     pcsx2_identifier=identifier, description=role, related=[],
+                    metadata={"display_name": f"{group} {role}"},
                 ))
         database.import_records(records)
         for group, roles in groups.items():
@@ -3421,6 +3445,15 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.window._encyclopedia_search(reset=True)
         self.window._encyclopedia_list.selection_set(0)
         self.window._encyclopedia_load_selected()
+        if not self.window._gallery_entity_view:
+            self.window._encyclopedia_toggle_gallery()
+        self.root.update()
+        self.window._gallery_cards[("entity", "Spyro-Body")]["canvas"].event_generate(
+            "<Button-1>"
+        )
+        self.root.update()
+        self.window.detail_tabs.select(self.window.detail_edit_tab)
+        self._acceptance_screenshot("spyro-gallery-inspector")
         collection = self.window._encyclopedia_collection
         self.assertEqual(len(collection.get_children()), 6)
         self.window._encyclopedia_role_filter.set("Eyes")
@@ -3429,12 +3462,18 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
 
         self.window._encyclopedia_role_filter.set("All roles")
         self.window._encyclopedia_open_entity(entities["Tor's House"])
+        self.assertEqual(self.window._encyclopedia_list.curselection(), ())
         self.window._encyclopedia_context.set("Exterior")
         self.window._encyclopedia_load_collection(reset=True)
         self.assertEqual(
             set(collection.get_children()),
             {"Tor's House-Roof", "Tor's House-Doors", "Tor's House-Floors"},
         )
+        self.root.update()
+        self.window._gallery_cards[("entity", "Tor's House-Roof")]["canvas"].event_generate(
+            "<Button-1>"
+        )
+        self._acceptance_screenshot("house-exterior")
         roof = self.window._encyclopedia_collection_rows["Tor's House-Roof"]
         self.assertEqual(set(roof["usage_contexts"].split(",")), {"Interior", "Exterior"})
 
@@ -3445,6 +3484,32 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.assertEqual(list(collection.get_children()).count("Tor's House-Roof"), 1)
         roof = self.window._encyclopedia_collection_rows["Tor's House-Roof"]
         self.assertEqual(set(roof["texture_roles"].split(",")), {"Roof", "Buildings"})
+        self.root.update()
+        self.window._gallery_cards[("entity", "Tor's House-Roof")]["canvas"].event_generate(
+            "<Button-1>"
+        )
+        self._acceptance_screenshot("farm-nested")
+
+        self.window.detail_vars["description"].set("Documented roof")
+        self.assertTrue(self.window.save_details())
+        self.assertEqual(database.get_texture("Tor's House-Roof")["description"], "Documented roof")
+        self.window.undo_catalog_change()
+        self.assertEqual(database.get_texture("Tor's House-Roof")["description"], "Roof")
+        self.window.redo_catalog_change()
+        self.assertEqual(database.get_texture("Tor's House-Roof")["description"], "Documented roof")
+        catalog_path = Path(self.temporary.name) / "synthetic.ps2tdb"
+        self.assertTrue(self.window._save_working_database(catalog_path))
+        with app.SQLiteCatalog(catalog_path) as reopened:
+            self.assertEqual(reopened.get_texture("Tor's House-Roof")["description"], "Documented roof")
+            manifest = Path(self.temporary.name) / "synthetic.json"
+            reopened.export_manifest(manifest)
+        self.assertNotIn(str(directory), manifest.read_text())
+        with app.SQLiteCatalog(Path(self.temporary.name) / "imported.ps2tdb") as imported:
+            imported.import_manifest(manifest)
+            self.assertEqual(imported.get_texture("Tor's House-Roof")["description"], "Documented roof")
+            self.assertEqual(
+                len(imported.texture_entities("Tor's House-Roof")), 3,
+            )
 
     def test_encyclopedia_texture_navigation_respects_cancelled_edits(self):
         database = self.window.sqlite_catalog
@@ -3506,6 +3571,8 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.assertEqual(self.window._encyclopedia_entity_id, entity)
 
     def test_entity_gallery_selects_shared_inspector_and_saves_next(self):
+        if os.environ.get("PS2TDB_ACCEPTANCE_GEOMETRY"):
+            self.root.geometry(os.environ["PS2TDB_ACCEPTANCE_GEOMETRY"] + "+0+0")
         database = self.window.sqlite_catalog
         directory = Path(self.temporary.name) / "entity-inspector"
         directory.mkdir()
@@ -3513,7 +3580,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         entity = database.create_entity("Spyro", "Character")
         for index, role in enumerate(("Body", "Head", "Wings")):
             path = directory / f"{index}.png"
-            write_test_png(path)
+            write_test_png(path, alpha=False)
             records.append(self.record(
                 id=f"spyro-{index}", file_name=path.name, path=str(path),
                 pcsx2_identifier=f"spyro-{index}", description=role, related=[],
@@ -3574,6 +3641,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         wrapper = dialog.winfo_children()[0]
         header = wrapper.grid_slaves(row=0, column=0)[0].cget("textvariable")
         self.assertIn("of 2", self.root.getvar(header))
+        self._acceptance_screenshot("multi-selection")
         dialog.destroy()
 
     def test_entity_navigation_preserves_or_resolves_unsaved_entity_edits(self):

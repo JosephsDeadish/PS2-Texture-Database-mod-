@@ -2554,7 +2554,10 @@ class TextureDatabaseApp:
             frame.grid_propagate(False)
             frame.configure(
                 width=card_width,
-                height=size + (194 if self.show_gallery_metadata else 96),
+                height=size + (
+                    194 if self.show_gallery_metadata else
+                    120 if context == "entity" else 96
+                ),
             )
             canvas_width, canvas_height = size + 24, size + 24
             image_canvas = tk.Canvas(
@@ -2617,7 +2620,7 @@ class TextureDatabaseApp:
                 frame, text=role_line, anchor="center", justify="center",
                 wraplength=size + 32, style="Gallery.TLabel",
             )
-            if self.show_gallery_metadata and role_line:
+            if (self.show_gallery_metadata or context == "entity") and role_line:
                 role_label.pack(fill="x")
             has_documentation = bool(
                 row.get("description")
@@ -3354,7 +3357,7 @@ class TextureDatabaseApp:
         self._set_preview_canvas_text(
             self._detail_preview_canvas, "Select a texture for a local preview."
         )
-        self.detail_canvas = tk.Canvas(details, width=390, highlightthickness=0)
+        self.detail_canvas = tk.Canvas(details, width=310, highlightthickness=0)
         detail_scroll = ttk.Scrollbar(details, orient="vertical", command=self.detail_canvas.yview)
         detail_scroll.pack(side="right", fill="y")
         self.detail_canvas.configure(yscrollcommand=detail_scroll.set)
@@ -3737,27 +3740,33 @@ class TextureDatabaseApp:
                 self.detail_role_picker = picker
             self._bind_copy_menu(picker, editable=name != "confirmation_status")
         documentation_actions = ttk.Frame(documentation)
-        documentation_actions.pack(fill="x", pady=(4, 0))
+        documentation_actions.pack(
+            fill="x", pady=(0, 6), before=documentation.winfo_children()[0],
+        )
+        primary_actions = ttk.Frame(documentation_actions)
+        primary_actions.pack(fill="x")
+        secondary_actions = ttk.Frame(documentation_actions)
+        secondary_actions.pack(fill="x", pady=(4, 0))
         self.save_detail_button = ttk.Button(
-            documentation_actions, text="Save documentation",
+            primary_actions, text="Save documentation",
             command=self.save_details,
         )
         self.save_detail_button.pack(side="left")
         self.save_detail_next_button = ttk.Button(
-            documentation_actions, text="Save and next →",
+            primary_actions, text="Save and next →",
             command=self._save_detail_and_next,
         )
         self.save_detail_next_button.pack(side="left", padx=5)
         self.discard_detail_button = ttk.Button(
-            documentation_actions, text="Discard changes",
+            secondary_actions, text="Discard changes",
             command=self._discard_detail_draft,
         )
         self.discard_detail_button.pack(side="left")
         self.more_documentation_button = ttk.Button(
-            documentation_actions, text="More fields / batch…",
+            secondary_actions, text="More fields / batch…",
             command=self.open_quick_documentation,
         )
-        self.more_documentation_button.pack(side="right")
+        self.more_documentation_button.pack(side="left", padx=(5, 0))
         self._detail_action_buttons = (
             self.save_detail_button, self.save_detail_next_button,
             self.discard_detail_button, self.more_documentation_button,
@@ -5803,6 +5812,13 @@ class TextureDatabaseApp:
             return
         self._encyclopedia_open_entity(self._encyclopedia_entities[selection[0]]["id"])
 
+    def _encyclopedia_sync_entity_selection(self, entity_id: str | None) -> None:
+        self._encyclopedia_list.selection_clear(0, "end")
+        for index, entity in enumerate(self._encyclopedia_entities):
+            if entity["id"] == entity_id:
+                self._encyclopedia_list.selection_set(index)
+                break
+
     def _encyclopedia_editor_state(self) -> tuple[str, ...]:
         return tuple(
             variable.get() for variable in (
@@ -5846,22 +5862,16 @@ class TextureDatabaseApp:
             and getattr(self, "_encyclopedia_inspector_active", False)
             and not self._confirm_detail_draft()
         ):
+            self._encyclopedia_sync_entity_selection(previous)
             return
         if confirm_editor_changes and not self._encyclopedia_confirm_editor_changes():
-            if previous is not None:
-                index = next(
-                    (i for i, item in enumerate(self._encyclopedia_entities)
-                     if item["id"] == previous),
-                    None,
-                )
-                if index is not None:
-                    self._encyclopedia_list.selection_clear(0, "end")
-                    self._encyclopedia_list.selection_set(index)
+            self._encyclopedia_sync_entity_selection(previous)
             return
         if remember and previous is not None and previous != entity_id:
             self._encyclopedia_navigation.append(previous)
             del self._encyclopedia_navigation[:-100]
         self._encyclopedia_entity_id = entity["id"]
+        self._encyclopedia_sync_entity_selection(entity["id"])
         self._encyclopedia_name.set(entity["name"])
         self._encyclopedia_type.set(entity["entity_type"])
         self._encyclopedia_description.set(entity["description"])
@@ -11685,8 +11695,8 @@ class TextureDatabaseApp:
         self._detail_id = None
         self._detail_baseline = None
         self.refresh()
-        if entry["id"] in self._current_main_visible_ids():
-            self._set_current_main_selection((entry["id"],))
+        if self.table.exists(entry["id"]):
+            self.table.selection_set(entry["id"])
             self.on_select()
         return True
 
