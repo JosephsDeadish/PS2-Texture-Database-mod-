@@ -16,6 +16,9 @@ separately.
 - Cover-result polling and PCSX2 cover-directory refresh callbacks are owned by
   the Tk root and are canceled when the application closes; the populated GUI
   acceptance tests no longer emit Tcl callback warnings.
+- File-recovery validation compares canonical paths while checking symlink
+  components under the matching lexical root, including Windows short-path
+  spellings.
 - SQLite is the authoritative catalog for release-aware texture and
   encyclopedia metadata. The repository documents transactional import/merge,
   paginated searches, revision history, and path-redacted portable manifests.
@@ -83,6 +86,11 @@ separately.
   builds are unsigned and may trigger operating-system first-run warnings.
 - A passing source test suite does not establish successful cross-platform
   packaging or packaged application behavior.
+- The first Windows/macOS build workflow run failed in platform tests before
+  package steps. Windows exposed short-path comparisons and assumptions about
+  operating-system error strings; macOS terminated during a GUI integration
+  test with a bus error. The cross-platform fixes are committed, but require a
+  fresh workflow run to verify them.
 
 ## Future enhancements
 
