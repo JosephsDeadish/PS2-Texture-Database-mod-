@@ -831,7 +831,9 @@ def run_ui_query_responsiveness(
     original_database = window.sqlite_catalog
     original_directory = window._sqlite_working_directory
     query_timings: list[dict[str, object]] = []
+    apply_timings: list[float] = []
     original_query_page = SQLiteCatalog.query_page
+    original_apply = window._apply_sqlite_refresh_result
 
     def wait_for_refresh(timeout: float = 30.0) -> None:
         deadline = time.monotonic() + timeout
@@ -867,6 +869,15 @@ def run_ui_query_responsiveness(
                 })
 
         SQLiteCatalog.query_page = timed_query
+
+        def timed_apply(*args: object, **kwargs: object) -> None:
+            started = time.perf_counter()
+            try:
+                original_apply(*args, **kwargs)
+            finally:
+                apply_timings.append(time.perf_counter() - started)
+
+        window._apply_sqlite_refresh_result = timed_apply
         window.refresh()
         wait_for_refresh()
 
@@ -887,6 +898,7 @@ def run_ui_query_responsiveness(
 
         def measure(name: str, prepare: Any) -> dict[str, object]:
             query_timings.clear()
+            apply_timings.clear()
             first_heartbeat = len(heartbeat_delays)
             rss_before = _current_rss_bytes() or 0
             started = time.perf_counter()
@@ -900,6 +912,7 @@ def run_ui_query_responsiveness(
                 "completion_seconds_including_debounce": time.perf_counter() - started,
                 "query_page_seconds": [item["seconds"] for item in query_timings],
                 "query_calls": len(query_timings),
+                "ui_result_application_seconds": apply_timings[:],
                 "visible_records": len(
                     window._gallery_visible_ids
                     if window.view_mode == "gallery"
