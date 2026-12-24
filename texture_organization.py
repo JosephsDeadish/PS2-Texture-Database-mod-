@@ -216,6 +216,16 @@ def _lexical_boundary(path: Path, real_root: Path) -> Path | None:
     return boundary if Path(os.path.realpath(boundary)) == real_root else None
 
 
+def _validated_path_within(path: str | Path, real_root: Path, message: str) -> Path:
+    lexical = Path(os.path.abspath(path))
+    resolved = Path(os.path.realpath(lexical))
+    boundary = _lexical_boundary(lexical, real_root)
+    if boundary is None:
+        raise OrganizationError(message)
+    _reject_symlink_components(lexical, boundary)
+    return resolved
+
+
 def _reject_symlink_components(path: Path, boundary: Path) -> None:
     if not _path_is_within(path, boundary):
         raise OrganizationError("A path escapes its approved directory.")
@@ -439,10 +449,9 @@ def _approved_source(
     root = next((root for root in roots if _path_is_within(resolved, root)), None)
     if root is None:
         raise OrganizationError("A source file is outside the approved source directories.")
-    lexical_root = _lexical_boundary(lexical, root)
-    if lexical_root is None:
-        raise OrganizationError("A source file is outside the approved source directories.")
-    _reject_symlink_components(lexical, lexical_root)
+    resolved = _validated_path_within(
+        lexical, root, "A source file is outside the approved source directories.",
+    )
     if require_file and not resolved.is_file():
         raise OrganizationError("A planned source file is no longer available.")
     return resolved
@@ -829,13 +838,10 @@ def recover_organization_operation(
         raise OrganizationError("This operation journal cannot be recovered.")
     root = _resolve_root(payload["destination_root"])
     journal_dir = root / ".texture-organization-operations"
-    path = Path(os.path.realpath(lexical_path))
-    if not _path_is_within(path, journal_dir):
-        raise OrganizationError("The operation journal is outside its destination directory.")
-    lexical_root = _lexical_boundary(lexical_path, journal_dir)
-    if lexical_root is None:
-        raise OrganizationError("The operation journal is outside its destination directory.")
-    _reject_symlink_components(lexical_path, lexical_root)
+    path = _validated_path_within(
+        lexical_path, journal_dir,
+        "The operation journal is outside its destination directory.",
+    )
     source_roots = tuple(
         _resolve_root(value) for value in payload.get("approved_source_roots", [])
     )
@@ -874,22 +880,23 @@ def recover_organization_operation(
         ):
             raise OrganizationError("The operation journal contains an invalid file state.")
         source = Path(row["source"])
-        destination = Path(row["destination"])
+        destination = _validated_path_within(
+            row["destination"], root,
+            "The journal destination escapes its approved directory.",
+        )
         digest = row.get("source_sha256")
         if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
             raise OrganizationError("The operation journal contains an invalid source hash.")
         if not row.get("same_path"):
             _approved_source(source, source_roots, require_file=False)
-        if not _path_is_within(destination, root):
-            raise OrganizationError("The journal destination escapes its approved directory.")
-        _reject_symlink_components(destination.parent, root)
         if destination.is_symlink():
             raise OrganizationError("A journal destination became a symbolic link.")
         backup = Path(row["backup"]) if row.get("backup") else None
         if backup is not None:
-            if not _path_is_within(backup, journal_dir):
-                raise OrganizationError("The recovery backup is outside the operation journal.")
-            _reject_symlink_components(backup, root)
+            backup = _validated_path_within(
+                backup, journal_dir,
+                "The recovery backup is outside the operation journal.",
+            )
             if (
                 not backup.is_file() or
                 (row.get("backup_sha256") and sha256_file(backup) != row["backup_sha256"])
@@ -897,9 +904,10 @@ def recover_organization_operation(
                 raise OrganizationError("The recovery backup is missing or changed.")
         temporary = Path(row["temporary_path"]) if row.get("temporary_path") else None
         if temporary is not None:
-            if not _path_is_within(temporary, root):
-                raise OrganizationError("The temporary file is outside the destination directory.")
-            _reject_symlink_components(temporary, root)
+            temporary = _validated_path_within(
+                temporary, root,
+                "The temporary file is outside the destination directory.",
+            )
         source_signature = None
         if action == "complete":
             if not destination.is_file() or sha256_file(destination) != digest:
