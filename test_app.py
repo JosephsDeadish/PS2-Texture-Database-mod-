@@ -1455,6 +1455,10 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             self.skipTest(f"Tk display is unavailable: {error}")
         self.addCleanup(self.root.destroy)
         self.window = TextureDatabaseApp(self.root)
+        self.window.view_mode = "table"
+        self.window._gallery_entity_view = False
+        self.window.gallery_button.configure(text="Gallery view")
+        self.window.refresh()
 
         def cleanup_working_database():
             self.window._stop_thumbnail_workers()
@@ -1555,6 +1559,29 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self._pump_until(lambda: self.window._sqlite_query_task is None)
         self.assertEqual(self.window.view_mode, "gallery")
         self.assertEqual(self.window.detail_vars["description"].get(), "Unsaved description")
+
+    def test_game_library_renders_release_cards_from_the_current_sqlite_page(self):
+        self.window.sqlite_catalog.import_records([
+            self.record(id="library-release-texture", related=[]),
+        ])
+
+        self.window.open_game_library()
+        self.root.update()
+
+        self.assertTrue(self.window._browsing_game_library)
+        cards = self.window._game_library_cards.winfo_children()
+        self.assertEqual(len(cards), 1)
+        self.assertTrue(
+            any(
+                child.winfo_class() == "TLabel"
+                and "GUI Test Game" in child.cget("text")
+                for child in cards[0].winfo_children()
+            )
+        )
+        self.assertIn("1 textures", [
+            child.cget("text") for child in cards[0].winfo_children()
+            if child.winfo_class() == "TLabel"
+        ])
 
     def test_save_is_responsive_retains_undo_and_detects_concurrent_changes(self):
         database = self.window.sqlite_catalog

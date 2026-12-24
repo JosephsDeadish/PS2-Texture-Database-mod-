@@ -529,6 +529,70 @@ def _appearance_config_path() -> Path:
     return _title_mapping_config_path().with_name("appearance.json")
 
 
+def _workspace_preferences_path() -> Path:
+    return _appearance_config_path().with_name("workspace-preferences.json")
+
+
+def _read_workspace_preferences() -> dict[str, Any]:
+    try:
+        payload = json.loads(_workspace_preferences_path().read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(payload, dict) or payload.get("version") != 1:
+        return {}
+    preferences: dict[str, Any] = {}
+    if type(payload.get("sidebar_visible")) is bool:
+        preferences["sidebar_visible"] = payload["sidebar_visible"]
+    if type(payload.get("inspector_visible")) is bool:
+        preferences["inspector_visible"] = payload["inspector_visible"]
+    if type(payload.get("show_gallery_metadata")) is bool:
+        preferences["show_gallery_metadata"] = payload["show_gallery_metadata"]
+    if payload.get("view_mode") in {"gallery", "table"}:
+        preferences["view_mode"] = payload["view_mode"]
+    if type(payload.get("thumbnail_size")) is int:
+        preferences["thumbnail_size"] = min(320, max(96, payload["thumbnail_size"]))
+    geometry = payload.get("window_geometry")
+    if (
+        isinstance(geometry, str)
+        and len(geometry) <= 64
+        and re.fullmatch(r"\d{3,5}x\d{3,5}[+-]\d{1,5}[+-]\d{1,5}", geometry)
+    ):
+        preferences["window_geometry"] = geometry
+    for key in ("sidebar_width", "inspector_width"):
+        value = payload.get(key)
+        if type(value) is int and 120 <= value <= 900:
+            preferences[key] = value
+    recent_games = payload.get("recent_games")
+    if isinstance(recent_games, list):
+        preferences["recent_games"] = [
+            {"id": item["id"], "title": item["title"], "serial": item["serial"]}
+            for item in recent_games[:5]
+            if isinstance(item, dict)
+            and all(isinstance(item.get(key), str) for key in ("id", "title", "serial"))
+            and all("\x00" not in item[key] for key in ("id", "title", "serial"))
+        ]
+    return preferences
+
+
+def _write_workspace_preferences(preferences: dict[str, Any]) -> None:
+    path = _workspace_preferences_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent,
+    )
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump({"version": 1, **preferences}, stream, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+
+
 def _read_recovery_root_index(filename: str | Path) -> list[dict[str, str]]:
     try:
         payload = json.loads(Path(filename).read_text(encoding="utf-8"))
@@ -1461,8 +1525,22 @@ class TextureDatabaseApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("PS2 Texture Database")
-        self.root.geometry("1120x700")
-        self.root.minsize(860, 520)
+        self._workspace_preferences = _read_workspace_preferences()
+        self._recent_games = self._workspace_preferences.get("recent_games", [])
+        screen_width = max(1, root.winfo_screenwidth())
+        screen_height = max(1, root.winfo_screenheight())
+        root.minsize(min(860, screen_width), min(520, screen_height))
+        geometry = self._workspace_preferences.get("window_geometry", "1280x760+40+40")
+        match = re.fullmatch(r"(\d+)x(\d+)([+-]\d+)([+-]\d+)", geometry)
+        if match:
+            width = min(max(int(match.group(1)), min(860, screen_width)), screen_width)
+            height = min(max(int(match.group(2)), min(520, screen_height)), screen_height)
+            x = min(max(int(match.group(3)), 0), max(0, screen_width - width))
+            y = min(max(int(match.group(4)), 0), max(0, screen_height - height))
+            geometry = f"{width}x{height}+{x}+{y}"
+        else:
+            geometry = f"{min(1280, screen_width)}x{min(760, screen_height)}+0+0"
+        self.root.geometry(geometry)
         icon_path = Path(__file__).resolve().parent / "assets" / "panda-icon.png"
         if icon_path.is_file():
             try:
@@ -1488,8 +1566,17 @@ class TextureDatabaseApp:
         self._sqlite_redo_history: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = []
         self._selected_texture_ids: set[str] = set()
         self._select_all_matching = False
-        self.view_mode = "table"
-        self.thumbnail_size = 144
+        self.view_mode = self._workspace_preferences.get("view_mode", "gallery")
+        self.thumbnail_size = self._workspace_preferences.get("thumbnail_size", 144)
+        self.show_gallery_metadata = self._workspace_preferences.get(
+            "show_gallery_metadata", False
+        )
+        self._workspace_sidebar_visible = self._workspace_preferences.get(
+            "sidebar_visible", True
+        )
+        self._workspace_inspector_visible = self._workspace_preferences.get(
+            "inspector_visible", True
+        )
         self._gallery_visible_ids: list[str] = []
         self._gallery_selection: set[str] = set()
         self._gallery_last_selected_id: str | None = None
@@ -1516,7 +1603,7 @@ class TextureDatabaseApp:
         self._gallery_entries: dict[str, dict[str, dict[str, Any]]] = {
             "main": {}, "entity": {}, "coverage": {},
         }
-        self._gallery_entity_view = False
+        self._gallery_entity_view = self.view_mode == "gallery"
         self._sqlite_game_filters: dict[str, tuple[str, str]] = {}
         self._sqlite_release_filters: dict[str, str] = {}
         self._unclassified_only = False
@@ -2200,9 +2287,6 @@ class TextureDatabaseApp:
                 image=image, tags=("preview-content",),
             )
             card["image"] = image
-            card["status"].configure(
-                text="Transparent preview" if metadata["alpha"] is True else "Preview ready"
-            )
         self._thumbnail_poll_after = _schedule_owned_callback(
             self.root, 60, self._poll_thumbnail_results
         )
@@ -2417,12 +2501,12 @@ class TextureDatabaseApp:
             self._thumbnail_pending[context].discard(texture_id)
             self._set_gallery_placeholder(card, "Preview queue is full; change page to retry.")
 
-    @staticmethod
-    def _set_gallery_placeholder(card: dict[str, Any], text: str) -> None:
+    def _set_gallery_placeholder(self, card: dict[str, Any], text: str) -> None:
         card["canvas"].delete("preview-content")
         card["canvas"].create_text(
             card["canvas_width"] // 2, card["canvas_height"] // 2,
             text=text, width=card["canvas_width"] - 12, justify="center",
+            fill="#d0d7e2" if self.dark_mode.get() else "#586579",
             tags=("preview-content",),
         )
         card["image"] = None
@@ -2465,7 +2549,10 @@ class TextureDatabaseApp:
                 padx=4, pady=4, sticky="n",
             )
             frame.grid_propagate(False)
-            frame.configure(width=card_width, height=size + 160)
+            frame.configure(
+                width=card_width,
+                height=size + (194 if self.show_gallery_metadata else 96),
+            )
             canvas_width, canvas_height = size + 24, size + 24
             image_canvas = tk.Canvas(
                 frame, width=canvas_width, height=canvas_height,
@@ -2482,13 +2569,15 @@ class TextureDatabaseApp:
             name_label = ttk.Label(
                 frame, text=title, width=max(16, (size + 32) // 7),
                 anchor="center", justify="center", wraplength=size + 32,
+                style="Gallery.TLabel",
             )
             name_label.pack(fill="x")
             file_label = ttk.Label(
                 frame, text=str(row.get("file_name") or ""), anchor="center",
-                justify="center", wraplength=size + 32,
+                justify="center", wraplength=size + 32, style="Gallery.TLabel",
             )
-            file_label.pack(fill="x")
+            if self.show_gallery_metadata:
+                file_label.pack(fill="x")
             width, height = row.get("width"), row.get("height")
             dimension_label = f"{width}×{height}" if width and height else "Unknown dimensions"
             alpha_label = (
@@ -2505,8 +2594,10 @@ class TextureDatabaseApp:
             info = ttk.Label(
                 frame, text=f"{dimension_label} · {alpha_label}\n{source_label}",
                 anchor="center", justify="center", wraplength=size + 32,
+                style="Gallery.TLabel",
             )
-            info.pack(fill="x")
+            if self.show_gallery_metadata:
+                info.pack(fill="x")
             summary = row.get("texture_roles") or usage_summaries.get(
                 texture_id, {}
             ).get("roles", "")
@@ -2521,16 +2612,32 @@ class TextureDatabaseApp:
                 role_line = " · ".join(filter(None, (summary, usages))) or "No role or usage recorded"
             role_label = ttk.Label(
                 frame, text=role_line, anchor="center", justify="center",
-                wraplength=size + 32,
+                wraplength=size + 32, style="Gallery.TLabel",
             )
-            role_label.pack(fill="x")
-            status = ttk.Label(frame, text="", anchor="center", justify="center", wraplength=size + 32)
-            status.pack(fill="x", pady=(2, 0))
+            if self.show_gallery_metadata and role_line:
+                role_label.pack(fill="x")
+            has_documentation = bool(
+                row.get("description")
+                or row.get("tags")
+                or row.get("texture_roles")
+                or row.get("usage_contexts")
+                or row.get("display_name")
+            )
+            has_local_file = Path(str(row.get("path") or "")).is_file()
+            status_text = "Documented" if has_documentation else "Needs documentation"
+            status_text += "  ·  Local" if has_local_file else "  ·  Missing"
+            status = ttk.Label(
+                frame, text=status_text, anchor="center", justify="center",
+                wraplength=size + 32, style="Gallery.TLabel",
+            )
+            status.pack(fill="x", pady=(3, 0))
             card["status"] = status
             card["role"] = role_label
             self._gallery_cards[(context, texture_id)] = card
             self._style_gallery_card(card, texture_id in chosen)
-            for widget in (frame, image_canvas, name_label, file_label, info, role_label, status):
+            for widget in (
+                frame, image_canvas, name_label, file_label, info, role_label, status,
+            ):
                 widget.bind(
                     "<Button-1>",
                     lambda event, item=texture_id, view=context: self._gallery_card_click(
@@ -2581,9 +2688,9 @@ class TextureDatabaseApp:
                 )
 
     def _draw_gallery_checkerboard(self, card: dict[str, Any]) -> None:
-        background = "#30363f" if self.dark_mode.get() else "#f2f3f5"
-        color_a = "#555b64" if self.dark_mode.get() else "#e2e4e7"
-        color_b = "#414750" if self.dark_mode.get() else "#f7f8f9"
+        background = "#202733" if self.dark_mode.get() else "#f5f7fb"
+        color_a = "#303b49" if self.dark_mode.get() else "#e8edf4"
+        color_b = "#252f3c" if self.dark_mode.get() else "#f0f3f8"
         canvas = card["canvas"]
         canvas.configure(background=background)
         canvas.delete("checkerboard")
@@ -2600,10 +2707,12 @@ class TextureDatabaseApp:
     def _style_gallery_card(self, card: dict[str, Any], selected: bool) -> None:
         dark = self.dark_mode.get()
         card["frame"].configure(
-            background=("#3d5874" if selected else ("#30363f" if dark else "#ffffff")),
-            highlightthickness=1,
-            highlightbackground=("#88b8e8" if selected else ("#454c55" if dark else "#c5c8cc")),
-            highlightcolor=("#88b8e8" if selected else ("#454c55" if dark else "#c5c8cc")),
+            background="#202733" if dark else "#ffffff",
+            highlightthickness=2 if selected else 0,
+            highlightbackground="#719ed3" if selected else
+            ("#303b49" if dark else "#e6eaf0"),
+            highlightcolor="#719ed3" if selected else
+            ("#303b49" if dark else "#e6eaf0"),
         )
 
     def _gallery_card_click(self, context: str, texture_id: str, event: Any) -> None:
@@ -2732,22 +2841,45 @@ class TextureDatabaseApp:
             self.table.selection_remove(*self.table.selection())
             if selected:
                 self.table.selection_set(*selected)
-        self.view_mode = "gallery" if self.view_mode == "table" else "table"
+        self.view_mode = "table" if self.view_mode == "gallery" else "gallery"
+        self._gallery_entity_view = self.view_mode == "gallery"
         self.gallery_button.configure(
             text="Table view" if self.view_mode == "gallery" else "Gallery view"
         )
         self.current_page = 1
+        self._save_workspace_preferences()
         self.refresh()
 
-    def _change_thumbnail_size(self, _event: Any = None) -> None:
+    def _change_thumbnail_size(self, value: Any = None) -> None:
         try:
-            size = int(self.thumbnail_size_picker.get())
-        except ValueError:
+            requested = float(
+                self.thumbnail_size_picker.get() if value is None else value
+            )
+        except (TypeError, ValueError, tk.TclError):
             return
-        if size not in THUMBNAIL_SIZE_OPTIONS or size == self.thumbnail_size:
+        size = min(THUMBNAIL_SIZE_OPTIONS, key=lambda option: abs(option - requested))
+        self.thumbnail_size_value.set(f"{size}px")
+        if size == self.thumbnail_size:
+            return
+        pending = getattr(self, "_thumbnail_size_after", None)
+        if pending is not None:
+            try:
+                self.root.after_cancel(pending)
+            except tk.TclError:
+                pass
+        self._pending_thumbnail_size = size
+        self._thumbnail_size_after = self.root.after(
+            180, self._apply_thumbnail_size_change,
+        )
+
+    def _apply_thumbnail_size_change(self) -> None:
+        self._thumbnail_size_after = None
+        size = getattr(self, "_pending_thumbnail_size", self.thumbnail_size)
+        if size == self.thumbnail_size:
             return
         self.thumbnail_size = size
         self._thumbnail_cache.clear()
+        self._save_workspace_preferences()
         if self.view_mode == "gallery":
             self.refresh()
         if self._gallery_entity_view and getattr(self, "_encyclopedia_entity_id", None):
@@ -2876,91 +3008,39 @@ class TextureDatabaseApp:
 
         toolbar = ttk.Frame(self.root, padding=(10, 10, 10, 4))
         toolbar.pack(fill="x")
-        self.scan_button = ttk.Button(toolbar, text="Scan folder…", command=self.scan_folder)
-        self.scan_button.pack(side="left")
-        self.cancel_scan_button = ttk.Button(
-            toolbar, text="Cancel scan", command=self.cancel_scan, state="disabled"
+        self.navigation_toggle_button = ttk.Button(
+            toolbar, text="☰", width=3, command=self._toggle_workspace_sidebar,
         )
-        self.cancel_scan_button.pack(side="left", padx=(6, 0))
-        self._attach_tooltip(
-            self.cancel_scan_button,
-            "Stop the active scan; partial results will not be added.",
+        self.navigation_toggle_button.pack(side="left", padx=(0, 6))
+        self._workspace_history: list[
+            tuple[str, Callable[[], None], dict[str, Any]]
+        ] = []
+        self._workspace_forward_history: list[
+            tuple[str, Callable[[], None], dict[str, Any]]
+        ] = []
+        self._workspace_current: tuple[
+            str, Callable[[], None], dict[str, Any]
+        ] | None = None
+        self._workspace_navigating = False
+        self.workspace_back_button = ttk.Button(
+            toolbar, text="←", width=3, command=self._workspace_back,
         )
-        self.scan_progress = ttk.Progressbar(toolbar, mode="indeterminate", length=90)
-        self.scan_progress.pack(side="left", padx=(8, 6))
-        self._attach_tooltip(
-            self.scan_progress,
-            "Shows activity while scanning; the status bar reports files processed.",
+        self.workspace_back_button.pack(side="left")
+        self.workspace_forward_button = ttk.Button(
+            toolbar, text="→", width=3, command=self._workspace_forward,
         )
-        browse_menu = tk.Menu(self.root, tearoff=False)
-        browse_menu.add_command(label="Add texture file…", command=self.add_file)
-        browse_menu.add_command(label="Create virtual folder…", command=self.create_folder)
-        browse_menu.add_separator()
-        browse_menu.add_command(label="Game library", command=self.open_game_library)
-        browse_menu.add_command(label="Explore game", command=self.open_encyclopedia)
-        browse_menu.add_command(label="All textures", command=self._show_texture_workspace)
-        browse_menu.add_command(label="Collections", command=self.open_collections)
-        browse_menu.add_command(
-            label="Organize textures…", command=self.open_organization_workspace,
-        )
-        browse_menu.add_command(
-            label="Live PCSX2 monitoring…", command=self.open_monitoring_workspace,
-        )
-        browse_menu.add_command(
-            label="Replacement coverage…", command=self.open_texture_coverage,
-        )
-        browse_menu.add_command(label="Documentation review queue", command=self.open_unclassified)
-        browse_menu.add_separator()
-        browse_menu.add_command(
-            label="Reverse image search…", command=self.open_reverse_image_search
-        )
-        browse_menu.add_command(
-            label="Generate missing fingerprints…",
-            command=self.generate_missing_fingerprints,
-        )
-        browse_menu.add_separator()
-        browse_menu.add_command(
-            label="Community databases", command=self.open_community_databases
-        )
-        browse_button = ttk.Menubutton(toolbar, text="Browse ▾", menu=browse_menu)
-        browse_button.pack(side="left", padx=(6, 0))
-        self._attach_tooltip(
-            browse_button, "Open the game library, texture collections, and community tools."
-        )
-        self.quick_document_button = ttk.Button(
-            toolbar, text="Quick document…", command=self.open_quick_documentation
-        )
-        self.quick_document_button.pack(side="left", padx=(6, 0))
-        self._attach_tooltip(
-            self.quick_document_button,
-            "Document the selected texture(s): name, description, categories, entities, roles, tags and folders. Ctrl+D.",
-        )
-        self.gallery_button = ttk.Button(
-            toolbar, text="Gallery view", command=self._toggle_gallery_view
-        )
-        self.gallery_button.pack(side="left", padx=(8, 0))
-        self._attach_tooltip(
-            self.gallery_button,
-            "Switch between the advanced texture table and a local-preview gallery.",
-        )
-        ttk.Label(toolbar, text="Thumbnail").pack(side="left", padx=(8, 3))
-        self.thumbnail_size_picker = ttk.Combobox(
-            toolbar, state="readonly", width=5,
-            values=[str(size) for size in THUMBNAIL_SIZE_OPTIONS],
-        )
-        self.thumbnail_size_picker.set(str(self.thumbnail_size))
-        self.thumbnail_size_picker.pack(side="left")
-        self.thumbnail_size_picker.bind(
-            "<<ComboboxSelected>>", self._change_thumbnail_size
-        )
-        self._attach_tooltip(
-            self.thumbnail_size_picker,
-            "Choose the maximum gallery thumbnail size in pixels.",
-        )
-        self.inspector_toggle_button = ttk.Button(
-            toolbar, text="Hide inspector", command=self._toggle_workspace_inspector,
-        )
-        self.inspector_toggle_button.pack(side="left", padx=(8, 0))
+        self.workspace_forward_button.pack(side="left", padx=(4, 12))
+        ttk.Button(
+            toolbar, text="Home",
+            command=lambda: self._workspace_navigate(
+                self._open_workspace_overview, "Overview"
+            ),
+        ).pack(side="left", padx=(0, 10))
+        self.workspace_title = tk.StringVar(value="Overview")
+        ttk.Label(
+            toolbar, textvariable=self.workspace_title,
+            style="WorkspaceTitle.TLabel",
+        ).pack(side="left", fill="x", expand=True)
         self.theme_button = ttk.Button(toolbar, command=self.toggle_theme)
         self.theme_button.pack(side="right")
         self._update_theme_button()
@@ -2968,9 +3048,7 @@ class TextureDatabaseApp:
 
         catalog_searchbar = ttk.Frame(self.root, padding=(10, 4))
         catalog_searchbar.pack(fill="x")
-        ttk.Label(
-            catalog_searchbar, text="Search catalog", font=("TkDefaultFont", 11, "bold")
-        ).pack(side="left")
+        ttk.Label(catalog_searchbar, text="Global search").pack(side="left")
         self.universal_search_var = tk.StringVar()
         universal_search = ttk.Entry(
             catalog_searchbar, textvariable=self.universal_search_var,
@@ -2980,8 +3058,8 @@ class TextureDatabaseApp:
         self._bind_copy_menu(universal_search, editable=True)
         self._attach_tooltip(
             universal_search,
-            "Search games, releases, entities, textures, tags, categories, roles, hashes, "
-            "and PCSX2 identifiers.",
+            "Search across games, releases, entities, textures, tags, categories, roles, "
+            "hashes, and PCSX2 identifiers.",
         )
         ttk.Button(
             catalog_searchbar, text="Search", command=self.run_universal_search,
@@ -2989,6 +3067,84 @@ class TextureDatabaseApp:
         ttk.Button(
             catalog_searchbar, text="Clear", command=self.clear_universal_search,
         ).pack(side="left", padx=(5, 0))
+
+        self._texture_actions_frame = ttk.Frame(self.root, padding=(10, 4))
+        self.scan_button = ttk.Button(
+            self._texture_actions_frame, text="Scan folder…", command=self.scan_folder,
+        )
+        self.scan_button.pack(side="left")
+        self.cancel_scan_button = ttk.Button(
+            self._texture_actions_frame, text="Cancel", command=self.cancel_scan,
+            state="disabled",
+        )
+        self.cancel_scan_button.pack(side="left", padx=(4, 0))
+        self._attach_tooltip(
+            self.cancel_scan_button,
+            "Stop the active scan; partial results will not be added.",
+        )
+        self.scan_progress = ttk.Progressbar(
+            self._texture_actions_frame, mode="indeterminate", length=72,
+        )
+        self.scan_progress.pack(side="left", padx=(8, 6))
+        self._attach_tooltip(
+            self.scan_progress,
+            "Shows activity while scanning; the status bar reports files processed.",
+        )
+        self.quick_document_button = ttk.Button(
+            self._texture_actions_frame, text="Document selection",
+            command=self.open_quick_documentation,
+        )
+        self.quick_document_button.pack(side="left", padx=(12, 0))
+        self._attach_tooltip(
+            self.quick_document_button,
+            "Document the selected texture(s): name, description, categories, entities, roles, tags and folders. Ctrl+D.",
+        )
+        self.gallery_button = ttk.Button(
+            self._texture_actions_frame,
+            text="Table view" if self.view_mode == "gallery" else "Gallery view",
+            command=self._toggle_gallery_view,
+        )
+        self.gallery_button.pack(side="left", padx=(8, 0))
+        self._attach_tooltip(
+            self.gallery_button,
+            "Switch between the advanced texture table and a local-preview gallery.",
+        )
+        self.gallery_metadata_var = tk.BooleanVar(value=self.show_gallery_metadata)
+        self.gallery_metadata_check = ttk.Checkbutton(
+            self._texture_actions_frame, text="Show details",
+            variable=self.gallery_metadata_var, command=self._toggle_gallery_metadata,
+        )
+        self.gallery_metadata_check.pack(side="left", padx=(8, 2))
+        ttk.Label(self._texture_actions_frame, text="Thumbnail").pack(
+            side="left", padx=(8, 3),
+        )
+        self.thumbnail_size_value = tk.StringVar(value=f"{self.thumbnail_size}px")
+        self.thumbnail_size_picker = ttk.Scale(
+            self._texture_actions_frame,
+            from_=min(THUMBNAIL_SIZE_OPTIONS),
+            to=max(THUMBNAIL_SIZE_OPTIONS),
+            command=self._change_thumbnail_size,
+            length=104,
+        )
+        self.thumbnail_size_picker.set(self.thumbnail_size)
+        self.thumbnail_size_picker.pack(side="left")
+        ttk.Label(
+            self._texture_actions_frame, textvariable=self.thumbnail_size_value,
+        ).pack(side="left", padx=(2, 0))
+        self._attach_tooltip(
+            self.thumbnail_size_picker,
+            "Choose the maximum gallery thumbnail size in pixels.",
+        )
+        self.inspector_toggle_button = ttk.Button(
+            self._texture_actions_frame, text="Hide inspector",
+            command=self._toggle_workspace_inspector,
+        )
+        self.inspector_toggle_button.pack(side="left", padx=(8, 0))
+        self._texture_actions_frame.pack(fill="x")
+        self._attach_tooltip(
+            self.gallery_metadata_check,
+            "Show filenames, dimensions, image characteristics, and usage metadata.",
+        )
 
         self._workspace_sidebar = ttk.Frame(self.root, padding=(8, 8), style="Sidebar.TFrame")
         self._workspace_sidebar.pack(side="left", fill="y")
@@ -3001,6 +3157,7 @@ class TextureDatabaseApp:
         ttk.Label(
             self._sidebar_contents, text="EXPLORE", style="SidebarHeading.TLabel"
         ).pack(anchor="w", pady=(2, 4))
+        self._workspace_nav_buttons: dict[str, ttk.Button] = {}
         for label, command in (
             ("Overview", self._open_workspace_overview),
             ("Game library", self.open_game_library),
@@ -3010,12 +3167,14 @@ class TextureDatabaseApp:
             ("Collections", self.open_collections),
             ("Review queue", self.open_unclassified),
         ):
-            ttk.Button(
-                self._sidebar_contents, text=label,
-                command=lambda action=command: self._workspace_navigate(action),
-            ).pack(
-                fill="x", pady=1
+            button = ttk.Button(
+                self._sidebar_contents, text=label, style="Nav.TButton",
+                command=lambda action=command, name=label: self._workspace_navigate(
+                    action, name
+                ),
             )
+            button.pack(fill="x", pady=1)
+            self._workspace_nav_buttons[label] = button
         ttk.Label(
             self._sidebar_contents, text="TOOLS", style="SidebarHeading.TLabel"
         ).pack(anchor="w", pady=(10, 4))
@@ -3035,6 +3194,7 @@ class TextureDatabaseApp:
                 ("Restore backup…", self.restore_backup),
                 ("Check catalog integrity…", self.check_database_integrity),
                 ("Switch theme", self.toggle_theme),
+                ("Reset workspace layout", self.reset_workspace_layout),
                 ("Support the creator", self.support_creator),
             )),
         ):
@@ -3045,20 +3205,42 @@ class TextureDatabaseApp:
                 fill="x", pady=1
             )
 
-        scan_options = ttk.Frame(self.root, padding=(10, 0, 10, 4))
-        scan_options.pack(fill="x")
-        ttk.Label(scan_options, text="Scan options:").pack(side="left")
+        self._workspace_sidebar_width = self._workspace_preferences.get(
+            "sidebar_width", 176
+        )
+        self._workspace_sidebar.configure(width=self._workspace_sidebar_width)
+        self._workspace_sidebar.pack_propagate(False)
+        self._sidebar_resize_handle = tk.Frame(
+            self.root, width=4, cursor="sb_h_double_arrow",
+            background="#364252" if self.dark_mode.get() else "#dce2eb",
+        )
+        self._sidebar_resize_handle.pack(side="left", fill="y")
+        self._sidebar_resize_handle.bind("<ButtonPress-1>", self._start_sidebar_resize)
+        self._sidebar_resize_handle.bind("<B1-Motion>", self._resize_sidebar)
+        self._sidebar_resize_handle.bind("<ButtonRelease-1>", self._finish_sidebar_resize)
+        if not self._workspace_sidebar_visible:
+            self._sidebar_contents.pack_forget()
+            self._workspace_sidebar.pack_forget()
+            self._sidebar_resize_handle.pack_forget()
+            self.navigation_toggle_button.configure(text="☰")
+
+        ttk.Label(
+            self._texture_actions_frame, text="Scan options:",
+        ).pack(side="left", padx=(10, 2))
         self.include_replacements = tk.BooleanVar(value=False)
         replacements = ttk.Checkbutton(
-            scan_options, text="Include replacements", variable=self.include_replacements
+            self._texture_actions_frame, text="Replacements",
+            variable=self.include_replacements,
         )
-        replacements.pack(side="left", padx=(8, 2))
+        replacements.pack(side="left", padx=(2, 2))
         self._attach_tooltip(
             replacements, "Include replacement folders unless Dumps only is checked."
         )
         self.dumps_only = tk.BooleanVar(value=False)
-        dumps_only = ttk.Checkbutton(scan_options, text="Dumps only", variable=self.dumps_only)
-        dumps_only.pack(side="left", padx=(8, 2))
+        dumps_only = ttk.Checkbutton(
+            self._texture_actions_frame, text="Dumps only", variable=self.dumps_only,
+        )
+        dumps_only.pack(side="left", padx=(2, 2))
         self._attach_tooltip(
             dumps_only,
             "Scan only recognized dump/organized folders. Overrides Include replacements.",
@@ -3133,7 +3315,27 @@ class TextureDatabaseApp:
         pane.add(details, weight=1)
         self._workspace_pane = pane
         self._workspace_inspector = details
-        self._workspace_inspector_visible = True
+        if not self._workspace_inspector_visible:
+            pane.forget(details)
+            self.inspector_toggle_button.configure(text="Show inspector")
+        preview_header = ttk.Frame(details, padding=(10, 8, 10, 2))
+        preview_header.pack(fill="x")
+        ttk.Label(
+            preview_header, text="Texture inspector",
+            font=("TkDefaultFont", 14, "bold"),
+        ).pack(anchor="w", pady=(0, 6))
+        self._detail_preview_canvas = tk.Canvas(
+            preview_header, height=132, highlightthickness=0, borderwidth=0,
+        )
+        self._detail_preview_canvas.pack(fill="x")
+        self._detail_preview_canvas.bind(
+            "<Configure>",
+            lambda event: self._preview_canvas_resized(event, "main-detail"),
+        )
+        self._detail_preview_image = None
+        self._set_preview_canvas_text(
+            self._detail_preview_canvas, "Select a texture for a local preview."
+        )
         self.detail_canvas = tk.Canvas(details, width=390, highlightthickness=0)
         detail_scroll = ttk.Scrollbar(details, orient="vertical", command=self.detail_canvas.yview)
         detail_scroll.pack(side="right", fill="y")
@@ -3147,6 +3349,19 @@ class TextureDatabaseApp:
         right.bind("<Configure>", lambda e: self.detail_canvas.configure(
             scrollregion=self.detail_canvas.bbox("all")
         ))
+        self.detail_tabs = ttk.Notebook(right)
+        self.detail_tabs.pack(fill="both", expand=True)
+        self.detail_overview_tab = ttk.Frame(self.detail_tabs, padding=10)
+        self.detail_edit_tab = ttk.Frame(self.detail_tabs, padding=10)
+        self.detail_versions_tab = ttk.Frame(self.detail_tabs, padding=10)
+        self.detail_advanced_tab = ttk.Frame(self.detail_tabs, padding=10)
+        for tab, title in (
+            (self.detail_overview_tab, "Details"),
+            (self.detail_edit_tab, "Edit"),
+            (self.detail_versions_tab, "Versions"),
+            (self.detail_advanced_tab, "Advanced"),
+        ):
+            self.detail_tabs.add(tab, text=title)
         columns = ("game", "file", "size", "alpha", "file_status", "folder")
         self.column_labels = {
             "game": "Game",
@@ -3268,20 +3483,7 @@ class TextureDatabaseApp:
         self.next_page_button.pack(side="right")
         self._attach_tooltip(self.next_page_button, "Show the next page of textures.")
 
-        ttk.Label(right, text="Texture details", font=("TkDefaultFont", 14, "bold")).pack(anchor="w", pady=(0, 8))
-        self._detail_preview_canvas = tk.Canvas(
-            right, height=150, highlightthickness=0, borderwidth=0,
-        )
-        self._detail_preview_canvas.pack(fill="x", pady=(0, 8))
-        self._detail_preview_canvas.bind(
-            "<Configure>",
-            lambda event: self._preview_canvas_resized(event, "main-detail"),
-        )
-        self._detail_preview_image = None
-        self._set_preview_canvas_text(
-            self._detail_preview_canvas, "Select a texture for a local preview."
-        )
-        inspection_controls = ttk.Frame(right)
+        inspection_controls = ttk.Frame(self.detail_overview_tab)
         inspection_controls.pack(fill="x", pady=(0, 8))
         ttk.Button(
             inspection_controls, text="Inspect image", command=self.show_texture_inspector,
@@ -3289,7 +3491,9 @@ class TextureDatabaseApp:
         ttk.Button(
             inspection_controls, text="Atlas regions", command=self.show_atlas_annotations,
         ).pack(side="left", padx=(6, 0))
-        classification = ttk.LabelFrame(right, text="Classification and usage", padding=6)
+        classification = ttk.LabelFrame(
+            self.detail_overview_tab, text="Classification and usage", padding=6,
+        )
         classification.pack(fill="x", pady=(0, 8))
         self._detail_classification = tk.StringVar(value="No categories or entity associations.")
         classification_label = ttk.Label(
@@ -3316,10 +3520,14 @@ class TextureDatabaseApp:
         self.detail_entries: dict[str, ttk.Entry] = {}
         self._advanced_details_visible = False
         self._advanced_details_button = ttk.Button(
-            right, text="Show advanced identifiers ▸", command=self._toggle_advanced_details
+            self.detail_advanced_tab, text="Show advanced identifiers ▸",
+            command=self._toggle_advanced_details,
         )
         self._advanced_details_button.pack(anchor="w", pady=(0, 6))
-        reference = ttk.LabelFrame(right, text="Texture identifiers · right-click to copy", padding=8)
+        reference = ttk.LabelFrame(
+            self.detail_advanced_tab, text="Texture identifiers · right-click to copy",
+            padding=8,
+        )
         self._advanced_details_frame = reference
         reference.columnconfigure(1, weight=1)
         for row, (name, label) in enumerate((
@@ -3359,22 +3567,32 @@ class TextureDatabaseApp:
                 f"Select and copy the {label.lower()}."
             )
             self._attach_tooltip(value, tooltip)
-        ttk.Label(right, text="Quick folder assignment").pack(anchor="w")
-        self.folder_picker = ttk.Combobox(right, state="readonly", width=34)
+        ttk.Label(self.detail_edit_tab, text="Quick folder assignment").pack(anchor="w")
+        self.folder_picker = ttk.Combobox(
+            self.detail_edit_tab, state="readonly", width=34,
+        )
         self.folder_picker.pack(fill="x", pady=(2, 8))
         self.folder_picker.bind("<<ComboboxSelected>>", self.assign_selected_folder)
         self._bind_copy_menu(self.folder_picker)
-        self.path_label = ttk.Label(right, text="Select a texture to edit its details.", wraplength=340)
+        self.path_label = ttk.Label(
+            self.detail_versions_tab,
+            text="Select a texture to inspect local file information.",
+            wraplength=340,
+        )
         self.path_label.pack(fill="x", pady=(0, 10))
         self._bind_copy_menu(self.path_label)
         self._attach_tooltip(self.path_label, "Source file path. Right-click to copy.")
-        self.file_status = ttk.Label(right, text="")
+        self.file_status = ttk.Label(self.detail_versions_tab, text="")
         self.file_status.pack(anchor="w", pady=(0, 6))
-        relink = ttk.Button(right, text="Relink / locate file…", command=self.relink_file)
+        relink = ttk.Button(
+            self.detail_versions_tab, text="Relink / locate file…",
+            command=self.relink_file,
+        )
         relink.pack(anchor="w", pady=(0, 10))
         self._attach_tooltip(relink, "Choose the current source file for this database record.")
         versions_button = ttk.Button(
-            right, text="Local file versions…", command=self.show_local_file_versions
+            self.detail_versions_tab, text="Local file versions…",
+            command=self.show_local_file_versions,
         )
         versions_button.pack(anchor="w", pady=(0, 10))
         self._attach_tooltip(
@@ -3387,39 +3605,49 @@ class TextureDatabaseApp:
             ("description", "Display name / description"),
             ("tags", "Search tags (comma separated)"), ("folder", "Database subfolder"),
         ):
-            ttk.Label(right, text=label).pack(anchor="w")
-            entry = ttk.Entry(right, textvariable=self.detail_vars[name])
+            ttk.Label(self.detail_edit_tab, text=label).pack(anchor="w")
+            entry = ttk.Entry(self.detail_edit_tab, textvariable=self.detail_vars[name])
             entry.pack(fill="x", pady=(2, 8))
             self.detail_entries[name] = entry
             self._bind_copy_menu(entry, editable=True)
             self._attach_tooltip(entry, f"Edit {label.lower()}. Right-click for copy and paste options.")
-        ttk.Label(right, text="Observed in-game alpha behavior").pack(anchor="w")
+        ttk.Label(
+            self.detail_edit_tab, text="Observed in-game alpha behavior",
+        ).pack(anchor="w")
         behavior = ttk.Combobox(
-            right, textvariable=self.detail_vars["alpha_behavior"],
+            self.detail_edit_tab, textvariable=self.detail_vars["alpha_behavior"],
             values=ALPHA_BEHAVIOR_OPTIONS,
         )
         behavior.pack(fill="x", pady=(2, 4))
         self._bind_copy_menu(behavior, editable=True)
         self._attach_tooltip(behavior, "Describe how the game renders this texture's alpha channel.")
         ttk.Label(
-            right,
+            self.detail_edit_tab,
             text="A texture's alpha channel alone cannot predict how a game renders it.",
             style="Hint.TLabel",
             wraplength=340,
         ).pack(anchor="w", pady=(0, 6))
-        ttk.Label(right, text="Alpha test notes").pack(anchor="w")
-        self.alpha_notes_text = tk.Text(right, height=3, wrap="word")
+        ttk.Label(self.detail_edit_tab, text="Alpha test notes").pack(anchor="w")
+        self.alpha_notes_text = tk.Text(
+            self.detail_edit_tab, height=3, wrap="word",
+        )
         self.alpha_notes_text.pack(fill="x", pady=(2, 8))
         self._bind_copy_menu(self.alpha_notes_text, editable=True)
         self._attach_tooltip(self.alpha_notes_text, "Add notes about alpha testing. Right-click for copy and paste.")
-        self.folder_hint = ttk.Label(right, text="Tip: use paths like Characters/Player to nest folders.",
-                                     style="Hint.TLabel")
+        self.folder_hint = ttk.Label(
+            self.detail_edit_tab,
+            text="Tip: use paths like Characters/Player to nest folders.",
+            style="Hint.TLabel",
+        )
         self.folder_hint.pack(anchor="w", pady=(0, 8))
-        self.save_detail_button = ttk.Button(right, text="Save texture details", command=self.save_details)
+        self.save_detail_button = ttk.Button(
+            self.detail_edit_tab, text="Save changes", command=self.save_details,
+        )
         self.save_detail_button.pack(anchor="w")
         self._attach_tooltip(self.save_detail_button, "Save edits to the selected texture record.")
         self.remove_texture_button = ttk.Button(
-            right, text="Remove texture from database…", command=self.remove_texture
+            self.detail_advanced_tab, text="Remove texture from database…",
+            command=self.remove_texture,
         )
         self.remove_texture_button.pack(anchor="w", pady=(8, 0))
         self._bind_detail_scrolling(self.detail_canvas)
@@ -3449,6 +3677,7 @@ class TextureDatabaseApp:
             values=("All results", "Games", "Entities", "Textures"),
             state="readonly", width=14,
         )
+        self._universal_result_type_widget = result_type_picker
         result_type_picker.pack(side="left", padx=(5, 12))
         result_type_picker.bind(
             "<<ComboboxSelected>>", lambda _event: self.run_universal_search()
@@ -3512,9 +3741,34 @@ class TextureDatabaseApp:
             self._universal_search_frame, orient="vertical",
             command=self._universal_results.yview,
         )
+        self._universal_results_scrollbar = results_scroll
         self._universal_results.configure(yscrollcommand=results_scroll.set)
         results_scroll.pack(side="right", fill="y")
         self._universal_results.pack(fill="both", expand=True)
+        self._game_library_frame = ttk.Frame(self._universal_search_frame)
+        self._game_library_canvas = tk.Canvas(
+            self._game_library_frame, highlightthickness=0, borderwidth=0,
+        )
+        self._game_library_scrollbar = ttk.Scrollbar(
+            self._game_library_frame, orient="vertical",
+            command=self._game_library_canvas.yview,
+        )
+        self._game_library_canvas.configure(
+            yscrollcommand=self._game_library_scrollbar.set,
+        )
+        self._game_library_scrollbar.pack(side="right", fill="y")
+        self._game_library_canvas.pack(side="left", fill="both", expand=True)
+        self._game_library_cards = ttk.Frame(self._game_library_canvas, padding=8)
+        self._game_library_window = self._game_library_canvas.create_window(
+            0, 0, anchor="nw", window=self._game_library_cards,
+        )
+        self._game_library_canvas.bind("<Configure>", self._game_library_resized)
+        self._game_library_cards.bind(
+            "<Configure>",
+            lambda _event: self._game_library_canvas.configure(
+                scrollregion=self._game_library_canvas.bbox("all")
+            ),
+        )
         self._universal_results.bind(
             "<Double-1>", lambda _event: self.open_universal_result()
         )
@@ -3554,55 +3808,289 @@ class TextureDatabaseApp:
         self._universal_page = 0
         self._universal_page_size = 25
         self._browsing_collections = False
-        self._workspace_overview = ttk.Frame(self.root, padding=24)
+        self._browsing_game_library = False
+        self._workspace_overview = ttk.Frame(self.root, padding=(28, 22))
         ttk.Label(
-            self._workspace_overview, text="Texture workspace",
-            font=("TkDefaultFont", 20, "bold"),
-        ).pack(anchor="w", pady=(0, 8))
+            self._workspace_overview, text="Your texture library",
+            font=("TkDefaultFont", 23, "bold"),
+        ).pack(anchor="w", pady=(0, 4))
         ttk.Label(
             self._workspace_overview,
-            text="Explore your games, document textures, and browse your encyclopedia.",
-            wraplength=620, justify="left",
+            text="Browse, identify, and document your local PS2 texture catalog.",
+            style="Hint.TLabel",
         ).pack(anchor="w", pady=(0, 18))
-        overview_actions = ttk.Frame(self._workspace_overview)
-        overview_actions.pack(fill="x")
-        for label, command in (
-            ("Browse texture gallery", self._navigate_gallery),
-            ("Explore games", self.open_game_library),
-            ("Open encyclopedia", self.open_encyclopedia),
+        self._overview_stats: dict[str, tk.StringVar] = {}
+        stats = ttk.Frame(self._workspace_overview)
+        stats.pack(fill="x", pady=(0, 20))
+        for key, title, caption in (
+            ("games", "Games", "Distinct game releases"),
+            ("textures", "Textures", "Cataloged records"),
+            ("documented", "Documented", "With descriptive metadata"),
+            ("review", "For review", "Unclassified records"),
+        ):
+            card = ttk.Frame(stats, style="Card.TFrame", padding=(16, 13))
+            card.pack(side="left", fill="x", expand=True, padx=(0, 10))
+            value = tk.StringVar(value="—")
+            self._overview_stats[key] = value
+            ttk.Label(
+                card, textvariable=value, font=("TkDefaultFont", 21, "bold"),
+                style="Card.TLabel",
+            ).pack(anchor="w")
+            ttk.Label(
+                card, text=title, font=("TkDefaultFont", 10, "bold"),
+                style="Card.TLabel",
+            ).pack(
+                anchor="w", pady=(3, 0),
+            )
+            ttk.Label(card, text=caption, style="CardHint.TLabel").pack(anchor="w")
+
+        overview_body = ttk.Frame(self._workspace_overview)
+        overview_body.pack(fill="both", expand=True)
+        quick_actions = ttk.Frame(overview_body, style="Card.TFrame", padding=18)
+        quick_actions.pack(side="left", fill="both", expand=True, padx=(0, 10))
+        ttk.Label(
+            quick_actions, text="Get started", font=("TkDefaultFont", 14, "bold"),
+            style="Card.TLabel",
+        ).pack(anchor="w", pady=(0, 10))
+        for label, action, title in (
+            ("Browse texture gallery", self._navigate_gallery, "Gallery"),
+            ("Explore games", self.open_game_library, "Game library"),
+            ("Open encyclopedia", self.open_encyclopedia, "Encyclopedia"),
         ):
             ttk.Button(
-                overview_actions, text=label,
-                command=lambda action=command: self._workspace_navigate(action),
-            ).pack(side="left", padx=(0, 8))
+                quick_actions, text=label,
+                command=lambda callback=action, page=title: self._workspace_navigate(
+                    callback, page
+                ),
+            ).pack(anchor="w", fill="x", pady=3)
+        self._overview_onboarding = ttk.Frame(
+            quick_actions, style="Card.TFrame", padding=(0, 12, 0, 0),
+        )
+        self._overview_onboarding.pack(fill="x", pady=(6, 0))
+        ttk.Label(
+            self._overview_onboarding,
+            text="No catalog data yet. Start by scanning a local texture folder, opening "
+            "a catalog, or importing a portable community database.",
+            style="CardHint.TLabel", wraplength=460, justify="left",
+        ).pack(anchor="w", pady=(0, 8))
+        for label, action in (
+            ("Scan a local folder…", self.scan_folder),
+            ("Open a catalog…", self.open_database),
+            ("Community databases…", self.open_community_databases),
+        ):
+            ttk.Button(
+                self._overview_onboarding, text=label, command=action,
+            ).pack(side="left", padx=(0, 6))
+
+        recent_frame = ttk.Frame(overview_body, style="Card.TFrame", padding=18)
+        recent_frame.pack(side="left", fill="both", expand=True)
+        ttk.Label(
+            recent_frame, text="Recently explored games",
+            font=("TkDefaultFont", 14, "bold"),
+            style="Card.TLabel",
+        ).pack(anchor="w", pady=(0, 10))
+        self._overview_recent_games = ttk.Frame(recent_frame, style="Card.TFrame")
+        self._overview_recent_games.pack(fill="both", expand=True)
         ttk.Label(
             self._workspace_overview,
-            text="Everything stays local. Use Community sharing to exchange metadata files.",
-            style="Hint.TLabel", wraplength=620,
-        ).pack(anchor="w", pady=(20, 0))
+            text="Everything stays on this device. Community sharing uses portable metadata files.",
+            style="Hint.TLabel",
+        ).pack(anchor="w", pady=(15, 0))
+        self._apply_theme()
+        self.workspace_title.set("Gallery")
+        self._workspace_current = (
+            "Gallery", self._navigate_gallery, self._capture_workspace_state(),
+        )
+        self._update_workspace_navigation()
+        self._update_workspace_nav_selection("Gallery")
+        self.root.after_idle(self._restore_workspace_split)
         self._apply_theme()
 
-    def _workspace_navigate(self, action: Callable[[], None]) -> None:
+    def _workspace_navigate(
+        self, action: Callable[[], None], title: str | None = None, *, record: bool = True,
+    ) -> bool:
         encyclopedia = getattr(self, "_encyclopedia_window", None)
         if (
             encyclopedia is not None and encyclopedia.winfo_ismapped()
             and not self._encyclopedia_confirm_editor_changes()
         ):
-            return
+            return False
         if (
             self._workspace_pane.winfo_ismapped()
             and not self._confirm_detail_draft()
         ):
-            return
+            return False
+        current = getattr(self, "_workspace_current", None)
+        if record and current is not None and current[1] is not action:
+            self._workspace_history.append(
+                (current[0], current[1], self._capture_workspace_state())
+            )
+            self._workspace_forward_history.clear()
         action()
+        self._workspace_current = (
+            title or "Workspace", action, self._capture_workspace_state(),
+        )
+        self.workspace_title.set(self._workspace_current[0])
+        self._update_workspace_navigation()
+        self._update_workspace_nav_selection(self._workspace_current[0])
+        return True
+
+    def _update_workspace_navigation(self) -> None:
+        if not hasattr(self, "workspace_back_button"):
+            return
+        self.workspace_back_button.configure(
+            state="normal" if self._workspace_history else "disabled",
+        )
+        self.workspace_forward_button.configure(
+            state="normal" if self._workspace_forward_history else "disabled",
+        )
+
+    def _update_workspace_nav_selection(self, title: str) -> None:
+        route = {
+            "Textures": "All textures",
+            "Gallery": "Texture gallery",
+            "Game library": "Game library",
+            "Encyclopedia": "Encyclopedia",
+            "Collections": "Collections",
+            "Review queue": "Review queue",
+        }.get(title, title)
+        for label, button in self._workspace_nav_buttons.items():
+            button.configure(
+                style="NavActive.TButton" if label == route else "Nav.TButton",
+            )
+
+    def _workspace_back(self) -> None:
+        if not self._workspace_history:
+            return
+        target = self._workspace_history.pop()
+        if self._workspace_current is not None:
+            self._workspace_forward_history.append(
+                (self._workspace_current[0], self._workspace_current[1],
+                 self._capture_workspace_state())
+            )
+        if self._workspace_navigate(target[1], target[0], record=False):
+            self._restore_workspace_state(target[2], target[0])
+
+    def _workspace_forward(self) -> None:
+        if not self._workspace_forward_history:
+            return
+        target = self._workspace_forward_history.pop()
+        if self._workspace_current is not None:
+            self._workspace_history.append(
+                (self._workspace_current[0], self._workspace_current[1],
+                 self._capture_workspace_state())
+            )
+        if self._workspace_navigate(target[1], target[0], record=False):
+            self._restore_workspace_state(target[2], target[0])
+
+    def _capture_workspace_state(self) -> dict[str, Any]:
+        state: dict[str, Any] = {
+            "view_mode": self.view_mode,
+            "texture_page": self.current_page,
+            "selected_texture_ids": list(self._current_main_selection()),
+            "gallery_selection": list(self._gallery_selection),
+            "universal_query": self.universal_search_var.get(),
+            "universal_page": self._universal_page,
+            "universal_result_type": self._universal_result_type.get(),
+            "universal_game_filter": self._universal_game_filter.get(),
+            "universal_release_filter": self._universal_release_filter.get(),
+            "entity_id": getattr(self, "_encyclopedia_entity_id", None),
+        }
+        for key, widget in (
+            ("texture_query", self.search_var),
+            ("game_filter", self.game_filter),
+            ("release_filter", self.release_filter),
+            ("folder_filter", self.folder_filter),
+            ("dimension_filter", self.dimension_filter),
+        ):
+            state[key] = widget.get()
+        return state
+
+    def _restore_workspace_state(
+        self, state: dict[str, Any], title: str,
+    ) -> None:
+        self.view_mode = state.get("view_mode", self.view_mode)
+        self.gallery_button.configure(
+            text="Table view" if self.view_mode == "gallery" else "Gallery view",
+        )
+        self.search_var.set(state.get("texture_query", ""))
+        for key, widget in (
+            ("game_filter", self.game_filter),
+            ("release_filter", self.release_filter),
+            ("folder_filter", self.folder_filter),
+            ("dimension_filter", self.dimension_filter),
+        ):
+            value = state.get(key)
+            if value and value in widget["values"]:
+                widget.set(value)
+        self.current_page = max(1, int(state.get("texture_page", 1)))
+        self._selected_texture_ids = set(state.get("selected_texture_ids", ()))
+        self._gallery_selection = set(state.get("gallery_selection", ()))
+        self.universal_search_var.set(state.get("universal_query", ""))
+        self._universal_page = max(0, int(state.get("universal_page", 0)))
+        result_type = state.get("universal_result_type", "All results")
+        if result_type in self._universal_result_type_widget["values"]:
+            self._universal_result_type.set(result_type)
+        for key, variable, choices in (
+            ("universal_game_filter", self._universal_game_filter,
+             self._universal_game_picker["values"]),
+            ("universal_release_filter", self._universal_release_filter,
+             self._universal_release_picker["values"]),
+        ):
+            value = state.get(key)
+            if value in choices:
+                variable.set(value)
+        if title == "Game library":
+            self.run_universal_search(reset=False, game_library=True)
+        elif title in {"Textures", "Gallery"}:
+            self.refresh()
+        if title == "Encyclopedia":
+            entity_id = state.get("entity_id")
+            if entity_id and getattr(self, "_encyclopedia_list", None) is not None:
+                if self._encyclopedia_list.exists(entity_id):
+                    self._encyclopedia_list.selection_set(entity_id)
+                    self._encyclopedia_load_selected()
+        if self._workspace_current is not None:
+            self._workspace_current = (
+                self._workspace_current[0], self._workspace_current[1],
+                self._capture_workspace_state(),
+            )
 
     def _toggle_workspace_sidebar(self) -> None:
-        if self._sidebar_contents.winfo_manager():
+        if self._workspace_sidebar_visible:
             self._sidebar_contents.pack_forget()
-            self._sidebar_toggle_button.configure(text="☰")
+            self._workspace_sidebar.pack_forget()
+            self._sidebar_resize_handle.pack_forget()
+            self._workspace_sidebar_visible = False
+            self.navigation_toggle_button.configure(text="☰")
         else:
-            self._sidebar_contents.pack(fill="both", expand=True, pady=(8, 0))
+            self._workspace_sidebar.pack(side="left", fill="y", before=self.status_label)
+            self._sidebar_resize_handle.pack(
+                side="left", fill="y", before=self.status_label,
+            )
+            self._workspace_sidebar.configure(width=self._workspace_sidebar_width)
+            self._workspace_sidebar.pack_propagate(False)
+            if not self._sidebar_contents.winfo_manager():
+                self._sidebar_contents.pack(fill="both", expand=True, pady=(8, 0))
+            self._workspace_sidebar_visible = True
+            self.navigation_toggle_button.configure(text="☰")
             self._sidebar_toggle_button.configure(text="☰  Navigation")
+        self._save_workspace_preferences()
+
+    def _start_sidebar_resize(self, event: Any) -> None:
+        self._sidebar_resize_origin = event.x_root
+        self._sidebar_resize_width = self._workspace_sidebar_width
+
+    def _resize_sidebar(self, event: Any) -> None:
+        delta = event.x_root - getattr(self, "_sidebar_resize_origin", event.x_root)
+        width = max(
+            140, min(360, getattr(self, "_sidebar_resize_width", 176) + delta)
+        )
+        self._workspace_sidebar_width = width
+        self._workspace_sidebar.configure(width=width)
+
+    def _finish_sidebar_resize(self, _event: Any) -> None:
+        self._save_workspace_preferences()
 
     def _toggle_workspace_inspector(self) -> None:
         if self._workspace_inspector_visible:
@@ -3613,17 +4101,152 @@ class TextureDatabaseApp:
             self._workspace_pane.add(self._workspace_inspector, weight=1)
             self._workspace_inspector_visible = True
             self.inspector_toggle_button.configure(text="Hide inspector")
+        self._save_workspace_preferences()
+
+    def _toggle_gallery_metadata(self) -> None:
+        self.show_gallery_metadata = self.gallery_metadata_var.get()
+        self._save_workspace_preferences()
+        if self.view_mode == "gallery":
+            self.refresh()
+        if self._gallery_entity_view and getattr(self, "_encyclopedia_entity_id", None):
+            self._encyclopedia_load_collection(reset=True)
+
+    def _save_workspace_preferences(self) -> None:
+        try:
+            geometry = self.root.geometry()
+            inspector_width = self._workspace_preferences.get("inspector_width", 390)
+            if (
+                getattr(self, "_workspace_pane", None) is not None
+                and self._workspace_pane.winfo_exists()
+                and len(self._workspace_pane.panes()) >= 2
+            ):
+                pane_width = self._workspace_pane.winfo_width()
+                inspector_width = max(
+                    120, pane_width - self._workspace_pane.sashpos(0)
+                )
+            preferences = {
+                "sidebar_visible": self._workspace_sidebar_visible,
+                "inspector_visible": self._workspace_inspector_visible,
+                "show_gallery_metadata": self.show_gallery_metadata,
+                "view_mode": self.view_mode,
+                "thumbnail_size": self.thumbnail_size,
+                "window_geometry": geometry,
+                "sidebar_width": self._workspace_sidebar_width,
+                "inspector_width": max(120, min(900, int(inspector_width))),
+                "recent_games": self._recent_games[:5],
+            }
+            _write_workspace_preferences(preferences)
+            self._workspace_preferences = preferences
+        except (OSError, tk.TclError, RuntimeError, ValueError):
+            return
+
+    def _restore_workspace_split(self) -> None:
+        width = self._workspace_preferences.get("inspector_width")
+        if width and self._workspace_inspector_visible and self._workspace_pane.panes():
+            available = self._workspace_pane.winfo_width()
+            position = max(120, min(available - 120, available - width))
+            try:
+                self._workspace_pane.sashpos(0, position)
+            except tk.TclError:
+                return
+
+    def _refresh_workspace_overview(self) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None or not hasattr(self, "_overview_stats"):
+            return
+        connection = database.connection
+        stats = connection.execute(
+            """SELECT
+                 (SELECT COUNT(*) FROM games) AS games,
+                 (SELECT COUNT(*) FROM textures) AS textures,
+                 (SELECT COUNT(*) FROM textures t
+                  WHERE TRIM(t.description)!=''
+                     OR COALESCE(json_extract(t.metadata_json,'$.display_name'),'')!=''
+                     OR EXISTS(SELECT 1 FROM texture_categories tc
+                               WHERE tc.texture_id=t.id)
+                     OR EXISTS(SELECT 1 FROM texture_entity_associations a
+                               WHERE a.texture_id=t.id)) AS documented,
+                 (SELECT COUNT(*) FROM textures t
+                  WHERE NOT EXISTS(SELECT 1 FROM texture_categories tc
+                                   WHERE tc.texture_id=t.id)
+                    AND NOT EXISTS(SELECT 1 FROM texture_entity_associations a
+                                   WHERE a.texture_id=t.id)) AS review"""
+        ).fetchone()
+        for key in ("games", "textures", "documented", "review"):
+            self._overview_stats[key].set(f"{stats[key]:,}")
+        if stats["textures"]:
+            self._overview_onboarding.pack_forget()
+        else:
+            self._overview_onboarding.pack(fill="x", pady=(6, 0))
+
+        for child in self._overview_recent_games.winfo_children():
+            child.destroy()
+        visible_recent: list[dict[str, str]] = []
+        for item in self._recent_games:
+            release = connection.execute(
+                "SELECT id,title,disc_serial FROM games WHERE id=?", (item["id"],)
+            ).fetchone()
+            if (
+                release is None or release["title"] != item["title"]
+                or release["disc_serial"] != item["serial"]
+            ):
+                continue
+            visible_recent.append(item)
+            label = release["title"]
+            if release["disc_serial"]:
+                label += f"  ·  {release['disc_serial']}"
+            ttk.Button(
+                self._overview_recent_games, text=label, anchor="w",
+                command=lambda release_id=release["id"]: self.open_game_encyclopedia(
+                    release_id
+                ),
+            ).pack(fill="x", pady=2)
+        if not visible_recent:
+            ttk.Label(
+                self._overview_recent_games, text="Explore a game to see it here.",
+                style="CardHint.TLabel",
+            ).pack(anchor="w")
+        self._recent_games = visible_recent
+
+    def reset_workspace_layout(self) -> None:
+        self._workspace_sidebar_width = 176
+        self._workspace_sidebar_visible = True
+        self._workspace_inspector_visible = True
+        self.show_gallery_metadata = False
+        self.gallery_metadata_var.set(False)
+        self.thumbnail_size = 144
+        self.thumbnail_size_picker.set("144")
+        self.thumbnail_size_value.set("144px")
+        self.view_mode = "gallery"
+        self._gallery_entity_view = True
+        self._workspace_sidebar.pack(side="left", fill="y", before=self.status_label)
+        self._sidebar_resize_handle.pack(side="left", fill="y", before=self.status_label)
+        self._workspace_sidebar.configure(width=self._workspace_sidebar_width)
+        self._workspace_sidebar.pack_propagate(False)
+        if not self._sidebar_contents.winfo_manager():
+            self._sidebar_contents.pack(fill="both", expand=True, pady=(8, 0))
+        if len(self._workspace_pane.panes()) == 1:
+            self._workspace_pane.add(self._workspace_inspector, weight=1)
+        self.inspector_toggle_button.configure(text="Hide inspector")
+        self.gallery_button.configure(text="Table view")
+        self.root.geometry(f"{min(1280, self.root.winfo_screenwidth())}x"
+                           f"{min(760, self.root.winfo_screenheight())}+0+0")
+        self.root.after_idle(self._restore_workspace_split)
+        self._save_workspace_preferences()
+        self.refresh()
 
     def _open_workspace_overview(self) -> None:
         encyclopedia = getattr(self, "_encyclopedia_window", None)
         if encyclopedia is not None:
             encyclopedia.pack_forget()
         self._universal_search_frame.pack_forget()
+        self._texture_actions_frame.pack_forget()
         for widget in self._texture_workspace_widgets:
             widget.pack_forget()
         self._workspace_overview.pack(
             fill="both", expand=True, before=self.status_label,
         )
+        self._refresh_workspace_overview()
 
     def _navigate_textures(self) -> None:
         self._show_texture_workspace()
@@ -3676,7 +4299,9 @@ class TextureDatabaseApp:
             self._refresh_universal_filter_choices(database)
         self.run_universal_search()
 
-    def run_universal_search(self, *, reset: bool = True) -> None:
+    def run_universal_search(
+        self, *, reset: bool = True, game_library: bool = False,
+    ) -> None:
         database = self._active_sqlite_catalog()
         if database is None:
             messagebox.showinfo(
@@ -3689,6 +4314,7 @@ class TextureDatabaseApp:
                 return
             self._show_universal_search_workspace()
         self._browsing_collections = False
+        self._browsing_game_library = game_library
         self._collection_search_frame.pack_forget()
         self._universal_search_filters_frame.pack(
             fill="x", pady=(0, 6), before=self._universal_results,
@@ -3712,6 +4338,17 @@ class TextureDatabaseApp:
         )
         self._universal_result_rows.clear()
         self._universal_results.delete(*self._universal_results.get_children())
+        if game_library:
+            self._universal_results.pack_forget()
+            self._universal_results_scrollbar.pack_forget()
+            self._render_game_library_cards(results.get("Games", {}).get("items", []))
+            self._game_library_frame.pack(
+                fill="both", expand=True, before=self._universal_previous.master,
+            )
+        else:
+            self._game_library_frame.pack_forget()
+            self._universal_results.pack(fill="both", expand=True)
+            self._universal_results_scrollbar.pack(side="right", fill="y")
         counts: list[str] = []
         can_advance = False
         total_shown = 0
@@ -3780,6 +4417,7 @@ class TextureDatabaseApp:
                             game_name, release, details),
                 )
         self._universal_browse_title.set(
+            "Game library" if game_library else
             f"Search results · {self.universal_search_var.get().strip() or 'all catalog records'}"
         )
         range_start = self._universal_page * self._universal_page_size + 1 if total_shown else 0
@@ -3794,12 +4432,70 @@ class TextureDatabaseApp:
         self._universal_next.configure(state="normal" if can_advance else "disabled")
         self._update_universal_result_actions()
 
+    def _render_game_library_cards(self, games: list[dict[str, Any]]) -> None:
+        self._game_library_rows = games
+        for child in self._game_library_cards.winfo_children():
+            child.destroy()
+        width = max(1, self._game_library_canvas.winfo_width())
+        card_width = 250
+        columns = max(1, min(4, width // card_width))
+        if not games:
+            ttk.Label(
+                self._game_library_cards, text="No games match these filters.",
+                style="Hint.TLabel", padding=24,
+            ).grid(row=0, column=0, sticky="w")
+            return
+        for index, game in enumerate(games):
+            card = ttk.Frame(self._game_library_cards, style="Card.TFrame", padding=16)
+            card.grid(
+                row=index // columns, column=index % columns,
+                sticky="nsew", padx=6, pady=6,
+            )
+            card.configure(width=card_width, height=176)
+            card.grid_propagate(False)
+            ttk.Label(
+                card, text=game["title"], font=("TkDefaultFont", 13, "bold"),
+                wraplength=card_width - 36, justify="left",
+                style="Card.TLabel",
+            ).pack(anchor="w", fill="x", pady=(0, 7))
+            release = " · ".join(value for value in (
+                game.get("disc_serial") or "", game.get("region") or "",
+                f"Rev {game['revision']}" if game.get("revision") else "",
+            ) if value)
+            ttk.Label(
+                card, text=release or "Release details unavailable",
+                style="CardHint.TLabel", wraplength=card_width - 36,
+            ).pack(anchor="w", fill="x")
+            ttk.Label(
+                card, text=f"{game['texture_count']:,} textures",
+                font=("TkDefaultFont", 11, "bold"), style="Card.TLabel",
+            ).pack(anchor="w", pady=(12, 8))
+            ttk.Button(
+                card, text="Explore game",
+                command=lambda release_id=game["id"]: self.open_game_encyclopedia(
+                    release_id
+                ),
+            ).pack(anchor="w")
+        for column in range(columns):
+            self._game_library_cards.columnconfigure(column, weight=1)
+
+    def _game_library_resized(self, event: Any) -> None:
+        self._game_library_canvas.itemconfigure(
+            self._game_library_window, width=event.width,
+        )
+        if getattr(self, "_browsing_game_library", False):
+            self._render_game_library_cards(
+                getattr(self, "_game_library_rows", [])
+            )
+
     def _page_universal_search(self, delta: int) -> None:
         self._universal_page = max(0, self._universal_page + delta)
         if self._browsing_collections:
             self._search_collections(reset=False)
         else:
-            self.run_universal_search(reset=False)
+            self.run_universal_search(
+                reset=False, game_library=self._browsing_game_library,
+            )
 
     def clear_universal_search(self) -> None:
         self.universal_search_var.set("")
@@ -3869,7 +4565,7 @@ class TextureDatabaseApp:
         self._universal_result_type.set("Games")
         self._universal_game_filter.set("All games")
         self._universal_release_filter.set("All releases")
-        self.run_universal_search()
+        self.run_universal_search(game_library=True)
 
     def open_game_encyclopedia(self, release_id: str) -> None:
         database = self._active_sqlite_catalog()
@@ -3880,6 +4576,16 @@ class TextureDatabaseApp:
         ).fetchone()
         if release is None:
             return
+        recent = {
+            "id": release["id"], "title": release["title"],
+            "serial": release["disc_serial"],
+        }
+        self._recent_games = [
+            item for item in self._recent_games if item.get("id") != release_id
+        ]
+        self._recent_games.insert(0, recent)
+        self._recent_games = self._recent_games[:5]
+        self._save_workspace_preferences()
         identity = (
             ("serial", release["disc_serial"]) if release["disc_serial"]
             else ("name", release["title"])
@@ -4499,7 +5205,8 @@ class TextureDatabaseApp:
             self._encyclopedia_context_picker, "Filter this collection by recorded usage, such as Interior or Exterior."
         )
         self._encyclopedia_collection_view_button = ttk.Button(
-            collection_toolbar, text="Gallery view",
+            collection_toolbar,
+            text="Table view" if self._gallery_entity_view else "Gallery view",
             command=self._encyclopedia_toggle_gallery,
         )
         self._encyclopedia_collection_view_button.pack(side="left", padx=(8, 0))
@@ -4552,6 +5259,9 @@ class TextureDatabaseApp:
         )
         entity_gallery_frame = ttk.Frame(collection_pane)
         self._encyclopedia_gallery_frame = entity_gallery_frame
+        if self._gallery_entity_view:
+            collection_pane.forget(collection_table_frame)
+            collection_pane.add(entity_gallery_frame, weight=2)
         entity_gallery_canvas = tk.Canvas(
             entity_gallery_frame, highlightthickness=0, borderwidth=0
         )
@@ -4630,6 +5340,7 @@ class TextureDatabaseApp:
     def _show_encyclopedia_workspace(self) -> None:
         self._workspace_overview.pack_forget()
         self._universal_search_frame.pack_forget()
+        self._texture_actions_frame.pack_forget()
         for widget in self._texture_workspace_widgets:
             widget.pack_forget()
         self._encyclopedia_window.pack(fill="both", expand=True, before=self.status_label)
@@ -4640,6 +5351,12 @@ class TextureDatabaseApp:
         if encyclopedia is not None:
             encyclopedia.pack_forget()
         self._universal_search_frame.pack_forget()
+        if not self._texture_actions_frame.winfo_manager():
+            before = (
+                self._workspace_sidebar
+                if self._workspace_sidebar.winfo_manager() else self.status_label
+            )
+            self._texture_actions_frame.pack(fill="x", before=before)
         searchbar, filters, pane = self._texture_workspace_widgets
         searchbar.pack(fill="x", before=self.status_label)
         filters.pack(fill="x", before=self.status_label)
@@ -4650,6 +5367,7 @@ class TextureDatabaseApp:
         encyclopedia = getattr(self, "_encyclopedia_window", None)
         if encyclopedia is not None:
             encyclopedia.pack_forget()
+        self._texture_actions_frame.pack_forget()
         for widget in self._texture_workspace_widgets:
             widget.pack_forget()
         self._universal_search_frame.pack(
@@ -8151,8 +8869,12 @@ class TextureDatabaseApp:
         tip.wm_overrideredirect(True)
         background = "#30343b" if self.dark_mode.get() else "#fff8d5"
         foreground = "#f4f4f4" if self.dark_mode.get() else "#222222"
-        label = tk.Label(tip, text=text, justify="left", background=background, foreground=foreground,
-                         relief="solid", borderwidth=1, padx=6, pady=3)
+        label = tk.Label(
+            tip, text=text, justify="left", background=background,
+            foreground=foreground, relief="solid", borderwidth=1,
+            padx=8, pady=5,
+            wraplength=max(180, min(360, widget.winfo_screenwidth() - 24)),
+        )
         label.pack()
         tip.update_idletasks()
         x = widget.winfo_rootx() + 12
@@ -8273,11 +8995,13 @@ class TextureDatabaseApp:
         dark = self.dark_mode.get()
         self.style.theme_use("clam")
         if dark:
-            background, foreground, field = "#22262c", "#e7e9ec", "#30363f"
-            selected, border = "#3d5874", "#454c55"
+            background, foreground, field = "#171c24", "#e8edf5", "#252e3a"
+            selected, border = "#314a66", "#364252"
+            accent, surface, muted = "#82aef0", "#202733", "#a4afbf"
         else:
-            background, foreground, field = "#f2f3f5", "#202124", "#ffffff"
-            selected, border = "#c8def3", "#c5c8cc"
+            background, foreground, field = "#f4f6fa", "#1c2430", "#ffffff"
+            selected, border = "#dce9fa", "#dce2eb"
+            accent, surface, muted = "#4c6fd2", "#ffffff", "#687588"
         self.root.configure(background=background)
         entity_list = getattr(self, "_encyclopedia_list", None)
         if entity_list is not None and entity_list.winfo_exists():
@@ -8292,7 +9016,11 @@ class TextureDatabaseApp:
         self.copy_menu.configure(background=field, foreground=foreground,
                                  activebackground=selected, activeforeground=foreground)
         self.style.configure(".", background=background, foreground=foreground)
-        self.style.configure("Hint.TLabel", foreground="#b9c2ce" if dark else "#555")
+        self.style.configure("Hint.TLabel", foreground=muted)
+        self.style.configure(
+            "WorkspaceTitle.TLabel", font=("TkDefaultFont", 14, "bold"),
+            foreground=foreground, background=background,
+        )
         self.style.configure("Available.TLabel", foreground="#91deac" if dark else "#246b36")
         self.style.configure("Missing.TLabel", foreground="#ffa69f" if dark else "#a02b22")
         self.style.map("TCheckbutton", background=[("active", selected)])
@@ -8305,8 +9033,29 @@ class TextureDatabaseApp:
         self.style.configure("TLabel", background=background, foreground=foreground)
         self.style.configure("TLabelframe", background=background, foreground=foreground)
         self.style.configure("TLabelframe.Label", background=background, foreground=foreground)
-        self.style.configure("TButton", background=field, foreground=foreground, bordercolor=border)
-        self.style.map("TButton", background=[("active", selected), ("pressed", selected)])
+        self.style.configure(
+            "TButton", background=field, foreground=foreground, bordercolor=border,
+            padding=(10, 6), relief="flat",
+        )
+        self.style.map(
+            "TButton", background=[("active", selected), ("pressed", selected)],
+            foreground=[("disabled", muted), ("active", foreground)],
+            focuscolor=[("focus", accent)],
+        )
+        self.style.configure(
+            "Nav.TButton", background=background, foreground=foreground,
+            anchor="w", padding=(10, 7), borderwidth=0,
+        )
+        self.style.map("Nav.TButton", background=[("active", selected)])
+        self.style.configure(
+            "NavActive.TButton", background=selected, foreground=accent,
+            anchor="w", padding=(10, 7), borderwidth=0,
+        )
+        self.style.map("NavActive.TButton", background=[("active", selected)])
+        self.style.configure("Card.TFrame", background=surface, borderwidth=0)
+        self.style.configure("Card.TLabel", background=surface, foreground=foreground)
+        self.style.configure("CardHint.TLabel", background=surface, foreground=muted)
+        self.style.configure("Gallery.TLabel", background=surface, foreground=foreground)
         self.style.configure("TEntry", fieldbackground=field, foreground=foreground)
         self.style.map("TEntry", fieldbackground=[("readonly", field)])
         self.style.configure("TCombobox", fieldbackground=field, foreground=foreground)
@@ -8315,7 +9064,24 @@ class TextureDatabaseApp:
             "Treeview", background=field, fieldbackground=field, foreground=foreground,
             rowheight=25, bordercolor=border,
         )
-        self.style.configure("Treeview.Heading", background=background, foreground=foreground)
+        self.style.configure(
+            "Treeview.Heading", background=background, foreground=muted,
+            relief="flat", padding=(8, 6),
+        )
+        self.style.configure("TNotebook", background=background, borderwidth=0)
+        self.style.configure(
+            "TNotebook.Tab", background=background, foreground=muted,
+            padding=(12, 7), borderwidth=0,
+        )
+        self.style.map(
+            "TNotebook.Tab", background=[("selected", surface), ("active", selected)],
+            foreground=[("selected", accent), ("active", foreground)],
+        )
+        self.style.configure(
+            "TScrollbar", background=background, troughcolor=background,
+            bordercolor=background, arrowcolor=muted,
+        )
+        self.style.configure("TScale", background=background, troughcolor=field)
         self.style.map("Treeview", background=[("selected", selected)], foreground=[("selected", foreground)])
         for (context, texture_id), card in getattr(self, "_gallery_cards", {}).items():
             self._draw_gallery_checkerboard(card)
@@ -11490,6 +12256,7 @@ class TextureDatabaseApp:
             )
             return
         if self.confirm_replace_catalog():
+            self._save_workspace_preferences()
             self._stop_thumbnail_workers()
             database = getattr(self, "sqlite_catalog", None)
             if database is not None:
