@@ -8524,9 +8524,6 @@ class SQLiteCatalog:
                 f"({check})" for check in selected_review_checks
             ) + ")")
         where = " WHERE " + " AND ".join(f"({clause})" for clause in clauses) if clauses else ""
-        total = self.connection.execute(
-            f"SELECT COUNT(*) {from_sql}{where}", params
-        ).fetchone()[0]
         direction = "DESC" if descending else "ASC"
         null_tests = " OR ".join(
             f"{column} IS NULL" + (f" OR {column}=''" if "COLLATE" in column or column == "t.folder COLLATE NOCASE" else "")
@@ -8534,6 +8531,49 @@ class SQLiteCatalog:
         )
         null_order = f"CASE WHEN {null_tests} THEN 1 ELSE 0 END ASC"
         sort_order = ", ".join(f"{column} {direction}" for column in sort_columns)
+        if search_join and sqlite3.sqlite_version_info >= (3, 35, 0):
+            aliases = [f"sort_{index}" for index in range(len(sort_columns))]
+            selected_sort = ", ".join(
+                f"{column} AS {alias}" for column, alias in zip(sort_columns, aliases)
+            )
+            page_nulls = " OR ".join(
+                f"{alias} IS NULL" + (f" OR {alias}=''" if "COLLATE" in column else "")
+                for column, alias in zip(sort_columns, aliases)
+            )
+            page_order = ", ".join(
+                f"{alias}{' COLLATE NOCASE' if 'COLLATE NOCASE' in column else ''} {direction}"
+                for column, alias in zip(sort_columns, aliases)
+            )
+            rows = self.connection.execute(
+                f"""WITH filtered AS MATERIALIZED (
+                        SELECT t.id, {selected_sort} {from_sql}{where}
+                    ),
+                    total AS (SELECT COUNT(*) AS result_count FROM filtered),
+                    page AS (
+                        SELECT id FROM filtered
+                        ORDER BY CASE WHEN {page_nulls} THEN 1 ELSE 0 END,
+                                 {page_order}, id ASC LIMIT ? OFFSET ?
+                    )
+                    SELECT total.result_count AS query_result_count, t.*,
+                           g.title AS game, g.disc_serial AS game_serial,
+                           g.executable_crc, g.region, g.revision
+                    FROM total LEFT JOIN page ON 1
+                    LEFT JOIN textures t ON t.id=page.id
+                    LEFT JOIN games g ON g.id=t.game_id
+                    ORDER BY {null_order}, {sort_order}, t.id ASC""",
+                [*params, limit, offset],
+            ).fetchall()
+            total = rows[0]["query_result_count"]
+            records = []
+            for row in rows:
+                if row["id"] is not None:
+                    record = self._row_to_record(row)
+                    record.pop("query_result_count")
+                    records.append(record)
+            return records, total
+        total = self.connection.execute(
+            f"SELECT COUNT(*) {from_sql}{where}", params
+        ).fetchone()[0]
         rows = self.connection.execute(
             f"""SELECT t.*, g.title AS game, g.disc_serial AS game_serial,
                        g.executable_crc, g.region, g.revision

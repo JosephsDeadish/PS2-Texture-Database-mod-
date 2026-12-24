@@ -1020,6 +1020,69 @@ class SQLiteCatalogTests(unittest.TestCase):
             self.assertEqual(count, 1)
             self.assertEqual([row["id"] for row in page], ["row-01"])
 
+    def test_search_page_shared_results_match_legacy_query_and_update_indexes(self):
+        records = [
+            self.record(
+                id=f"shared-{i:02}", game=("Example Game" if i % 2 else "Another Game"),
+                game_serial=("SLUS-12345" if i % 2 else "SLUS-54321"),
+                file_name=f"{i % 4}.png", pcsx2_identifier=f"target-{i}",
+                path="", description="shared foliage" if i % 3 else "shared stone",
+                folder="World" if i % 3 else "",
+                width=None if i % 4 == 0 else 64 * (i % 3 + 1),
+                height=None if i % 4 == 0 else 64,
+                alpha=None if i % 3 == 0 else bool(i % 2),
+            )
+            for i in range(24)
+        ]
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records(records)
+            region = catalog.create_atlas_region(
+                "shared-00", name="Canopy detail", description="canopy foliage",
+                reference_width=256, reference_height=128,
+                x=1, y=1, width=20, height=20,
+            )
+            fts_available = catalog.fts5_available
+            for use_fts in (False, fts_available):
+                catalog.fts5_available = use_fts
+                for query in ("shared", "canopy foliage", "missingterm"):
+                    for sort in ("game", "file", "folder", "file_status", "size", "alpha"):
+                        for descending in (False, True):
+                            for folder in ("All folders", "World"):
+                                for offset in (0, 3, 100):
+                                    options = dict(
+                                        query=query, sort_column=sort, descending=descending,
+                                        folder=folder, limit=3, offset=offset,
+                                    )
+                                    with self.subTest(fts=use_fts, **options):
+                                        with patch.object(sqlite3, "sqlite_version_info", (3, 34, 0)):
+                                            expected = catalog.query_page(**options)
+                                        self.assertEqual(catalog.query_page(**options), expected)
+            catalog.fts5_available = fts_available
+            catalog.update_texture_fields("shared-01", {"description": "uniquelysearchable"})
+            self.assertEqual(
+                [row["id"] for row in catalog.query_page(query="uniquelysearchable")[0]],
+                ["shared-01"],
+            )
+            catalog.update_atlas_region(region, description="newcanopy")
+            self.assertEqual(catalog.query_page(query="canopy foliage")[1], 0)
+            self.assertEqual(catalog.query_page(query="newcanopy")[1], 1)
+
+    @unittest.skipIf(sqlite3.sqlite_version_info < (3, 35, 0), "SQLite materialized CTE unavailable")
+    def test_search_page_evaluates_full_text_candidates_once(self):
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([self.record(description="searchable texture")])
+            statements = []
+            catalog.connection.set_trace_callback(statements.append)
+            try:
+                page, total = catalog.query_page(query="searchable", offset=50)
+            finally:
+                catalog.connection.set_trace_callback(None)
+            self.assertEqual(page, [])
+            self.assertEqual(total, 1)
+            queries = [sql for sql in statements if "WITH filtered AS MATERIALIZED" in sql]
+            self.assertEqual(len(queries), 1)
+            self.assertEqual(queries[0].count("WHERE texture_search MATCH"), int(catalog.fts5_available))
+
     def test_compare_reports_additions_differences_and_ambiguous_releases(self):
         baseline_path = Path(self.temporary.name) / "baseline.sqlite"
         incoming_path = Path(self.temporary.name) / "incoming.sqlite"
