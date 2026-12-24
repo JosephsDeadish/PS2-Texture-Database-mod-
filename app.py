@@ -7174,8 +7174,16 @@ class TextureDatabaseApp:
         query_total = 0
         result_map: dict[str, dict[str, Any]] = {}
         photo_refs: dict[str, Any] = {"reference": None, "match": None}
-        job_queue: queue.Queue[tuple[Any, ...]] = queue.Queue()
+        job_queue: queue.Queue[tuple[Any, ...]] = queue.Queue(maxsize=1)
+        search_progress: queue.Queue[tuple[int, int]] = queue.Queue(maxsize=1)
+        search_cancel = threading.Event()
         worker_active = {"value": False}
+
+        def cancel_search(_event: Any = None) -> None:
+            search_cancel.set()
+
+        dialog.bind("<Destroy>", lambda event: cancel_search()
+                    if event.widget is dialog else None, add="+")
 
         path_row = ttk.Frame(dialog, padding=10)
         path_row.grid(row=0, column=0, sticky="ew")
@@ -7340,6 +7348,9 @@ class TextureDatabaseApp:
         ttk.Button(buttons, text="Close", command=dialog.destroy).pack(
             side="left", padx=(8, 0)
         )
+        ttk.Button(buttons, text="Cancel search", command=cancel_search).pack(
+            side="left", padx=(8, 0)
+        )
 
         def set_image_preview(
             label: Any, encoded: bytes | None, empty_text: str, preview_key: str,
@@ -7399,6 +7410,12 @@ class TextureDatabaseApp:
             if compute_reference:
                 reference_fingerprints = None
             worker_active["value"] = True
+            search_cancel.clear()
+            search_filename = database.filename
+            search_marker = (
+                database.connection.total_changes,
+                database.connection.execute("PRAGMA data_version").fetchone()[0],
+            )
             search_button.configure(state="disabled")
             previous_button.configure(state="disabled")
             next_button.configure(state="disabled")
@@ -7426,9 +7443,17 @@ class TextureDatabaseApp:
                     except (OSError, ValueError, EOFError, SyntaxError, NotImplementedError,
                             struct.error, Image.DecompressionBombError):
                         pass
-                    with SQLiteCatalog(database.filename) as worker_catalog:
+                    def progress(done: int, total: int) -> None:
+                        try:
+                            search_progress.put_nowait((done, total))
+                        except queue.Full:
+                            pass
+
+                    with SQLiteCatalog.open_reader(search_filename) as worker_catalog:
+                        worker_catalog.connection.execute("BEGIN")
                         search_results = worker_catalog.search_similar_textures(
-                            local_reference, limit=25, **filters_value
+                            local_reference, limit=25, cancel_event=search_cancel,
+                            progress_callback=progress, **filters_value
                         )
                     for item in search_results["results"]:
                         item["preview"] = None
@@ -7458,12 +7483,31 @@ class TextureDatabaseApp:
                 if not dialog.winfo_exists():
                     return
                 try:
+                    done, total = search_progress.get_nowait()
+                    status_var.set(f"Searching fingerprints: {done:,} of {total:,}")
+                except queue.Empty:
+                    pass
+                try:
                     item = job_queue.get_nowait()
                 except queue.Empty:
                     _schedule_owned_callback(dialog, 100, poll)
                     return
                 worker_active["value"] = False
                 search_button.configure(state="normal")
+                current_database = self._active_sqlite_catalog()
+                if search_cancel.is_set():
+                    status_var.set("Search cancelled.")
+                    return
+                if (
+                    current_database is not database
+                    or database.filename != search_filename
+                    or (
+                        database.connection.total_changes,
+                        database.connection.execute("PRAGMA data_version").fetchone()[0],
+                    ) != search_marker
+                ):
+                    status_var.set("Catalog changed; search again for current results.")
+                    return
                 if item[0] == "error":
                     status_var.set("Search could not be completed.")
                     messagebox.showerror(

@@ -2966,10 +2966,11 @@ class SQLiteCatalogTests(unittest.TestCase):
             truncated = catalog.search_similar_atlas_regions(
                 query, candidate_limit=1,
             )
-            self.assertEqual(truncated["candidate_limit"], 1)
-            self.assertEqual(truncated["candidate_count"], 1)
-            self.assertTrue(truncated["candidates_truncated"])
-            self.assertIn("not exhaustive", truncated["candidate_search_notice"])
+            self.assertIsNone(truncated["candidate_limit"])
+            self.assertEqual(truncated["candidate_count"], 2)
+            self.assertFalse(truncated["candidates_truncated"])
+            self.assertEqual(truncated["candidate_search_notice"], "")
+            self.assertEqual(truncated["total"], search["total"])
             self.assertEqual(
                 {item["name"] for item in search["results"]}, {"Blue emblem"},
             )

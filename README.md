@@ -209,7 +209,7 @@ query rectangle, and search for exact or perceptual region matches. Results
 include their parent texture, game identity, match evidence, and navigation to
 the documented region when a matching local version is available. Similarity
 is review evidence only; it never merges records or transfers classifications.
-Search examines a bounded set of indexed candidates, and contributions contain
+Search examines all compatible candidates in bounded processing steps, and contributions contain
 fingerprint metadata only. Imported annotations link to a local image version
 only when its file hash and dimensions exactly match the recorded layout.
 
@@ -533,10 +533,14 @@ known catalog targets and locally observed dump files; they are not a claim of
 complete game-texture coverage. An available replacement file also does not
 prove that PCSX2 loaded or used it.
 
-Atlas-region similarity searches cap candidate groups at 5,000 by default.
-When a result reports `candidates_truncated: true`, its
-`candidate_search_notice` says the results are not exhaustive; increase the
-candidate limit only when the additional search cost is acceptable.
+Texture and atlas-region similarity searches no longer truncate candidate groups.
+Exact hashes and safe low-distance band searches use indexed selection; higher
+distance thresholds evaluate all compatible perceptual fingerprints. Matches are
+staged in disposable SQLite TEMP storage and returned in deterministic pages.
+Both search workspaces use cancellable background workers with progress reporting
+and discard results after catalog changes. Each page currently repeats evaluation;
+large permissive searches can take time and require temporary disk space.
+The legacy `candidate_limit` argument is accepted but no longer limits coverage.
 
 ## Tests
 

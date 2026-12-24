@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 import heapq
 import hashlib
 import json
+from itertools import groupby
+from functools import wraps
 import posixpath
 import re
 import sqlite3
@@ -19,6 +21,34 @@ from collections.abc import Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterable, Iterator
+
+
+def _cancellable_fingerprint_search(function: Any) -> Any:
+    @wraps(function)
+    def search(self: Any, *args: Any, **kwargs: Any) -> Any:
+        cancel = kwargs.get("cancel_event")
+        self._fingerprint_search_cursor = None
+        self.connection.set_progress_handler(
+            lambda: int(cancel is not None and cancel.is_set()), 1000,
+        )
+        try:
+            return function(self, *args, **kwargs)
+        except sqlite3.OperationalError:
+            if cancel is not None and cancel.is_set():
+                raise FingerprintGenerationCancelled("Fingerprint search cancelled.") from None
+            raise
+        finally:
+            self.connection.set_progress_handler(None, 0)
+            cursor = self._fingerprint_search_cursor
+            if cursor is not None:
+                cursor.close()
+            self._fingerprint_search_cursor = None
+            for table in (
+                "reverse_search_candidates", "atlas_region_search_candidates",
+                "fingerprint_search_results",
+            ):
+                self.connection.execute(f"DROP TABLE IF EXISTS temp.{table}")
+    return search
 
 
 SCHEMA_VERSION = 13
@@ -3994,6 +4024,67 @@ class SQLiteCatalog:
                 self.connection.commit()
         return result
 
+    @staticmethod
+    def _fingerprint_group_rows(first: Any, rest: Iterable[Any]) -> Iterator[Any]:
+        yield first
+        yield from rest
+
+    @staticmethod
+    def _fingerprint_search_rows(
+        rows: Iterable[Any], cancel_event: Any,
+    ) -> Iterator[Any]:
+        for row in rows:
+            if cancel_event is not None and cancel_event.is_set():
+                raise FingerprintGenerationCancelled("Fingerprint search cancelled.")
+            yield row
+
+    @staticmethod
+    def _fingerprint_search_progress(
+        processed: int, total: int, callback: Any, cancel_event: Any,
+    ) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise FingerprintGenerationCancelled("Fingerprint search cancelled.")
+        if callback is not None and (processed % 100 == 0 or processed == total):
+            callback(processed, total)
+        if cancel_event is not None and cancel_event.is_set():
+            raise FingerprintGenerationCancelled("Fingerprint search cancelled.")
+
+    def _prepare_fingerprint_results(self) -> None:
+        self.connection.execute(
+            """CREATE TEMP TABLE IF NOT EXISTS fingerprint_search_results(
+                   similarity REAL, evidence_count INTEGER,
+                   key1 TEXT,key2 TEXT,key3 TEXT,key4 TEXT,key5 TEXT,payload TEXT
+               )"""
+        )
+        self.connection.execute("DELETE FROM fingerprint_search_results")
+
+    def _store_fingerprint_result(
+        self, candidate: dict[str, Any], keys: tuple[str, ...],
+    ) -> None:
+        self.connection.execute(
+            "INSERT INTO fingerprint_search_results VALUES(?,?,?,?,?,?,?,?)",
+            (candidate["similarity"], len(candidate["evidence"]), *keys, _json(candidate)),
+        )
+
+    def _fingerprint_result_page(self, offset: int, limit: int, count: int) -> dict[str, Any]:
+        total = self.connection.execute(
+            "SELECT COUNT(*) FROM fingerprint_search_results"
+        ).fetchone()[0]
+        page = [
+            json.loads(row[0]) for row in self.connection.execute(
+                """SELECT payload FROM fingerprint_search_results
+                   ORDER BY similarity DESC,evidence_count DESC,key1,key2,key3,key4,key5
+                   LIMIT ? OFFSET ?""", (limit, offset),
+            )
+        ]
+        self.connection.execute("DELETE FROM fingerprint_search_results")
+        return {
+            "results": page, "total": total, "offset": offset, "limit": limit,
+            "candidate_count": count, "candidate_limit": None,
+            "candidates_truncated": False, "candidate_search_notice": "",
+        }
+
+    @_cancellable_fingerprint_search
     def search_similar_textures(
         self,
         fingerprints: dict[str, Any] | list[dict[str, Any]],
@@ -4005,18 +4096,24 @@ class SQLiteCatalog:
         image_role: str = "any",
         limit: int = 25,
         offset: int = 0,
-        candidate_limit: int = 5000,
+        candidate_limit: int | None = None,
         exclude_texture_id: str = "",
+        progress_callback: Any = None,
+        cancel_event: Any = None,
     ) -> dict[str, Any]:
-        """Search indexed portable fingerprints without decoding catalog images."""
+        """Search all compatible fingerprints with bounded, disk-backed pagination.
+
+        ``candidate_limit`` is retained for older callers but never truncates searches.
+        Eight disjoint byte bands are complete only for Hamming thresholds below eight.
+        """
         from image_fingerprints import fingerprint_bands, hamming_distance
 
         if not 0 <= max_hamming <= 64:
             raise ValueError("max_hamming must be between 0 and 64.")
         if not 1 <= limit <= 100 or offset < 0:
             raise ValueError("Search pages must contain 1–100 results and a non-negative offset.")
-        if not 1 <= candidate_limit <= 10000:
-            raise ValueError("candidate_limit must be between 1 and 10,000.")
+        if candidate_limit is not None and candidate_limit < 1:
+            raise ValueError("candidate_limit must be positive when supplied.")
         if image_role not in ("any", "original", "replacement"):
             raise ValueError("image_role must be any, original, or replacement.")
         raw_items = fingerprints.get("fingerprints", []) if isinstance(fingerprints, dict) else fingerprints
@@ -4051,6 +4148,16 @@ class SQLiteCatalog:
                     candidate_parameters.append(item["version"])
         for algorithm in ("phash64", "alpha_phash64"):
             for item in query_by_algorithm.get(algorithm, []):
+                if item["version"] != 1:
+                    continue
+                if max_hamming >= 8:
+                    candidate_selects.append(
+                        """SELECT f.texture_id,COALESCE(f.file_version_id,'') AS version_key,
+                                  f.image_role FROM image_fingerprints f
+                           WHERE f.algorithm=? AND f.algorithm_version=1"""
+                    )
+                    candidate_parameters.append(algorithm)
+                    continue
                 for band_number, band_value in enumerate(fingerprint_bands(item["digest"])):
                     candidate_selects.append(
                         """SELECT f.texture_id,COALESCE(f.file_version_id,'') AS version_key,
@@ -4096,11 +4203,10 @@ class SQLiteCatalog:
                 JOIN games g ON g.id=t.game_id
                 {filter_sql}
                 GROUP BY c.texture_id,c.version_key,c.image_role
-                ORDER BY c.texture_id,c.version_key,c.image_role LIMIT ?""",
-            [*candidate_parameters, *filter_parameters, candidate_limit + 1],
-        ).fetchall()
-        truncated = len(groups) > candidate_limit
-        groups = groups[:candidate_limit]
+                ORDER BY c.texture_id,c.version_key,c.image_role""",
+            [*candidate_parameters, *filter_parameters],
+        )
+        self._fingerprint_search_cursor = groups
         self.connection.execute(
             """CREATE TEMP TABLE IF NOT EXISTS reverse_search_candidates(
                    texture_id TEXT NOT NULL,version_key TEXT NOT NULL,image_role TEXT NOT NULL,
@@ -4112,9 +4218,12 @@ class SQLiteCatalog:
             """INSERT OR IGNORE INTO reverse_search_candidates(
                    texture_id,version_key,image_role
                ) VALUES(?,?,?)""",
-            ((row["texture_id"], row["version_key"], row["image_role"]) for row in groups),
+            ((row["texture_id"], row["version_key"], row["image_role"])
+             for row in self._fingerprint_search_rows(groups, cancel_event)),
         )
-        self.connection.commit()
+        candidate_count = self.connection.execute(
+            "SELECT COUNT(*) FROM reverse_search_candidates"
+        ).fetchone()[0]
         rows = self.connection.execute(
             """SELECT t.*,g.id AS game_id,g.title AS game,g.disc_serial AS game_serial,
                       g.executable_crc,g.region,g.revision,
@@ -4133,13 +4242,14 @@ class SQLiteCatalog:
                     AND COALESCE(f.file_version_id,'')=c.version_key
                     AND f.image_role=c.image_role
                LEFT JOIN texture_file_versions v ON v.id=f.file_version_id
-               ORDER BY c.texture_id,c.version_key,f.algorithm,f.algorithm_version"""
+               ORDER BY c.texture_id,c.version_key,c.image_role,f.algorithm,f.algorithm_version"""
         )
-        candidate_map: dict[tuple[str, str, str], dict[str, Any]] = {}
-        for row in rows:
-            key = (row["texture_id"], row["version_key"], row["image_role"])
-            candidate = candidate_map.get(key)
-            if candidate is None:
+        self._fingerprint_search_cursor = rows
+        def candidates():
+            for _key, group in groupby(
+                rows, lambda row: (row["texture_id"], row["version_key"], row["image_role"])
+            ):
+                row = next(group)
                 candidate = {
                     "record": self._row_to_record(row),
                     "texture_id": row["texture_id"],
@@ -4149,18 +4259,22 @@ class SQLiteCatalog:
                     "local_image_available": bool(row["local_image_available"]),
                     "fingerprints": {},
                 }
-                candidate_map[key] = candidate
-            candidate["fingerprints"].setdefault(row["algorithm"], []).append({
-                "version": row["algorithm_version"],
-                "digest": row["digest"],
-                "source_file_sha256": row["source_file_sha256"],
-                "width": row["fingerprint_width"],
-                "height": row["fingerprint_height"],
-                "characteristics": json.loads(row["characteristics_json"]),
-            })
+                for fingerprint in self._fingerprint_group_rows(row, group):
+                    candidate["fingerprints"].setdefault(fingerprint["algorithm"], []).append({
+                        "version": fingerprint["algorithm_version"],
+                        "digest": fingerprint["digest"],
+                        "source_file_sha256": fingerprint["source_file_sha256"],
+                        "width": fingerprint["fingerprint_width"],
+                        "height": fingerprint["fingerprint_height"],
+                        "characteristics": json.loads(fingerprint["characteristics_json"]),
+                    })
+                yield candidate
 
-        results = []
-        for candidate in candidate_map.values():
+        self._prepare_fingerprint_results()
+        for processed, candidate in enumerate(candidates(), 1):
+            self._fingerprint_search_progress(
+                processed, candidate_count, progress_callback, cancel_event,
+            )
             evidence = []
             distances = []
             target_fingerprints = candidate["fingerprints"]
@@ -4226,23 +4340,12 @@ class SQLiteCatalog:
                 "similarity": similarity,
                 "record": candidate["record"],
             })
-            results.append(candidate)
-        results.sort(
-            key=lambda item: (
-                -item["similarity"], len(item["evidence"]) * -1,
-                item["record"]["game"].casefold(),
-                item["record"]["file_name"].casefold(), item["texture_id"],
-                item["version_id"] or "",
-            )
-        )
-        return {
-            "results": results[offset:offset + limit],
-            "total": len(results),
-            "offset": offset,
-            "limit": limit,
-            "candidate_count": len(groups),
-            "candidates_truncated": truncated,
-        }
+            self._store_fingerprint_result(candidate, (
+                candidate["record"]["game"].casefold(),
+                candidate["record"]["file_name"].casefold(), candidate["texture_id"],
+                candidate["version_id"] or "", "",
+            ))
+        return self._fingerprint_result_page(offset, limit, candidate_count)
 
     def set_preferred_file_version(self, texture_id: str, version_id: str) -> None:
         version = self.connection.execute(
@@ -6670,6 +6773,7 @@ class SQLiteCatalog:
                 )
         return result
 
+    @_cancellable_fingerprint_search
     def search_similar_atlas_regions(
         self,
         fingerprints: dict[str, Any] | Iterable[dict[str, Any]],
@@ -6679,18 +6783,25 @@ class SQLiteCatalog:
         image_role: str = "any",
         limit: int = 25,
         offset: int = 0,
-        candidate_limit: int = 5000,
+        candidate_limit: int | None = None,
         exclude_region_id: str = "",
+        region: str = "",
+        revision: str = "",
+        progress_callback: Any = None,
+        cancel_event: Any = None,
     ) -> dict[str, Any]:
-        """Search indexed region hashes; matches are evidence, never identity decisions."""
+        """Search all compatible regions; similarity never decides texture identity.
+
+        ``candidate_limit`` is accepted for compatibility but no longer truncates.
+        """
         from image_fingerprints import fingerprint_bands, hamming_distance
 
         if not 0 <= max_hamming <= 64:
             raise ValueError("max_hamming must be between 0 and 64.")
         if not 1 <= limit <= 100 or offset < 0:
             raise ValueError("Search pages must contain 1–100 results and a non-negative offset.")
-        if not 1 <= candidate_limit <= 10000:
-            raise ValueError("candidate_limit must be between 1 and 10,000.")
+        if candidate_limit is not None and candidate_limit < 1:
+            raise ValueError("candidate_limit must be positive when supplied.")
         if image_role not in ("any", "original", "replacement", "unknown"):
             raise ValueError("Invalid atlas image role.")
         raw_items = fingerprints.get("fingerprints", []) if isinstance(fingerprints, dict) \
@@ -6719,6 +6830,13 @@ class SQLiteCatalog:
             for item in query_by_algorithm.get(algorithm, []):
                 if item["version"] != 1:
                     continue
+                if max_hamming >= 8:
+                    selects.append(
+                        """SELECT region_id,layout_sha256 FROM atlas_region_fingerprints
+                           WHERE algorithm=? AND algorithm_version=1"""
+                    )
+                    parameters.append(algorithm)
+                    continue
                 for band_number, band_value in enumerate(fingerprint_bands(item["digest"])):
                     selects.append(
                         """SELECT f.region_id,f.layout_sha256
@@ -6744,6 +6862,10 @@ class SQLiteCatalog:
         if image_role != "any":
             clauses.append("r.image_role=?")
             filter_parameters.append(image_role)
+        for field, value in (("region", region), ("revision", revision)):
+            if value:
+                clauses.append(f"g.{field}=? COLLATE NOCASE")
+                filter_parameters.append(value.strip())
         if exclude_region_id:
             clauses.append("r.id!=?")
             filter_parameters.append(exclude_region_id)
@@ -6757,11 +6879,10 @@ class SQLiteCatalog:
                 JOIN games g ON g.id=t.game_id
                 {where}
                 GROUP BY c.region_id,c.layout_sha256
-                ORDER BY c.region_id,c.layout_sha256 LIMIT ?""",
-            [*parameters, *filter_parameters, candidate_limit + 1],
-        ).fetchall()
-        truncated = len(groups) > candidate_limit
-        groups = groups[:candidate_limit]
+                ORDER BY c.region_id,c.layout_sha256""",
+            [*parameters, *filter_parameters],
+        )
+        self._fingerprint_search_cursor = groups
         self.connection.execute(
             """CREATE TEMP TABLE IF NOT EXISTS atlas_region_search_candidates(
                    region_id TEXT NOT NULL,layout_sha256 TEXT NOT NULL,
@@ -6773,8 +6894,12 @@ class SQLiteCatalog:
             """INSERT OR IGNORE INTO atlas_region_search_candidates(
                    region_id,layout_sha256
                ) VALUES(?,?)""",
-            ((row["region_id"], row["layout_sha256"]) for row in groups),
+            ((row["region_id"], row["layout_sha256"])
+             for row in self._fingerprint_search_rows(groups, cancel_event)),
         )
+        candidate_count = self.connection.execute(
+            "SELECT COUNT(*) FROM atlas_region_search_candidates"
+        ).fetchone()[0]
         rows = self.connection.execute(
             """SELECT f.region_id,f.layout_sha256,f.algorithm,f.algorithm_version,
                       f.digest,f.width,f.height,f.characteristics_json,
@@ -6791,13 +6916,14 @@ class SQLiteCatalog:
                JOIN textures t ON t.id=r.texture_id
                JOIN games g ON g.id=t.game_id
                LEFT JOIN texture_file_versions v ON v.id=r.file_version_id
-               ORDER BY r.id,f.algorithm,f.algorithm_version"""
-        ).fetchall()
-        candidates: dict[tuple[str, str], dict[str, Any]] = {}
-        for row in rows:
-            key = (row["region_id"], row["layout_sha256"])
-            candidate = candidates.get(key)
-            if candidate is None:
+               ORDER BY r.id,f.layout_sha256,f.algorithm,f.algorithm_version"""
+        )
+        self._fingerprint_search_cursor = rows
+        def candidates():
+            for _key, group in groupby(
+                rows, lambda row: (row["region_id"], row["layout_sha256"])
+            ):
+                row = next(group)
                 candidate = {
                     "region_id": row["region_id"],
                     "layout_sha256": row["layout_sha256"],
@@ -6821,16 +6947,20 @@ class SQLiteCatalog:
                     "classification": row["classification"] or row["image_role"],
                     "fingerprints": {},
                 }
-                candidates[key] = candidate
-            candidate["fingerprints"].setdefault(row["algorithm"], []).append({
-                "version": row["algorithm_version"],
-                "digest": row["digest"],
-                "width": row["width"],
-                "height": row["height"],
-                "characteristics": json.loads(row["characteristics_json"]),
-            })
-        results = []
-        for candidate in candidates.values():
+                for fingerprint in self._fingerprint_group_rows(row, group):
+                    candidate["fingerprints"].setdefault(fingerprint["algorithm"], []).append({
+                        "version": fingerprint["algorithm_version"],
+                        "digest": fingerprint["digest"],
+                        "width": fingerprint["width"],
+                        "height": fingerprint["height"],
+                        "characteristics": json.loads(fingerprint["characteristics_json"]),
+                    })
+                yield candidate
+        self._prepare_fingerprint_results()
+        for processed, candidate in enumerate(candidates(), 1):
+            self._fingerprint_search_progress(
+                processed, candidate_count, progress_callback, cancel_event,
+            )
             evidence = []
             distances = []
             for algorithm, label in (
@@ -6879,26 +7009,11 @@ class SQLiteCatalog:
             )
             candidate["evidence"] = evidence
             candidate.pop("fingerprints")
-            results.append(candidate)
-        results.sort(key=lambda item: (
-            -item["similarity"], -len(item["evidence"]),
-            item["game"].casefold(), item["name"].casefold(),
-            item["texture_id"], item["region_id"], item["layout_sha256"],
-        ))
-        return {
-            "results": results[offset:offset + limit],
-            "total": len(results),
-            "offset": offset,
-            "limit": limit,
-            "candidate_count": len(groups),
-            "candidate_limit": candidate_limit,
-            "candidates_truncated": truncated,
-            "candidate_search_notice": (
-                f"Candidate search stopped at {candidate_limit:,} candidates; "
-                "the returned results are not exhaustive."
-                if truncated else ""
-            ),
-        }
+            self._store_fingerprint_result(candidate, (
+                candidate["game"].casefold(), candidate["name"].casefold(),
+                candidate["texture_id"], candidate["region_id"], candidate["layout_sha256"],
+            ))
+        return self._fingerprint_result_page(offset, limit, candidate_count)
 
     def _record_atlas_region_revision(
         self,

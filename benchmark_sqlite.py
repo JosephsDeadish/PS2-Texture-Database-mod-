@@ -1096,6 +1096,135 @@ def run_ui_query_responsiveness(
         original_directory.cleanup()
 
 
+def run_complete_fingerprint_search(count: int) -> dict[str, object]:
+    """Reproducible metadata-only exhaustive texture/region search and Tk benchmark."""
+    import tkinter as tk
+    from image_fingerprints import hamming_distance
+
+    if count < 1:
+        raise ValueError("record count must be positive")
+    reference = "0" * 16
+    query = [{"algorithm": "phash64", "version": 1, "digest": reference}]
+    expected = 0
+    with tempfile.TemporaryDirectory(prefix="ps2tdb-fingerprint-benchmark-") as directory:
+        path = Path(directory) / "catalog.ps2tdb"
+        with SQLiteCatalog(path) as catalog:
+            started = time.perf_counter()
+            catalog.import_records(synthetic_records(count))
+            page_size = catalog.connection.execute("PRAGMA page_size").fetchone()[0]
+            base_bytes = catalog.connection.execute("PRAGMA page_count").fetchone()[0] * page_size
+            for index in range(count):
+                texture_id = f"benchmark-{index:08d}"
+                digest = reference if index % 10 == 0 else hashlib.sha256(
+                    str(index).encode("ascii")
+                ).hexdigest()[:16]
+                expected += hamming_distance(reference, digest) <= 14
+                region_id = catalog.create_atlas_region(
+                    texture_id, name=f"Region {index:08d}", region_id=f"region-{index:08d}",
+                    reference_width=16, reference_height=16, x=0, y=0, width=8, height=8,
+                )
+                catalog._insert_image_fingerprint(catalog.connection, texture_id, {
+                    "algorithm": "phash64", "version": 1, "digest": digest,
+                })
+                catalog._insert_atlas_region_fingerprint(
+                    catalog.connection, region_id, "a" * 64, {
+                        "algorithm": "phash64", "version": 1, "digest": digest,
+                        "width": 8, "height": 8,
+                    },
+                )
+            catalog.connection.commit()
+            database_bytes = catalog.connection.execute("PRAGMA page_count").fetchone()[0] * page_size
+            creation_seconds = time.perf_counter() - started
+
+        root = tk.Tk()
+        root.withdraw()
+        callback_errors = []
+        root.report_callback_exception = lambda *error: callback_errors.append(str(error))
+        cases = {}
+        try:
+            for kind in ("textures", "atlas_regions"):
+                output: queue.Queue[Any] = queue.Queue(maxsize=1)
+                temp_bytes = [0]
+                delays = []
+                due = [time.perf_counter() + 0.005]
+                timer = [None]
+                rss_before = _current_rss_bytes()
+
+                def heartbeat():
+                    now = time.perf_counter()
+                    delays.append(max(0, now - due[0]) * 1000)
+                    due[0] += 0.005
+                    timer[0] = root.after(
+                        max(1, round((due[0] - time.perf_counter()) * 1000)), heartbeat,
+                    )
+
+                def worker():
+                    try:
+                        with SQLiteCatalog.open_reader(path) as reader:
+                            reader.connection.execute("BEGIN")
+
+                            def progress(_done, _total):
+                                pages = reader.connection.execute(
+                                    "PRAGMA temp.page_count"
+                                ).fetchone()[0]
+                                temp_bytes[0] = max(temp_bytes[0], pages * page_size)
+
+                            operation = (
+                                reader.search_similar_textures if kind == "textures"
+                                else reader.search_similar_atlas_regions
+                            )
+                            started = time.perf_counter()
+                            result = operation(
+                                query, max_hamming=14, limit=25, progress_callback=progress,
+                            )
+                            duration = time.perf_counter() - started
+                        output.put((result, duration, None))
+                    except Exception as error:
+                        output.put((None, None, error))
+
+                timer[0] = root.after(5, heartbeat)
+                thread = threading.Thread(target=worker, name="fingerprint-benchmark")
+                started = time.perf_counter()
+                with _ResourceSampler() as sampler:
+                    thread.start()
+                    while thread.is_alive():
+                        root.update()
+                        thread.join(0.001)
+                    root.update()
+                root.after_cancel(timer[0])
+                result, duration, error = output.get()
+                if error is not None:
+                    raise error
+                ordered = sorted(delays)
+                cases[kind] = {
+                    "query_seconds": duration,
+                    "completion_seconds": time.perf_counter() - started,
+                    "total_matches": result["total"], "expected_matches": expected,
+                    "complete": result["total"] == expected,
+                    "candidate_count": result["candidate_count"],
+                    "returned_page": len(result["results"]),
+                    "sampled_peak_rss_bytes": sampler.peak_rss,
+                    "incremental_peak_rss_bytes": max(0, sampler.peak_rss - (rss_before or 0)),
+                    "temporary_sqlite_allocated_bytes": temp_bytes[0],
+                    "heartbeat_ms": {
+                        "median": statistics.median(delays) if delays else 0,
+                        "p95": ordered[max(0, math.ceil(len(ordered) * 0.95) - 1)] if ordered else 0,
+                        "max": max(delays, default=0),
+                    },
+                    "queue_capacity": output.maxsize,
+                }
+            return {
+                "measurement": "synthetic metadata-only fingerprint searches with Tk/Xvfb",
+                "records": count, "creation_seconds": creation_seconds,
+                "database_bytes": database_bytes,
+                "fingerprint_and_region_overhead_bytes": database_bytes - base_bytes,
+                "process_peak_rss_bytes": process_peak_rss_bytes(),
+                "tk_callback_errors": callback_errors, "cases": cases,
+            }
+        finally:
+            root.destroy()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--records", type=int, default=10_000)
@@ -1103,6 +1232,7 @@ if __name__ == "__main__":
     parser.add_argument("--scan-files", type=int, default=0)
     parser.add_argument("--gui-records", type=int, default=0)
     parser.add_argument("--fingerprint-records", type=int, default=0)
+    parser.add_argument("--complete-fingerprint-records", type=int, default=0)
     parser.add_argument("--fingerprint-generation-sample", type=int, default=0)
     parser.add_argument("--manifest-export-records", type=int, default=0)
     parser.add_argument("--ui-query-database", type=Path)
@@ -1110,6 +1240,11 @@ if __name__ == "__main__":
     parser.add_argument("--workflow-catalog", type=Path)
     parser.add_argument("--workflow-gui", action="store_true")
     arguments = parser.parse_args()
+    if arguments.complete_fingerprint_records:
+        print(json.dumps(run_complete_fingerprint_search(
+            arguments.complete_fingerprint_records,
+        ), indent=2))
+        raise SystemExit
     if arguments.prepare_workflow_catalog and arguments.workflow_catalog:
         parser.error("Choose dataset preparation or workflow measurement, not both.")
     if arguments.prepare_workflow_catalog:

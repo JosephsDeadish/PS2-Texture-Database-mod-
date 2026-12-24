@@ -105,6 +105,121 @@ class SQLiteImageFingerprintTests(unittest.TestCase):
             "tags": ["confirmed"],
         }])
 
+    def test_texture_search_complete_beyond_limit_and_without_shared_bands(self):
+        count = 5105
+        self.catalog.import_records(
+            {"id": f"t-{index:05d}", "game": "Example", "game_serial": "SLUS-12345",
+             "file_name": f"{index:05d}.png", "pcsx2_identifier": f"{index:05d}"}
+            for index in range(count)
+        )
+        with self.catalog.transaction() as connection:
+            for index in range(count):
+                self.catalog._insert_image_fingerprint(
+                    connection, f"t-{index:05d}",
+                    {"algorithm": "phash64", "version": 1, "image_role": "original",
+                     "digest": "0101010101010101" if index == count - 1 else "0" * 16},
+                )
+        query = [{"algorithm": "phash64", "version": 1, "digest": "0" * 16}]
+        progress = []
+        result = self.catalog.search_similar_textures(
+            query, max_hamming=8, offset=5100, candidate_limit=1,
+            progress_callback=lambda done, total: progress.append((done, total)),
+        )
+        self.assertEqual(result["total"], count)
+        self.assertFalse(result["candidates_truncated"])
+        self.assertIn(f"t-{count - 1:05d}", [item["texture_id"] for item in result["results"]])
+        self.assertEqual(progress[-1], (count, count))
+        from database import FingerprintGenerationCancelled
+        cancel = threading.Event()
+        with self.assertRaises(FingerprintGenerationCancelled):
+            self.catalog.search_similar_textures(
+                query, max_hamming=8, cancel_event=cancel,
+                progress_callback=lambda _done, _total: cancel.set(),
+            )
+        self.assertEqual(self.catalog.connection.execute(
+            "SELECT COUNT(*) FROM sqlite_temp_master WHERE name LIKE '%search%'"
+        ).fetchone()[0], 0)
+
+    def test_region_search_complete_beyond_limit_and_without_shared_bands(self):
+        self.add_texture("atlas", "", target="atlas")
+        count = 5105
+        for index in range(count):
+            identifier = self.catalog.create_atlas_region(
+                "atlas", region_id=f"r-{index:05d}", name=f"Region {index:05d}",
+                reference_width=16, reference_height=16, x=0, y=0, width=8, height=8,
+            )
+            self.catalog._insert_atlas_region_fingerprint(
+                self.catalog.connection, identifier, "a" * 64,
+                {"algorithm": "phash64", "version": 1, "width": 8, "height": 8,
+                 "digest": "0101010101010101" if index == count - 1 else "0" * 16},
+            )
+        self.catalog.connection.commit()
+        query = [{"algorithm": "phash64", "version": 1, "digest": "0" * 16}]
+        result = self.catalog.search_similar_atlas_regions(
+            query, max_hamming=8, offset=5100, candidate_limit=1,
+        )
+        self.assertEqual(result["total"], count)
+        self.assertIn(f"r-{count - 1:05d}", [item["region_id"] for item in result["results"]])
+        self.assertFalse(result["candidates_truncated"])
+
+    def test_texture_search_matches_exhaustive_reference_and_cancels(self):
+        from database import FingerprintGenerationCancelled
+
+        digests = [f"{index * 987654321:016x}" for index in range(80)]
+        self.catalog.import_records(
+            {"id": f"reference-{index:03d}", "game": "Example",
+             "file_name": f"{index:03d}.png", "pcsx2_identifier": f"{index:03d}"}
+            for index in range(len(digests))
+        )
+        with self.catalog.transaction() as connection:
+            for index, digest in enumerate(digests):
+                self.catalog._insert_image_fingerprint(
+                    connection, f"reference-{index:03d}",
+                    {"algorithm": "phash64", "version": 1, "digest": digest},
+                )
+        for index, digest in enumerate(digests):
+            identifier = self.catalog.create_atlas_region(
+                f"reference-{index:03d}", region_id=f"region-{index:03d}",
+                name=f"Region {index:03d}", reference_width=8, reference_height=8,
+                x=0, y=0, width=8, height=8,
+            )
+            self.catalog._insert_atlas_region_fingerprint(
+                self.catalog.connection, identifier, "a" * 64,
+                {"algorithm": "phash64", "version": 1, "digest": digest,
+                 "width": 8, "height": 8},
+            )
+        self.catalog.connection.commit()
+        query = [{"algorithm": "phash64", "version": 1, "digest": digests[27]}]
+        for threshold in (0, 7, 8, 14, 64):
+            expected = {
+                f"reference-{index:03d}" for index, digest in enumerate(digests)
+                if hamming_distance(digests[27], digest) <= threshold
+            }
+            result = self.catalog.search_similar_textures(query, max_hamming=threshold, limit=100)
+            self.assertEqual({item["texture_id"] for item in result["results"]}, expected)
+            self.assertEqual(result["total"], len(expected))
+            regions = self.catalog.search_similar_atlas_regions(
+                query, max_hamming=threshold, limit=100,
+            )
+            self.assertEqual({item["texture_id"] for item in regions["results"]}, expected)
+            self.assertEqual(regions["total"], len(expected))
+        cancel = threading.Event()
+        cancel.set()
+        with self.assertRaises(FingerprintGenerationCancelled):
+            self.catalog.search_similar_textures(query, cancel_event=cancel)
+        with self.assertRaises(FingerprintGenerationCancelled):
+            self.catalog.search_similar_atlas_regions(query, cancel_event=cancel)
+        cancel.clear()
+        with self.assertRaises(FingerprintGenerationCancelled):
+            self.catalog.search_similar_textures(
+                query, max_hamming=64, cancel_event=cancel,
+                progress_callback=lambda _done, _total: cancel.set(),
+            )
+        self.assertEqual(
+            self.catalog.search_similar_textures(query)["total"],
+            sum(hamming_distance(digests[27], digest) <= 14 for digest in digests),
+        )
+
     def test_generation_is_idempotent_and_preserves_distinct_replacement_targets(self):
         source = self.root / "reference.png"
         duplicate = self.root / "duplicate.png"

@@ -1,6 +1,7 @@
 import gc
 import hashlib
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -409,11 +410,48 @@ class TextureInspectorGuiTests(unittest.TestCase):
         search._area_end(SimpleNamespace(x=x2, y=y2))
         self.assertEqual(search.selection, (12, 8, 36, 28))
         search._search(0)
+        self._pump_until(lambda: search.total == 1)
         self.assertEqual(search.total, 1)
         self.assertEqual(search.results[0]["region_id"], region_id)
         search._navigate_selected()
         self.assertEqual(navigated[0]["region_id"], region_id)
         self.assertEqual(self.original_path.read_bytes(), source_before)
+
+    def test_region_search_background_rejects_concurrent_edits_and_cancels(self):
+        search = self._track_window(AtlasRegionSearchWindow(
+            self.root, self.catalog, str(self.original_path),
+        ))
+        search.selection = (0, 0, 8, 8)
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+        callback_errors = []
+        self.root.report_callback_exception = lambda *error: callback_errors.append(error)
+
+        def delayed_search(_catalog, *_args, **kwargs):
+            self.assertNotEqual(threading.current_thread(), threading.main_thread())
+            started.set()
+            release.wait(3)
+            finished.set()
+            return {"results": [], "total": 0, "offset": 0}
+
+        with patch.object(SQLiteCatalog, "search_similar_atlas_regions", delayed_search):
+            search._search(0)
+            self._pump_until(started.is_set)
+            self.catalog.update_texture_fields("atlas-target", {"description": "Concurrent edit"})
+            release.set()
+            self._pump_until(lambda: search.status.get().startswith("Catalog changed"))
+            self.assertEqual(search.results, [])
+            started.clear()
+            finished.clear()
+            release.clear()
+            search._search(0)
+            self._pump_until(started.is_set)
+            search.close()
+            release.set()
+            self._pump_until(finished.is_set)
+        self.assertTrue(search._search_cancel.is_set())
+        self.assertEqual(callback_errors, [])
 
 
 if __name__ == "__main__":

@@ -1166,9 +1166,14 @@ class AtlasRegionSearchWindow:
         self.offset = 0
         self.total = 0
         self._closed = False
+        self._search_cancel = threading.Event()
+        self._search_generation = 0
+        self._search_results: queue.Queue[Any] = queue.Queue(maxsize=1)
+        self._search_progress: queue.Queue[Any] = queue.Queue(maxsize=1)
         self.status = tk.StringVar(value="Select a rectangular area, then search.")
         self._build()
         self.window.protocol("WM_DELETE_WINDOW", self.close)
+        self.window.bind("<Destroy>", self._cancel_search_on_destroy, add="+")
         try:
             self.image, self.metadata = decode_local_image(filename)
         except (OSError, ValueError, EOFError, SyntaxError, NotImplementedError,
@@ -1226,6 +1231,9 @@ class AtlasRegionSearchWindow:
             controls, text="Search documented regions", command=lambda: self._search(0),
         )
         self.search_button.pack(side="right")
+        ttk.Button(
+            controls, text="Cancel search", command=lambda: self._search_cancel.set(),
+        ).pack(side="right")
         ttk.Label(
             self.window, textvariable=self.status, anchor="w", padding=(8, 5),
         ).pack(fill="x")
@@ -1316,13 +1324,92 @@ class AtlasRegionSearchWindow:
             query = fingerprint_region_image(crop)
         finally:
             crop.close()
-        try:
-            result = self.database.search_similar_atlas_regions(
-                query, limit=25, offset=max(0, offset),
-            )
-        except (OSError, ValueError, sqlite3.Error) as error:
-            messagebox.showerror("Region search failed", str(error), parent=self.window)
-            return
+        self._search_cancel.set()
+        self._search_generation += 1
+        generation = self._search_generation
+        cancel = threading.Event()
+        self._search_cancel = cancel
+        marker = (
+            self.database.connection.total_changes,
+            self.database.connection.execute("PRAGMA data_version").fetchone()[0],
+        )
+        filename = self.database.filename
+        self.status.set("Searching documented regions…")
+        self.search_button.configure(state="disabled")
+        self.previous_button.configure(state="disabled")
+        self.next_button.configure(state="disabled")
+
+        def progress(done: int, total: int) -> None:
+            try:
+                self._search_progress.put_nowait((generation, done, total))
+            except queue.Full:
+                pass
+
+        def worker() -> None:
+            from database import SQLiteCatalog
+            try:
+                with SQLiteCatalog.open_reader(filename) as reader:
+                    reader.connection.execute("BEGIN")
+                    result = reader.search_similar_atlas_regions(
+                        query, limit=25, offset=max(0, offset),
+                        cancel_event=cancel, progress_callback=progress,
+                    )
+                outcome = (generation, result, None)
+            except Exception as error:
+                outcome = (generation, None, error)
+            if not cancel.is_set():
+                try:
+                    self._search_results.put_nowait(outcome)
+                except queue.Full:
+                    pass
+
+        def poll() -> None:
+            if self._closed or generation != self._search_generation:
+                return
+            if cancel.is_set():
+                self.search_button.configure(state="normal")
+                self.status.set("Search cancelled.")
+                return
+            try:
+                reported_generation, done, total = self._search_progress.get_nowait()
+                if reported_generation == generation:
+                    self.status.set(f"Searching regions: {done:,} of {total:,}")
+            except queue.Empty:
+                pass
+            try:
+                completed_generation, result, error = self._search_results.get_nowait()
+            except queue.Empty:
+                self.window.after(50, poll)
+                return
+            if completed_generation != generation:
+                self.window.after(50, poll)
+                return
+            self.search_button.configure(state="normal")
+            try:
+                current = (
+                    self.database.connection.total_changes,
+                    self.database.connection.execute("PRAGMA data_version").fetchone()[0],
+                )
+            except sqlite3.Error:
+                self.status.set("Catalog closed; search results discarded.")
+                return
+            if current != marker or self.database.filename != filename:
+                self.status.set("Catalog changed; search again for current results.")
+                return
+            if error is not None:
+                messagebox.showerror("Region search failed", str(error), parent=self.window)
+                return
+            self._apply_search_result(result)
+
+        threading.Thread(target=worker, name="atlas-region-search", daemon=True).start()
+        self.window.after(50, poll)
+
+    def _cancel_search_on_destroy(self, event: Any) -> None:
+        if event.widget is self.window:
+            self._closed = True
+            self._search_cancel.set()
+
+    def _apply_search_result(self, result: dict[str, Any]) -> None:
         self.results = result["results"]
         self.offset = result["offset"]
         self.total = result["total"]
@@ -1381,7 +1468,10 @@ class AtlasRegionSearchWindow:
             self.on_navigate(result)
 
     def close(self) -> None:
+        if self._closed:
+            return
         self._closed = True
+        self._search_cancel.set()
         if self.image is not None:
             self.image.close()
             self.image = None
