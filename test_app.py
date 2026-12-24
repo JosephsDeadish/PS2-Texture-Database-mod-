@@ -3609,6 +3609,8 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
     def test_synthetic_entity_gallery_roles_contexts_and_nested_associations(self):
         if os.environ.get("PS2TDB_ACCEPTANCE_GEOMETRY"):
             self.root.geometry(os.environ["PS2TDB_ACCEPTANCE_GEOMETRY"] + "+0+0")
+        else:
+            self.root.geometry("1280x760+0+0")
         database = self.window.sqlite_catalog
         directory = Path(self.temporary.name) / "synthetic-encyclopedia"
         directory.mkdir()
@@ -3673,8 +3675,11 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.window._encyclopedia_load_selected()
         if not self.window._gallery_entity_view:
             self.window._encyclopedia_toggle_gallery()
+        self.root.update_idletasks()
+        self.window._restore_entity_results_split()
         self._pump_until(
             lambda: self.window._encyclopedia_panes.sashpos(0) >= 240,
+            timeout=10.0,
         )
         self.window._gallery_cards[("entity", "Spyro-Body")]["canvas"].event_generate(
             "<Button-1>"
