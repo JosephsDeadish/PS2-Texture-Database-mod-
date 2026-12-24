@@ -1479,6 +1479,9 @@ class TextureDatabaseApp:
         )
         self._sqlite_compat_override = False
         self._sqlite_dirty = False
+        self._save_in_progress = False
+        self._save_cancel = None
+        self._save_thread = None
         self._sqlite_undo_history: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = []
         self._sqlite_redo_history: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = []
         self._selected_texture_ids: set[str] = set()
@@ -1618,6 +1621,10 @@ class TextureDatabaseApp:
     def _cleanup_working_database_on_destroy(self, event: Any) -> None:
         if event.widget is not self.root:
             return
+        save_thread = getattr(self, "_save_thread", None)
+        if save_thread is not None and save_thread.is_alive():
+            self._save_cancel.set()
+            save_thread.join()
         if self._monitor_poll_after:
             try:
                 self.root.after_cancel(self._monitor_poll_after)
@@ -9874,6 +9881,12 @@ class TextureDatabaseApp:
 
     def _save_working_database(self, destination: Path) -> bool:
         destination = destination.expanduser().resolve()
+        if getattr(self, "_save_in_progress", False):
+            messagebox.showinfo("Save in progress", "Wait for the current save to finish.",
+                                parent=self.root)
+            return False
+        if destination.suffix.lower() in (".ps2tdb", ".sqlite", ".db"):
+            return self._save_sqlite_in_background(destination)
         try:
             if self._protected_destination(destination, include_database=False):
                 messagebox.showerror(
@@ -9891,25 +9904,7 @@ class TextureDatabaseApp:
                     "Reopen it before saving to avoid overwriting those changes."
                 )
             destination.parent.mkdir(parents=True, exist_ok=True)
-            if destination.suffix.lower() in (".ps2tdb", ".sqlite", ".db"):
-                temporary = destination.with_name(
-                    f".{destination.name}.{uuid.uuid4().hex}.tmp"
-                )
-                try:
-                    self.sqlite_catalog.backup_to(temporary)
-                    with SQLiteCatalog(temporary) as check:
-                        integrity = check.connection.execute("PRAGMA integrity_check").fetchone()[0]
-                        if integrity != "ok":
-                            raise sqlite3.DatabaseError(
-                                f"Saved database failed integrity check: {integrity}"
-                            )
-                    os.replace(temporary, destination)
-                finally:
-                    temporary.unlink(missing_ok=True)
-                    Path(str(temporary) + "-wal").unlink(missing_ok=True)
-                    Path(str(temporary) + "-shm").unlink(missing_ok=True)
-            else:
-                self.sqlite_catalog.export_legacy(destination)
+            self.sqlite_catalog.export_legacy(destination)
         except (OSError, ValueError, sqlite3.Error) as error:
             messagebox.showerror("Could not save database", str(error))
             return False
@@ -9917,6 +9912,151 @@ class TextureDatabaseApp:
         self._source_signature = self._file_signature(destination)
         self._sqlite_dirty = False
         self._discard_sqlite_undo_history()
+        self.refresh()
+        return True
+
+    def _save_sqlite_in_background(self, destination: Path) -> bool:
+        if self._protected_destination(destination, include_database=False):
+            messagebox.showerror(
+                "Could not save database",
+                "Choose a destination that is not a cataloged texture.",
+                parent=self.root,
+            )
+            return False
+        database = self.sqlite_catalog
+        marker = (
+            database.connection.total_changes,
+            database.connection.execute("PRAGMA data_version").fetchone()[0],
+        )
+        expected = (
+            self._source_signature
+            if self.database_path is not None
+            and _same_report_path(destination, self.database_path)
+            else None
+        )
+        filename = database.filename
+        cancel = threading.Event()
+        results: queue.Queue[tuple[Exception | None, tuple[str, str] | None]] = queue.Queue(1)
+        progress: queue.Queue[dict[str, Any]] = queue.Queue(1)
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Saving database")
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        frame = ttk.Frame(dialog, padding=16)
+        frame.pack(fill="both", expand=True)
+        status = tk.StringVar(master=dialog, value="Preparing a verified snapshot…")
+        ttk.Label(frame, textvariable=status).pack(anchor="w")
+        bar = ttk.Progressbar(frame, mode="determinate", length=320)
+        bar.pack(fill="x", pady=(8, 8))
+
+        def request_cancel() -> None:
+            cancel.set()
+            status.set("Cancel requested; waiting for a safe stopping point…")
+
+        ttk.Button(frame, text="Cancel", command=request_cancel).pack(anchor="e")
+        dialog.protocol("WM_DELETE_WINDOW", request_cancel)
+        self._save_in_progress = True
+        self._save_cancel = cancel
+
+        def notify(update: dict[str, Any]) -> None:
+            try:
+                progress.put_nowait(update)
+            except queue.Full:
+                try:
+                    progress.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    progress.put_nowait(update)
+                except queue.Full:
+                    pass
+
+        def worker() -> None:
+            temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
+            try:
+                if expected is not None and self._file_signature(destination) != expected:
+                    raise ValueError(
+                        "The database changed outside this application after it was opened. "
+                        "Reopen it before saving to avoid overwriting those changes."
+                    )
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                connection = sqlite3.connect(Path(filename).resolve().as_uri() + "?mode=ro",
+                                             uri=True)
+                connection.row_factory = sqlite3.Row
+                try:
+                    source = object.__new__(SQLiteCatalog)
+                    source.connection = connection
+                    source.backup_to(temporary, progress_callback=notify, cancel_event=cancel)
+                finally:
+                    connection.close()
+                notify({"phase": "publishing"})
+                signature = self._file_signature(temporary)
+                if cancel.is_set():
+                    raise InterruptedError("Save canceled before publication.")
+                if expected is not None and self._file_signature(destination) != expected:
+                    raise ValueError(
+                        "The database changed outside this application while saving. "
+                        "Reopen it before saving to avoid overwriting those changes."
+                    )
+                SQLiteCatalog._assert_no_sqlite_sidecars(destination)
+                if cancel.is_set():
+                    raise InterruptedError("Save canceled before publication.")
+                os.replace(temporary, destination)
+                results.put((None, signature))
+            except Exception as error:
+                results.put((error, None))
+            finally:
+                SQLiteCatalog._cleanup_staging_files(temporary)
+
+        thread = threading.Thread(target=worker, name="catalog-save", daemon=True)
+        self._save_thread = thread
+        outcome: list[tuple[Exception | None, tuple[str, str] | None]] = []
+
+        def poll() -> None:
+            try:
+                update = progress.get_nowait()
+                if not cancel.is_set():
+                    if update.get("phase") == "snapshot":
+                        total = update.get("total", 0)
+                        bar.configure(maximum=max(1, total), value=update.get("completed", 0))
+                        status.set("Copying and verifying the database snapshot…")
+                    else:
+                        status.set("Checking and publishing the saved database…")
+            except queue.Empty:
+                pass
+            try:
+                outcome.append(results.get_nowait())
+            except queue.Empty:
+                dialog.after(50, poll)
+                return
+            dialog.destroy()
+
+        try:
+            dialog.grab_set()
+            thread.start()
+            dialog.after(50, poll)
+            self.root.wait_window(dialog)
+        finally:
+            if thread.is_alive():
+                cancel.set()
+                thread.join()
+            self._save_thread = None
+            self._save_cancel = None
+            self._save_in_progress = False
+        if not outcome:
+            return False
+        error, signature = outcome[0]
+        if error is not None:
+            if not isinstance(error, InterruptedError):
+                messagebox.showerror("Could not save database", str(error), parent=self.root)
+            return False
+        self.database_path = destination
+        self._source_signature = signature
+        current_marker = (
+            database.connection.total_changes,
+            database.connection.execute("PRAGMA data_version").fetchone()[0],
+        )
+        self._sqlite_dirty = current_marker != marker
         self.refresh()
         return True
 
@@ -10688,7 +10828,8 @@ class TextureDatabaseApp:
 
     def confirm_replace_catalog(self) -> bool:
         if (
-            getattr(self, "_scan_active", False)
+            getattr(self, "_save_in_progress", False)
+            or getattr(self, "_scan_active", False)
             or any(state.get("running") for state in getattr(self, "_organization_states", ()))
             or getattr(self, "_monitor_capture_active", False)
             or getattr(self, "_monitor_fingerprint_active", False)
@@ -10735,6 +10876,12 @@ class TextureDatabaseApp:
         return True
 
     def close(self) -> None:
+        if getattr(self, "_save_in_progress", False):
+            messagebox.showinfo(
+                "Save in progress", "Wait for the save to finish before closing.",
+                parent=self.root,
+            )
+            return
         if getattr(self, "_scan_active", False):
             messagebox.showinfo(
                 "Scan in progress",
