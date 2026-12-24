@@ -1678,6 +1678,13 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         )
         self.root.update()
         self._acceptance_screenshot("texture-browser")
+        self.window._workspace_back()
+        self.root.update()
+        self.assertEqual(self.window._encyclopedia_entity_id, spyro)
+        self.assertEqual(self.window._encyclopedia_collection.get_children(), ("spyro-game",))
+        self.window._workspace_forward()
+        self.root.update()
+        self.assertEqual(self.window.workspace_title.get(), "Textures")
 
         self.window.open_game_library()
         self.root.update()

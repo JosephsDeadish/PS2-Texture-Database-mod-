@@ -4290,6 +4290,10 @@ class TextureDatabaseApp:
             "universal_game_filter": self._universal_game_filter.get(),
             "universal_release_filter": self._universal_release_filter.get(),
             "entity_id": getattr(self, "_encyclopedia_entity_id", None),
+            "entity_workspace": (
+                getattr(self, "_encyclopedia_window", None) is not None
+                and bool(self._encyclopedia_window.winfo_manager())
+            ),
         }
         for key, widget in (
             ("texture_query", self.search_var),
@@ -4349,11 +4353,13 @@ class TextureDatabaseApp:
             value = state.get(key)
             if value in choices:
                 variable.set(value)
-        if title in {"Game library", "Games"}:
+        if title in {"Game library", "Games"} and not state.get("entity_workspace"):
             self.run_universal_search(reset=False, game_library=True)
         elif title in {"Textures", "Gallery"}:
             self.refresh()
-        if title == "Encyclopedia":
+        if title == "Encyclopedia" or (
+            title == "Games" and state.get("entity_workspace")
+        ):
             self._encyclopedia_search_var.set(state.get("entity_query", ""))
             self._encyclopedia_type_var.set(state.get("entity_type", "All types"))
             self._encyclopedia_category_filter.set(
@@ -4994,15 +5000,19 @@ class TextureDatabaseApp:
         self._universal_release_filter.set("All releases")
         self.run_universal_search(game_library=True)
 
-    def open_game_encyclopedia(self, release_id: str) -> None:
+    def open_game_encyclopedia(
+        self, release_id: str, *, _record_navigation: bool = True,
+    ) -> None:
+        if _record_navigation:
+            self._workspace_navigate(
+                lambda: self.open_game_encyclopedia(
+                    release_id, _record_navigation=False,
+                ),
+                "Games",
+            )
+            return
         database = self._active_sqlite_catalog()
         if database is None:
-            return
-        existing = getattr(self, "_encyclopedia_window", None)
-        if existing is not None and existing.winfo_ismapped():
-            if not self._encyclopedia_confirm_editor_changes():
-                return
-        if self._workspace_pane.winfo_ismapped() and not self._confirm_detail_draft():
             return
         release = database.connection.execute(
             "SELECT id,title,disc_serial,region,revision FROM games WHERE id=?", (release_id,)
@@ -5067,9 +5077,19 @@ class TextureDatabaseApp:
         self._encyclopedia_release_filter.set(release_label)
         self._encyclopedia_search(reset=True)
 
-    def open_game_texture_collection(self, release_id: str) -> None:
+    def open_game_texture_collection(
+        self, release_id: str, *, _record_navigation: bool = True,
+    ) -> None:
+        if _record_navigation:
+            self._workspace_navigate(
+                lambda: self.open_game_texture_collection(
+                    release_id, _record_navigation=False,
+                ),
+                "Textures",
+            )
+            return
         database = self._active_sqlite_catalog()
-        if database is None or not self._confirm_detail_draft():
+        if database is None:
             return
         release = database.connection.execute(
             "SELECT id,title,disc_serial FROM games WHERE id=?", (release_id,)
