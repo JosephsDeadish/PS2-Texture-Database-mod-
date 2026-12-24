@@ -965,6 +965,61 @@ class SQLiteCatalogTests(unittest.TestCase):
             self.assertEqual(count, 1)
             self.assertEqual([row["id"] for row in page], ["row-c"])
 
+    def test_query_page_matches_full_row_sort_for_all_orders_and_filters(self):
+        records = [
+            self.record(
+                id=f"row-{i:02}", game=("Example Game" if i % 2 else "Another Game"),
+                game_serial=("SLUS-12345" if i % 2 else "SLUS-54321"),
+                file_name=f"{i % 4}.png", pcsx2_identifier=f"target-{i}",
+                path="", folder=("World" if i % 3 else ""),
+                width=(None if i % 4 == 0 else 64 * (i % 3 + 1)),
+                height=(None if i % 4 == 0 else 64),
+                alpha=(None if i % 3 == 0 else bool(i % 2)),
+            )
+            for i in range(24)
+        ]
+        columns = {
+            "game": ("g.title COLLATE NOCASE",),
+            "file": ("t.pcsx2_filename COLLATE NOCASE",),
+            "folder": ("t.folder COLLATE NOCASE",),
+            "file_status": ("catalog_file_available(t.local_path)",),
+            "size": ("t.width", "t.height"),
+            "alpha": ("t.alpha",),
+        }
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records(records)
+            for sort, expressions in columns.items():
+                for descending in (False, True):
+                    for folder in ("All folders", "World"):
+                        with self.subTest(sort=sort, descending=descending, folder=folder):
+                            nulls = " OR ".join(
+                                f"{col} IS NULL" + (f" OR {col}=''" if "COLLATE" in col else "")
+                                for col in expressions
+                            )
+                            direction = "DESC" if descending else "ASC"
+                            order = ", ".join(f"{col} {direction}" for col in expressions)
+                            where = "" if folder == "All folders" else "WHERE t.folder=?"
+                            params = () if folder == "All folders" else (folder,)
+                            expected = [row["id"] for row in catalog.connection.execute(
+                                f"""SELECT t.id FROM textures t JOIN games g ON g.id=t.game_id
+                                    {where} ORDER BY CASE WHEN {nulls} THEN 1 ELSE 0 END,
+                                    {order},t.id ASC""", params,
+                            )]
+                            actual = []
+                            for offset in range(0, len(expected) + 3, 3):
+                                page, count = catalog.query_page(
+                                    folder=folder, sort_column=sort, descending=descending,
+                                    limit=3, offset=offset,
+                                )
+                                self.assertEqual(count, len(expected))
+                                actual.extend(row["id"] for row in page)
+                            self.assertEqual(actual, expected)
+
+            catalog.update_texture_fields("row-01", {"folder": "Changed"})
+            page, count = catalog.query_page(folder="Changed")
+            self.assertEqual(count, 1)
+            self.assertEqual([row["id"] for row in page], ["row-01"])
+
     def test_compare_reports_additions_differences_and_ambiguous_releases(self):
         baseline_path = Path(self.temporary.name) / "baseline.sqlite"
         incoming_path = Path(self.temporary.name) / "incoming.sqlite"

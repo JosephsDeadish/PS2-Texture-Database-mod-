@@ -8517,9 +8517,15 @@ class SQLiteCatalog:
         rows = self.connection.execute(
             f"""SELECT t.*, g.title AS game, g.disc_serial AS game_serial,
                        g.executable_crc, g.region, g.revision
-                {from_sql}{where}
+                FROM (
+                    SELECT t.id {from_sql}{where}
+                    ORDER BY {null_order}, {sort_order}, t.id ASC
+                    LIMIT ? OFFSET ?
+                ) page
+                JOIN textures t ON t.id=page.id
+                JOIN games g ON g.id=t.game_id
                 ORDER BY {null_order}, {sort_order}, t.id ASC
-                LIMIT ? OFFSET ?""",
+                """,
             [*params, limit, offset],
         )
         return [self._row_to_record(row) for row in rows], total
