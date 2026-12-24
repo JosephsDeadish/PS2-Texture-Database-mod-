@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import uuid
 import webbrowser
 from collections import OrderedDict, deque
@@ -56,6 +57,14 @@ from pcsx2_monitor import (
     MonitoredDirectory,
     load_directories,
     save_directories,
+)
+from pcsx2_covers import (
+    DEFAULT_2D_SOURCE,
+    DEFAULT_3D_SOURCE,
+    MAX_COVER_BYTES,
+    discover_installations,
+    download_cover,
+    find_cover,
 )
 
 try:
@@ -1537,6 +1546,39 @@ class TextureDatabaseApp:
         self.root.title("PS2 Texture Database")
         self._workspace_preferences = _read_workspace_preferences()
         self._recent_games = self._workspace_preferences.get("recent_games", [])
+        saved_favorites = self._workspace_preferences.get("favorite_games", [])
+        self._favorite_games = set(saved_favorites if isinstance(saved_favorites, list) else [])
+        self._pcsx2_installations = discover_installations()
+        configured_cover_dir = self._workspace_preferences.get("pcsx2_cover_directory")
+        self._pcsx2_cover_directory = (
+            Path(configured_cover_dir).expanduser()
+            if isinstance(configured_cover_dir, str) and configured_cover_dir else
+            self._pcsx2_installations[0].covers_directory
+            if self._pcsx2_installations else None
+        )
+        self._cover_download_cancel = threading.Event()
+        self._cover_download_thread: threading.Thread | None = None
+        self._cover_download_results: queue.Queue[tuple[str, str, str | None]] = queue.Queue()
+        self._cover_thumbnail_requests: queue.Queue[tuple[Any, ...]] = queue.Queue(maxsize=64)
+        self._cover_thumbnail_results: queue.Queue[tuple[Any, ...]] = queue.Queue(maxsize=64)
+        self._cover_thumbnail_workers: list[threading.Thread] = []
+        self._cover_thumbnail_stop = threading.Event()
+        self._cover_thumbnail_generation = 0
+        self._cover_thumbnail_cache: OrderedDict[tuple[Any, ...], bytes] = OrderedDict()
+        self._cover_thumbnail_pending: set[tuple[Any, ...]] = set()
+        self._cover_poll_scheduled = False
+        self._cover_card_images: dict[str, Any] = {}
+        self._cover_card_labels: dict[str, Any] = {}
+        self._cover_card_signatures: dict[str, tuple[Any, ...] | None] = {}
+        try:
+            cover_size = int(self._workspace_preferences.get("game_cover_size", 144))
+        except (TypeError, ValueError):
+            cover_size = 144
+        self._cover_size = cover_size if cover_size in (112, 144, 180, 216) else 144
+        self._game_library_table_mode = bool(
+            self._workspace_preferences.get("game_library_table_mode", False)
+        )
+        self._game_library_missing_covers = False
         try:
             screen_width = max(1, int(root.winfo_screenwidth()))
             screen_height = max(1, int(root.winfo_screenheight()))
@@ -4036,6 +4078,45 @@ class TextureDatabaseApp:
         results_scroll.pack(side="right", fill="y")
         self._universal_results.pack(fill="both", expand=True)
         self._game_library_frame = ttk.Frame(self._universal_search_frame)
+        game_library_toolbar = ttk.Frame(self._game_library_frame)
+        self._game_library_toolbar = game_library_toolbar
+        game_library_toolbar.pack(fill="x", padx=8, pady=(4, 8))
+        ttk.Label(game_library_toolbar, text="Cover size").pack(side="left")
+        self._game_cover_size_var = tk.StringVar(value=str(self._cover_size))
+        cover_size_picker = ttk.Combobox(
+            game_library_toolbar, textvariable=self._game_cover_size_var,
+            values=("112", "144", "180", "216"), state="readonly", width=5,
+        )
+        cover_size_picker.pack(side="left", padx=(5, 12))
+        cover_size_picker.bind(
+            "<<ComboboxSelected>>", self._change_game_cover_size,
+        )
+        self._game_library_missing_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            game_library_toolbar, text="Missing covers only",
+            variable=self._game_library_missing_var,
+            command=self._toggle_game_library_missing_covers,
+        ).pack(side="left")
+        ttk.Button(
+            game_library_toolbar, text="Table view",
+            command=self._toggle_game_library_table,
+        ).pack(side="right", padx=(4, 0))
+        ttk.Button(
+            game_library_toolbar, text="PCSX2 covers…",
+            command=self._configure_pcsx2_covers,
+        ).pack(side="right", padx=(4, 0))
+        ttk.Button(
+            game_library_toolbar, text="Refresh covers",
+            command=self._refresh_game_library_artwork,
+        ).pack(side="right", padx=(4, 0))
+        ttk.Button(
+            game_library_toolbar, text="Download missing…",
+            command=self._download_missing_game_covers,
+        ).pack(side="right", padx=(4, 0))
+        ttk.Button(
+            game_library_toolbar, text="Download selected…",
+            command=self._download_selected_library_covers,
+        ).pack(side="right", padx=(4, 0))
         self._game_library_canvas = tk.Canvas(
             self._game_library_frame, highlightthickness=0, borderwidth=0,
         )
@@ -4059,6 +4140,95 @@ class TextureDatabaseApp:
                 scrollregion=self._game_library_canvas.bbox("all")
             ),
         )
+        self._game_library_table = ttk.Treeview(
+            self._game_library_frame,
+            columns=("title", "serial", "region", "textures", "documented"),
+            show="headings", selectmode="extended",
+        )
+        for column, heading, width in (
+            ("title", "Game", 360), ("serial", "Serial", 140),
+            ("region", "Region", 120), ("textures", "Known textures", 130),
+            ("documented", "Documented", 120),
+        ):
+            self._game_library_table.heading(
+                column, text=heading,
+                command=lambda selected=column: self._sort_game_library_table(selected),
+            )
+            self._game_library_table.column(column, width=width, minwidth=80)
+        self._game_library_table.bind(
+            "<Double-1>", lambda _event: self._open_selected_game_library_row(),
+        )
+        self._game_overview_frame = ttk.Frame(self.root, padding=24)
+        self._game_overview_release_id: str | None = None
+        overview_banner = ttk.Frame(
+            self._game_overview_frame, style="Card.TFrame", padding=18,
+        )
+        overview_banner.pack(fill="x", pady=(0, 14))
+        self._game_overview_cover = ttk.Label(
+            overview_banner, text="No cover", width=18, anchor="center",
+            style="CardHint.TLabel",
+        )
+        self._game_overview_cover.pack(side="left", padx=(0, 20))
+        overview_details = ttk.Frame(overview_banner, style="Card.TFrame")
+        overview_details.pack(side="left", fill="both", expand=True)
+        self._game_overview_title = tk.StringVar()
+        self._game_overview_release = tk.StringVar()
+        ttk.Label(
+            overview_details, textvariable=self._game_overview_title,
+            font=("TkDefaultFont", 23, "bold"), style="Card.TLabel",
+            wraplength=900,
+        ).pack(anchor="w", pady=(5, 6))
+        ttk.Label(
+            overview_details, textvariable=self._game_overview_release,
+            style="CardHint.TLabel",
+        ).pack(anchor="w")
+        self._game_overview_summary = tk.StringVar()
+        ttk.Label(
+            overview_details, textvariable=self._game_overview_summary,
+            style="CardHint.TLabel",
+        ).pack(anchor="w", pady=(12, 0))
+        overview_actions = ttk.Frame(overview_details, style="Card.TFrame")
+        overview_actions.pack(fill="x", pady=(14, 0))
+        ttk.Button(
+            overview_actions, text="All textures",
+            command=self._overview_open_textures,
+        ).pack(side="left", padx=(0, 5))
+        ttk.Button(
+            overview_actions, text="Encyclopedia",
+            command=self._overview_open_encyclopedia,
+        ).pack(side="left", padx=5)
+        ttk.Button(
+            overview_actions, text="Coverage…",
+            command=self.open_texture_coverage,
+        ).pack(side="left", padx=5)
+        ttk.Button(
+            overview_actions, text="Add / scan textures…",
+            command=self._overview_scan_game,
+        ).pack(side="left", padx=5)
+        ttk.Button(
+            overview_actions, text="Import / share…",
+            command=self.open_community_databases,
+        ).pack(side="left", padx=5)
+        ttk.Button(
+            overview_actions, text="Download cover…",
+            command=self._download_selected_game_cover,
+        ).pack(side="right")
+        overview_navigation = ttk.Frame(self._game_overview_frame)
+        overview_navigation.pack(fill="x", pady=(0, 12))
+        ttk.Button(
+            overview_navigation, text="Collections",
+            command=self._overview_open_collections,
+        ).pack(side="left", padx=(0, 5))
+        ttk.Button(
+            overview_navigation, text="Review queue",
+            command=self._overview_open_review_queue,
+        ).pack(side="left", padx=5)
+        ttk.Button(
+            overview_navigation, text="Export game metadata…",
+            command=self._export_game_metadata,
+        ).pack(side="left", padx=5)
+        self._game_overview_sections = ttk.Frame(self._game_overview_frame)
+        self._game_overview_sections.pack(fill="both", expand=True)
         self._universal_results.bind(
             "<Double-1>", lambda _event: self.open_universal_result()
         )
@@ -4099,6 +4269,7 @@ class TextureDatabaseApp:
         self._universal_page_size = 25
         self._browsing_collections = False
         self._browsing_game_library = False
+        self._collection_game_id: str | None = None
         self._workspace_overview = ttk.Frame(self.root, padding=(28, 22))
         ttk.Label(
             self._workspace_overview, text="Your texture library",
@@ -4243,6 +4414,7 @@ class TextureDatabaseApp:
             "Textures": "Textures",
             "Gallery": "Textures",
             "Game library": "Games",
+            "Game overview": "Games",
             "Encyclopedia": "Games",
             "Collections": "Collections",
             "Review queue": "Review Queue",
@@ -4514,6 +4686,15 @@ class TextureDatabaseApp:
                     preferences_before_save.get("inspector_tab", "Details")
                 ),
                 "recent_games": getattr(self, "_recent_games", [])[:5],
+                "favorite_games": sorted(getattr(self, "_favorite_games", ())),
+                "pcsx2_cover_directory": (
+                    str(self._pcsx2_cover_directory)
+                    if getattr(self, "_pcsx2_cover_directory", None) else ""
+                ),
+                "game_cover_size": getattr(self, "_cover_size", 144),
+                "game_library_table_mode": getattr(
+                    self, "_game_library_table_mode", False,
+                ),
             }
             _write_workspace_preferences(preferences)
             self._workspace_preferences = preferences
@@ -4647,6 +4828,7 @@ class TextureDatabaseApp:
         self.refresh()
 
     def _open_workspace_overview(self) -> None:
+        self._game_overview_frame.pack_forget()
         encyclopedia = getattr(self, "_encyclopedia_window", None)
         if encyclopedia is not None:
             encyclopedia.pack_forget()
@@ -4859,9 +5041,78 @@ class TextureDatabaseApp:
         self._game_library_rows = games
         for child in self._game_library_cards.winfo_children():
             child.destroy()
+        self._cover_thumbnail_generation += 1
+        generation = self._cover_thumbnail_generation
+        self._cover_card_images.clear()
+        self._cover_card_labels.clear()
+        self._cover_thumbnail_pending.clear()
         width = max(1, self._game_library_canvas.winfo_width())
-        card_width = 250
-        columns = max(1, min(4, width // card_width))
+        card_width = max(190, self._cover_size + 78)
+        columns = max(1, min(6, width // card_width))
+        database = self._active_sqlite_catalog()
+        if database is not None and games:
+            ids = [str(game["id"]) for game in games]
+            placeholders = ",".join("?" for _ in ids)
+            rows = database.connection.execute(
+                f"""SELECT t.game_id,
+                       COUNT(*) AS known_texture_count,
+                       SUM(CASE WHEN catalog_file_available(t.local_path)
+                                THEN 1 ELSE 0 END) AS local_texture_count,
+                           SUM(CASE WHEN TRIM(t.description)!=''
+                                 OR COALESCE(json_extract(t.metadata_json,'$.display_name'),'')!=''
+                                 OR EXISTS(SELECT 1 FROM texture_categories tc
+                                           WHERE tc.texture_id=t.id)
+                                 OR EXISTS(SELECT 1 FROM texture_entity_associations a
+                                           WHERE a.texture_id=t.id)
+                                    THEN 1 ELSE 0 END) AS documented_count
+                    FROM textures t WHERE t.game_id IN ({placeholders})
+                    GROUP BY t.game_id""",
+                ids,
+            ).fetchall()
+            counts = {row["game_id"]: row for row in rows}
+            for game in games:
+                aggregate = counts.get(game["id"])
+                game["documented_count"] = (
+                    aggregate["documented_count"] if aggregate else 0
+                )
+                game["local_texture_count"] = (
+                    aggregate["local_texture_count"] if aggregate else 0
+                )
+        if self._game_library_missing_covers:
+            games = [
+                game for game in games
+                if self._pcsx2_cover_directory is None or find_cover(
+                    self._pcsx2_cover_directory, game["title"],
+                    game.get("disc_serial") or "", game.get("executable_crc") or "",
+                ) is None
+            ]
+        games.sort(key=lambda game: (
+            str(game["id"]) not in self._favorite_games,
+            str(game.get("title", "")).casefold(),
+            str(game["id"]),
+        ))
+        visible_ids = {str(game["id"]) for game in games}
+        for game_id in tuple(self._cover_card_signatures):
+            if game_id not in visible_ids:
+                self._cover_card_signatures.pop(game_id, None)
+        if self._game_library_table_mode:
+            self._game_library_canvas.pack_forget()
+            self._game_library_scrollbar.pack_forget()
+            self._game_library_table.pack(fill="both", expand=True)
+            self._game_library_table.delete(*self._game_library_table.get_children())
+            for game in games:
+                self._game_library_table.insert(
+                    "", "end", iid=str(game["id"]),
+                    values=(
+                        game["title"], game.get("disc_serial") or "",
+                        game.get("region") or "", f"{game['texture_count']:,}",
+                        f"{game.get('documented_count', 0):,}",
+                    ),
+                )
+            return
+        self._game_library_table.pack_forget()
+        self._game_library_scrollbar.pack(side="right", fill="y")
+        self._game_library_canvas.pack(side="left", fill="both", expand=True)
         if not games:
             ttk.Label(
                 self._game_library_cards, text="No games match these filters.",
@@ -4874,41 +5125,622 @@ class TextureDatabaseApp:
                 row=index // columns, column=index % columns,
                 sticky="nsew", padx=6, pady=6,
             )
-            card.configure(width=card_width, height=176)
+            card.configure(width=card_width, height=self._cover_size + 148)
             card.grid_propagate(False)
+            art = ttk.Label(
+                card, text="No cover", width=max(12, self._cover_size // 8),
+                anchor="center", style="CardHint.TLabel",
+            )
+            art.pack(anchor="center", pady=(0, 6))
+            self._cover_card_labels[str(game["id"])] = art
             ttk.Label(
-                card, text=game["title"], font=("TkDefaultFont", 13, "bold"),
-                wraplength=card_width - 36, justify="left",
+                card, text=game["title"], font=("TkDefaultFont", 11, "bold"),
+                wraplength=card_width - 24, justify="center",
                 style="Card.TLabel",
-            ).pack(anchor="w", fill="x", pady=(0, 7))
+            ).pack(anchor="center", fill="x", pady=(0, 4))
             release = " · ".join(value for value in (
                 game.get("disc_serial") or "", game.get("region") or "",
                 f"Rev {game['revision']}" if game.get("revision") else "",
             ) if value)
             ttk.Label(
                 card, text=release or "Release details unavailable",
-                style="CardHint.TLabel", wraplength=card_width - 36,
-            ).pack(anchor="w", fill="x")
+                style="CardHint.TLabel", wraplength=card_width - 24,
+            ).pack(anchor="center", fill="x")
             ttk.Label(
-                card, text=f"{game['texture_count']:,} textures",
-                font=("TkDefaultFont", 11, "bold"), style="Card.TLabel",
-            ).pack(anchor="w", pady=(12, 8))
+                card,
+                text=(f"{game['texture_count']:,} known catalog textures · "
+                      f"{game.get('documented_count', 0):,} documented · "
+                      f"{(100 * game.get('documented_count', 0) // game['texture_count']) if game['texture_count'] else 0}% · "
+                      f"{game.get('local_texture_count', 0):,} local"),
+                font=("TkDefaultFont", 9), style="CardHint.TLabel",
+            ).pack(anchor="center", pady=(4, 2))
+            ttk.Button(
+                card,
+                text="★" if str(game["id"]) in self._favorite_games else "☆",
+                width=3,
+                command=lambda release_id=str(game["id"]): self._toggle_game_favorite(
+                    release_id
+                ),
+            ).place(relx=1.0, x=-4, y=2, anchor="ne")
+            for widget in (card, art):
+                widget.bind(
+                    "<Double-1>",
+                    lambda _event, release_id=str(game["id"]): self.open_game_overview(
+                        release_id
+                    ),
+                )
             actions = ttk.Frame(card, style="Card.TFrame")
             actions.pack(anchor="w", fill="x", side="bottom")
             ttk.Button(
-                actions, text="Open game",
-                command=lambda release_id=game["id"]: self.open_game_encyclopedia(
+                actions, text="Open",
+                command=lambda release_id=game["id"]: self.open_game_overview(
                     release_id
                 ),
-            ).pack(side="left", padx=(0, 5))
-            ttk.Button(
-                actions, text="Textures",
-                command=lambda release_id=game["id"]: self.open_game_texture_collection(
-                    release_id
-                ),
-            ).pack(side="left")
+            ).pack(side="right")
+            self._queue_game_cover_preview(game, generation)
         for column in range(columns):
             self._game_library_cards.columnconfigure(column, weight=1)
+        self._schedule_game_library_artwork_refresh()
+
+    def _ensure_game_cover_workers(self) -> None:
+        if self._cover_thumbnail_workers:
+            return
+
+        def worker() -> None:
+            while not self._cover_thumbnail_stop.is_set():
+                try:
+                    task = self._cover_thumbnail_requests.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+                if task is None:
+                    self._cover_thumbnail_requests.task_done()
+                    break
+                generation, game_id, title, serial, crc, cover_dir, size = task
+                try:
+                    cover = find_cover(cover_dir, title, serial, crc)
+                    png_data = None
+                    signature: tuple[Any, ...] | None = None
+                    if cover is not None:
+                        stat = cover.stat()
+                        signature = (str(cover), stat.st_mtime_ns, stat.st_size, size)
+                        if stat.st_size <= MAX_COVER_BYTES:
+                            with Image.open(cover) as source:
+                                if source.width * source.height <= 4_000_000:
+                                    source.thumbnail((size, int(size * 1.45)))
+                                    thumbnail = source.convert("RGB")
+                                    output = io.BytesIO()
+                                    thumbnail.save(output, format="PNG")
+                                    thumbnail.close()
+                                    png_data = output.getvalue()
+                    result = (
+                        generation, game_id, signature, png_data,
+                        str(cover) if cover else None,
+                    )
+                except (OSError, ValueError, Image.DecompressionBombError):
+                    result = (generation, game_id, None, None, None)
+                try:
+                    self._cover_thumbnail_results.put_nowait(result)
+                except queue.Full:
+                    pass
+                finally:
+                    self._cover_thumbnail_requests.task_done()
+
+        self._cover_thumbnail_stop.clear()
+        self._cover_thumbnail_workers = [
+            threading.Thread(
+                target=worker, name=f"game-cover-thumbnail-{index}", daemon=True,
+            )
+            for index in range(2)
+        ]
+        for thread in self._cover_thumbnail_workers:
+            thread.start()
+
+    def _queue_game_cover_preview(self, game: dict[str, Any], generation: int) -> None:
+        if self._pcsx2_cover_directory is None:
+            return
+        game_id = str(game["id"])
+        if game_id in self._cover_thumbnail_pending:
+            return
+        previous = self._cover_card_signatures.get(game_id)
+        if previous:
+            cache_key = tuple(previous[:4])
+            cached = self._cover_thumbnail_cache.get(cache_key)
+            if cached is not None:
+                try:
+                    stat = Path(previous[0]).stat()
+                    if (stat.st_mtime_ns, stat.st_size) == previous[1:3]:
+                        image = tk.PhotoImage(data=base64.b64encode(cached))
+                        label = self._cover_card_labels.get(game_id)
+                        if label is not None and label.winfo_exists():
+                            label.configure(image=image, text="")
+                            self._cover_card_images[game_id] = image
+                        return
+                except OSError:
+                    pass
+        self._ensure_game_cover_workers()
+        self._cover_thumbnail_pending.add(game_id)
+        task = (
+            generation, game_id, str(game["title"]),
+            str(game.get("disc_serial") or ""),
+            str(game.get("executable_crc") or ""),
+            str(self._pcsx2_cover_directory), self._cover_size,
+        )
+        try:
+            self._cover_thumbnail_requests.put_nowait(task)
+        except queue.Full:
+            self._cover_thumbnail_pending.discard(game_id)
+        if not self._cover_poll_scheduled:
+            self._cover_poll_scheduled = True
+            self.root.after(100, self._poll_game_cover_results)
+
+    def _poll_game_cover_results(self) -> None:
+        self._cover_poll_scheduled = False
+        while True:
+            try:
+                generation, game_id, signature, data, cover_path = (
+                    self._cover_thumbnail_results.get_nowait()
+                )
+            except queue.Empty:
+                break
+            self._cover_thumbnail_pending.discard(game_id)
+            if generation != self._cover_thumbnail_generation:
+                continue
+            self._cover_card_signatures[game_id] = (
+                (*signature, cover_path) if signature else None
+            )
+            if signature and data:
+                cache_key = tuple(signature)
+                self._cover_thumbnail_cache[cache_key] = data
+                self._cover_thumbnail_cache.move_to_end(cache_key)
+                while len(self._cover_thumbnail_cache) > 48:
+                    self._cover_thumbnail_cache.popitem(last=False)
+            label = self._cover_card_labels.get(game_id)
+            if label is None or not label.winfo_exists():
+                continue
+            if data:
+                image = tk.PhotoImage(data=base64.b64encode(data))
+                label.configure(image=image, text="")
+                self._cover_card_images[game_id] = image
+            else:
+                label.configure(image="", text="No cover")
+                self._cover_card_images.pop(game_id, None)
+        if self._browsing_game_library or self._cover_thumbnail_pending:
+            self._cover_poll_scheduled = True
+            self.root.after(200, self._poll_game_cover_results)
+
+    def _schedule_game_library_artwork_refresh(self) -> None:
+        if self._browsing_game_library:
+            self.root.after(2500, self._check_external_game_covers)
+
+    def _check_external_game_covers(self) -> None:
+        if not self._browsing_game_library:
+            return
+        changed = False
+        directory = self._pcsx2_cover_directory
+        directory_signature = None
+        if directory is not None:
+            try:
+                stat = directory.stat()
+                directory_signature = (stat.st_mtime_ns, stat.st_size)
+            except OSError:
+                pass
+        if directory_signature != getattr(self, "_game_library_dir_signature", None):
+            changed = True
+            self._game_library_dir_signature = directory_signature
+        for signature in tuple(self._cover_card_signatures.values()):
+            if not signature:
+                continue
+            try:
+                stat = Path(signature[0]).stat()
+                if (stat.st_mtime_ns, stat.st_size) != signature[1:3]:
+                    changed = True
+                    break
+            except OSError:
+                changed = True
+                break
+        if changed:
+            self._render_game_library_cards(self._game_library_rows)
+        else:
+            self._schedule_game_library_artwork_refresh()
+
+    def _refresh_game_library_artwork(self) -> None:
+        if not self._browsing_game_library:
+            return
+        self._game_library_dir_signature = None
+        self._render_game_library_cards(self._game_library_rows)
+
+    def _change_game_cover_size(self, _event: Any = None) -> None:
+        try:
+            selected = int(self._game_cover_size_var.get())
+        except (TypeError, ValueError):
+            return
+        if selected not in (112, 144, 180, 216):
+            return
+        self._cover_size = selected
+        self._save_workspace_preferences()
+        self._render_game_library_cards(self._game_library_rows)
+
+    def _toggle_game_library_table(self) -> None:
+        self._game_library_table_mode = not self._game_library_table_mode
+        self._save_workspace_preferences()
+        self._render_game_library_cards(self._game_library_rows)
+
+    def _toggle_game_library_missing_covers(self) -> None:
+        self._game_library_missing_covers = self._game_library_missing_var.get()
+        self._render_game_library_cards(self._game_library_rows)
+
+    def _open_selected_game_library_row(self) -> None:
+        selected = self._game_library_table.selection()
+        if selected:
+            self.open_game_overview(selected[0])
+
+    def _sort_game_library_table(self, column: str) -> None:
+        previous = getattr(self, "_game_library_table_sort_column", "")
+        descending = (
+            not getattr(self, "_game_library_table_sort_descending", False)
+            if previous == column else False
+        )
+        self._game_library_table_sort_column = column
+        self._game_library_table_sort_descending = descending
+        rows = [
+            (self._game_library_table.set(iid, column), iid)
+            for iid in self._game_library_table.get_children("")
+        ]
+        if column in {"textures", "documented"}:
+            rows.sort(
+                key=lambda item: int(item[0].replace(",", "") or "0"),
+                reverse=descending,
+            )
+        else:
+            rows.sort(
+                key=lambda item: (item[0].casefold(), item[0]),
+                reverse=descending,
+            )
+        for index, (_value, iid) in enumerate(rows):
+            self._game_library_table.move(iid, "", index)
+
+    def _toggle_game_favorite(self, release_id: str) -> None:
+        if release_id in self._favorite_games:
+            self._favorite_games.remove(release_id)
+        else:
+            self._favorite_games.add(release_id)
+        self._save_workspace_preferences()
+        if self._browsing_game_library:
+            self._render_game_library_cards(self._game_library_rows)
+
+    def _configure_pcsx2_covers(self) -> None:
+        dialog = tk.Toplevel(self.root)
+        dialog.title("PCSX2 cover artwork directory")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        body = ttk.Frame(dialog, padding=14)
+        body.pack(fill="both", expand=True)
+        ttk.Label(
+            body,
+            text="Choose a detected PCSX2 configuration or select its covers folder. "
+                 "Artwork stays in that folder and is never copied into the catalog.",
+            wraplength=560,
+        ).pack(anchor="w", pady=(0, 10))
+        installations = self._pcsx2_installations
+        installation_names = [
+            f"{item.name} — {item.covers_directory}" for item in installations
+        ]
+        selected_installation = tk.StringVar()
+        picker = ttk.Combobox(
+            body, textvariable=selected_installation,
+            values=installation_names, state="readonly", width=75,
+        )
+        picker.pack(fill="x", pady=(0, 8))
+        directory = tk.StringVar(
+            value=str(self._pcsx2_cover_directory or ""),
+        )
+        ttk.Label(body, text="Active cover directory").pack(anchor="w")
+        row = ttk.Frame(body)
+        row.pack(fill="x", pady=(2, 8))
+        ttk.Entry(row, textvariable=directory).pack(side="left", fill="x", expand=True)
+
+        def browse() -> None:
+            selected = filedialog.askdirectory(
+                parent=dialog, title="Select PCSX2 covers folder",
+                initialdir=directory.get() or str(Path.home()),
+                mustexist=False,
+            )
+            if selected:
+                directory.set(selected)
+                selected_installation.set("")
+
+        ttk.Button(row, text="Browse…", command=browse).pack(side="left", padx=(6, 0))
+
+        def select_detected(_event: Any = None) -> None:
+            chosen = selected_installation.get()
+            for installation in installations:
+                if chosen.startswith(installation.name + " —"):
+                    directory.set(str(installation.covers_directory))
+                    break
+
+        picker.bind("<<ComboboxSelected>>", select_detected)
+        if installations:
+            for option in installation_names:
+                if str(self._pcsx2_cover_directory or "") in option:
+                    selected_installation.set(option)
+                    break
+        buttons = ttk.Frame(body)
+        buttons.pack(fill="x", pady=(6, 0))
+
+        def refresh_detected() -> None:
+            self._pcsx2_installations = discover_installations()
+            messagebox.showinfo(
+                "PCSX2 configurations",
+                f"Detected {len(self._pcsx2_installations)} configuration(s). "
+                "Reopen this dialog to review them.",
+                parent=dialog,
+            )
+
+        ttk.Button(buttons, text="Re-detect", command=refresh_detected).pack(side="left")
+
+        def save() -> None:
+            chosen = directory.get().strip()
+            if not chosen:
+                messagebox.showerror(
+                    "Choose a directory", "Select a PCSX2 cover directory first.",
+                    parent=dialog,
+                )
+                return
+            self._pcsx2_cover_directory = Path(chosen).expanduser()
+            self._game_library_dir_signature = None
+            self._save_workspace_preferences()
+            dialog.destroy()
+            if self._browsing_game_library:
+                self._refresh_game_library_artwork()
+
+        ttk.Button(buttons, text="Save", command=save).pack(side="right")
+        ttk.Button(buttons, text="Cancel", command=dialog.destroy).pack(
+            side="right", padx=(0, 6),
+        )
+
+    def _download_selected_game_cover(self) -> None:
+        if not self._game_overview_release_id:
+            return
+        database = self._active_sqlite_catalog()
+        if database is None:
+            return
+        game = database.connection.execute(
+            """SELECT id,title,disc_serial,executable_crc,region,revision
+               FROM games WHERE id=?""",
+            (self._game_overview_release_id,),
+        ).fetchone()
+        if game is not None:
+            self._start_cover_downloads([dict(game)])
+
+    def _download_missing_game_covers(self) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            return
+        cursor = database.connection.execute(
+            """SELECT id,title,disc_serial,executable_crc,region,revision
+               FROM games ORDER BY title COLLATE NOCASE,id"""
+        )
+        games: list[dict[str, Any]] = []
+        while True:
+            batch = cursor.fetchmany(128)
+            if not batch:
+                break
+            games.extend(dict(row) for row in batch)
+        if not games:
+            messagebox.showinfo("Download covers", "There are no games in this catalog.")
+            return
+        self._start_cover_downloads(games)
+
+    def _download_selected_library_covers(self) -> None:
+        selected_ids = set(self._game_library_table.selection())
+        games = [dict(game) for game in self._game_library_rows
+                 if str(game["id"]) in selected_ids]
+        if games:
+            self._start_cover_downloads(games)
+
+    def _start_cover_downloads(self, games: list[dict[str, Any]]) -> None:
+        if self._cover_download_thread and self._cover_download_thread.is_alive():
+            messagebox.showinfo(
+                "Cover downloads", "A cover download operation is already running.",
+                parent=self.root,
+            )
+            return
+        if not games:
+            return
+        cover_dir = self._pcsx2_cover_directory
+        if cover_dir is None:
+            if not messagebox.askyesno(
+                "Choose PCSX2 cover directory",
+                "No PCSX2 cover directory is configured. Choose one now?",
+                parent=self.root,
+            ):
+                return
+            self._configure_pcsx2_covers()
+            return
+        use_3d = messagebox.askyesno(
+            "Cover source",
+            "Use the xlenore 3D cover collection (PNG)? Choose No for the default "
+            "2D cover collection (JPEG).",
+            parent=self.root,
+        )
+        source = DEFAULT_3D_SOURCE if use_3d else DEFAULT_2D_SOURCE
+        extension = ".png" if use_3d else ".jpg"
+        if messagebox.askyesno(
+            "Custom cover source",
+            "Use a custom compatible HTTPS source instead?",
+            parent=self.root,
+        ):
+            custom = simpledialog.askstring(
+                "Custom cover source",
+                "Enter a direct image URL template containing ${serial}.",
+                initialvalue=source, parent=self.root,
+            )
+            if not custom:
+                return
+            source = custom.strip()
+            extension = Path(urllib.parse.urlsplit(source).path).suffix.lower()
+            if extension not in (".jpg", ".jpeg", ".png", ".webp"):
+                messagebox.showerror(
+                    "Unsupported cover format",
+                    "The source URL must end in .jpg, .jpeg, .png, or .webp.",
+                    parent=self.root,
+                )
+                return
+        if not messagebox.askyesno(
+            "Confirm cover downloads",
+            f"Download artwork for up to {len(games):,} game(s) into:\n{cover_dir}\n\n"
+            "Existing artwork will be preserved and never overwritten.",
+            parent=self.root,
+        ):
+            return
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Downloading game covers")
+        dialog.transient(self.root)
+        body = ttk.Frame(dialog, padding=14)
+        body.pack(fill="both", expand=True)
+        status = tk.StringVar(value=f"Starting 0 of {len(games):,}")
+        ttk.Label(body, textvariable=status).pack(anchor="w")
+        progress = ttk.Progressbar(body, maximum=max(1, len(games)))
+        progress.pack(fill="x", pady=8)
+        summary = tk.StringVar(value="Downloads are opt-in and run in the background.")
+        ttk.Label(body, textvariable=summary, wraplength=480).pack(anchor="w")
+        cancel = ttk.Button(
+            body, text="Cancel", command=self._cover_download_cancel.set,
+        )
+        cancel.pack(anchor="e", pady=(10, 0))
+        self._cover_download_cancel.clear()
+        self._cover_failed_games = []
+        self._cover_download_results = queue.Queue()
+        self._cover_download_dialog = dialog
+        self._cover_download_widgets = (status, progress, summary, cancel)
+        dialog.protocol("WM_DELETE_WINDOW", self._cover_download_cancel.set)
+
+        def work() -> None:
+            downloaded = skipped = failed = completed = 0
+            failed_games: list[dict[str, Any]] = []
+            for game in games:
+                if self._cover_download_cancel.is_set():
+                    break
+                title = str(game["title"])
+                serial = str(game.get("disc_serial") or "")
+                try:
+                    if find_cover(
+                        cover_dir, title, serial, str(game.get("executable_crc") or ""),
+                    ) is not None:
+                        skipped += 1
+                    else:
+                        download_cover(
+                            cover_dir, serial, source_template=source,
+                            extension=extension, cancel_event=self._cover_download_cancel,
+                        )
+                        downloaded += 1
+                except FileExistsError:
+                    skipped += 1
+                except InterruptedError:
+                    break
+                except Exception as error:
+                    failed += 1
+                    failed_games.append(game)
+                    self._cover_download_results.put(
+                        ("failure", title, str(error)[:220])
+                    )
+                completed += 1
+                self._cover_download_results.put(
+                    ("progress", f"{completed}|{title}", None)
+                )
+            self._cover_failed_games = failed_games
+            self._cover_download_last_config = (source, extension)
+            self._cover_download_results.put((
+                "done", f"{downloaded},{skipped},{failed},{completed}",
+                "cancelled" if self._cover_download_cancel.is_set() else "",
+            ))
+
+        self._cover_download_thread = threading.Thread(
+            target=work, name="optional-game-cover-downloads", daemon=True,
+        )
+        self._cover_download_thread.start()
+        self._poll_cover_download_results()
+
+    def _poll_cover_download_results(self) -> None:
+        dialog = getattr(self, "_cover_download_dialog", None)
+        if dialog is None or not dialog.winfo_exists():
+            return
+        status, progress, summary, cancel = self._cover_download_widgets
+        done = False
+        while True:
+            try:
+                kind, title, detail = self._cover_download_results.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "progress":
+                completed_text, game_title = title.split("|", 1)
+                progress.configure(value=int(completed_text))
+                status.set(f"Processed {completed_text} · {game_title}")
+            elif kind == "failure":
+                summary.set(f"Failed: {title} · {detail}")
+            elif kind == "done":
+                downloaded, skipped, failed, completed = map(int, title.split(","))
+                progress.configure(value=completed)
+                status.set("Cancelled" if detail == "cancelled" else "Finished")
+                summary.set(
+                    f"Downloaded {downloaded} · already present {skipped} · "
+                    f"failed {failed} · processed {completed}"
+                )
+                cancel.configure(state="disabled")
+                if failed:
+                    ttk.Button(
+                        dialog.winfo_children()[0], text="Retry failed",
+                        command=self._retry_failed_cover_downloads,
+                    ).pack(anchor="e", pady=(8, 0))
+                done = True
+        if not done:
+            self.root.after(100, self._poll_cover_download_results)
+        elif self._browsing_game_library:
+            self._refresh_game_library_artwork()
+        elif self._game_overview_frame.winfo_ismapped():
+            self._queue_game_cover_preview(
+                self._active_sqlite_catalog().connection.execute(
+                    """SELECT id,title,disc_serial,executable_crc FROM games WHERE id=?""",
+                    (self._game_overview_release_id,),
+                ).fetchone(),
+                self._cover_thumbnail_generation,
+            )
+
+    def _retry_failed_cover_downloads(self) -> None:
+        failed = getattr(self, "_cover_failed_games", [])
+        if failed:
+            self._start_cover_downloads(failed)
+
+    def _overview_open_collections(self) -> None:
+        self.open_collections(game_id=self._game_overview_release_id)
+
+    def _overview_open_review_queue(self) -> None:
+        self.open_unclassified(game_id=self._game_overview_release_id)
+
+    def _export_game_metadata(self) -> None:
+        release_id = self._game_overview_release_id
+        database = self._active_sqlite_catalog()
+        if not release_id or database is None:
+            return
+        destination = filedialog.asksaveasfilename(
+            parent=self.root, title="Export game-specific metadata",
+            defaultextension=".ps2tdb",
+            filetypes=(("Portable SQLite catalog", "*.ps2tdb"), ("SQLite database", "*.sqlite")),
+        )
+        if not destination:
+            return
+        try:
+            database.export_subset(
+                destination, game_ids=(release_id,), include_nested_entities=True,
+                include_related_entities=True,
+            )
+        except (OSError, sqlite3.Error, ValueError) as error:
+            messagebox.showerror("Export game metadata", str(error), parent=self.root)
+            return
+        messagebox.showinfo(
+            "Export game metadata", "The selected game's metadata was exported.",
+            parent=self.root,
+        )
 
     def _game_library_resized(self, event: Any) -> None:
         self._game_library_canvas.itemconfigure(
@@ -4994,11 +5826,123 @@ class TextureDatabaseApp:
             self.open_game_encyclopedia(selected["record"]["id"])
 
     def open_game_library(self) -> None:
+        self._collection_game_id = None
         self.universal_search_var.set("")
         self._universal_result_type.set("Games")
         self._universal_game_filter.set("All games")
         self._universal_release_filter.set("All releases")
         self.run_universal_search(game_library=True)
+
+    def open_game_overview(
+        self, release_id: str, *, _record_navigation: bool = True,
+    ) -> None:
+        if _record_navigation:
+            self._workspace_navigate(
+                lambda: self.open_game_overview(
+                    release_id, _record_navigation=False,
+                ),
+                "Game overview",
+            )
+            return
+        database = self._active_sqlite_catalog()
+        if database is None:
+            return
+        release = database.connection.execute(
+            """SELECT id,title,disc_serial,executable_crc,region,revision
+               FROM games WHERE id=?""",
+            (release_id,),
+        ).fetchone()
+        if release is None:
+            return
+        self._game_overview_release_id = release_id
+        self._game_overview_title.set(release["title"])
+        self._game_overview_release.set(" · ".join(
+            value for value in (
+                release["disc_serial"], release["region"],
+                f"Revision {release['revision']}" if release["revision"] else "",
+                f"CRC {release['executable_crc']}" if release["executable_crc"] else "",
+            ) if value
+        ) or "Release details unavailable")
+        counts = database.connection.execute(
+            """SELECT COUNT(*) AS known,
+                      SUM(CASE WHEN TRIM(description)!=''
+                                 OR COALESCE(json_extract(metadata_json,'$.display_name'),'')!=''
+                                 OR EXISTS(SELECT 1 FROM texture_categories tc
+                                           WHERE tc.texture_id=textures.id)
+                                 OR EXISTS(SELECT 1 FROM texture_entity_associations a
+                                           WHERE a.texture_id=textures.id)
+                               THEN 1 ELSE 0 END) AS documented,
+                      SUM(CASE WHEN source_kind='dump'
+                                AND catalog_file_available(local_path) THEN 1 ELSE 0 END)
+                          AS local_originals,
+                      SUM(CASE WHEN source_kind='replacement'
+                                AND catalog_file_available(local_path) THEN 1 ELSE 0 END)
+                          AS local_replacements,
+                      SUM(CASE WHEN source_kind='replacement' THEN 1 ELSE 0 END)
+                          AS known_replacements
+               FROM textures WHERE game_id=?""",
+            (release_id,),
+        ).fetchone()
+        known = counts["known"] or 0
+        documented = counts["documented"] or 0
+        self._game_overview_summary.set(
+            f"{known:,} known catalog textures · {documented:,} documented · "
+            f"{known - documented:,} undocumented\n"
+            f"Local originals: {counts['local_originals'] or 0:,} · "
+            f"Local replacements: {counts['local_replacements'] or 0:,} · "
+            f"Known replacement records: {counts['known_replacements'] or 0:,}"
+        )
+        self._recent_games = [
+            item for item in self._recent_games if item.get("id") != release_id
+        ]
+        self._recent_games.insert(0, {
+            "id": release["id"], "title": release["title"],
+            "serial": release["disc_serial"],
+        })
+        self._recent_games = self._recent_games[:5]
+        self._save_workspace_preferences()
+        self._show_game_overview_workspace()
+        self.status.set(
+            f"{release['title']} · known catalog records only"
+        )
+        self._cover_thumbnail_generation += 1
+        self._cover_card_labels = {release_id: self._game_overview_cover}
+        self._cover_card_images.clear()
+        self._cover_card_signatures.clear()
+        self._game_overview_cover.configure(image="", text="No cover")
+        self._queue_game_cover_preview(dict(release), self._cover_thumbnail_generation)
+
+    def _show_game_overview_workspace(self) -> None:
+        self._workspace_overview.pack_forget()
+        self._universal_search_frame.pack_forget()
+        self._texture_actions_frame.pack_forget()
+        for widget in self._texture_workspace_widgets:
+            widget.pack_forget()
+        self._texture_filters_frame.pack_forget()
+        encyclopedia = getattr(self, "_encyclopedia_window", None)
+        if encyclopedia is not None:
+            encyclopedia.pack_forget()
+        self._encyclopedia_inspector_active = False
+        if self._workspace_pane.winfo_manager():
+            self._workspace_pane.pack_forget()
+        self._game_overview_frame.pack(
+            fill="both", expand=True, before=self.status_label,
+        )
+        self.workspace_title.set("Game overview")
+        self._update_workspace_nav_selection("Game overview")
+
+    def _overview_open_textures(self) -> None:
+        if self._game_overview_release_id:
+            self.open_game_texture_collection(self._game_overview_release_id)
+
+    def _overview_open_encyclopedia(self) -> None:
+        if self._game_overview_release_id:
+            self.open_game_encyclopedia(self._game_overview_release_id)
+
+    def _overview_scan_game(self) -> None:
+        if self._game_overview_release_id:
+            self.open_game_texture_collection(self._game_overview_release_id)
+        self.scan_folder()
 
     def open_game_encyclopedia(
         self, release_id: str, *, _record_navigation: bool = True,
@@ -5176,7 +6120,17 @@ class TextureDatabaseApp:
             self._set_current_main_selection((texture_id,))
             self.on_select()
 
-    def open_collections(self) -> None:
+    def open_collections(
+        self, *, game_id: str | None = None, _record_navigation: bool = True,
+    ) -> None:
+        if game_id and _record_navigation:
+            self._workspace_navigate(
+                lambda: self.open_collections(
+                    game_id=game_id, _record_navigation=False,
+                ),
+                "Collections",
+            )
+            return
         database = self._active_sqlite_catalog()
         if database is None:
             return
@@ -5191,6 +6145,7 @@ class TextureDatabaseApp:
         )
         self._universal_results_scrollbar.pack(side="right", fill="y")
         self._browsing_game_library = False
+        self._collection_game_id = game_id
         self._collection_search_frame.pack(
             fill="x", pady=(0, 6), before=self._universal_results,
         )
@@ -5206,6 +6161,7 @@ class TextureDatabaseApp:
             self._universal_page = 0
         choices, total = database.search_collections(
             self._collection_search_var.get(),
+            game_id=self._collection_game_id,
             limit=self._universal_page_size,
             offset=self._universal_page * self._universal_page_size,
         )
@@ -5213,6 +6169,7 @@ class TextureDatabaseApp:
             self._universal_page = (total - 1) // self._universal_page_size
             choices, total = database.search_collections(
                 self._collection_search_var.get(),
+                game_id=self._collection_game_id,
                 limit=self._universal_page_size,
                 offset=self._universal_page * self._universal_page_size,
             )
@@ -5241,6 +6198,7 @@ class TextureDatabaseApp:
         self._update_universal_result_actions()
 
     def open_collection(self, folder: str, label: str | None = None) -> None:
+        scoped_release_id = self._collection_game_id
         if not self._confirm_detail_draft():
             return
         self._show_texture_workspace()
@@ -5261,8 +6219,11 @@ class TextureDatabaseApp:
         )
         self.current_page = 1
         self.refresh()
+        if scoped_release_id:
+            self._apply_collection_game_scope(scoped_release_id)
 
     def open_virtual_collection(self, kind: str, value: str, label: str) -> None:
+        scoped_release_id = self._collection_game_id
         if not self._confirm_detail_draft():
             return
         self._show_texture_workspace()
@@ -5281,9 +6242,41 @@ class TextureDatabaseApp:
         self._virtual_collection_filter = (kind, value)
         self.current_page = 1
         self.refresh()
+        if scoped_release_id:
+            self._apply_collection_game_scope(scoped_release_id)
         self.status.set(f"Virtual collection · {label}")
 
-    def open_unclassified(self) -> None:
+    def _apply_collection_game_scope(self, release_id: str) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            return
+        release = database.connection.execute(
+            "SELECT title,disc_serial FROM games WHERE id=?", (release_id,)
+        ).fetchone()
+        if release is None:
+            return
+        identity = (
+            ("serial", release["disc_serial"]) if release["disc_serial"]
+            else ("name", release["title"])
+        )
+        game_label = next(
+            (label for label, value in database.game_choices() if value == identity),
+            "All games",
+        )
+        self.game_filter.set(game_label)
+        self.release_filter.set("All releases")
+        self.current_page = 1
+        self.refresh()
+        release_label = next(
+            (label for label, value in self._sqlite_release_filters.items()
+             if value == release_id),
+            None,
+        )
+        if release_label:
+            self.release_filter.set(release_label)
+            self.refresh()
+
+    def open_unclassified(self, *, game_id: str | None = None) -> None:
         if self._active_sqlite_catalog() is None:
             return
         if not self._confirm_detail_draft():
@@ -5340,7 +6333,31 @@ class TextureDatabaseApp:
                 self._suppress_search_refresh = False
             self._show_texture_workspace()
             self.current_page = 1
+            if game_id:
+                release = self._active_sqlite_catalog().connection.execute(
+                    "SELECT title,disc_serial FROM games WHERE id=?", (game_id,)
+                ).fetchone()
+                if release is not None:
+                    identity = (
+                        ("serial", release["disc_serial"]) if release["disc_serial"]
+                        else ("name", release["title"])
+                    )
+                    game_label = next(
+                        (label for label, value in self._active_sqlite_catalog().game_choices()
+                         if value == identity),
+                        "All games",
+                    )
+                    self.game_filter.set(game_label)
             self.refresh()
+            if game_id:
+                release_label = next(
+                    (label for label, value in self._sqlite_release_filters.items()
+                     if value == game_id),
+                    None,
+                )
+                if release_label:
+                    self.release_filter.set(release_label)
+                    self.refresh()
             dialog.destroy()
 
         controls = ttk.Frame(body)
@@ -5925,6 +6942,7 @@ class TextureDatabaseApp:
         self._restore_entity_results_split()
 
     def _show_encyclopedia_workspace(self) -> None:
+        self._game_overview_frame.pack_forget()
         self._workspace_overview.pack_forget()
         self._universal_search_frame.pack_forget()
         self._texture_actions_frame.pack_forget()
@@ -5945,6 +6963,7 @@ class TextureDatabaseApp:
         _schedule_owned_callback(self.root, 0, self._restore_entity_results_split)
 
     def _show_texture_workspace(self) -> None:
+        self._game_overview_frame.pack_forget()
         self._workspace_overview.pack_forget()
         encyclopedia = getattr(self, "_encyclopedia_window", None)
         if encyclopedia is not None:
@@ -5973,6 +6992,7 @@ class TextureDatabaseApp:
         self.status.set(getattr(self, "_texture_workspace_status", "Texture gallery"))
 
     def _show_universal_search_workspace(self) -> None:
+        self._game_overview_frame.pack_forget()
         self._workspace_overview.pack_forget()
         encyclopedia = getattr(self, "_encyclopedia_window", None)
         if encyclopedia is not None:
@@ -13550,6 +14570,15 @@ class TextureDatabaseApp:
         return True
 
     def close(self) -> None:
+        cover_worker = getattr(self, "_cover_download_thread", None)
+        if cover_worker is not None and cover_worker.is_alive():
+            self._cover_download_cancel.set()
+            messagebox.showinfo(
+                "Cover downloads are cancelling",
+                "Wait for the active cover request to stop before closing.",
+                parent=self.root,
+            )
+            return
         if getattr(self, "_save_in_progress", False):
             messagebox.showinfo(
                 "Save in progress", "Wait for the save to finish before closing.",
@@ -13598,6 +14627,13 @@ class TextureDatabaseApp:
         if self.confirm_replace_catalog():
             self._save_workspace_preferences()
             self._stop_thumbnail_workers()
+            self._cover_thumbnail_stop.set()
+            self._cover_download_cancel.set()
+            for _worker in self._cover_thumbnail_workers:
+                try:
+                    self._cover_thumbnail_requests.put_nowait(None)
+                except queue.Full:
+                    break
             database = getattr(self, "sqlite_catalog", None)
             if database is not None:
                 database.close()

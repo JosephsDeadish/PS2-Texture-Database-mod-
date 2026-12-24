@@ -1598,10 +1598,31 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
                 for child in cards[0].winfo_children()
             )
         )
-        self.assertIn("1 textures", [
+        self.assertTrue(any("1 known catalog textures" in text for text in [
             child.cget("text") for child in cards[0].winfo_children()
             if child.winfo_class() == "TLabel"
+        ]))
+
+    def test_game_overview_is_distinct_and_opens_release_scoped_views(self):
+        self.window.sqlite_catalog.import_records([
+            self.record(id="overview-release-texture", related=[]),
         ])
+        game = self.window.sqlite_catalog.connection.execute(
+            "SELECT id,title FROM games LIMIT 1"
+        ).fetchone()
+        self.window.open_game_overview(game["id"])
+        self.root.update()
+
+        self.assertTrue(self.window._game_overview_frame.winfo_ismapped())
+        self.assertFalse(self.window._encyclopedia_window.winfo_ismapped())
+        self.assertEqual(self.window._game_overview_title.get(), game["title"])
+        self.assertIn("1 known catalog textures", self.window._game_overview_summary.get())
+        self.window._overview_open_textures()
+        self._pump_until(lambda: self.window.table.exists("overview-release-texture"))
+        self.assertEqual(
+            self.window._sqlite_release_filters[self.window.release_filter.get()],
+            game["id"],
+        )
 
     def test_library_navigation_and_game_browse_keep_releases_distinct(self):
         if os.environ.get("PS2TDB_ACCEPTANCE_GEOMETRY"):
@@ -1647,9 +1668,12 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             item for item in self.window._game_library_rows
             if item["title"] == "Spyro: A Hero's Tail"
         )
-        self.window.open_game_encyclopedia(game["id"])
+        self.window.open_game_overview(game["id"])
         self.root.update()
         self._acceptance_screenshot("game-page")
+        self.assertTrue(self.window._game_overview_frame.winfo_ismapped())
+        self.window._overview_open_encyclopedia()
+        self.root.update()
         self.assertEqual(self.window._game_browse_title.get(), game["title"])
         self.assertEqual(
             {item["id"] for item in self.window._encyclopedia_entities}, {spyro},

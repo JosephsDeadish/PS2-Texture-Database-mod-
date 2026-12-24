@@ -283,6 +283,56 @@ class SQLiteCatalogTests(unittest.TestCase):
             })
             self.assertEqual(imported.get_texture("selected")["path"], "")
 
+    def test_scoped_export_can_select_one_exact_release(self):
+        destination = Path(self.temporary.name) / "one-release.ps2tdb"
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([
+                self.record(id="release-one", game_serial="SLUS-12345", revision="1.00"),
+                self.record(
+                    id="release-two", game_serial="SLUS-12345", revision="1.01",
+                    executable_crc="CD34EF56", pcsx2_identifier="target-two",
+                ),
+                self.record(
+                    id="another-game", game_serial="SLES-54321", revision="1.00",
+                    pcsx2_identifier="target-three",
+                ),
+            ])
+            release_id = catalog.connection.execute(
+                "SELECT game_id FROM textures WHERE id='release-one'"
+            ).fetchone()["game_id"]
+            other_release_id = catalog.connection.execute(
+                "SELECT game_id FROM textures WHERE id='release-two'"
+            ).fetchone()["game_id"]
+            self.assertNotEqual(release_id, other_release_id)
+            self.assertEqual(catalog.export_subset(destination, game_ids=[release_id]), 1)
+        with SQLiteCatalog(destination) as exported:
+            self.assertEqual(exported.table_count("textures"), 1)
+            self.assertIsNotNone(exported.get_texture("release-one"))
+            self.assertIsNone(exported.get_texture("release-two"))
+            self.assertIsNone(exported.get_texture("another-game"))
+
+    def test_collection_search_can_remain_scoped_to_one_release(self):
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([
+                self.record(
+                    id="scoped-a", game_serial="SLUS-12345", folder="Characters",
+                    tags=["hero"],
+                ),
+                self.record(
+                    id="scoped-b", game_serial="SLES-54321", folder="Stages",
+                    tags=["level"],
+                ),
+            ])
+            game_id = catalog.connection.execute(
+                "SELECT game_id FROM textures WHERE id='scoped-a'"
+            ).fetchone()["game_id"]
+            choices, total = catalog.search_collections(game_id=game_id)
+            self.assertEqual(total, len(choices))
+            self.assertIn("Characters", {item["label"] for item in choices})
+            self.assertNotIn("Stages", {item["label"] for item in choices})
+            self.assertIn("hero", {item["label"] for item in choices})
+            self.assertNotIn("level", {item["label"] for item in choices})
+
     def test_manifest_export_uses_one_read_snapshot_and_streams_progress(self):
         destination = Path(self.temporary.name) / "snapshot.ps2tdb.json"
         progress = []

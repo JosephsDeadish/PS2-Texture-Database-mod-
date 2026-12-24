@@ -4808,7 +4808,8 @@ class SQLiteCatalog:
         return choices
 
     def search_collections(
-        self, query: str = "", *, limit: int = 25, offset: int = 0,
+        self, query: str = "", *, game_id: str | None = None,
+        limit: int = 25, offset: int = 0,
     ) -> tuple[list[dict[str, Any]], int]:
         """Search collection labels while returning only one bounded page."""
         collections = """
@@ -4841,17 +4842,57 @@ class SQLiteCatalog:
             FROM textures t,json_each(t.tags_json) j
             WHERE j.type='text' AND j.value!='' GROUP BY j.value COLLATE NOCASE
         """
-        filtered = f"WITH choices AS ({collections}) SELECT * FROM choices WHERE instr(lower(label),lower(?))>0"
+        if game_id is not None:
+            collections = """
+                SELECT 0 AS kind_order,'folder' AS kind,
+                       CASE WHEN folder='' THEN '' ELSE folder END AS value,
+                       folder,
+                       CASE WHEN folder='' THEN '(Unfiled)' ELSE folder END AS label,
+                       COUNT(*) AS texture_count
+                FROM game_textures GROUP BY folder
+                UNION ALL
+                SELECT 1,'category',c.id,'',
+                       CASE WHEN p.name IS NULL THEN c.name ELSE p.name||' / '||c.name END,
+                       COUNT(DISTINCT gt.id)
+                FROM categories c LEFT JOIN categories p ON p.id=c.parent_id
+                JOIN texture_categories tc ON tc.category_id=c.id
+                JOIN game_textures gt ON gt.id=tc.texture_id GROUP BY c.id
+                UNION ALL
+                SELECT 2,'entity',e.id,'',e.name,COUNT(DISTINCT gt.id)
+                FROM entities e JOIN texture_entity_associations a ON a.entity_id=e.id
+                JOIN game_textures gt ON gt.id=a.texture_id GROUP BY e.id
+                UNION ALL
+                SELECT 3,'role',r.id,'',r.name,COUNT(DISTINCT gt.id)
+                FROM texture_roles r JOIN texture_entity_associations a ON a.role_id=r.id
+                JOIN game_textures gt ON gt.id=a.texture_id GROUP BY r.id
+                UNION ALL
+                SELECT 4,'usage',a.usage_context,'',a.usage_context,COUNT(DISTINCT gt.id)
+                FROM texture_entity_associations a JOIN game_textures gt ON gt.id=a.texture_id
+                WHERE a.usage_context!='' GROUP BY a.usage_context COLLATE NOCASE
+                UNION ALL
+                SELECT 5,'tag',j.value,'',j.value,COUNT(DISTINCT gt.id)
+                FROM game_textures gt,json_each(gt.tags_json) j
+                WHERE j.type='text' AND j.value!='' GROUP BY j.value COLLATE NOCASE
+            """
+            collection_prefix = "WITH game_textures AS (SELECT * FROM textures WHERE game_id=?), "
+            parameters: tuple[Any, ...] = (game_id, query.strip())
+        else:
+            collection_prefix = "WITH "
+            parameters = (query.strip(),)
+        filtered = (
+            f"{collection_prefix}choices AS ({collections}) "
+            "SELECT * FROM choices WHERE instr(lower(label),lower(?))>0"
+        )
         term = query.strip()
         total = self.connection.execute(
-            f"SELECT COUNT(*) FROM ({filtered})", (term,)
+            f"SELECT COUNT(*) FROM ({filtered})", parameters,
         ).fetchone()[0]
         rows = self.connection.execute(
             f"""{filtered}
                 ORDER BY kind_order,CASE WHEN kind='tag' THEN -texture_count ELSE 0 END,
                          label COLLATE NOCASE,value COLLATE BINARY
                 LIMIT ? OFFSET ?""",
-            (term, max(1, min(int(limit), 500)), max(0, int(offset))),
+            (*parameters, max(1, min(int(limit), 500)), max(0, int(offset))),
         )
         return [
             {key: row[key] for key in ("kind", "value", "folder", "label", "texture_count")}
@@ -11520,6 +11561,7 @@ class SQLiteCatalog:
         filename: Path,
         *,
         game_identities: tuple[tuple[str, str], ...],
+        game_ids: tuple[str, ...],
         texture_ids: tuple[str, ...],
         folders: tuple[str, ...],
         entity_ids: tuple[str, ...],
@@ -11534,7 +11576,8 @@ class SQLiteCatalog:
         savepoint_created = False
         temp_tables = (
             "scoped_export_ids", "scoped_export_entities",
-            "scoped_export_games", "scoped_export_folders",
+            "scoped_export_games", "scoped_export_release_ids",
+            "scoped_export_folders",
         )
         try:
             staged.connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -11548,6 +11591,7 @@ class SQLiteCatalog:
                 ("scoped_export_ids", "id TEXT PRIMARY KEY"),
                 ("scoped_export_entities", "id TEXT PRIMARY KEY"),
                 ("scoped_export_games", "kind TEXT NOT NULL, value TEXT NOT NULL"),
+                ("scoped_export_release_ids", "id TEXT PRIMARY KEY"),
                 ("scoped_export_folders", "name TEXT NOT NULL"),
             ):
                 self.connection.execute(
@@ -11568,6 +11612,10 @@ class SQLiteCatalog:
                     "INSERT INTO scoped_export_games(kind,value) VALUES (?,?)",
                     (kind, value),
                 )
+            self.connection.executemany(
+                "INSERT OR IGNORE INTO scoped_export_release_ids(id) VALUES (?)",
+                ((item,) for item in game_ids),
+            )
             self.connection.executemany(
                 "INSERT INTO scoped_export_folders(name) VALUES (?)",
                 ((item,) for item in folders),
@@ -11621,6 +11669,22 @@ class SQLiteCatalog:
                            WHERE (sg.kind='serial' AND g.disc_serial=sg.value)
                               OR (sg.kind='name' AND g.disc_serial='' AND g.title=sg.value)
                        )"""
+                )
+            if game_ids:
+                unknown_release = self.connection.execute(
+                    """SELECT id FROM scoped_export_release_ids s
+                       WHERE NOT EXISTS(SELECT 1 FROM main.games g WHERE g.id=s.id)
+                       LIMIT 1"""
+                ).fetchone()
+                if unknown_release:
+                    raise ValueError(
+                        f"Unknown game release selected for export: "
+                        f"{unknown_release['id']}."
+                    )
+                self.connection.execute(
+                    """INSERT OR IGNORE INTO scoped_export_ids
+                       SELECT id FROM main.textures
+                       WHERE game_id IN (SELECT id FROM scoped_export_release_ids)"""
                 )
             if folders:
                 self.connection.execute(
@@ -11844,6 +11908,7 @@ class SQLiteCatalog:
         filename: str | Path,
         *,
         game_identities: Iterable[tuple[str, str]] | None = None,
+        game_ids: Iterable[str] | None = None,
         texture_ids: Iterable[str] | None = None,
         folders: Iterable[str] | None = None,
         entity_ids: Iterable[str] | None = None,
@@ -11857,10 +11922,11 @@ class SQLiteCatalog:
         self._require_separate_export_destination(destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
         game_identities = tuple(dict.fromkeys(game_identities or ()))
+        game_ids = tuple(dict.fromkeys(str(item) for item in (game_ids or ())))
         texture_ids = tuple(dict.fromkeys(str(item) for item in (texture_ids or ())))
         folders = tuple(dict.fromkeys(str(item).strip("/\\") for item in (folders or ())))
         entity_ids = tuple(dict.fromkeys(str(item) for item in (entity_ids or ())))
-        if not (game_identities or texture_ids or folders or entity_ids):
+        if not (game_identities or game_ids or texture_ids or folders or entity_ids):
             raise ValueError("Choose at least one game, texture, folder, or entity to export.")
 
         with tempfile.TemporaryDirectory(prefix="ps2tdb-subset-") as directory:
@@ -11869,6 +11935,7 @@ class SQLiteCatalog:
             self._populate_scoped_export(
                 temporary,
                 game_identities=game_identities,
+                game_ids=game_ids,
                 texture_ids=texture_ids,
                 folders=folders,
                 entity_ids=entity_ids,
@@ -11881,6 +11948,11 @@ class SQLiteCatalog:
                 with subset.transaction() as connection:
                     conditions: list[str] = []
                     parameters: list[Any] = []
+                    if game_ids:
+                        conditions.append(
+                            "t.game_id IN (" + ",".join("?" for _ in game_ids) + ")"
+                        )
+                        parameters.extend(game_ids)
                     connection.execute(
                         "CREATE TEMP TABLE subset_entities(id TEXT PRIMARY KEY)"
                     )

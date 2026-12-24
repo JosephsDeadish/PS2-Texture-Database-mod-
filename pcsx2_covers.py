@@ -64,6 +64,8 @@ def covers_directory_for_config(config_path: str | os.PathLike[str]) -> Path:
 
 
 def _config_candidates() -> Iterable[Path]:
+    import sys
+
     home = Path.home()
     candidates: list[Path] = []
     if os.name == "nt":
@@ -82,7 +84,7 @@ def _config_candidates() -> Iterable[Path]:
         )
     # Portable installs commonly keep the data root beside the executable.
     app_root = Path(__file__).resolve().parent
-    for root in (app_root, Path.cwd()):
+    for root in (app_root, Path.cwd(), Path(sys.executable).resolve().parent):
         candidates.extend((
             root / "inis" / "PCSX2.ini",
             root / "PCSX2" / "inis" / "PCSX2.ini",

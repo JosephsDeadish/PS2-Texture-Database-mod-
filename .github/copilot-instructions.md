@@ -4,7 +4,8 @@
 
 This repository builds a standalone, completely offline PS2 texture database
 and community cataloging tool. Do not add cloud services, remote database
-servers, networking, accounts, authentication, API keys, subscriptions,
+servers, or network features other than the explicitly user-requested cover
+downloads described below. Do not add accounts, authentication, API keys, subscriptions,
 telemetry, or analytics. Do not require internet access, runtime downloads,
 external applications, or separately installed dependencies; bundle runtime
 dependencies with packaged releases.
@@ -50,3 +51,4 @@ classification metadata, but local paths remain excluded by default.
 ## Offline operation
 
 - All core functionality remains completely offline and standalone. Do not add external service requirements, telemetry, accounts, API keys, or mandatory runtime downloads.
+- Explicitly user-requested cover artwork downloads are the only optional network exception. They must be started by a user action, remain cancellable, and save validated artwork directly to the selected PCSX2 cover directory; never make network requests at startup or synchronize a repository automatically.
