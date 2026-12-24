@@ -62,6 +62,54 @@ jobs:
         id: build-windows
         run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name PS2TextureDatabase --icon=assets/panda-icon.ico --add-data "assets/panda-icon.png;assets" --add-data "assets/ps2-serials.csv;assets" app.py
 
+      - name: Smoke test standalone Windows startup and shutdown
+        if: always() && !cancelled() && runner.os == 'Windows' && steps.build-windows.outcome == 'success'
+        shell: pwsh
+        run: |
+          $app = Start-Process -FilePath "dist/PS2TextureDatabase.exe" -PassThru
+          try {
+            $deadline = (Get-Date).AddSeconds(30)
+            do {
+              $app.Refresh()
+              if ($app.HasExited) {
+                throw "The packaged application exited during startup with code $($app.ExitCode)."
+              }
+              if ($app.MainWindowHandle -ne [IntPtr]::Zero) {
+                break
+              }
+              Start-Sleep -Milliseconds 250
+            } while ((Get-Date) -lt $deadline)
+
+            if ($app.MainWindowHandle -eq [IntPtr]::Zero -or
+                $app.MainWindowTitle -ne "PS2 Texture Database") {
+              throw "The packaged application did not expose its expected Tk window."
+            }
+
+            Add-Type @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class WindowMessages {
+              [DllImport("user32.dll", SetLastError = true)]
+              public static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+          }
+          "@
+            if (-not [WindowMessages]::PostMessage(
+                $app.MainWindowHandle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)) {
+              throw "Could not request a normal close for the packaged application."
+            }
+            if (-not $app.WaitForExit(15000)) {
+              throw "The packaged application did not shut down after WM_CLOSE."
+            }
+            if ($app.ExitCode -ne 0) {
+              throw "The packaged application exited with code $($app.ExitCode)."
+            }
+          }
+          finally {
+            if (-not $app.HasExited) {
+              Stop-Process -Id $app.Id -Force
+            }
+          }
+
       - name: Build standalone macOS application
         if: always() && !cancelled() && runner.os == 'macOS'
         id: build-macos
