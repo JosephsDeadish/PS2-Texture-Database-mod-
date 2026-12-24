@@ -13,6 +13,9 @@ separately.
 - Game-library documentation and missing-cover filters now apply to all
   matching catalog releases before page slicing. A GUI regression test covers
   matching releases beyond the first page.
+- Cover-result polling and PCSX2 cover-directory refresh callbacks are owned by
+  the Tk root and are canceled when the application closes; the populated GUI
+  acceptance tests no longer emit Tcl callback warnings.
 - SQLite is the authoritative catalog for release-aware texture and
   encyclopedia metadata. The repository documents transactional import/merge,
   paginated searches, revision history, and path-redacted portable manifests.

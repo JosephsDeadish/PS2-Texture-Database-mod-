@@ -1719,8 +1719,18 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             {"Home", "Games", "Textures", "Collections", "Review Queue"},
         )
         self.assertEqual(self.window.detail_entity_type.get(), "")
+        cover_directory = Path(self.temporary.name) / "pcsx2-covers"
+        cover_directory.mkdir()
+        for cover_name, color in (
+            ("SLUS-20912.jpg", (100, 145, 210)),
+            ("SCUS-97400.jpg", (215, 165, 90)),
+        ):
+            with Image.new("RGB", (160, 220), color) as cover:
+                cover.save(cover_directory / cover_name, format="JPEG")
+        self.window._pcsx2_cover_directory = cover_directory
         self.window._workspace_nav_buttons["Games"].invoke()
         self.root.update()
+        self._pump_until(lambda: len(self.window._cover_card_images) == 2)
         self._acceptance_screenshot("games-page")
         game = next(
             item for item in self.window._game_library_rows

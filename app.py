@@ -5351,7 +5351,7 @@ class TextureDatabaseApp:
             self._cover_thumbnail_pending.discard(game_id)
         if not self._cover_poll_scheduled:
             self._cover_poll_scheduled = True
-            self.root.after(100, self._poll_game_cover_results)
+            _schedule_owned_callback(self.root, 100, self._poll_game_cover_results)
 
     def _poll_game_cover_results(self) -> None:
         self._cover_poll_scheduled = False
@@ -5386,7 +5386,7 @@ class TextureDatabaseApp:
                 self._cover_card_images.pop(game_id, None)
         if self._browsing_game_library or self._cover_thumbnail_pending:
             self._cover_poll_scheduled = True
-            self.root.after(200, self._poll_game_cover_results)
+            _schedule_owned_callback(self.root, 200, self._poll_game_cover_results)
 
     def _schedule_game_library_artwork_refresh(self) -> None:
         if (
@@ -5399,8 +5399,8 @@ class TextureDatabaseApp:
                     self.root.after_cancel(previous)
                 except tk.TclError:
                     pass
-            self._game_library_cover_refresh_after = self.root.after(
-                2500, self._check_external_game_covers,
+            self._game_library_cover_refresh_after = _schedule_owned_callback(
+                self.root, 2500, self._check_external_game_covers,
             )
 
     def _check_external_game_covers(self) -> None:
