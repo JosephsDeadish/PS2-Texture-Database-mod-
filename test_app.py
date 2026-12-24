@@ -3698,7 +3698,10 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.window._encyclopedia_load_collection(reset=True)
         self.assertEqual(
             set(collection.get_children()),
-            {"Tor's House-Walls", "Tor's House-Windows", "Tor's House-Furniture"},
+            {
+                "Tor's House-Roof", "Tor's House-Walls",
+                "Tor's House-Windows", "Tor's House-Furniture",
+            },
         )
         self.root.update()
         self.window._gallery_cards[("entity", "Tor's House-Walls")]["canvas"].event_generate(
