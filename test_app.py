@@ -1522,6 +1522,13 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.assertEqual(self.window.catalog.textures, [])
 
     def test_workspace_navigation_and_collapsible_panels_preserve_state(self):
+        self.root.geometry("1280x720")
+        self.root.update()
+        self.assertTrue(self.window.inspector_toggle_button.winfo_ismapped())
+        self.assertGreaterEqual(
+            self.window.inspector_toggle_button.winfo_width(),
+            self.window.inspector_toggle_button.winfo_reqwidth(),
+        )
         self.window.sqlite_catalog.import_records([self.record(id="workspace-row", related=[])])
         self.window.refresh()
         self._pump_until(lambda: self.window.table.exists("workspace-row"))
@@ -4003,6 +4010,9 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             widget.cget("text"): widget for widget in widgets
             if isinstance(widget, app.ttk.Button)
         }
+        self.root.update()
+        for button in buttons.values():
+            self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth())
         create_buttons = {
             widget.grid_info().get("row"): widget for widget in widgets
             if isinstance(widget, app.ttk.Button)

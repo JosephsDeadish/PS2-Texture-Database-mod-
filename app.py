@@ -2957,23 +2957,14 @@ class TextureDatabaseApp:
             self.thumbnail_size_picker,
             "Choose the maximum gallery thumbnail size in pixels.",
         )
+        self.inspector_toggle_button = ttk.Button(
+            toolbar, text="Hide inspector", command=self._toggle_workspace_inspector,
+        )
+        self.inspector_toggle_button.pack(side="left", padx=(8, 0))
         self.theme_button = ttk.Button(toolbar, command=self.toggle_theme)
-        self.theme_button.pack(side="right", padx=(0, 8))
-        support_button = ttk.Button(
-            toolbar, text="Support", command=self.support_creator,
-        )
-        support_button.pack(side="right", padx=(0, 8))
-        self._attach_tooltip(
-            support_button,
-            "Optional support for DeadOnTheInside; opens Patreon only when clicked.",
-        )
-        ttk.Button(toolbar, text="Save", command=self.save_database).pack(side="right")
+        self.theme_button.pack(side="right")
         self._update_theme_button()
         self._attach_tooltip(self.theme_button, "Switch between light and dark appearance.")
-        self.inspector_toggle_button = ttk.Button(
-            toolbar, text="Hide inspector", command=self._toggle_workspace_inspector
-        )
-        self.inspector_toggle_button.pack(side="right", padx=(0, 8))
 
         catalog_searchbar = ttk.Frame(self.root, padding=(10, 4))
         catalog_searchbar.pack(fill="x")
@@ -9183,7 +9174,7 @@ class TextureDatabaseApp:
         dialog = tk.Toplevel(self.root)
         dialog.title("Quick documentation")
         dialog.transient(self.root)
-        dialog.geometry("620x610")
+        dialog.geometry("900x610")
         dialog.grab_set()
         current_index = 0
         category_choices = database.categories()
@@ -9558,7 +9549,7 @@ class TextureDatabaseApp:
                 return False
 
         buttons = ttk.Frame(wrapper)
-        buttons.grid(row=row + 1, column=0, columnspan=3, sticky="ew", pady=(14, 0))
+        buttons.grid(row=row + 1, column=0, columnspan=4, sticky="ew", pady=(14, 0))
         ttk.Button(
             buttons, text="Apply shared classifications",
             command=lambda: apply_to(ordered_ids, include_text=False),
