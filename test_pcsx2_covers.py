@@ -1,0 +1,148 @@
+import io
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from PIL import Image
+
+from pcsx2_covers import (
+    DEFAULT_2D_SOURCE,
+    DEFAULT_3D_SOURCE,
+    covers_directory_for_config,
+    discover_installations,
+    download_cover,
+    find_cover,
+    render_download_url,
+    validate_cover_bytes,
+)
+
+
+def png_bytes() -> bytes:
+    output = io.BytesIO()
+    Image.new("RGB", (32, 48), "navy").save(output, format="PNG")
+    return output.getvalue()
+
+
+class MockResponse:
+    def __init__(self, data: bytes, url: str) -> None:
+        self.data = io.BytesIO(data)
+        self.url = url
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return None
+
+    def read(self, size: int = -1) -> bytes:
+        return self.data.read(size)
+
+    def geturl(self) -> str:
+        return self.url
+
+
+class Pcsx2CoverTests(unittest.TestCase):
+    def test_reads_relative_and_absolute_cover_directory_overrides(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            data_root = Path(temporary) / "data"
+            ini_dir = data_root / "inis"
+            ini_dir.mkdir(parents=True)
+            config = ini_dir / "PCSX2.ini"
+            config.write_text("[Folders]\nCovers = artwork\n", encoding="utf-8")
+            self.assertEqual(covers_directory_for_config(config), data_root / "artwork")
+
+            absolute = Path(temporary) / "custom covers"
+            config.write_text(f"[Folders]\nCovers = {absolute}\n", encoding="utf-8")
+            self.assertEqual(covers_directory_for_config(config), absolute)
+
+    def test_detects_multiple_portable_config_roots(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            roots = [Path(temporary) / "portable-a", Path(temporary) / "portable-b"]
+            for root in roots:
+                config = root / "inis" / "PCSX2.ini"
+                config.parent.mkdir(parents=True)
+                config.write_text("[Folders]\nCovers = covers\n", encoding="utf-8")
+            installations = discover_installations(roots)
+            self.assertEqual(
+                {item.config_path for item in installations},
+                {root / "inis" / "PCSX2.ini" for root in roots},
+            )
+
+    def test_recognizes_serial_format_variants_and_keeps_releases_distinct(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            covers = Path(temporary)
+            cover = covers / "SLUS_213.06.jpg"
+            cover.write_bytes(png_bytes())
+            self.assertEqual(find_cover(covers, "Example", "SLUS-21306"), cover)
+            self.assertIsNone(find_cover(covers, "Example", "SLES-21306"))
+
+    def test_pcxs2_lookup_extensions_precede_filename_specificity(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            covers = Path(temporary)
+            serial_cover = covers / "SLUS-21306.jpg"
+            title_cover = covers / "Example.png"
+            serial_cover.write_bytes(png_bytes())
+            title_cover.write_bytes(png_bytes())
+            self.assertEqual(
+                find_cover(covers, "Example", "SLUS-21306"),
+                serial_cover,
+            )
+
+    def test_default_provider_urls_use_normalized_serial_and_known_collections(self):
+        self.assertEqual(
+            render_download_url(DEFAULT_2D_SOURCE, "SLUS_213.06"),
+            "https://raw.githubusercontent.com/xlenore/ps2-covers/main/"
+            "covers/default/SLUS-21306.jpg",
+        )
+        self.assertIn("/covers/3d/", DEFAULT_3D_SOURCE)
+        with self.assertRaises(ValueError):
+            render_download_url("http://example.test/${serial}.jpg", "SLUS-21306")
+
+    def test_download_validates_and_publishes_without_overwriting(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            cover_dir = Path(temporary)
+            body = png_bytes()
+            with patch(
+                "pcsx2_covers.urllib.request.urlopen",
+                return_value=MockResponse(
+                    body, "https://example.test/SLUS-21306.png",
+                ),
+            ):
+                destination = download_cover(
+                    cover_dir, "SLUS-21306",
+                    source_template="https://example.test/${serial}.png",
+                    extension=".png",
+                )
+            self.assertEqual(destination.read_bytes(), body)
+            with patch(
+                "pcsx2_covers.urllib.request.urlopen",
+                side_effect=AssertionError("existing artwork must not be fetched over"),
+            ):
+                with self.assertRaises(FileExistsError):
+                    download_cover(
+                        cover_dir, "SLUS-21306",
+                        source_template="https://example.test/${serial}.png",
+                        extension=".png",
+                    )
+
+    def test_invalid_images_are_rejected_without_publication(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            with self.assertRaises(ValueError):
+                validate_cover_bytes(b"not an image")
+            with patch(
+                "pcsx2_covers.urllib.request.urlopen",
+                return_value=MockResponse(
+                    b"not an image", "https://example.test/SLUS-21306.jpg",
+                ),
+            ):
+                with self.assertRaises(ValueError):
+                    download_cover(
+                        temporary, "SLUS-21306",
+                        source_template="https://example.test/${serial}.jpg",
+                    )
+            self.assertEqual(list(Path(temporary).iterdir()), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,300 @@
+"""Local PCSX2 cover discovery and explicitly requested cover downloads."""
+
+from __future__ import annotations
+
+import configparser
+import io
+import os
+import re
+import tempfile
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable
+
+from PIL import Image
+
+from game_identity import normalize_serial
+
+
+MAX_COVER_BYTES = 8 * 1024 * 1024
+MAX_COVER_PIXELS = 4_000_000
+COVER_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp")
+DEFAULT_2D_SOURCE = (
+    "https://raw.githubusercontent.com/xlenore/ps2-covers/main/"
+    "covers/default/${serial}.jpg"
+)
+DEFAULT_3D_SOURCE = (
+    "https://raw.githubusercontent.com/xlenore/ps2-covers/main/"
+    "covers/3d/${serial}.png"
+)
+
+
+@dataclass(frozen=True)
+class Pcsx2Installation:
+    """A discovered PCSX2 data/configuration root and its effective covers path."""
+
+    name: str
+    config_path: Path
+    data_root: Path
+    covers_directory: Path
+
+
+def _resolved(path: str | os.PathLike[str]) -> Path:
+    return Path(path).expanduser().resolve()
+
+
+def covers_directory_for_config(config_path: str | os.PathLike[str]) -> Path:
+    """Read PCSX2's [Folders] Covers setting, honoring absolute/relative overrides."""
+    config = _resolved(config_path)
+    data_root = config.parent.parent
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        parser.read(config, encoding="utf-8")
+        configured = parser.get("Folders", "Covers", fallback="").strip()
+    except (OSError, configparser.Error, UnicodeError):
+        configured = ""
+    if not configured:
+        return data_root / "covers"
+    cover_path = Path(os.path.expandvars(os.path.expanduser(configured)))
+    return (cover_path if cover_path.is_absolute() else data_root / cover_path).resolve()
+
+
+def _config_candidates() -> Iterable[Path]:
+    home = Path.home()
+    candidates: list[Path] = []
+    if os.name == "nt":
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            candidates.append(Path(appdata) / "PCSX2" / "inis" / "PCSX2.ini")
+        candidates.append(home / "Documents" / "PCSX2" / "inis" / "PCSX2.ini")
+    elif sys_platform() == "darwin":
+        candidates.append(
+            home / "Library" / "Application Support" / "PCSX2" / "inis" / "PCSX2.ini"
+        )
+    else:
+        xdg = os.environ.get("XDG_CONFIG_HOME")
+        candidates.append(
+            (Path(xdg) if xdg else home / ".config") / "PCSX2" / "inis" / "PCSX2.ini"
+        )
+    # Portable installs commonly keep the data root beside the executable.
+    app_root = Path(__file__).resolve().parent
+    for root in (app_root, Path.cwd()):
+        candidates.extend((
+            root / "inis" / "PCSX2.ini",
+            root / "PCSX2" / "inis" / "PCSX2.ini",
+        ))
+    return candidates
+
+
+def sys_platform() -> str:
+    """Return a stable platform label without importing platform at module load."""
+    import sys
+
+    return sys.platform
+
+
+def discover_installations(
+    extra_roots: Iterable[str | os.PathLike[str]] = (),
+) -> list[Pcsx2Installation]:
+    """Find supported installed/portable PCSX2 configs, preserving distinct roots."""
+    configs = list(_config_candidates())
+    for root_value in extra_roots:
+        root = _resolved(root_value)
+        if root.name.lower() == "pcsx2.ini":
+            configs.append(root)
+        else:
+            configs.extend((root / "inis" / "PCSX2.ini", root / "PCSX2.ini"))
+    found: dict[str, Pcsx2Installation] = {}
+    for config in configs:
+        try:
+            resolved_config = _resolved(config)
+            if not resolved_config.is_file():
+                continue
+            data_root = resolved_config.parent.parent
+            key = os.path.normcase(str(resolved_config))
+            found.setdefault(key, Pcsx2Installation(
+                name=f"PCSX2 · {data_root}",
+                config_path=resolved_config,
+                data_root=data_root,
+                covers_directory=covers_directory_for_config(resolved_config),
+            ))
+        except OSError:
+            continue
+    return list(found.values())
+
+
+def _safe_title(title: str) -> str:
+    """Match PCSX2's filename-safe title lookup for common filesystem characters."""
+    value = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(title)).strip().rstrip(".")
+    return value or ""
+
+
+def _serial_stems(serial: str) -> tuple[str, ...]:
+    normalized = normalize_serial(serial)
+    if normalized is None:
+        return ()
+    prefix, digits = normalized.split("-", 1)
+    variants = (
+        normalized,
+        f"{prefix}_{digits[:3]}.{digits[3:]}",
+        f"{prefix}_{digits[:3]}_{digits[3:]}",
+        f"{prefix}{digits}",
+        f"{prefix}_{digits}",
+    )
+    return tuple(dict.fromkeys(variants))
+
+
+def cover_candidates(
+    title: str,
+    serial: str,
+    crc: str = "",
+    *,
+    english_title: str = "",
+) -> tuple[Path, ...]:
+    """Return candidate paths in PCSX2 extension-first and lookup-name order."""
+    serial_stems = _serial_stems(serial)
+    if not serial_stems and not title.strip():
+        return ()
+    crc = str(crc or "").strip().upper()
+    if not re.fullmatch(r"[0-9A-F]{8}", crc):
+        crc = ""
+    stems: list[str] = []
+    if crc:
+        stems.extend(f"{stem}_{crc}" for stem in serial_stems[:1])
+    stems.extend(serial_stems)
+    clean_title = _safe_title(title)
+    clean_english_title = _safe_title(english_title)
+    if clean_title:
+        stems.append(clean_title)
+    if clean_english_title and clean_english_title.casefold() != clean_title.casefold():
+        stems.append(clean_english_title)
+    unique_stems = tuple(dict.fromkeys(stem for stem in stems if stem))
+    # PCSX2 tries each extension before moving to the next naming convention.
+    return tuple(Path(stem + extension) for extension in COVER_EXTENSIONS
+                 for stem in unique_stems)
+
+
+def find_cover(
+    covers_directory: str | os.PathLike[str],
+    title: str,
+    serial: str,
+    crc: str = "",
+    *,
+    english_title: str = "",
+) -> Path | None:
+    """Find the first valid local image PCSX2 can use for the supplied release."""
+    directory = Path(covers_directory).expanduser()
+    for candidate in cover_candidates(title, serial, crc, english_title=english_title):
+        path = directory / candidate
+        try:
+            if path.is_file() and validate_cover_file(path):
+                return path
+        except OSError:
+            continue
+    return None
+
+
+def validate_cover_bytes(data: bytes, *, filename: str = "cover") -> str:
+    """Validate bounded image content and return its actual supported image format."""
+    if not data or len(data) > MAX_COVER_BYTES:
+        raise ValueError("Cover image is empty or exceeds the 8 MiB limit.")
+    try:
+        with Image.open(io.BytesIO(data), formats=("JPEG", "PNG", "WEBP")) as image:
+            if image.width < 1 or image.height < 1 or image.width * image.height > MAX_COVER_PIXELS:
+                raise ValueError("Cover image exceeds the 4 million pixel limit.")
+            image.verify()
+            return (image.format or Path(filename).suffix.lstrip(".")).upper()
+    except (OSError, SyntaxError) as error:
+        raise ValueError("Downloaded file is not a valid JPEG, PNG, or WebP cover.") from error
+
+
+def validate_cover_file(path: str | os.PathLike[str]) -> bool:
+    cover_path = Path(path)
+    if cover_path.stat().st_size > MAX_COVER_BYTES:
+        return False
+    with cover_path.open("rb") as stream:
+        data = stream.read(MAX_COVER_BYTES + 1)
+    validate_cover_bytes(data, filename=cover_path.name)
+    return True
+
+
+def render_download_url(template: str, serial: str) -> str:
+    normalized = normalize_serial(serial)
+    if normalized is None:
+        raise ValueError("A valid game serial is required to download a cover.")
+    if "${serial}" not in template and "{serial}" not in template:
+        raise ValueError("The cover source must contain a serial placeholder.")
+    encoded_serial = urllib.parse.quote(normalized, safe="-")
+    url = template.replace("${serial}", encoded_serial).replace("{serial}", encoded_serial)
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        raise ValueError("Cover sources must use HTTPS.")
+    return url
+
+
+def download_cover(
+    covers_directory: str | os.PathLike[str],
+    serial: str,
+    *,
+    source_template: str = DEFAULT_2D_SOURCE,
+    extension: str = ".jpg",
+    cancel_event: threading.Event | None = None,
+    timeout: float = 15,
+) -> Path:
+    """Fetch, validate, and atomically publish one cover without replacing a file."""
+    extension = extension.lower()
+    if extension not in COVER_EXTENSIONS:
+        raise ValueError("Unsupported PCSX2 cover extension.")
+    url = render_download_url(source_template, serial)
+    destination_dir = Path(covers_directory).expanduser()
+    destination_dir.mkdir(parents=True, exist_ok=True)
+    destination = destination_dir / f"{normalize_serial(serial)}{extension}"
+    if destination.exists():
+        raise FileExistsError(destination)
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("Cover download cancelled.")
+    request = urllib.request.Request(
+        url, headers={"User-Agent": "PS2-Texture-Database/cover-artwork"},
+    )
+    temporary_path: Path | None = None
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            if urllib.parse.urlsplit(response.geturl()).scheme.lower() != "https":
+                raise ValueError("Cover source redirected away from HTTPS.")
+            data = bytearray()
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("Cover download cancelled.")
+                chunk = response.read(min(64 * 1024, MAX_COVER_BYTES + 1 - len(data)))
+                if not chunk:
+                    break
+                data.extend(chunk)
+                if len(data) > MAX_COVER_BYTES:
+                    raise ValueError("Cover image exceeds the 8 MiB download limit.")
+        image_format = validate_cover_bytes(bytes(data), filename=destination.name)
+        expected = {".jpg": "JPEG", ".jpeg": "JPEG", ".png": "PNG", ".webp": "WEBP"}[extension]
+        if image_format != expected:
+            raise ValueError("Cover content does not match the selected PCSX2 file extension.")
+        with tempfile.NamedTemporaryFile(
+            dir=destination_dir, prefix=".pcsx2-cover-", suffix=".tmp", delete=False,
+        ) as temporary:
+            temporary.write(data)
+            temporary.flush()
+            os.fsync(temporary.fileno())
+            temporary_path = Path(temporary.name)
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("Cover download cancelled.")
+        try:
+            os.link(temporary_path, destination)
+        except FileExistsError:
+            raise FileExistsError(destination) from None
+        return destination
+    except urllib.error.HTTPError:
+        raise
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
