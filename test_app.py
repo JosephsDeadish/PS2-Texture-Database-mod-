@@ -1512,6 +1512,162 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.assertEqual(self.window.sqlite_catalog.table_count("textures"), 0)
         self.assertEqual(self.window.catalog.textures, [])
 
+    def test_save_is_responsive_retains_undo_and_detects_concurrent_changes(self):
+        database = self.window.sqlite_catalog
+        database.import_records([self.record(id="save-target", related=[])])
+        token = database.create_undo_capture(("description",), texture_ids=["save-target"])
+        database.update_texture_fields("save-target", {"description": "First edit"})
+        self.window._push_sqlite_delta("Edit", token)
+        destination = Path(self.temporary.name) / "responsive.ps2tdb"
+        started = threading.Event()
+        release = threading.Event()
+        original_backup = app.SQLiteCatalog.backup_to
+        ticks = []
+
+        def delayed_backup(catalog, *args, **kwargs):
+            result = original_backup(catalog, *args, **kwargs)
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError("test did not release save worker")
+            return result
+
+        def during_save():
+            if not started.is_set():
+                self.root.after(25, during_save)
+                return
+            ticks.append(started.is_set())
+            database.update_texture_fields("save-target", {"description": "Later edit"})
+            release.set()
+
+        with patch.object(app.SQLiteCatalog, "backup_to", delayed_backup):
+            self.root.after(100, during_save)
+            self.assertTrue(self.window._save_working_database(destination))
+        self.assertEqual(ticks, [True])
+        self.assertTrue(self.window._sqlite_dirty)
+        self.assertEqual(len(self.window._sqlite_undo_history), 1)
+        self.assertEqual(database.get_texture("save-target")["description"], "Later edit")
+        with app.SQLiteCatalog(destination) as saved:
+            self.assertEqual(saved.get_texture("save-target")["description"], "First edit")
+
+    def test_successful_save_preserves_undo_and_metadata(self):
+        database = self.window.sqlite_catalog
+        database.import_records([self.record(id="saved-metadata", related=[])])
+        database.register_contributor("save-author", "Author")
+        database.record_revision("saved-metadata", {"description": "History"}, "save-author")
+        token = database.create_undo_capture(("description",), texture_ids=["saved-metadata"])
+        database.update_texture_fields("saved-metadata", {"description": "Saved edit"})
+        self.window._push_sqlite_delta("Edit", token)
+        destination = Path(self.temporary.name) / "metadata.ps2tdb"
+        self.assertTrue(self.window._save_working_database(destination))
+        self.assertFalse(self.window._sqlite_dirty)
+        self.assertEqual(len(self.window._sqlite_undo_history), 1)
+        with app.SQLiteCatalog(destination) as saved:
+            self.assertEqual(saved.get_texture("saved-metadata")["description"], "Saved edit")
+            self.assertEqual(saved.revision_history("saved-metadata")[0]["contributor_id"],
+                             "save-author")
+        self.window.undo_catalog_change()
+        self.assertTrue(self.window._sqlite_dirty)
+        self.assertEqual(database.get_texture("saved-metadata")["description"],
+                         "Original description")
+
+    def test_unchanged_save_checks_external_changes_without_copying(self):
+        destination = Path(self.temporary.name) / "unchanged.ps2tdb"
+        self.window.sqlite_catalog.import_records([self.record(id="unchanged", related=[])])
+        self.assertTrue(self.window._save_working_database(destination))
+        with patch.object(app.SQLiteCatalog, "backup_to", side_effect=AssertionError("copied")):
+            self.assertTrue(self.window.save_database())
+            with destination.open("ab") as stream:
+                stream.write(b"external")
+            with patch.object(app.messagebox, "showerror") as error:
+                self.assertFalse(self.window.save_database())
+            error.assert_called_once()
+        self.assertTrue(destination.read_bytes().endswith(b"external"))
+
+    def test_save_rejects_close_and_database_replacement(self):
+        destination = Path(self.temporary.name) / "guarded.ps2tdb"
+        original_backup = app.SQLiteCatalog.backup_to
+        release = threading.Event()
+        checks = []
+
+        def delayed_backup(catalog, *args, **kwargs):
+            if not release.wait(5):
+                raise TimeoutError("test did not release save worker")
+            return original_backup(catalog, *args, **kwargs)
+
+        def during_save():
+            checks.append(self.window.confirm_replace_catalog())
+            self.window.close()
+            checks.append(self.root.winfo_exists())
+            release.set()
+
+        with (
+            patch.object(app.SQLiteCatalog, "backup_to", delayed_backup),
+            patch.object(app.messagebox, "showinfo"),
+        ):
+            self.root.after(100, during_save)
+            self.assertTrue(self.window._save_working_database(destination))
+        self.assertEqual(checks, [False, 1])
+
+    def test_failed_or_canceled_save_preserves_destination_and_dirty_history(self):
+        database = self.window.sqlite_catalog
+        database.import_records([self.record(id="failure-target", related=[])])
+        token = database.create_undo_capture(("description",), texture_ids=["failure-target"])
+        database.update_texture_fields("failure-target", {"description": "Unsaved"})
+        self.window._push_sqlite_delta("Edit", token)
+        destination = Path(self.temporary.name) / "failure.ps2tdb"
+        destination.write_bytes(b"previous")
+        with (
+            patch.object(app.SQLiteCatalog, "backup_to", side_effect=OSError("disk full")),
+            patch.object(app.messagebox, "showerror") as error,
+        ):
+            self.assertFalse(self.window._save_working_database(destination))
+        error.assert_called_once()
+        self.assertEqual(destination.read_bytes(), b"previous")
+        self.assertTrue(self.window._sqlite_dirty)
+        self.assertEqual(len(self.window._sqlite_undo_history), 1)
+        self.assertIsNone(self.window.database_path)
+
+        def cancel_backup(_catalog, _filename, *, progress_callback, cancel_event):
+            cancel_event.set()
+            raise InterruptedError("canceled")
+
+        with patch.object(app.SQLiteCatalog, "backup_to", cancel_backup):
+            self.assertFalse(self.window._save_working_database(destination))
+        self.assertEqual(destination.read_bytes(), b"previous")
+        self.assertTrue(self.window._sqlite_dirty)
+        self.assertEqual(len(self.window._sqlite_undo_history), 1)
+
+    def test_external_change_during_save_is_not_overwritten(self):
+        destination = Path(self.temporary.name) / "external.ps2tdb"
+        self.window.sqlite_catalog.import_records([self.record(id="external", related=[])])
+        self.assertTrue(self.window._save_working_database(destination))
+        self.window._sqlite_dirty = True
+        original_backup = app.SQLiteCatalog.backup_to
+        changed = threading.Event()
+        release = threading.Event()
+
+        def delayed_backup(catalog, *args, **kwargs):
+            changed.set()
+            if not release.wait(5):
+                raise TimeoutError("test did not release save worker")
+            return original_backup(catalog, *args, **kwargs)
+
+        def modify_destination():
+            self.assertTrue(changed.is_set())
+            with destination.open("ab") as stream:
+                stream.write(b"external")
+            release.set()
+
+        with (
+            patch.object(app.SQLiteCatalog, "backup_to", delayed_backup),
+            patch.object(app.messagebox, "showerror") as error,
+        ):
+            self.root.after(100, modify_destination)
+            self.assertFalse(self.window.save_database())
+        error.assert_called_once()
+        self.assertTrue(destination.read_bytes().endswith(b"external"))
+        self.assertTrue(self.window._sqlite_dirty)
+
     def test_sqlite_startup_does_not_snapshot_legacy_catalog(self):
         root = app.tk.Tk()
         try:

@@ -1482,6 +1482,7 @@ class TextureDatabaseApp:
         self._save_in_progress = False
         self._save_cancel = None
         self._save_thread = None
+        self._saved_save_marker = None
         self._sqlite_undo_history: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = []
         self._sqlite_redo_history: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = []
         self._selected_texture_ids: set[str] = set()
@@ -2453,6 +2454,10 @@ class TextureDatabaseApp:
         self._sqlite_undo_history = []
         self._sqlite_redo_history = []
         self._source_signature = self._file_signature(source) if source is not None else None
+        self._saved_save_marker = (
+            catalog.connection.total_changes,
+            catalog.connection.execute("PRAGMA data_version").fetchone()[0],
+        ) if source is not None else None
 
     def _build_ui(self) -> None:
         self.root.option_add("*Font", "TkDefaultFont 10")
@@ -9916,7 +9921,12 @@ class TextureDatabaseApp:
         return True
 
     def _save_sqlite_in_background(self, destination: Path) -> bool:
-        if self._protected_destination(destination, include_database=False):
+        try:
+            protected = self._protected_destination(destination, include_database=False)
+        except (OSError, ValueError, sqlite3.Error) as error:
+            messagebox.showerror("Could not save database", str(error), parent=self.root)
+            return False
+        if protected:
             messagebox.showerror(
                 "Could not save database",
                 "Choose a destination that is not a cataloged texture.",
@@ -9934,7 +9944,12 @@ class TextureDatabaseApp:
             and _same_report_path(destination, self.database_path)
             else None
         )
+        unchanged = (
+            expected is not None and not self._sqlite_dirty
+            and marker == getattr(self, "_saved_save_marker", None)
+        )
         filename = database.filename
+        file_signature = TextureDatabaseApp._file_signature
         cancel = threading.Event()
         results: queue.Queue[tuple[Exception | None, tuple[str, str] | None]] = queue.Queue(1)
         progress: queue.Queue[dict[str, Any]] = queue.Queue(1)
@@ -9944,7 +9959,10 @@ class TextureDatabaseApp:
         dialog.resizable(False, False)
         frame = ttk.Frame(dialog, padding=16)
         frame.pack(fill="both", expand=True)
-        status = tk.StringVar(master=dialog, value="Preparing a verified snapshot…")
+        status = tk.StringVar(
+            master=dialog,
+            value="Checking for external changes…" if unchanged else "Preparing a verified snapshot…",
+        )
         ttk.Label(frame, textvariable=status).pack(anchor="w")
         bar = ttk.Progressbar(frame, mode="determinate", length=320)
         bar.pack(fill="x", pady=(8, 8))
@@ -9974,11 +9992,18 @@ class TextureDatabaseApp:
         def worker() -> None:
             temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
             try:
-                if expected is not None and self._file_signature(destination) != expected:
+                exists = os.path.lexists(destination)
+                initial_signature = file_signature(destination)
+                if expected is not None and initial_signature != expected:
                     raise ValueError(
                         "The database changed outside this application after it was opened. "
                         "Reopen it before saving to avoid overwriting those changes."
                     )
+                if unchanged:
+                    if cancel.is_set():
+                        raise InterruptedError("Save canceled.")
+                    results.put((None, initial_signature))
+                    return
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 connection = sqlite3.connect(Path(filename).resolve().as_uri() + "?mode=ro",
                                              uri=True)
@@ -9990,10 +10015,11 @@ class TextureDatabaseApp:
                 finally:
                     connection.close()
                 notify({"phase": "publishing"})
-                signature = self._file_signature(temporary)
+                signature = file_signature(temporary)
                 if cancel.is_set():
                     raise InterruptedError("Save canceled before publication.")
-                if expected is not None and self._file_signature(destination) != expected:
+                if (os.path.lexists(destination) != exists
+                        or file_signature(destination) != initial_signature):
                     raise ValueError(
                         "The database changed outside this application while saving. "
                         "Reopen it before saving to avoid overwriting those changes."
@@ -10020,6 +10046,8 @@ class TextureDatabaseApp:
                         total = update.get("total", 0)
                         bar.configure(maximum=max(1, total), value=update.get("completed", 0))
                         status.set("Copying and verifying the database snapshot…")
+                    elif update.get("phase") == "validation":
+                        status.set("Verifying database integrity and relationships…")
                     else:
                         status.set("Checking and publishing the saved database…")
             except queue.Empty:
@@ -10057,6 +10085,7 @@ class TextureDatabaseApp:
             database.connection.execute("PRAGMA data_version").fetchone()[0],
         )
         self._sqlite_dirty = current_marker != marker
+        self._saved_save_marker = marker if current_marker == marker else None
         self.refresh()
         return True
 

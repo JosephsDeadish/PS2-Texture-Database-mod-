@@ -551,6 +551,8 @@ class SQLiteCatalog:
                 self._finalize_staged_database(target)
             finally:
                 target.close()
+            if progress_callback is not None:
+                progress_callback({"phase": "validation", "completed": 0, "total": 0})
             self._validate_backup_file(staging)
             self._assert_staging_has_no_sidecars(staging)
             self._assert_no_sqlite_sidecars(destination)
