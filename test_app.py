@@ -3367,6 +3367,85 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.window._encyclopedia_load_selected()
         self.assertEqual(collection.get_children(), ("interior",))
 
+    def test_synthetic_entity_gallery_roles_contexts_and_nested_associations(self):
+        database = self.window.sqlite_catalog
+        directory = Path(self.temporary.name) / "synthetic-encyclopedia"
+        directory.mkdir()
+        groups = {
+            "Spyro": ("Body", "Head", "Eyes", "Wings", "Tail", "Distant model"),
+            "Tor's House": ("Roof", "Walls", "Doors", "Windows", "Floors", "Furniture"),
+            "Tor's Farm": ("Terrain", "Vegetation", "Fences", "Buildings"),
+        }
+        entities = {
+            name: database.create_entity(
+                name, "Character" if name == "Spyro" else "Building",
+                description=f"Synthetic documentation for {name}",
+            )
+            for name in groups
+        }
+        database.add_entity_relationship(
+            entities["Tor's House"], entities["Tor's Farm"], "located within",
+        )
+        records = []
+        for group, roles in groups.items():
+            for role in roles:
+                identifier = f"{group}-{role}"
+                path = directory / (identifier.replace("/", "-") + ".png")
+                write_test_png(path)
+                records.append(self.record(
+                    id=identifier, file_name=path.name, path=str(path),
+                    pcsx2_identifier=identifier, description=role, related=[],
+                ))
+        database.import_records(records)
+        for group, roles in groups.items():
+            for index, role in enumerate(roles):
+                database.associate_texture(
+                    f"{group}-{role}", entities[group], role=role,
+                    usage_context=(
+                        ("Exterior" if index % 2 == 0 else "Interior")
+                        if group == "Tor's House" else ""
+                    ),
+                    confirmation_status="unverified",
+                )
+        database.associate_texture(
+            "Tor's House-Roof", entities["Tor's Farm"], role="Buildings",
+            usage_context="Exterior", confirmation_status="unverified",
+        )
+        database.associate_texture(
+            "Tor's House-Roof", entities["Tor's House"], role="Roof",
+            usage_context="Interior", confirmation_status="unverified",
+        )
+
+        self.window.open_encyclopedia()
+        self.window._encyclopedia_search_var.set("Spyro")
+        self.window._encyclopedia_search(reset=True)
+        self.window._encyclopedia_list.selection_set(0)
+        self.window._encyclopedia_load_selected()
+        collection = self.window._encyclopedia_collection
+        self.assertEqual(len(collection.get_children()), 6)
+        self.window._encyclopedia_role_filter.set("Eyes")
+        self.window._encyclopedia_load_collection(reset=True)
+        self.assertEqual(collection.get_children(), ("Spyro-Eyes",))
+
+        self.window._encyclopedia_role_filter.set("All roles")
+        self.window._encyclopedia_open_entity(entities["Tor's House"])
+        self.window._encyclopedia_context.set("Exterior")
+        self.window._encyclopedia_load_collection(reset=True)
+        self.assertEqual(
+            set(collection.get_children()),
+            {"Tor's House-Roof", "Tor's House-Doors", "Tor's House-Floors"},
+        )
+        roof = self.window._encyclopedia_collection_rows["Tor's House-Roof"]
+        self.assertEqual(set(roof["usage_contexts"].split(",")), {"Interior", "Exterior"})
+
+        self.window._encyclopedia_open_entity(entities["Tor's Farm"])
+        self.window._encyclopedia_nested.set(True)
+        self.window._encyclopedia_load_collection(reset=True)
+        self.assertEqual(len(collection.get_children()), 10)
+        self.assertEqual(list(collection.get_children()).count("Tor's House-Roof"), 1)
+        roof = self.window._encyclopedia_collection_rows["Tor's House-Roof"]
+        self.assertEqual(set(roof["texture_roles"].split(",")), {"Roof", "Buildings"})
+
     def test_encyclopedia_texture_navigation_respects_cancelled_edits(self):
         database = self.window.sqlite_catalog
         database.import_records([
@@ -3389,6 +3468,42 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.assertEqual(self.window._detail_id, "first")
         self.assertEqual(self.window.detail_vars["description"].get(), "Unsaved edit")
         self.assertEqual(database.get_texture("first")["description"], "Original description")
+
+    def test_workspace_history_restores_encyclopedia_filters_and_cancel(self):
+        database = self.window.sqlite_catalog
+        database.import_records([self.record(id="house-roof", related=[])])
+        entity = database.create_entity("Test house", "Building")
+        database.associate_texture(
+            "house-roof", entity, role="Roof", usage_context="Exterior",
+        )
+        self.window._workspace_navigate(self.window.open_encyclopedia, "Encyclopedia")
+        self.root.update()
+        self.window._encyclopedia_search_var.set("house")
+        self.window._encyclopedia_search(reset=True)
+        self.window._encyclopedia_open_entity(entity)
+        self.window._encyclopedia_nested.set(True)
+        self.window._encyclopedia_context.set("Exterior")
+        self.window._encyclopedia_role_filter.set("Roof")
+        self.window._encyclopedia_load_collection(reset=True)
+        self.window._workspace_navigate(self.window._navigate_gallery, "Gallery")
+        self.root.update()
+        self.window._workspace_back()
+        self.root.update()
+        self.assertEqual(self.window._encyclopedia_entity_id, entity)
+        self.assertEqual(self.window._encyclopedia_search_var.get(), "house")
+        self.assertTrue(self.window._encyclopedia_nested.get())
+        self.assertEqual(self.window._encyclopedia_context.get(), "Exterior")
+        self.assertEqual(self.window._encyclopedia_role_filter.get(), "Roof")
+        self.assertEqual(self.window._encyclopedia_collection.get_children(), ("house-roof",))
+
+        self.window._encyclopedia_description.set("Unsaved entity edit")
+        history_before = list(self.window._workspace_history)
+        forward_before = list(self.window._workspace_forward_history)
+        with patch.object(app.messagebox, "askyesnocancel", return_value=None):
+            self.window._workspace_forward()
+        self.assertEqual(self.window._workspace_history, history_before)
+        self.assertEqual(self.window._workspace_forward_history, forward_before)
+        self.assertEqual(self.window._encyclopedia_entity_id, entity)
 
     def test_entity_navigation_preserves_or_resolves_unsaved_entity_edits(self):
         database = self.window.sqlite_catalog

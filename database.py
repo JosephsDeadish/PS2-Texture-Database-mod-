@@ -7351,7 +7351,8 @@ class SQLiteCatalog:
 
     def query_entity_textures(
         self, entity_id: str, *, include_nested: bool = False,
-        usage_context: str | None = None, limit: int = 100, offset: int = 0,
+        usage_context: str | None = None, role: str | None = None,
+        limit: int = 100, offset: int = 0,
     ) -> tuple[list[dict[str, Any]], int]:
         if limit < 1 or offset < 0:
             raise ValueError("limit must be positive and offset must be non-negative.")
@@ -7367,22 +7368,7 @@ class SQLiteCatalog:
             if include_nested else
             "WITH collection_entities(id) AS (SELECT ?)"
         )
-        count = self.connection.execute(
-            recursive + """ SELECT COUNT(DISTINCT links.texture_id)
-                FROM (
-                    SELECT a.texture_id,a.entity_id,a.usage_context
-                    FROM texture_entity_associations a
-                    UNION ALL
-                    SELECT r.texture_id,re.entity_id,re.usage_context
-                    FROM atlas_region_entities re
-                    JOIN atlas_regions r ON r.id=re.region_id
-                ) links
-                JOIN collection_entities ce ON ce.id=links.entity_id
-                WHERE (? IS NULL OR links.usage_context=?)""",
-            (entity_id, usage_context, usage_context),
-        ).fetchone()[0]
-        rows = self.connection.execute(
-            recursive + """ , region_links(texture_id,entity_id,role_name,usage_context) AS (
+        links = recursive + """ , region_links(texture_id,entity_id,role_name,usage_context) AS (
                     SELECT a.texture_id,a.entity_id,r.name,a.usage_context
                     FROM texture_entity_associations a
                     JOIN texture_roles r ON r.id=a.role_id
@@ -7391,7 +7377,19 @@ class SQLiteCatalog:
                     FROM atlas_region_entities re
                     JOIN atlas_regions ar ON ar.id=re.region_id
                     JOIN texture_roles r ON r.id=re.role_id
-                )
+                ), matching_textures(texture_id) AS (
+                    SELECT DISTINCT links.texture_id
+                    FROM region_links links
+                    JOIN collection_entities ce ON ce.id=links.entity_id
+                    WHERE (? IS NULL OR links.usage_context=?)
+                      AND (? IS NULL OR links.role_name=? COLLATE NOCASE)
+                )"""
+        filters = (entity_id, usage_context, usage_context, role, role)
+        count = self.connection.execute(
+            links + " SELECT COUNT(*) FROM matching_textures", filters,
+        ).fetchone()[0]
+        rows = self.connection.execute(
+            links + """
                 SELECT t.*,g.title AS game,g.disc_serial AS game_serial,
                        g.executable_crc,g.region,g.revision,
                        GROUP_CONCAT(DISTINCT links.role_name) AS texture_roles,
@@ -7399,13 +7397,13 @@ class SQLiteCatalog:
                        MAX(CASE WHEN links.entity_id=? THEN 1 ELSE 0 END) AS direct_association
                 FROM region_links links
                 JOIN collection_entities ce ON ce.id=links.entity_id
+                JOIN matching_textures matched ON matched.texture_id=links.texture_id
                 JOIN textures t ON t.id=links.texture_id
                 JOIN games g ON g.id=t.game_id
-                WHERE (? IS NULL OR links.usage_context=?)
                 GROUP BY t.id
                 ORDER BY t.description COLLATE NOCASE,t.pcsx2_filename COLLATE NOCASE,t.id
                 LIMIT ? OFFSET ?""",
-            (entity_id, entity_id, usage_context, usage_context, limit, offset),
+            (*filters, entity_id, limit, offset),
         )
         return [
             {

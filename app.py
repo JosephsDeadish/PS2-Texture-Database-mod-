@@ -4153,26 +4153,28 @@ class TextureDatabaseApp:
     def _workspace_back(self) -> None:
         if not self._workspace_history:
             return
-        target = self._workspace_history.pop()
-        if self._workspace_current is not None:
-            self._workspace_forward_history.append(
-                (self._workspace_current[0], self._workspace_current[1],
-                 self._capture_workspace_state())
-            )
+        target = self._workspace_history[-1]
+        current = self._workspace_current
+        state = self._capture_workspace_state()
         if self._workspace_navigate(target[1], target[0], record=False):
+            self._workspace_history.pop()
+            if current is not None:
+                self._workspace_forward_history.append((current[0], current[1], state))
             self._restore_workspace_state(target[2], target[0])
+            self._update_workspace_navigation()
 
     def _workspace_forward(self) -> None:
         if not self._workspace_forward_history:
             return
-        target = self._workspace_forward_history.pop()
-        if self._workspace_current is not None:
-            self._workspace_history.append(
-                (self._workspace_current[0], self._workspace_current[1],
-                 self._capture_workspace_state())
-            )
+        target = self._workspace_forward_history[-1]
+        current = self._workspace_current
+        state = self._capture_workspace_state()
         if self._workspace_navigate(target[1], target[0], record=False):
+            self._workspace_forward_history.pop()
+            if current is not None:
+                self._workspace_history.append((current[0], current[1], state))
             self._restore_workspace_state(target[2], target[0])
+            self._update_workspace_navigation()
 
     def _capture_workspace_state(self) -> dict[str, Any]:
         state: dict[str, Any] = {
@@ -4195,6 +4197,20 @@ class TextureDatabaseApp:
             ("dimension_filter", self.dimension_filter),
         ):
             state[key] = widget.get()
+        if hasattr(self, "_encyclopedia_search_var"):
+            state.update({
+                "entity_query": self._encyclopedia_search_var.get(),
+                "entity_type": self._encyclopedia_type_var.get(),
+                "entity_category": self._encyclopedia_category_filter.get(),
+                "entity_game": self._encyclopedia_game_filter.get(),
+                "entity_release": self._encyclopedia_release_filter.get(),
+                "entity_offset": self._encyclopedia_entity_offset,
+                "entity_nested": self._encyclopedia_nested.get(),
+                "entity_context": self._encyclopedia_context.get(),
+                "entity_role": self._encyclopedia_role_filter.get(),
+                "entity_collection_offset": self._encyclopedia_collection_offset,
+                "entity_selection": list(self._encyclopedia_collection.selection()),
+            })
         return state
 
     def _restore_workspace_state(
@@ -4236,11 +4252,31 @@ class TextureDatabaseApp:
         elif title in {"Textures", "Gallery"}:
             self.refresh()
         if title == "Encyclopedia":
+            self._encyclopedia_search_var.set(state.get("entity_query", ""))
+            self._encyclopedia_type_var.set(state.get("entity_type", "All types"))
+            self._encyclopedia_category_filter.set(
+                state.get("entity_category", "All categories")
+            )
+            self._encyclopedia_game_filter.set(state.get("entity_game", "All games"))
+            self._refresh_encyclopedia_release_choices()
+            self._encyclopedia_release_filter.set(
+                state.get("entity_release", "All releases")
+            )
+            self._encyclopedia_entity_offset = max(0, state.get("entity_offset", 0))
+            self._encyclopedia_search()
             entity_id = state.get("entity_id")
-            if entity_id and getattr(self, "_encyclopedia_list", None) is not None:
-                if self._encyclopedia_list.exists(entity_id):
-                    self._encyclopedia_list.selection_set(entity_id)
-                    self._encyclopedia_load_selected()
+            if entity_id:
+                self._encyclopedia_nested.set(state.get("entity_nested", False))
+                self._encyclopedia_open_entity(entity_id, remember=False)
+                self._encyclopedia_context.set(state.get("entity_context", "All uses"))
+                self._encyclopedia_role_filter.set(state.get("entity_role", "All roles"))
+                self._encyclopedia_collection_offset = max(
+                    0, state.get("entity_collection_offset", 0)
+                )
+                self._encyclopedia_load_collection()
+                for texture_id in state.get("entity_selection", ()):
+                    if self._encyclopedia_collection.exists(texture_id):
+                        self._encyclopedia_collection.selection_add(texture_id)
         if self._workspace_current is not None:
             self._workspace_current = (
                 self._workspace_current[0], self._workspace_current[1],
@@ -5437,6 +5473,20 @@ class TextureDatabaseApp:
             collection_toolbar, text="Classify selected texture",
             command=self._encyclopedia_classify_selected_texture,
         ).pack(side="left", padx=(8, 0))
+        collection_filters = ttk.Frame(collection_frame)
+        collection_filters.pack(fill="x", pady=(5, 0))
+        ttk.Label(collection_filters, text="Texture role").pack(side="left")
+        self._encyclopedia_role_filter = tk.StringVar(value="All roles")
+        self._encyclopedia_role_filter_picker = ttk.Combobox(
+            collection_filters, textvariable=self._encyclopedia_role_filter,
+            values=["All roles", *self._encyclopedia_roles], state="readonly",
+            width=22,
+        )
+        self._encyclopedia_role_filter_picker.pack(side="left", padx=(6, 0))
+        self._encyclopedia_role_filter_picker.bind(
+            "<<ComboboxSelected>>",
+            lambda _event: self._encyclopedia_load_collection(reset=True),
+        )
         collection_pane = ttk.Panedwindow(collection_frame, orient="horizontal")
         collection_pane.pack(fill="both", expand=True, pady=(5, 0))
         self._encyclopedia_collection_pane = collection_pane
@@ -5556,6 +5606,8 @@ class TextureDatabaseApp:
         for widget in self._texture_workspace_widgets:
             widget.pack_forget()
         self._encyclopedia_window.pack(fill="both", expand=True, before=self.status_label)
+        self.workspace_title.set("Encyclopedia")
+        self._update_workspace_nav_selection("Encyclopedia")
         self.status.set("Encyclopedia · browse entities and their associated textures")
 
     def _show_texture_workspace(self) -> None:
@@ -5574,6 +5626,10 @@ class TextureDatabaseApp:
         searchbar.pack(fill="x", before=self.status_label)
         filters.pack(fill="x", before=self.status_label)
         pane.pack(fill="both", expand=True, padx=10, pady=8)
+        title = "Gallery" if self.view_mode == "gallery" else "Textures"
+        self.workspace_title.set(title)
+        self._update_workspace_nav_selection(title)
+        self.status.set(getattr(self, "_texture_workspace_status", "Texture gallery"))
 
     def _show_universal_search_workspace(self) -> None:
         self._workspace_overview.pack_forget()
@@ -5775,9 +5831,6 @@ class TextureDatabaseApp:
         self._encyclopedia_name.set(entity["name"])
         self._encyclopedia_type.set(entity["entity_type"])
         self._encyclopedia_description.set(entity["description"])
-        self._encyclopedia_summary.set(
-            f"{entity['name']} · {entity['entity_type']}\n{entity['description']}"
-        )
         self._encyclopedia_aliases.set(", ".join(entity["aliases"]))
         self._encyclopedia_game.set("(Keep existing associations)")
         if len(entity["games"]) == 1:
@@ -5793,6 +5846,10 @@ class TextureDatabaseApp:
             if label:
                 self._encyclopedia_game.set(label)
         category_names = ", ".join(item["name"] for item in entity["categories"])
+        self._encyclopedia_summary.set(
+            f"{entity['name']} · {entity['entity_type']}\n"
+            f"{entity['description']}\nCategories: {category_names or 'none'}"
+        )
         self._encyclopedia_entity_info.set(
             f"{entity['confirmation_status']} · Categories: {category_names or 'none'}"
         )
@@ -8893,6 +8950,9 @@ class TextureDatabaseApp:
         contexts = database.entity_texture_contexts(
             entity_id, include_nested=self._encyclopedia_nested.get(),
         )
+        self._encyclopedia_role_filter_picker.configure(
+            values=["All roles", *[item["name"] for item in database.texture_roles()]]
+        )
         context = self._encyclopedia_context.get()
         if context != "All uses" and context not in contexts:
             context = "All uses"
@@ -8903,6 +8963,10 @@ class TextureDatabaseApp:
             entity_id,
             include_nested=self._encyclopedia_nested.get(),
             usage_context=None if context == "All uses" else context,
+            role=(
+                None if self._encyclopedia_role_filter.get() == "All roles"
+                else self._encyclopedia_role_filter.get()
+            ),
             limit=collection_page_size,
             offset=self._encyclopedia_collection_offset,
         )
@@ -9354,6 +9418,12 @@ class TextureDatabaseApp:
         text.configure(background=field, foreground=foreground, insertbackground=foreground,
                        selectbackground=selected, selectforeground=foreground)
 
+    def _set_texture_workspace_status(self, text: str) -> None:
+        self._texture_workspace_status = text
+        pane = getattr(self, "_workspace_pane", None)
+        if pane is None or pane.winfo_manager():
+            self.status.set(text)
+
     def refresh(self) -> None:
         selected_ids = self._current_main_selection()
         selected = selected_ids[0] if selected_ids else None
@@ -9451,13 +9521,14 @@ class TextureDatabaseApp:
                 child.destroy()
             self._gallery_entries["main"] = {}
             self._gallery_visible_ids = []
-        self.status.set(
+        texture_status = (
             f"{len(self.catalog.textures)} textures · {len(games)} games · "
             f"{len(self.catalog.folders)} folders · {len(results)} matching"
             + ("" if results else " · No matches — adjust the search or filters")
             + (" · Unsaved changes" if self.catalog.is_dirty else "")
             + (f" · {self.database_path}" if self.database_path else " · New database")
         )
+        self._set_texture_workspace_status(texture_status)
         for column, label in self.column_labels.items():
             marker = (" ▼" if self.sort_descending else " ▲") if column == self.sort_column else ""
             self.table.heading(column, text=label + marker)
@@ -9578,13 +9649,14 @@ class TextureDatabaseApp:
         result_count = result["result_count"]
         page_size = result["page_size"]
         total_pages = max(1, (result_count + page_size - 1) // page_size)
-        self.status.set(
+        texture_status = (
             f'{result["texture_count"]} textures · {len(games)} games · '
             f'{len(folders)} folders · {result_count} matching'
             + ("" if result_count else " · No matches — adjust the search or filters")
             + (" · Unsaved changes" if self._sqlite_dirty else "")
             + (f" · {self.database_path}" if self.database_path else " · New database")
         )
+        self._set_texture_workspace_status(texture_status)
         for column, label in self.column_labels.items():
             marker = (" ▼" if self.sort_descending else " ▲") if column == self.sort_column else ""
             self.table.heading(column, text=label + marker)
