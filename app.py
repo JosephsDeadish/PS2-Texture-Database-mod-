@@ -10101,14 +10101,15 @@ class TextureDatabaseApp:
         )
         self._sqlite_dirty = current_marker != marker
         self._saved_save_marker = marker if current_marker == marker else None
-        status_text = self.status.get()
-        previous_suffix = f" · {previous_path}" if previous_path else " · New database"
-        if status_text.endswith(previous_suffix):
-            status_text = status_text[:-len(previous_suffix)]
-        status_text = status_text.replace(" · Unsaved changes", "")
-        if self._sqlite_dirty:
-            status_text += " · Unsaved changes"
-        self.status.set(f"{status_text} · {destination}")
+        if hasattr(self, "status"):
+            status_text = self.status.get()
+            previous_suffix = f" · {previous_path}" if previous_path else " · New database"
+            if status_text.endswith(previous_suffix):
+                status_text = status_text[:-len(previous_suffix)]
+            status_text = status_text.replace(" · Unsaved changes", "")
+            if self._sqlite_dirty:
+                status_text += " · Unsaved changes"
+            self.status.set(f"{status_text} · {destination}")
         self.root.title(
             ("* " if self._sqlite_dirty else "") + f"PS2 Texture Database — {destination.name}"
         )
