@@ -9648,8 +9648,9 @@ class TextureDatabaseApp:
         )
         if association_button is not None and not enabled:
             association_button.state(["disabled"])
-        if enabled and self._active_sqlite_catalog() is None:
-            self.more_documentation_button.state(["disabled"])
+        more_button = getattr(self, "more_documentation_button", None)
+        if enabled and self._active_sqlite_catalog() is None and more_button is not None:
+            more_button.state(["disabled"])
 
     def _refresh_detail_association_rows(
         self,
@@ -10100,9 +10101,10 @@ class TextureDatabaseApp:
         if "game_serial" in self.detail_vars:
             self.detail_vars["game_serial"].set(entry.get("game_serial", ""))
         self.detail_vars["description"].set(entry["description"])
-        self.detail_vars["display_name"].set(
-            (entry.get("metadata") or {}).get("display_name", "")
-        )
+        if "display_name" in self.detail_vars:
+            self.detail_vars["display_name"].set(
+                (entry.get("metadata") or {}).get("display_name", "")
+            )
         self.detail_vars["tags"].set(", ".join(entry["tags"]))
         self.detail_vars["folder"].set(entry["folder"])
         self.folder_picker.set(entry["folder"] or UNFILED_LABEL)
@@ -10202,11 +10204,14 @@ class TextureDatabaseApp:
         elif hasattr(self, "_detail_classification"):
             self._detail_classification.set("Classification is available in SQLite catalogs.")
             for name in ("category", "entity", "usage_context", "variant"):
-                self.detail_vars[name].set("")
-            self.detail_vars["role"].set("Unspecified")
-            self.detail_vars["confirmation_status"].set("unverified")
-            self._detail_category_labels.clear()
-            self._detail_entity_labels.clear()
+                if name in self.detail_vars:
+                    self.detail_vars[name].set("")
+            if "role" in self.detail_vars:
+                self.detail_vars["role"].set("Unspecified")
+            if "confirmation_status" in self.detail_vars:
+                self.detail_vars["confirmation_status"].set("unverified")
+            getattr(self, "_detail_category_labels", {}).clear()
+            getattr(self, "_detail_entity_labels", {}).clear()
         filename = entry["file_name"]
         serial = entry.get("game_serial", "")
         conflicts = conflicting_database_titles(serial)
@@ -10242,10 +10247,14 @@ class TextureDatabaseApp:
                 reference_vars[field].set(value)
         self.alpha_notes_text.delete("1.0", "end")
         self.alpha_notes_text.insert("1.0", entry["alpha_notes"])
-        self._detail_saved_category = self.detail_vars["category"].get()
-        self._detail_saved_entity = self.detail_vars["entity"].get()
-        self._detail_saved_role = self.detail_vars["role"].get()
-        self._detail_saved_usage = self.detail_vars["usage_context"].get()
+        def loaded_value(name: str, default: str = "") -> str:
+            variable = self.detail_vars.get(name)
+            return variable.get() if variable is not None else default
+
+        self._detail_saved_category = loaded_value("category")
+        self._detail_saved_entity = loaded_value("entity")
+        self._detail_saved_role = loaded_value("role", "Unspecified")
+        self._detail_saved_usage = loaded_value("usage_context")
         self._detail_loading = False
         self._detail_baseline = self._detail_values()
         self._set_detail_action_state(True)
@@ -11173,13 +11182,19 @@ class TextureDatabaseApp:
             self._detail_classification.set("No categories or entity associations.")
         for variable in self.detail_vars.values():
             variable.set("")
-        for item_id in self.detail_associations.get_children():
-            self.detail_associations.delete(item_id)
-        self._detail_association_items.clear()
-        self._detail_category_labels.clear()
-        self._detail_entity_labels.clear()
-        self._detail_variant_labels.clear()
-        self.remove_detail_associations_button.state(["disabled"])
+        associations = getattr(self, "detail_associations", None)
+        if associations is not None:
+            for item_id in associations.get_children():
+                associations.delete(item_id)
+        getattr(self, "_detail_association_items", {}).clear()
+        getattr(self, "_detail_category_labels", {}).clear()
+        getattr(self, "_detail_entity_labels", {}).clear()
+        getattr(self, "_detail_variant_labels", {}).clear()
+        remove_associations = getattr(
+            self, "remove_detail_associations_button", None
+        )
+        if remove_associations is not None:
+            remove_associations.state(["disabled"])
         for variable in getattr(self, "reference_vars", {}).values():
             variable.set("")
         self.folder_picker.set("")
@@ -11487,7 +11502,8 @@ class TextureDatabaseApp:
         entry["game_serial"] = serial
         entry["description"] = self.detail_vars["description"].get().strip()
         metadata = dict(entry.get("metadata") or {})
-        display_name = self.detail_vars["display_name"].get().strip()
+        display_name_field = self.detail_vars.get("display_name")
+        display_name = display_name_field.get().strip() if display_name_field else ""
         if display_name:
             metadata["display_name"] = display_name
         else:
