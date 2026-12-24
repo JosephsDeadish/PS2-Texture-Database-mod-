@@ -93,6 +93,14 @@ class BackgroundShutdownTests(unittest.TestCase):
             "pcsx2_identifier_explicit": True, "tags": [], "related": [],
         }])
         self.window.refresh()
+        deadline = time.monotonic() + 5
+        while (
+            not self.window.table.exists("cancel-relink")
+            and time.monotonic() < deadline
+        ):
+            self.root.update()
+            time.sleep(0.005)
+        self.assertTrue(self.window.table.exists("cancel-relink"))
         self.window.table.selection_set("cancel-relink")
         previous = database.get_texture("cancel-relink")
         history = [("existing", "cancel-relink", {}, {})]
