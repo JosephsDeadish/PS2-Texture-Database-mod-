@@ -10836,20 +10836,7 @@ class TextureDatabaseApp:
             entity.set("")
             role.set("Unspecified")
             usage.set("")
-            saved_status = database.connection.execute(
-                """SELECT confirmation_status FROM texture_entity_associations
-                   WHERE texture_id=? ORDER BY entity_id,role_id LIMIT 1""",
-                (texture_id,),
-            ).fetchone()
-            if saved_status is None:
-                saved_status = database.connection.execute(
-                    """SELECT confirmation_status FROM texture_categories
-                       WHERE texture_id=? ORDER BY category_id LIMIT 1""",
-                    (texture_id,),
-                ).fetchone()
-            status.set(
-                saved_status["confirmation_status"] if saved_status else "unverified"
-            )
+            status.set("unverified")
             variant.set("")
 
         def build_patch(*, include_text: bool) -> dict[str, Any]:

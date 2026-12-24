@@ -140,6 +140,9 @@ class TablePagingShortcutTkTests(unittest.TestCase):
         self.root.update()
         window.next_page()
         for widget in (search, detail_entry, window.alpha_notes_text):
+            if widget is window.alpha_notes_text:
+                window.detail_tabs.select(window.detail_advanced_tab)
+                self.root.update()
             seen = Mock()
             widget.bind("<Alt-Left>", seen, add="+")
             widget.bind("<Alt-Right>", seen, add="+")

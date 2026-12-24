@@ -4125,6 +4125,31 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             "display_name", database.get_texture("status-texture")["metadata"],
         )
 
+    def test_batch_documentation_does_not_inherit_confirmation(self):
+        database = self.window.sqlite_catalog
+        database.import_records([self.record(id="confirmed-texture", related=[])])
+        category = database.add_category("Previously reviewed")
+        database.set_texture_category(
+            "confirmed-texture", category, confirmation_status="confirmed",
+        )
+        self.window.refresh()
+        self._pump_until(lambda: self.window.table.exists("confirmed-texture"))
+        self.window.table.selection_set("confirmed-texture")
+        self.window.on_select()
+        self.window.open_quick_documentation()
+        dialog = next(
+            child for child in self.root.winfo_children()
+            if isinstance(child, app.tk.Toplevel)
+            and child.title() == "Quick documentation"
+        )
+        status = next(
+            widget for widget in dialog.winfo_children()[0].winfo_children()
+            if isinstance(widget, app.ttk.Combobox)
+            and widget.grid_info().get("row") == 11
+        )
+        self.assertEqual(status.get(), "unverified")
+        dialog.destroy()
+
     def test_quick_documentation_dialog_applies_shared_and_individual_fields(self):
         first_path = Path(self.temporary.name) / "textures" / "a.png"
         second_path = Path(self.temporary.name) / "textures" / "b.png"
