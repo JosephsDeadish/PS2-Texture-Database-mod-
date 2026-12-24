@@ -1603,6 +1603,96 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             if child.winfo_class() == "TLabel"
         ])
 
+    def test_library_navigation_and_game_browse_keep_releases_distinct(self):
+        if os.environ.get("PS2TDB_ACCEPTANCE_GEOMETRY"):
+            self.root.geometry(os.environ["PS2TDB_ACCEPTANCE_GEOMETRY"] + "+0+0")
+        database = self.window.sqlite_catalog
+        image_dir = Path(self.temporary.name) / "game-browse"
+        image_dir.mkdir()
+        spyro_image = image_dir / "spyro.png"
+        farm_image = image_dir / "farm.png"
+        write_test_png(spyro_image)
+        write_test_png(farm_image)
+        database.import_records([
+            self.record(
+                id="spyro-game", game="Spyro: A Hero's Tail",
+                game_serial="SLUS-20912", region="NTSC-U", path=str(spyro_image),
+                file_name="spyro.png", description="Spyro body", related=[],
+            ),
+            self.record(
+                id="neopets-game", game="Neopets: The Darkest Faerie",
+                game_serial="SCUS-97400", region="NTSC-U",
+                path=str(farm_image), file_name="farm.png",
+                pcsx2_identifier="farm-target", related=[],
+            ),
+        ])
+        spyro = database.create_entity(
+            "Spyro", "Character", game_identity=("serial", "SLUS-20912"),
+        )
+        farm = database.create_entity(
+            "Tor's Farm", "Location", game_identity=("serial", "SCUS-97400"),
+        )
+        database.associate_texture("spyro-game", spyro, role="Body")
+        database.associate_texture("neopets-game", farm, role="Terrain")
+
+        self.assertEqual(
+            set(self.window._workspace_nav_buttons),
+            {"Home", "Games", "Textures", "Collections", "Review Queue"},
+        )
+        self.assertEqual(self.window.detail_entity_type.get(), "")
+        self.window._workspace_nav_buttons["Games"].invoke()
+        self.root.update()
+        self._acceptance_screenshot("games-page")
+        game = next(
+            item for item in self.window._game_library_rows
+            if item["title"] == "Spyro: A Hero's Tail"
+        )
+        self.window.open_game_encyclopedia(game["id"])
+        self.root.update()
+        self._acceptance_screenshot("game-page")
+        self.assertEqual(self.window._game_browse_title.get(), game["title"])
+        self.assertEqual(
+            {item["id"] for item in self.window._encyclopedia_entities}, {spyro},
+        )
+        self.window._encyclopedia_list.selection_set(0)
+        self.window._encyclopedia_load_selected()
+        if not self.window._gallery_entity_view:
+            self.window._encyclopedia_toggle_gallery()
+        self.root.update()
+        self.window._gallery_cards[("entity", "spyro-game")]["canvas"].event_generate(
+            "<Button-1>"
+        )
+        self.root.update()
+        self._acceptance_screenshot("entity-page")
+        self.assertEqual(
+            self.window._encyclopedia_collection.get_children(), ("spyro-game",),
+        )
+
+        self.window.open_game_texture_collection(game["id"])
+        self._pump_until(lambda: self.window.table.exists("spyro-game"))
+        if self.window.view_mode != "gallery":
+            self.window._toggle_gallery_view()
+            self._pump_until(lambda: "spyro-game" in self.window._gallery_visible_ids)
+        self.window._gallery_cards[("main", "spyro-game")]["canvas"].event_generate(
+            "<Button-1>"
+        )
+        self.root.update()
+        self._acceptance_screenshot("texture-browser")
+
+        self.window.open_game_library()
+        self.root.update()
+        game = next(
+            item for item in self.window._game_library_rows
+            if item["title"] == "Neopets: The Darkest Faerie"
+        )
+        self.window.open_game_encyclopedia(game["id"])
+        self.root.update()
+        self.assertIsNone(self.window._encyclopedia_entity_id)
+        self.assertEqual(
+            {item["id"] for item in self.window._encyclopedia_entities}, {farm},
+        )
+        self.assertEqual(self.window._encyclopedia_collection.get_children(), ())
+
     def test_save_is_responsive_retains_undo_and_detects_concurrent_changes(self):
         database = self.window.sqlite_catalog
         database.import_records([self.record(id="save-target", related=[])])
@@ -4190,6 +4280,12 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         )
         self.window._universal_results.selection_set(game_iid)
         self.window.open_universal_result()
+        self.assertIn("PAL", self.window._game_browse_release.get())
+        self.assertEqual(self.window._game_browse_title.get(), "Spyro Example")
+        self.window.open_game_texture_collection(
+            self.window._universal_result_rows[game_iid]["record"]["id"]
+        )
+        self._pump_until(lambda: self.window.table.exists("spyro-pal"))
         self.assertIn("PAL", self.window.release_filter.get())
         self.assertEqual(self.window.table.get_children(), ("spyro-pal",))
 
@@ -4519,6 +4615,14 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             if isinstance(widget, app.ttk.Button)
             and widget.cget("text") == "Create…"
         }
+        entity_type_picker = next(
+            widget for widget in widgets
+            if isinstance(widget, app.ttk.Combobox)
+            and widget.grid_info().get("row") == 8
+            and widget.grid_info().get("column") == 2
+        )
+        self.assertEqual(entity_type_picker.get(), "")
+        entity_type_picker.set("Building")
         with patch.object(app.simpledialog, "askstring", side_effect=["Buildings", "Farm"]):
             create_buttons[7].invoke()
             create_buttons[8].invoke()
