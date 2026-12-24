@@ -8250,17 +8250,28 @@ class TextureDatabaseApp:
         game_choices = result["choices"]
         self._sqlite_game_filters = dict(game_choices)
         games = [label for label, _identity in game_choices]
-        self.game_filter["values"] = ["All games", *games]
-        self.game_filter.set(result["game_filter"])
+        game_options = ("All games", *games)
+        if tuple(self.game_filter["values"]) != game_options:
+            self.game_filter["values"] = game_options
+        if self.game_filter.get() != result["game_filter"]:
+            self.game_filter.set(result["game_filter"])
         self._sqlite_release_filters = result["release_filters"]
-        self.release_filter["values"] = [
+        release_options = (
             "All releases", *self._sqlite_release_filters,
-        ]
-        self.release_filter.set(result["release_filter"])
+        )
+        if tuple(self.release_filter["values"]) != release_options:
+            self.release_filter["values"] = release_options
+        if self.release_filter.get() != result["release_filter"]:
+            self.release_filter.set(result["release_filter"])
         folders = result["folders"]
-        self.folder_filter["values"] = ["All folders", UNFILED_LABEL, *folders]
-        self.folder_filter.set(result["folder_filter"])
-        self.folder_picker["values"] = [UNFILED_LABEL, *folders]
+        folder_options = ("All folders", UNFILED_LABEL, *folders)
+        if tuple(self.folder_filter["values"]) != folder_options:
+            self.folder_filter["values"] = folder_options
+        if self.folder_filter.get() != result["folder_filter"]:
+            self.folder_filter.set(result["folder_filter"])
+        folder_picker_options = (UNFILED_LABEL, *folders)
+        if tuple(self.folder_picker["values"]) != folder_picker_options:
+            self.folder_picker["values"] = folder_picker_options
         if self.dimension_filter.get() not in DIMENSION_FILTERS:
             self.dimension_filter.set(DIMENSION_FILTERS[0])
 

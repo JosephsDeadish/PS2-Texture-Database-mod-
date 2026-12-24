@@ -12,11 +12,13 @@ import math
 import os
 import shutil
 import sqlite3
+import statistics
 import threading
 import tempfile
 import time
 import tracemalloc
 from pathlib import Path
+from typing import Any
 
 from database import SQLiteCatalog
 from PIL import Image
@@ -808,6 +810,164 @@ def run_gui_responsiveness(count: int) -> dict[str, int | float | str]:
         window._sqlite_working_directory.cleanup()
 
 
+def run_ui_query_responsiveness(
+    database_path: str | Path,
+    *,
+    broad_query: str = "scenery",
+    selective_query: str = "scenery object 17",
+) -> dict[str, object]:
+    """Measure Tk heartbeat delays while browsing/searching an existing SQLite catalog."""
+    import tkinter as tk
+
+    import app
+
+    source = Path(database_path).expanduser().resolve()
+    if not source.is_file():
+        raise FileNotFoundError(source)
+
+    root = tk.Tk()
+    root.withdraw()
+    window = app.TextureDatabaseApp(root)
+    original_database = window.sqlite_catalog
+    original_directory = window._sqlite_working_directory
+    query_timings: list[dict[str, object]] = []
+    original_query_page = SQLiteCatalog.query_page
+
+    def wait_for_refresh(timeout: float = 30.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            root.update()
+            if (
+                window._sqlite_query_task is None
+                and window._sqlite_query_pending is None
+                and window._sqlite_search_debounce_after is None
+                and not window.page_status.get().startswith("Loading")
+            ):
+                return
+            time.sleep(0.001)
+        raise TimeoutError("Timed out waiting for the SQLite page query.")
+
+    try:
+        wait_for_refresh()
+        original_database.close()
+        original_directory.cleanup()
+        window.sqlite_catalog = SQLiteCatalog(source)
+        window.database_path = source
+        window._sqlite_dirty = False
+
+        def timed_query(catalog: SQLiteCatalog, **options: object):
+            started = time.perf_counter()
+            try:
+                return original_query_page(catalog, **options)
+            finally:
+                query_timings.append({
+                    "query": str(options.get("query", "")),
+                    "offset": int(options.get("offset", 0)),
+                    "seconds": time.perf_counter() - started,
+                })
+
+        SQLiteCatalog.query_page = timed_query
+        window.refresh()
+        wait_for_refresh()
+
+        period = 0.005
+        heartbeat_delays: list[float] = []
+        peak_rss = [_current_rss_bytes() or 0]
+        next_due = [time.perf_counter() + period]
+
+        def heartbeat() -> None:
+            now = time.perf_counter()
+            heartbeat_delays.append(max(0.0, now - next_due[0]) * 1000)
+            next_due[0] += period
+            peak_rss[0] = max(peak_rss[0], _current_rss_bytes() or 0)
+            delay_ms = max(1, round((next_due[0] - time.perf_counter()) * 1000))
+            root.after(delay_ms, heartbeat)
+
+        root.after(5, heartbeat)
+
+        def measure(name: str, prepare: Any) -> dict[str, object]:
+            query_timings.clear()
+            first_heartbeat = len(heartbeat_delays)
+            rss_before = _current_rss_bytes() or 0
+            started = time.perf_counter()
+            prepare()
+            wait_for_refresh(timeout=120.0)
+            root.update()
+            delays = heartbeat_delays[first_heartbeat:]
+            ordered = sorted(delays)
+            p95 = ordered[max(0, math.ceil(len(ordered) * 0.95) - 1)] if ordered else 0
+            return {
+                "completion_seconds_including_debounce": time.perf_counter() - started,
+                "query_page_seconds": [item["seconds"] for item in query_timings],
+                "query_calls": len(query_timings),
+                "visible_records": len(
+                    window._gallery_visible_ids
+                    if window.view_mode == "gallery"
+                    else window.table.get_children()
+                ),
+                "page_status": window.page_status.get(),
+                "heartbeat_delay_ms": {
+                    "median": statistics.median(delays) if delays else 0,
+                    "p95": p95,
+                    "max": max(delays, default=0),
+                    "samples": len(delays),
+                },
+                "sampled_rss_peak_delta_bytes": max(0, peak_rss[0] - rss_before),
+            }
+
+        cases: dict[str, object] = {}
+        cases["broad_search"] = measure(
+            "broad_search", lambda: window.search_var.set(broad_query),
+        )
+        cases["selective_search"] = measure(
+            "selective_search", lambda: window.search_var.set(selective_query),
+        )
+
+        def select_deep_page() -> None:
+            window._suppress_search_refresh = True
+            window.search_var.set("")
+            window._suppress_search_refresh = False
+            total = window.sqlite_catalog.table_count("textures")
+            page_count = max(1, (total + window.page_size - 1) // window.page_size)
+            window.current_page = max(1, page_count - 1)
+            window.refresh()
+
+        cases["deep_pagination"] = measure("deep_pagination", select_deep_page)
+
+        def rapid_search_changes() -> None:
+            variants = (
+                broad_query, selective_query, f"{broad_query} 1",
+                f"{broad_query} 10", f"{broad_query} 17",
+            )
+            for index in range(25):
+                window.search_var.set(variants[index % len(variants)])
+            window.search_var.set(selective_query)
+
+        cases["rapid_search_changes"] = measure(
+            "rapid_search_changes", rapid_search_changes,
+        )
+        database_bytes = sum(
+            item.stat().st_size
+            for item in source.parent.glob(source.name + "*")
+            if item.is_file()
+        )
+        return {
+            "measurement": "Tk/Xvfb with an existing SQLite catalog",
+            "database": str(source),
+            "database_bytes_including_sidecars": database_bytes,
+            "texture_records": window.sqlite_catalog.table_count("textures"),
+            "process_peak_rss_bytes": process_peak_rss_bytes(),
+            "sampled_process_rss_peak_bytes": peak_rss[0],
+            "cases": cases,
+        }
+    finally:
+        SQLiteCatalog.query_page = original_query_page
+        window._stop_thumbnail_workers()
+        window.sqlite_catalog.close()
+        root.destroy()
+        original_directory.cleanup()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--records", type=int, default=10_000)
@@ -817,6 +977,7 @@ if __name__ == "__main__":
     parser.add_argument("--fingerprint-records", type=int, default=0)
     parser.add_argument("--fingerprint-generation-sample", type=int, default=0)
     parser.add_argument("--manifest-export-records", type=int, default=0)
+    parser.add_argument("--ui-query-database", type=Path)
     parser.add_argument("--prepare-workflow-catalog", type=Path)
     parser.add_argument("--workflow-catalog", type=Path)
     parser.add_argument("--workflow-gui", action="store_true")
@@ -849,5 +1010,9 @@ if __name__ == "__main__":
     if arguments.manifest_export_records:
         result["manifest_export"] = run_manifest_export_benchmark(
             arguments.manifest_export_records
+        )
+    if arguments.ui_query_database:
+        result["ui_query_responsiveness"] = run_ui_query_responsiveness(
+            arguments.ui_query_database
         )
     print(json.dumps(result, indent=2))
