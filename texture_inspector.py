@@ -53,6 +53,7 @@ class TextureInspectorWindow:
         self.image_box = (0.0, 0.0, 0.0, 0.0)
         self._load_results: queue.Queue[tuple[int, Any]] = queue.Queue(maxsize=1)
         self._load_generation = 0
+        self._load_poll_after_id: str | None = None
         self.status = tk.StringVar(value="Select an available local image version.")
         self.image_info = tk.StringVar(value="")
         self.mode = tk.StringVar(value="RGBA")
@@ -119,6 +120,12 @@ class TextureInspectorWindow:
     def close(self) -> None:
         self._closed = True
         self._load_generation += 1
+        if self._load_poll_after_id is not None:
+            try:
+                self.window.after_cancel(self._load_poll_after_id)
+            except tk.TclError:
+                pass
+            self._load_poll_after_id = None
         worker = getattr(self, "_load_thread", None)
         if worker is not None and worker is not threading.current_thread():
             worker.join(timeout=1.0)
@@ -156,19 +163,24 @@ class TextureInspectorWindow:
             target=load, name="texture-inspector-decode", daemon=True,
         )
         self._load_thread.start()
-        self.window.after(40, self._poll_load)
+        self._schedule_load_poll()
+
+    def _schedule_load_poll(self) -> None:
+        if not self._closed and self._load_poll_after_id is None:
+            self._load_poll_after_id = self.window.after(40, self._poll_load)
 
     def _poll_load(self) -> None:
+        self._load_poll_after_id = None
         if self._closed:
             return
         try:
             generation, result = self._load_results.get_nowait()
         except queue.Empty:
-            self.window.after(40, self._poll_load)
+            self._schedule_load_poll()
             return
         if generation != self._load_generation:
             result[0][0].close() if result[0] else None
-            self.window.after(40, self._poll_load)
+            self._schedule_load_poll()
             return
         if result[0] is None:
             if self.image is not None:
@@ -1169,6 +1181,7 @@ class AtlasRegionSearchWindow:
         self._closed = False
         self._search_cancel = threading.Event()
         self._search_generation = 0
+        self._search_poll_after_id: str | None = None
         self._search_thread: threading.Thread | None = None
         self._search_results: queue.Queue[Any] = queue.Queue(maxsize=1)
         self._search_progress: queue.Queue[Any] = queue.Queue(maxsize=1)
@@ -1386,6 +1399,7 @@ class AtlasRegionSearchWindow:
                     pass
 
         def poll() -> None:
+            self._search_poll_after_id = None
             if self._closed or generation != self._search_generation:
                 return
             if cancel.is_set():
@@ -1401,10 +1415,10 @@ class AtlasRegionSearchWindow:
             try:
                 completed_generation, result, error = self._search_results.get_nowait()
             except queue.Empty:
-                self.window.after(50, poll)
+                self._schedule_search_poll(poll)
                 return
             if completed_generation != generation:
-                self.window.after(50, poll)
+                self._schedule_search_poll(poll)
                 return
             self.search_button.configure(state="normal")
             try:
@@ -1430,12 +1444,22 @@ class AtlasRegionSearchWindow:
             target=worker, name="atlas-region-search", daemon=True,
         )
         self._search_thread.start()
-        self.window.after(50, poll)
+        self._schedule_search_poll(poll)
+
+    def _schedule_search_poll(self, callback: Any) -> None:
+        if not self._closed and self._search_poll_after_id is None:
+            self._search_poll_after_id = self.window.after(50, callback)
 
     def _cancel_search_on_destroy(self, event: Any) -> None:
         if event.widget is self.window:
             self._closed = True
             self._search_cancel.set()
+            if self._search_poll_after_id is not None:
+                try:
+                    self.window.after_cancel(self._search_poll_after_id)
+                except tk.TclError:
+                    pass
+                self._search_poll_after_id = None
             if self._search_thread is None or not self._search_thread.is_alive():
                 self._search_cache_directory.cleanup()
 
