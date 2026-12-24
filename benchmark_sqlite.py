@@ -985,6 +985,8 @@ def run_ui_query_responsiveness(
             idle_seconds = time.perf_counter() - idle_started
             root.update()
             delays = heartbeat_delays[first_heartbeat:]
+            rss_end = _current_rss_bytes() or 0
+            active_case_rss[0] = max(active_case_rss[0], rss_end)
             ordered = sorted(delays)
             p95 = ordered[max(0, math.ceil(len(ordered) * 0.95) - 1)] if ordered else 0
             return {
@@ -1012,12 +1014,19 @@ def run_ui_query_responsiveness(
                     "samples": len(delays),
                 },
                 "run_sampled_rss_peak_bytes": peak_rss[0],
+                "case_sampled_rss_end_bytes": rss_end,
+                "case_sampled_rss_end_delta_bytes": rss_end - rss_before,
                 "case_sampled_rss_peak_bytes": active_case_rss[0],
                 "case_sampled_rss_peak_delta_bytes": max(
                     0, active_case_rss[0] - rss_before,
                 ),
                 "sqlite_result_queue_depth": window._sqlite_query_results.qsize(),
+                "thumbnail_task_queue_depth": window._thumbnail_tasks.qsize(),
+                "thumbnail_result_queue_depth": window._thumbnail_results.qsize(),
                 "thumbnail_cache_items": len(window._thumbnail_cache),
+                "pending_main_thumbnail_ids": len(
+                    window._thumbnail_pending.get("main", ())
+                ),
             }
 
         cases: dict[str, object] = {}
