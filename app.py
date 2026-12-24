@@ -2892,17 +2892,10 @@ class TextureDatabaseApp:
             self.scan_progress,
             "Shows activity while scanning; the status bar reports files processed.",
         )
-        ttk.Button(toolbar, text="Add texture file…", command=self.add_file).pack(side="left", padx=6)
-        ttk.Button(toolbar, text="Create subfolder…", command=self.create_folder).pack(side="left")
-        self.encyclopedia_button = ttk.Button(
-            toolbar, text="Explore game", command=self.open_encyclopedia
-        )
-        self.encyclopedia_button.pack(side="left", padx=(6, 0))
-        self._attach_tooltip(
-            self.encyclopedia_button,
-            "Search game entities, organize categories, and browse linked textures.",
-        )
         browse_menu = tk.Menu(self.root, tearoff=False)
+        browse_menu.add_command(label="Add texture file…", command=self.add_file)
+        browse_menu.add_command(label="Create virtual folder…", command=self.create_folder)
+        browse_menu.add_separator()
         browse_menu.add_command(label="Game library", command=self.open_game_library)
         browse_menu.add_command(label="Explore game", command=self.open_encyclopedia)
         browse_menu.add_command(label="All textures", command=self._show_texture_workspace)
@@ -2977,6 +2970,10 @@ class TextureDatabaseApp:
         ttk.Button(toolbar, text="Save", command=self.save_database).pack(side="right")
         self._update_theme_button()
         self._attach_tooltip(self.theme_button, "Switch between light and dark appearance.")
+        self.inspector_toggle_button = ttk.Button(
+            toolbar, text="Hide inspector", command=self._toggle_workspace_inspector
+        )
+        self.inspector_toggle_button.pack(side="right", padx=(0, 8))
 
         catalog_searchbar = ttk.Frame(self.root, padding=(10, 4))
         catalog_searchbar.pack(fill="x")
@@ -3002,6 +2999,61 @@ class TextureDatabaseApp:
             catalog_searchbar, text="Clear", command=self.clear_universal_search,
         ).pack(side="left", padx=(5, 0))
 
+        self._workspace_sidebar = ttk.Frame(self.root, padding=(8, 8), style="Sidebar.TFrame")
+        self._workspace_sidebar.pack(side="left", fill="y")
+        self._sidebar_toggle_button = ttk.Button(
+            self._workspace_sidebar, text="☰  Navigation", command=self._toggle_workspace_sidebar
+        )
+        self._sidebar_toggle_button.pack(fill="x")
+        self._sidebar_contents = ttk.Frame(self._workspace_sidebar, style="Sidebar.TFrame")
+        self._sidebar_contents.pack(fill="both", expand=True, pady=(8, 0))
+        ttk.Label(
+            self._sidebar_contents, text="EXPLORE", style="SidebarHeading.TLabel"
+        ).pack(anchor="w", pady=(2, 4))
+        for label, command in (
+            ("Overview", self._open_workspace_overview),
+            ("Game library", self.open_game_library),
+            ("All textures", self._navigate_textures),
+            ("Texture gallery", self._navigate_gallery),
+            ("Encyclopedia", self.open_encyclopedia),
+            ("Collections", self.open_collections),
+            ("Review queue", self.open_unclassified),
+        ):
+            ttk.Button(
+                self._sidebar_contents, text=label,
+                command=lambda action=command: self._workspace_navigate(action),
+            ).pack(
+                fill="x", pady=1
+            )
+        ttk.Label(
+            self._sidebar_contents, text="TOOLS", style="SidebarHeading.TLabel"
+        ).pack(anchor="w", pady=(10, 4))
+        for label, items in (
+            ("Identify & review ▾", (
+                ("Replacement coverage…", self.open_texture_coverage),
+                ("Visual fingerprint search…", self.open_reverse_image_search),
+                ("Generate missing fingerprints…", self.generate_missing_fingerprints),
+                ("Live monitoring…", self.open_monitoring_workspace),
+            )),
+            ("Organize & share ▾", (
+                ("Organize textures…", self.open_organization_workspace),
+                ("Community sharing…", self.open_community_databases),
+            )),
+            ("Settings & recovery ▾", (
+                ("Automatic backups…", self.open_automatic_backup_settings),
+                ("Restore backup…", self.restore_backup),
+                ("Check catalog integrity…", self.check_database_integrity),
+                ("Switch theme", self.toggle_theme),
+                ("Support the creator", self.support_creator),
+            )),
+        ):
+            submenu = tk.Menu(self.root, tearoff=False)
+            for item_label, command in items:
+                submenu.add_command(label=item_label, command=command)
+            ttk.Menubutton(self._sidebar_contents, text=label, menu=submenu).pack(
+                fill="x", pady=1
+            )
+
         scan_options = ttk.Frame(self.root, padding=(10, 0, 10, 4))
         scan_options.pack(fill="x")
         ttk.Label(scan_options, text="Scan options:").pack(side="left")
@@ -3023,7 +3075,7 @@ class TextureDatabaseApp:
 
         searchbar = ttk.Frame(self.root, padding=(10, 4))
         searchbar.pack(fill="x")
-        ttk.Label(searchbar, text="Search").pack(side="left")
+        ttk.Label(searchbar, text="Filter textures").pack(side="left")
         self.search_var = tk.StringVar()
         search = ttk.Entry(searchbar, textvariable=self.search_var)
         search.pack(side="left", fill="x", expand=True, padx=(8, 0))
@@ -3088,6 +3140,9 @@ class TextureDatabaseApp:
         details = ttk.Frame(pane)
         pane.add(left, weight=3)
         pane.add(details, weight=1)
+        self._workspace_pane = pane
+        self._workspace_inspector = details
+        self._workspace_inspector_visible = True
         self.detail_canvas = tk.Canvas(details, width=390, highlightthickness=0)
         detail_scroll = ttk.Scrollbar(details, orient="vertical", command=self.detail_canvas.yview)
         detail_scroll.pack(side="right", fill="y")
@@ -3508,7 +3563,84 @@ class TextureDatabaseApp:
         self._universal_page = 0
         self._universal_page_size = 25
         self._browsing_collections = False
+        self._workspace_overview = ttk.Frame(self.root, padding=24)
+        ttk.Label(
+            self._workspace_overview, text="Texture workspace",
+            font=("TkDefaultFont", 20, "bold"),
+        ).pack(anchor="w", pady=(0, 8))
+        ttk.Label(
+            self._workspace_overview,
+            text="Explore your games, document textures, and browse your encyclopedia.",
+            wraplength=620, justify="left",
+        ).pack(anchor="w", pady=(0, 18))
+        overview_actions = ttk.Frame(self._workspace_overview)
+        overview_actions.pack(fill="x")
+        for label, command in (
+            ("Browse texture gallery", self._navigate_gallery),
+            ("Explore games", self.open_game_library),
+            ("Open encyclopedia", self.open_encyclopedia),
+        ):
+            ttk.Button(
+                overview_actions, text=label,
+                command=lambda action=command: self._workspace_navigate(action),
+            ).pack(side="left", padx=(0, 8))
+        ttk.Label(
+            self._workspace_overview,
+            text="Everything stays local. Use Community sharing to exchange metadata files.",
+            style="Hint.TLabel", wraplength=620,
+        ).pack(anchor="w", pady=(20, 0))
         self._apply_theme()
+
+    def _workspace_navigate(self, action: Callable[[], None]) -> None:
+        encyclopedia = getattr(self, "_encyclopedia_window", None)
+        if (
+            encyclopedia is not None and encyclopedia.winfo_ismapped()
+            and not self._encyclopedia_confirm_editor_changes()
+        ):
+            return
+        if (
+            self._workspace_pane.winfo_ismapped()
+            and not self._confirm_detail_draft()
+        ):
+            return
+        action()
+
+    def _toggle_workspace_sidebar(self) -> None:
+        if self._sidebar_contents.winfo_manager():
+            self._sidebar_contents.pack_forget()
+            self._sidebar_toggle_button.configure(text="☰")
+        else:
+            self._sidebar_contents.pack(fill="both", expand=True, pady=(8, 0))
+            self._sidebar_toggle_button.configure(text="☰  Navigation")
+
+    def _toggle_workspace_inspector(self) -> None:
+        if self._workspace_inspector_visible:
+            self._workspace_pane.forget(self._workspace_inspector)
+            self._workspace_inspector_visible = False
+            self.inspector_toggle_button.configure(text="Show inspector")
+        else:
+            self._workspace_pane.add(self._workspace_inspector, weight=1)
+            self._workspace_inspector_visible = True
+            self.inspector_toggle_button.configure(text="Hide inspector")
+
+    def _open_workspace_overview(self) -> None:
+        encyclopedia = getattr(self, "_encyclopedia_window", None)
+        if encyclopedia is not None:
+            encyclopedia.pack_forget()
+        self._universal_search_frame.pack_forget()
+        for widget in self._texture_workspace_widgets:
+            widget.pack_forget()
+        self._workspace_overview.pack(
+            fill="both", expand=True, before=self.status_label,
+        )
+
+    def _navigate_textures(self) -> None:
+        self._show_texture_workspace()
+
+    def _navigate_gallery(self) -> None:
+        self._show_texture_workspace()
+        if self.view_mode != "gallery":
+            self._toggle_gallery_view()
 
     def _toggle_advanced_details(self) -> None:
         self._advanced_details_visible = not self._advanced_details_visible
@@ -4505,12 +4637,14 @@ class TextureDatabaseApp:
             self._encyclopedia_update_related_choices()
 
     def _show_encyclopedia_workspace(self) -> None:
+        self._workspace_overview.pack_forget()
         self._universal_search_frame.pack_forget()
         for widget in self._texture_workspace_widgets:
             widget.pack_forget()
         self._encyclopedia_window.pack(fill="both", expand=True, before=self.status_label)
 
     def _show_texture_workspace(self) -> None:
+        self._workspace_overview.pack_forget()
         encyclopedia = getattr(self, "_encyclopedia_window", None)
         if encyclopedia is not None:
             encyclopedia.pack_forget()
@@ -4521,6 +4655,7 @@ class TextureDatabaseApp:
         pane.pack(fill="both", expand=True, padx=10, pady=8)
 
     def _show_universal_search_workspace(self) -> None:
+        self._workspace_overview.pack_forget()
         encyclopedia = getattr(self, "_encyclopedia_window", None)
         if encyclopedia is not None:
             encyclopedia.pack_forget()
@@ -8171,6 +8306,11 @@ class TextureDatabaseApp:
         self.style.configure("Missing.TLabel", foreground="#ffa69f" if dark else "#a02b22")
         self.style.map("TCheckbutton", background=[("active", selected)])
         self.style.configure("TFrame", background=background)
+        self.style.configure("Sidebar.TFrame", background=background)
+        self.style.configure(
+            "SidebarHeading.TLabel", background=background,
+            foreground="#b9c2ce" if dark else "#555", font=("TkDefaultFont", 9, "bold"),
+        )
         self.style.configure("TLabel", background=background, foreground=foreground)
         self.style.configure("TLabelframe", background=background, foreground=foreground)
         self.style.configure("TLabelframe.Label", background=background, foreground=foreground)

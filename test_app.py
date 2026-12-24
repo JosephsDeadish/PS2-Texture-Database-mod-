@@ -1521,6 +1521,34 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.assertEqual(self.window.sqlite_catalog.table_count("textures"), 0)
         self.assertEqual(self.window.catalog.textures, [])
 
+    def test_workspace_navigation_and_collapsible_panels_preserve_state(self):
+        self.window.sqlite_catalog.import_records([self.record(id="workspace-row", related=[])])
+        self.window.refresh()
+        self._pump_until(lambda: self.window.table.exists("workspace-row"))
+        self.window.table.selection_set("workspace-row")
+        self.window.on_select()
+        self.window.detail_vars["description"].set("Unsaved description")
+        self.window._toggle_workspace_inspector()
+        self.assertNotIn(str(self.window._workspace_inspector), self.window._workspace_pane.panes())
+        self.window._toggle_workspace_sidebar()
+        self.assertFalse(self.window._sidebar_contents.winfo_manager())
+        self.window._toggle_workspace_sidebar()
+        self.window._toggle_workspace_inspector()
+        self.assertIn(str(self.window._workspace_inspector), self.window._workspace_pane.panes())
+        self.assertEqual(self.window.detail_vars["description"].get(), "Unsaved description")
+        self.assertEqual(self.window._detail_id, "workspace-row")
+        with patch.object(self.window, "_confirm_detail_draft", return_value=False):
+            self.window._workspace_navigate(self.window._open_workspace_overview)
+        self.assertFalse(self.window._workspace_overview.winfo_manager())
+        with patch.object(self.window, "_confirm_detail_draft", return_value=True):
+            self.window._workspace_navigate(self.window._open_workspace_overview)
+        self.assertTrue(self.window._workspace_overview.winfo_manager())
+        with patch.object(self.window, "_confirm_detail_draft", return_value=True):
+            self.window._navigate_gallery()
+        self._pump_until(lambda: self.window._sqlite_query_task is None)
+        self.assertEqual(self.window.view_mode, "gallery")
+        self.assertEqual(self.window.detail_vars["description"].get(), "Unsaved description")
+
     def test_save_is_responsive_retains_undo_and_detects_concurrent_changes(self):
         database = self.window.sqlite_catalog
         database.import_records([self.record(id="save-target", related=[])])
