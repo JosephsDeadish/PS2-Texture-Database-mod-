@@ -115,6 +115,10 @@ class DetailScrollingTkTests(unittest.TestCase):
         self.addCleanup(self.root.destroy)
         self.root.geometry("1000x400")
         self.window = TextureDatabaseApp(self.root)
+        self.window.view_mode = "table"
+        self.window._gallery_entity_view = False
+        self.window.gallery_button.configure(text="Gallery view")
+        self.window.refresh()
         self.root.update()
 
     def test_undo_detail_edit_and_remove_preserves_source(self):

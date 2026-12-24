@@ -261,6 +261,7 @@ class ComparisonWindowTests(unittest.TestCase):
     def setUp(self):
         self.window = object.__new__(TextureDatabaseApp)
         self.window.root = Mock()
+        self.window.root.winfo_children.return_value = []
         self.window.style = Mock()
         self.window.detail_canvas = Mock()
         self.window.alpha_notes_text = Mock()
@@ -372,8 +373,8 @@ class ComparisonWindowTests(unittest.TestCase):
         self.window._apply_theme()
         first.configure.assert_not_called()
         second.configure.assert_any_call(
-            background="#ffffff", foreground="#202124", insertbackground="#202124",
-            selectbackground="#c8def3", selectforeground="#202124",
+            background="#ffffff", foreground="#1c2430", insertbackground="#1c2430",
+            selectbackground="#dce9fa", selectforeground="#1c2430",
         )
         self.binding(second, "<Destroy>")(SimpleNamespace(widget=second))
         self.assertFalse(self.window._comparison_texts)

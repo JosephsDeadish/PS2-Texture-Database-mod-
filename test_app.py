@@ -3606,7 +3606,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             time.sleep(0.01)
         card = self.window._gallery_cards[("main", texture_ids[0])]
         self.assertIsNotNone(card["image"])
-        self.assertEqual(card["status"].cget("text"), "Transparent preview")
+        self.assertIn("Local", card["status"].cget("text"))
         self.assertLessEqual(len(self.window._thumbnail_cache), MAX_THUMBNAIL_CACHE)
         self.assertGreater(len(card["canvas"].find_withtag("checkerboard")), 0)
         manifest = Path(self.temporary.name) / "gallery-metadata-only.ps2tdb.json"
@@ -3624,17 +3624,27 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self._import_gallery_records(4, png_ids={0}, corrupt_ids={1}, unsupported_ids={3})
         self.window._toggle_gallery_view()
         cards = self.window._gallery_cards
-        self.assertEqual(cards[("main", "gallery-0002")]["status"].cget("text"),
-                         "Missing local image.")
+        self.assertIn(
+            "Missing", cards[("main", "gallery-0002")]["status"].cget("text")
+        )
+
+        def preview_text(texture_id):
+            canvas = cards[("main", texture_id)]["canvas"]
+            return " ".join(
+                canvas.itemcget(item, "text")
+                for item in canvas.find_withtag("preview-content")
+                if canvas.type(item) == "text"
+            )
+
         deadline = time.monotonic() + 2
         while time.monotonic() < deadline:
             self.root.update()
-            corrupt_status = cards[("main", "gallery-0001")]["status"].cget("text")
+            corrupt_status = preview_text("gallery-0001")
             if "Preview unavailable" in corrupt_status:
                 break
             time.sleep(0.01)
-        self.assertIn("Preview unavailable", cards[("main", "gallery-0001")]["status"].cget("text"))
-        self.assertIn("Preview unavailable", cards[("main", "gallery-0003")]["status"].cget("text"))
+        self.assertIn("Preview unavailable", preview_text("gallery-0001"))
+        self.assertIn("Preview unavailable", preview_text("gallery-0003"))
 
     def test_entity_collection_gallery_keeps_shared_uses_and_context_filters(self):
         records = self._import_gallery_records(2, png_ids={0, 1})
@@ -3699,6 +3709,8 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
     def test_texture_advanced_identifiers_can_be_expanded_and_collapsed(self):
         self.root.update()
         self.assertFalse(self.window._advanced_details_frame.winfo_ismapped())
+        self.window.detail_tabs.select(self.window.detail_advanced_tab)
+        self.root.update()
         self.window._toggle_advanced_details()
         self.root.update()
         self.assertTrue(self.window._advanced_details_frame.winfo_ismapped())
@@ -3784,8 +3796,17 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.assertTrue(calls)
         self.assertTrue(all(name.startswith("texture-thumbnail-") for name in calls))
         self.assertIsNotNone(self.window._gallery_cards[("main", "valid")]["image"])
-        self.assertIn("dimensions", self.window._gallery_cards[("main", "oversized")]["status"].cget("text"))
-        self.assertIn("Preview unavailable", self.window._gallery_cards[("main", "unsupported")]["status"].cget("text"))
+        for texture_id, expected in (
+            ("oversized", "dimensions"),
+            ("unsupported", "Preview unavailable"),
+        ):
+            canvas = self.window._gallery_cards[("main", texture_id)]["canvas"]
+            text = " ".join(
+                canvas.itemcget(item, "text")
+                for item in canvas.find_withtag("preview-content")
+                if canvas.type(item) == "text"
+            )
+            self.assertIn(expected, text)
         self.assertTrue(all(thread.is_alive() for thread in self.window._thumbnail_threads))
 
     def test_gallery_filter_changes_cancel_obsolete_thumbnail_requests(self):
@@ -4039,7 +4060,10 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         }
         self.root.update()
         for button in buttons.values():
-            self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth())
+            self.assertGreaterEqual(
+                button.winfo_width(), button.winfo_reqwidth(),
+                f"clipped button: {button.cget('text')} at {button.grid_info()}",
+            )
         create_buttons = {
             widget.grid_info().get("row"): widget for widget in widgets
             if isinstance(widget, app.ttk.Button)

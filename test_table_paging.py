@@ -75,6 +75,9 @@ class TablePagingShortcutTkTests(unittest.TestCase):
         self.window.page_size = 1
         self.window.refresh()
         self.root.update()
+        self.window.view_mode = "table"
+        self.window.refresh()
+        self.root.update()
 
     def send_key(self, widget, sequence):
         widget.focus_force()
@@ -133,6 +136,8 @@ class TablePagingShortcutTkTests(unittest.TestCase):
         detail_entry = next(widget for widget in descendants(window.detail_canvas)
                             if isinstance(widget, app.ttk.Entry)
                             and str(widget.cget("state")) != "readonly")
+        window.detail_tabs.select(window.detail_edit_tab)
+        self.root.update()
         window.next_page()
         for widget in (search, detail_entry, window.alpha_notes_text):
             seen = Mock()
