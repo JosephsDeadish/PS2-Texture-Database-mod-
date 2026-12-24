@@ -124,14 +124,22 @@ def discover_installations(
                 data_root=data_root,
                 covers_directory=covers_directory_for_config(resolved_config),
             ))
-        except OSError:
+        except (OSError, ValueError):
             continue
     return list(found.values())
 
 
 def _safe_title(title: str) -> str:
-    """Match PCSX2's filename-safe title lookup for common filesystem characters."""
-    value = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(title)).strip().rstrip(".")
+    """Apply the platform-specific character substitutions PCSX2 uses for covers."""
+    if os.name == "nt":
+        pattern = r'[<>:"/\\|?*\x00-\x1f]'
+    elif sys_platform() == "darwin":
+        pattern = r"[/\*:]"
+    else:
+        pattern = r'[/\*]'
+    value = re.sub(pattern, "_", str(title))
+    if os.name == "nt" and value.endswith("."):
+        value = value[:-1] + "_"
     return value or ""
 
 
@@ -195,7 +203,7 @@ def find_cover(
         try:
             if path.is_file() and validate_cover_file(path):
                 return path
-        except OSError:
+        except (OSError, ValueError):
             continue
     return None
 
@@ -210,7 +218,7 @@ def validate_cover_bytes(data: bytes, *, filename: str = "cover") -> str:
                 raise ValueError("Cover image exceeds the 4 million pixel limit.")
             image.verify()
             return (image.format or Path(filename).suffix.lstrip(".")).upper()
-    except (OSError, SyntaxError) as error:
+    except (OSError, SyntaxError, Image.DecompressionBombError) as error:
         raise ValueError("Downloaded file is not a valid JPEG, PNG, or WebP cover.") from error
 
 

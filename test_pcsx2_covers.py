@@ -1,5 +1,6 @@
 import io
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -89,6 +90,14 @@ class Pcsx2CoverTests(unittest.TestCase):
                 serial_cover,
             )
 
+    def test_corrupt_candidate_does_not_hide_a_valid_cover_fallback(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            covers = Path(temporary)
+            (covers / "SLUS-21306.jpg").write_bytes(b"corrupt")
+            valid = covers / "Example.jpg"
+            valid.write_bytes(png_bytes())
+            self.assertEqual(find_cover(covers, "Example", "SLUS-21306"), valid)
+
     def test_default_provider_urls_use_normalized_serial_and_known_collections(self):
         self.assertEqual(
             render_download_url(DEFAULT_2D_SOURCE, "SLUS_213.06"),
@@ -142,6 +151,20 @@ class Pcsx2CoverTests(unittest.TestCase):
                         source_template="https://example.test/${serial}.jpg",
                     )
             self.assertEqual(list(Path(temporary).iterdir()), [])
+
+    def test_cancelled_download_never_starts_a_request(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            cancellation = threading.Event()
+            cancellation.set()
+            with patch(
+                "pcsx2_covers.urllib.request.urlopen",
+                side_effect=AssertionError("cancelled requests must not start"),
+            ):
+                with self.assertRaises(InterruptedError):
+                    download_cover(
+                        temporary, "SLUS-21306",
+                        cancel_event=cancellation,
+                    )
 
 
 if __name__ == "__main__":
