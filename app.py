@@ -10184,19 +10184,10 @@ class TextureDatabaseApp:
             if self.detail_vars["role"].get() not in role_names:
                 role_names.insert(0, self.detail_vars["role"].get())
             self.detail_role_picker.configure(values=role_names)
-            status_row = database.connection.execute(
-                """SELECT confirmation_status FROM texture_entity_associations
-                   WHERE texture_id=? ORDER BY entity_id,role_id LIMIT 1""",
-                (entry["id"],),
-            ).fetchone()
-            if status_row is None:
-                status_row = database.connection.execute(
-                    """SELECT confirmation_status FROM texture_categories
-                       WHERE texture_id=? ORDER BY category_id LIMIT 1""",
-                    (entry["id"],),
-                ).fetchone()
             self.detail_vars["confirmation_status"].set(
-                status_row["confirmation_status"] if status_row else "unverified"
+                associations[0]["confirmation_status"] if associations else
+                category_rows[0]["confirmation_status"] if category_rows else
+                "unverified"
             )
             self._refresh_detail_association_rows(
                 entry["id"], category_rows, associations,
@@ -10255,6 +10246,7 @@ class TextureDatabaseApp:
         self._detail_saved_entity = loaded_value("entity")
         self._detail_saved_role = loaded_value("role", "Unspecified")
         self._detail_saved_usage = loaded_value("usage_context")
+        self._detail_saved_status = loaded_value("confirmation_status", "unverified")
         self._detail_loading = False
         self._detail_baseline = self._detail_values()
         self._set_detail_action_state(True)
@@ -11606,7 +11598,6 @@ class TextureDatabaseApp:
             )
             return False
         documentation_fields = {
-            "display_name": self.detail_vars["display_name"].get().strip(),
             "description": self.detail_vars["description"].get().strip(),
             "tags": list(dict.fromkeys(
                 tag.strip() for tag in re.split(
@@ -11615,6 +11606,21 @@ class TextureDatabaseApp:
             )),
             "folder": self.detail_vars["folder"].get().strip().strip("/\\"),
         }
+        display_name = self.detail_vars["display_name"].get().strip()
+        if display_name != (entry.get("metadata") or {}).get("display_name", ""):
+            documentation_fields["display_name"] = display_name
+        category_changed = category_text != self._detail_saved_category
+        entity_changed = (
+            entity_text != self._detail_saved_entity
+            or self.detail_vars["role"].get() != self._detail_saved_role
+            or self.detail_vars["usage_context"].get() != self._detail_saved_usage
+        )
+        status_changed = (
+            self.detail_vars["confirmation_status"].get() != self._detail_saved_status
+            and not category_changed and not entity_changed
+        )
+        category_to_apply = category_id if category_changed or status_changed else None
+        entity_to_apply = entity_id if entity_changed or status_changed else None
         documentation_token = database.create_documentation_undo_capture(
             (entry["id"],)
         )
@@ -11625,7 +11631,7 @@ class TextureDatabaseApp:
             with database.transaction():
                 database.apply_documentation(
                     (entry["id"],), fields=documentation_fields,
-                    category_id=category_id, entity_id=entity_id,
+                    category_id=category_to_apply, entity_id=entity_to_apply,
                     variant_of=variant_id,
                     role=self.detail_vars["role"].get().strip() or "Unspecified",
                     usage_context=self.detail_vars["usage_context"].get().strip(),

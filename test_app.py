@@ -4092,6 +4092,39 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             "Spyro body",
         )
 
+    def test_inspector_preserves_distinct_classification_statuses(self):
+        database = self.window.sqlite_catalog
+        database.import_records([self.record(id="status-texture", related=[])])
+        category = database.add_category("Status category")
+        entity = database.create_entity("Status entity", "Object")
+        database.set_texture_category(
+            "status-texture", category, confirmation_status="confirmed",
+        )
+        database.associate_texture(
+            "status-texture", entity, role="Body",
+            confirmation_status="suggested",
+        )
+        self.window.refresh()
+        self._pump_until(lambda: self.window.table.exists("status-texture"))
+        self.window.table.selection_set("status-texture")
+        self.window.on_select()
+        self.window.detail_vars["description"].set("Updated description")
+        self.assertTrue(self.window.save_details())
+        self.assertEqual(
+            database.connection.execute(
+                "SELECT confirmation_status FROM texture_categories WHERE texture_id=?",
+                ("status-texture",),
+            ).fetchone()[0],
+            "confirmed",
+        )
+        self.assertEqual(
+            database.texture_entities("status-texture")[0]["confirmation_status"],
+            "suggested",
+        )
+        self.assertNotIn(
+            "display_name", database.get_texture("status-texture")["metadata"],
+        )
+
     def test_quick_documentation_dialog_applies_shared_and_individual_fields(self):
         first_path = Path(self.temporary.name) / "textures" / "a.png"
         second_path = Path(self.temporary.name) / "textures" / "b.png"
