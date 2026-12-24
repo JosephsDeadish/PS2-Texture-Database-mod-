@@ -1558,8 +1558,13 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         database.update_texture_fields("saved-metadata", {"description": "Saved edit"})
         self.window._push_sqlite_delta("Edit", token)
         destination = Path(self.temporary.name) / "metadata.ps2tdb"
-        self.assertTrue(self.window._save_working_database(destination))
+        self.window.refresh()
+        with patch.object(self.window, "refresh", side_effect=AssertionError("full refresh")):
+            self.assertTrue(self.window._save_working_database(destination))
         self.assertFalse(self.window._sqlite_dirty)
+        self.assertNotIn("Unsaved changes", self.window.status.get())
+        self.assertTrue(self.window.status.get().endswith(str(destination)))
+        self.assertEqual(self.root.title(), "PS2 Texture Database — metadata.ps2tdb")
         self.assertEqual(len(self.window._sqlite_undo_history), 1)
         with app.SQLiteCatalog(destination) as saved:
             self.assertEqual(saved.get_texture("saved-metadata")["description"], "Saved edit")

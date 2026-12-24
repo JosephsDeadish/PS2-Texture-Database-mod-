@@ -10092,6 +10092,7 @@ class TextureDatabaseApp:
             if not isinstance(error, InterruptedError):
                 messagebox.showerror("Could not save database", str(error), parent=self.root)
             return False
+        previous_path = self.database_path
         self.database_path = destination
         self._source_signature = signature
         current_marker = (
@@ -10100,7 +10101,17 @@ class TextureDatabaseApp:
         )
         self._sqlite_dirty = current_marker != marker
         self._saved_save_marker = marker if current_marker == marker else None
-        self.refresh()
+        status_text = self.status.get()
+        previous_suffix = f" · {previous_path}" if previous_path else " · New database"
+        if status_text.endswith(previous_suffix):
+            status_text = status_text[:-len(previous_suffix)]
+        status_text = status_text.replace(" · Unsaved changes", "")
+        if self._sqlite_dirty:
+            status_text += " · Unsaved changes"
+        self.status.set(f"{status_text} · {destination}")
+        self.root.title(
+            ("* " if self._sqlite_dirty else "") + f"PS2 Texture Database — {destination.name}"
+        )
         return True
 
     def save_as(self) -> bool:
