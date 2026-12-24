@@ -8827,7 +8827,11 @@ class TextureDatabaseApp:
         pending: list[tuple[Path, dict[str, Any]]] = []
         errors: list[str] = []
         for entry in self._recovery_roots:
-            if entry["database"] not in ("", current_database):
+            recorded_database = entry.get("database", "")
+            if recorded_database and (
+                not current_database
+                or not _same_report_path(recorded_database, current_database)
+            ):
                 continue
             journal_directory = (
                 Path(entry["root"]) / ".texture-organization-operations"
@@ -14869,9 +14873,9 @@ class TextureDatabaseApp:
             if database is not None:
                 database.close()
             temporary = getattr(self, "_sqlite_working_directory", None)
+            self.root.destroy()
             if temporary is not None:
                 temporary.cleanup()
-            self.root.destroy()
 
     def _resolve_sqlite_merge_conflicts(
         self, result: dict[str, Any]

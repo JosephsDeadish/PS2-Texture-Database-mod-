@@ -1,5 +1,6 @@
 import json
 import tempfile
+import threading
 import unittest
 import time
 from pathlib import Path
@@ -21,7 +22,13 @@ class BackgroundShutdownTests(unittest.TestCase):
         if self.window.view_mode != "table":
             self.window._toggle_gallery_view()
         self.assertEqual(self.window.view_mode, "table")
-        self.addCleanup(self.root.destroy)
+        self.addCleanup(self._destroy_root)
+
+    def _destroy_root(self):
+        try:
+            self.root.destroy()
+        except app.tk.TclError:
+            pass
 
     def test_close_refuses_to_interrupt_organization(self):
         self.window._organization_states.append({"running": True})
@@ -37,6 +44,39 @@ class BackgroundShutdownTests(unittest.TestCase):
         self.assertTrue(self.root.winfo_exists())
         self.assertTrue(self.window._monitor_fingerprint_cancel.is_set())
         self.window._monitor_fingerprint_active = False
+
+    def test_close_waits_for_sqlite_readers_before_cleaning_working_directory(self):
+        filename = self.window.sqlite_catalog.filename
+        working_directory = self.window._sqlite_working_directory
+        reader_opened = threading.Event()
+        reader_finished = threading.Event()
+        task = {
+            "filename": filename,
+            "connection": None,
+            "closed": False,
+        }
+
+        def read_catalog():
+            with app.SQLiteCatalog.open_reader(filename) as reader:
+                task["connection"] = reader.connection
+                reader_opened.set()
+                time.sleep(0.1)
+            task["connection"] = None
+            reader_finished.set()
+
+        worker = threading.Thread(target=read_catalog)
+        task["thread"] = worker
+        self.window._sqlite_background_tasks.append(task)
+        worker.start()
+        self.assertTrue(reader_opened.wait(5))
+
+        with patch.object(self.window, "_save_workspace_preferences"):
+            self.window.close()
+
+        self.assertTrue(reader_finished.is_set())
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(Path(filename).exists())
+        self.assertFalse(Path(working_directory.name).exists())
 
     def test_catalog_replacement_waits_for_coverage_query(self):
         self.window._coverage_queries.append({"query_pending": True, "closed": False})
