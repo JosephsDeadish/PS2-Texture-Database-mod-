@@ -977,6 +977,47 @@ class SQLiteCatalogTests(unittest.TestCase):
                 {"World/Trees": 1, "(Unfiled)": 1},
             )
 
+    def test_game_library_page_filters_and_counts_releases_in_sql(self):
+        records = [
+            self.record(
+                id=f"library-texture-{index:02}",
+                game=f"Library Game {index:02}",
+                game_serial=f"SLUS-{30000 + index}",
+                description="Documented" if index == 29 else "",
+            )
+            for index in range(30)
+        ]
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records(records)
+            page, total = catalog.game_library_page(limit=5, offset=25)
+            self.assertEqual(total, 30)
+            self.assertEqual(len(page), 5)
+            self.assertEqual(page[0]["title"], "Library Game 25")
+            self.assertEqual(page[0]["texture_count"], 1)
+            self.assertEqual(page[0]["local_texture_count"], 0)
+
+            documented, documented_total = catalog.game_library_page(
+                documentation_filter="Fully documented",
+            )
+            self.assertEqual(documented_total, 1)
+            self.assertEqual(documented[0]["title"], "Library Game 29")
+            self.assertEqual(documented[0]["documented_count"], 1)
+
+            favorites = [
+                row["id"] for row in catalog.connection.execute(
+                    """SELECT id FROM games
+                       WHERE disc_serial IN ('SLUS-30000','SLUS-30029')"""
+                )
+            ]
+            favorite_page, favorite_total = catalog.game_library_page(
+                limit=2, favorite_ids=favorites,
+            )
+            self.assertEqual(favorite_total, 30)
+            self.assertEqual(
+                {row["disc_serial"] for row in favorite_page},
+                {"SLUS-30000", "SLUS-30029"},
+            )
+
     def test_query_page_filters_sorts_and_returns_only_requested_rows(self):
         records = [
             self.record(

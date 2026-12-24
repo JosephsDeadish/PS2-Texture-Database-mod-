@@ -5672,6 +5672,49 @@ class SQLiteCatalog:
             for row in rows
         ], count
 
+    def _game_search_clauses(
+        self,
+        query: str,
+        game_identity: tuple[str, str] | None,
+        release_id: str | None,
+    ) -> tuple[list[str], list[Any], str]:
+        terms = list(dict.fromkeys(
+            term.casefold() for term in TOKEN_RE.findall(str(query))
+        ))
+        token_clauses: list[str] = []
+        parameters: list[Any] = []
+        for term in terms:
+            pattern = f"%{term}%"
+            token_clauses.append(
+                """(g.title LIKE ? COLLATE NOCASE
+                   OR g.disc_serial LIKE ? COLLATE NOCASE
+                   OR g.executable_crc LIKE ? COLLATE NOCASE
+                   OR g.region LIKE ? COLLATE NOCASE
+                   OR g.revision LIKE ? COLLATE NOCASE
+                   OR EXISTS(SELECT 1 FROM game_titles gt
+                             WHERE gt.game_id=g.id
+                               AND gt.normalized_title LIKE ? COLLATE NOCASE))"""
+            )
+            parameters.extend((pattern,) * 6)
+        normalized_serial = re.sub(r"[\s_.-]", "", str(query)).upper()
+        serial_match = bool(re.fullmatch(r"[A-Z]{2,5}\d{5}", normalized_serial))
+        game_search = " AND ".join(token_clauses)
+        if serial_match:
+            serial_clause = "upper(replace(g.disc_serial,'-',''))=?"
+            game_search = (
+                f"({game_search} OR {serial_clause})" if game_search else serial_clause
+            )
+            parameters.append(normalized_serial)
+        clauses = [game_search] if game_search else []
+        if game_identity is not None:
+            clause, values = self._game_identity_where(game_identity)
+            clauses.append(clause)
+            parameters.extend(values)
+        if release_id:
+            clauses.append("g.id=?")
+            parameters.append(release_id)
+        return clauses, parameters, str(query).strip()
+
     def universal_search(
         self, query: str = "", *, result_type: str = "All results",
         game_identity: tuple[str, str] | None = None, release_id: str | None = None,
@@ -5692,46 +5735,13 @@ class SQLiteCatalog:
             raise ValueError("Unknown universal search result type.") from error
         results: dict[str, dict[str, Any]] = {}
         if "Games" in selected:
-            terms = list(dict.fromkeys(
-                term.casefold() for term in TOKEN_RE.findall(str(query))
-            ))
-            token_clauses: list[str] = []
-            game_parameters: list[Any] = []
-            for term in terms:
-                pattern = f"%{term}%"
-                token_clauses.append(
-                    """(g.title LIKE ? COLLATE NOCASE
-                       OR g.disc_serial LIKE ? COLLATE NOCASE
-                       OR g.executable_crc LIKE ? COLLATE NOCASE
-                       OR g.region LIKE ? COLLATE NOCASE
-                       OR g.revision LIKE ? COLLATE NOCASE
-                       OR EXISTS(SELECT 1 FROM game_titles gt
-                                 WHERE gt.game_id=g.id
-                                   AND gt.normalized_title LIKE ? COLLATE NOCASE))"""
-                )
-                game_parameters.extend((pattern,) * 6)
-            normalized_serial = re.sub(r"[\s_.-]", "", str(query)).upper()
-            serial_match = bool(re.fullmatch(r"[A-Z]{2,5}\d{5}", normalized_serial))
-            game_search = " AND ".join(token_clauses)
-            if serial_match:
-                serial_clause = "upper(replace(g.disc_serial,'-',''))=?"
-                game_search = (
-                    f"({game_search} OR {serial_clause})" if game_search else serial_clause
-                )
-                game_parameters.append(normalized_serial)
-            game_clauses = [game_search] if game_search else []
-            if game_identity is not None:
-                clause, values = self._game_identity_where(game_identity)
-                game_clauses.append(clause)
-                game_parameters.extend(values)
-            if release_id:
-                game_clauses.append("g.id=?")
-                game_parameters.append(release_id)
+            game_clauses, game_parameters, exact = self._game_search_clauses(
+                query, game_identity, release_id,
+            )
             game_where = " WHERE " + " AND ".join(game_clauses) if game_clauses else ""
             total = self.connection.execute(
                 "SELECT COUNT(*) FROM games g" + game_where, game_parameters
             ).fetchone()[0]
-            exact = str(query).strip()
             ordering = (
                 "CASE WHEN g.title=? COLLATE NOCASE THEN 0 "
                 "WHEN EXISTS(SELECT 1 FROM game_titles gt WHERE gt.game_id=g.id "
@@ -5775,6 +5785,72 @@ class SQLiteCatalog:
             )
             results["Textures"] = {"items": rows, "total": total}
         return results
+
+    def game_library_page(
+        self,
+        query: str = "",
+        *,
+        game_identity: tuple[str, str] | None = None,
+        release_id: str | None = None,
+        documentation_filter: str = "All games",
+        favorite_ids: Iterable[str] = (),
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Return a filtered game-library page with per-release coverage in SQL."""
+        if limit < 1 or offset < 0:
+            raise ValueError("limit must be positive and offset must be non-negative.")
+        if documentation_filter not in {
+            "All games", "Needs documentation", "No documentation",
+            "Fully documented",
+        }:
+            raise ValueError("Unknown game documentation filter.")
+        clauses, parameters, _exact = self._game_search_clauses(
+            query, game_identity, release_id,
+        )
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        having = {
+            "All games": "",
+            "Needs documentation": " HAVING documented_count<texture_count",
+            "No documentation": " HAVING documented_count=0",
+            "Fully documented": " HAVING documented_count=texture_count",
+        }[documentation_filter]
+        selected_games = f"""SELECT g.id,g.title,g.disc_serial,g.executable_crc,
+                                    g.region,g.revision,COUNT(t.id) AS texture_count,
+                                    COALESCE(SUM(CASE
+                                      WHEN TRIM(t.description)!=''
+                                        OR COALESCE(json_extract(
+                                             t.metadata_json,'$.display_name'),'')!=''
+                                        OR EXISTS(SELECT 1 FROM texture_categories tc
+                                                  WHERE tc.texture_id=t.id)
+                                        OR EXISTS(SELECT 1 FROM texture_entity_associations a
+                                                  WHERE a.texture_id=t.id)
+                                      THEN 1 ELSE 0 END),0) AS documented_count,
+                                    COALESCE(SUM(CASE
+                                      WHEN catalog_file_available(t.local_path)
+                                      THEN 1 ELSE 0 END),0) AS local_texture_count
+                             FROM games g LEFT JOIN textures t ON t.game_id=g.id
+                             {where}
+                             GROUP BY g.id{having}"""
+        total = self.connection.execute(
+            f"SELECT COUNT(*) FROM ({selected_games})", parameters,
+        ).fetchone()[0]
+        favorite_json = json.dumps(sorted(set(map(str, favorite_ids))))
+        rows = self.connection.execute(
+            f"""SELECT * FROM ({selected_games}) AS selected_games
+                ORDER BY CASE WHEN EXISTS(
+                             SELECT 1 FROM json_each(?) favorite
+                             WHERE favorite.value=selected_games.id
+                         ) THEN 0 ELSE 1 END,
+                         selected_games.title COLLATE NOCASE,
+                         selected_games.disc_serial COLLATE NOCASE,
+                         selected_games.region COLLATE NOCASE,
+                         selected_games.revision COLLATE NOCASE,
+                         selected_games.id
+                LIMIT ? OFFSET ?""",
+            (*parameters, favorite_json, limit, offset),
+        )
+        return [dict(row) for row in rows], total
 
     def related_entities_page(
         self, entity_id: str, *, limit: int = 50, offset: int = 0,

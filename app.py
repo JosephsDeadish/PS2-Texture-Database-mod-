@@ -4977,24 +4977,46 @@ class TextureDatabaseApp:
         self._universal_result_rows.clear()
         self._universal_results.delete(*self._universal_results.get_children())
         if game_library:
-            game_results = results.get("Games", {"items": [], "total": 0})
-            all_games: list[dict[str, Any]] = []
-            batch_size = max(100, self._universal_page_size)
-            for offset in range(0, game_results["total"], batch_size):
-                page = database.universal_search(
-                    self.universal_search_var.get(),
-                    result_type="Games",
-                    game_identity=game_identity,
-                    release_id=release_id,
-                    limit=batch_size,
-                    offset=offset,
-                )
-                all_games.extend(page["Games"]["items"])
+            library_options = {
+                "game_identity": game_identity,
+                "release_id": release_id,
+                "documentation_filter": self._game_documentation_filter,
+                "favorite_ids": self._favorite_games,
+            }
+            game_rows, game_total = database.game_library_page(
+                self.universal_search_var.get(),
+                limit=self._universal_page_size,
+                offset=self._universal_page * self._universal_page_size,
+                **library_options,
+            )
+            if self._game_library_missing_covers and self._pcsx2_cover_directory is not None:
+                page_start = self._universal_page * self._universal_page_size
+                page_end = page_start + self._universal_page_size
+                selected_rows: list[dict[str, Any]] = []
+                matching_count = 0
+                batch_size = max(100, self._universal_page_size)
+                for candidate_offset in range(0, game_total, batch_size):
+                    candidates, _candidate_total = database.game_library_page(
+                        self.universal_search_var.get(),
+                        limit=batch_size,
+                        offset=candidate_offset,
+                        **library_options,
+                    )
+                    for game in candidates:
+                        if find_cover(
+                            self._pcsx2_cover_directory, game["title"],
+                            game.get("disc_serial") or "",
+                            game.get("executable_crc") or "",
+                        ) is not None:
+                            continue
+                        if page_start <= matching_count < page_end:
+                            selected_rows.append(game)
+                        matching_count += 1
+                game_rows, game_total = selected_rows, matching_count
             self._universal_results.pack_forget()
             self._universal_results_scrollbar.pack_forget()
-            self._render_game_library_cards(all_games)
-            game_results["items"] = self._game_library_page_rows
-            game_results["total"] = len(self._game_library_filtered_rows)
+            self._render_game_library_cards(game_rows)
+            results["Games"] = {"items": game_rows, "total": game_total}
             self._game_library_frame.pack(
                 fill="both", expand=True, before=self._universal_previous.master,
             )
@@ -5093,6 +5115,8 @@ class TextureDatabaseApp:
 
     def _render_game_library_cards(self, games: list[dict[str, Any]]) -> None:
         self._game_library_rows = games
+        self._game_library_filtered_rows = games
+        self._game_library_page_rows = games
         for child in self._game_library_cards.winfo_children():
             child.destroy()
         self._cover_thumbnail_generation += 1
@@ -5137,37 +5161,6 @@ class TextureDatabaseApp:
                 game["local_texture_count"] = (
                     aggregate["local_texture_count"] if aggregate else 0
                 )
-        if self._game_library_missing_covers:
-            games = [
-                game for game in games
-                if self._pcsx2_cover_directory is None or find_cover(
-                    self._pcsx2_cover_directory, game["title"],
-                    game.get("disc_serial") or "", game.get("executable_crc") or "",
-                ) is None
-            ]
-        if self._game_documentation_filter == "Needs documentation":
-            games = [
-                game for game in games
-                if game.get("documented_count", 0) < game["texture_count"]
-            ]
-        elif self._game_documentation_filter == "No documentation":
-            games = [
-                game for game in games if not game.get("documented_count", 0)
-            ]
-        elif self._game_documentation_filter == "Fully documented":
-            games = [
-                game for game in games
-                if game.get("documented_count", 0) == game["texture_count"]
-            ]
-        games.sort(key=lambda game: (
-            str(game["id"]) not in self._favorite_games,
-            str(game.get("title", "")).casefold(),
-            str(game["id"]),
-        ))
-        self._game_library_filtered_rows = games
-        page_start = self._universal_page * self._universal_page_size
-        games = games[page_start:page_start + self._universal_page_size]
-        self._game_library_page_rows = games
         visible_ids = {str(game["id"]) for game in games}
         for game_id in tuple(self._cover_card_signatures):
             if game_id not in visible_ids:
@@ -5522,7 +5515,7 @@ class TextureDatabaseApp:
             self._favorite_games.add(release_id)
         self._save_workspace_preferences()
         if self._browsing_game_library:
-            self._render_game_library_cards(self._game_library_rows)
+            self.run_universal_search(reset=False, game_library=True)
 
     def _configure_pcsx2_covers(self) -> None:
         dialog = tk.Toplevel(self.root)

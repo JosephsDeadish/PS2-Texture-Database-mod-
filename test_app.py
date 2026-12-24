@@ -1649,7 +1649,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.window.open_game_library()
         self.root.update()
 
-        self.assertEqual(len(self.window._game_library_rows), 30)
+        self.assertEqual(len(self.window._game_library_rows), 5)
         self.assertEqual(len(self.window._game_library_page_rows), 5)
         self.assertEqual(
             str(self.window._universal_next.cget("state")), "normal",

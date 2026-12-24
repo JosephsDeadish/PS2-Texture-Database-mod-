@@ -7,12 +7,14 @@ separately.
 
 ## Completed and verified
 
-- The full 552-test unittest suite passed on Linux under Xvfb using system
+- The full 553-test unittest suite passed on Linux under Xvfb using system
   Tkinter and the repository's pinned Pillow dependency in an isolated
   environment.
-- Game-library documentation and missing-cover filters now apply to all
-  matching catalog releases before page slicing. A GUI regression test covers
-  matching releases beyond the first page.
+- Game-library searches, documentation coverage filters, favorites, and page
+  selection now use SQLite aggregation and pagination rather than loading the
+  full game catalog into Python. Missing-cover filtering walks matching
+  releases in bounded SQLite pages and still finds matches beyond page one.
+  Database and GUI regressions cover these behaviors.
 - Cover-result polling and PCSX2 cover-directory refresh callbacks are owned by
   the Tk root and are canceled when the application closes; the populated GUI
   acceptance tests no longer emit Tcl callback warnings.
@@ -25,6 +27,8 @@ separately.
 - Existing project tests cover release identity, metadata merging, local image
   handling, GUI browsing, workspace preferences, and offline cover helpers.
   Compilation and `git diff --check` also passed for the current change.
+- GitHub Actions run 51642519806 passed Linux tests and produced a Linux
+  package artifact; the packaged executable has not yet been smoke-tested.
 
 ## Implemented but not fully verified
 
@@ -76,9 +80,9 @@ separately.
 
 ## Known bugs and limitations
 
-- The game library previously applied documentation and missing-cover filters
-  only to the current universal-search page; this is fixed by the current
-  change and has a regression test.
+- The game-library coverage filters now apply across the full matching
+  catalog through SQL counts and bounded page retrieval; the source suite and
+  Linux workflow verify this behavior.
 - README documents remaining scaling limits: legacy JSON import materializes
   its input, some legacy export/comparison paths materialize data, and
   incremental scan caching remains future work.
@@ -86,11 +90,13 @@ separately.
   builds are unsigned and may trigger operating-system first-run warnings.
 - A passing source test suite does not establish successful cross-platform
   packaging or packaged application behavior.
-- The first Windows/macOS build workflow run failed in platform tests before
-  package steps. Windows exposed short-path comparisons and assumptions about
-  operating-system error strings; macOS terminated during a GUI integration
-  test with a bus error. The cross-platform fixes are committed, but require a
-  fresh workflow run to verify them.
+- GitHub Actions run 51642519806 still fails Windows tests (13 failures and 5
+  errors), including short-path comparisons and platform-sensitive GUI,
+  monitoring, image-fingerprint, and recovery cases; Windows packaging is
+  skipped. The macOS test process terminates with SIGBUS during
+  `test_external_change_during_save_is_not_overwritten`, so macOS packaging is
+  also skipped. Linux test/build/package steps pass, but packaged behavior
+  remains unverified.
 
 ## Future enhancements
 
