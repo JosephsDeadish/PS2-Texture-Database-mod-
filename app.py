@@ -7499,6 +7499,17 @@ class TextureDatabaseApp:
                     status_var.set("Search cancelled.")
                     return
                 if (
+                    path_var.get().strip() != path
+                    or serial_var.get().strip() != filters_value["game_serial"]
+                    or region_var.get().strip() != filters_value["region"]
+                    or revision_var.get().strip() != filters_value["revision"]
+                    or role_var.get() != filters_value["image_role"]
+                    or distance_var.get().strip() != str(max_distance)
+                    or (state["reference_id"] or "") != filters_value["exclude_texture_id"]
+                ):
+                    status_var.set("Search inputs changed; obsolete results discarded.")
+                    return
+                if (
                     current_database is not database
                     or database.filename != search_filename
                     or (

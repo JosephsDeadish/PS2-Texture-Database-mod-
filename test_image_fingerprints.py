@@ -220,6 +220,25 @@ class SQLiteImageFingerprintTests(unittest.TestCase):
             sum(hamming_distance(digests[27], digest) <= 14 for digest in digests),
         )
 
+    def test_large_fingerprint_history_retains_only_best_matching_evidence(self):
+        references = {
+            "phash64": [{"version": 1, "digest": "0" * 16}],
+            "rgb_sha256": [{"version": 1, "digest": "a" * 64}],
+        }
+        retained = {}
+        for index in range(10000):
+            self.catalog._retain_search_fingerprint(
+                retained, "phash64", {"version": 1, "digest": f"{index:016x}"}, references,
+            )
+            self.catalog._retain_search_fingerprint(
+                retained, "rgb_sha256",
+                {"version": 1, "digest": "a" * 64 if index == 9999 else "b" * 64},
+                references,
+            )
+            self.assertLessEqual(sum(map(len, retained.values())), 2)
+        self.assertEqual(retained["phash64"][0]["digest"], "0" * 16)
+        self.assertEqual(retained["rgb_sha256"][0]["digest"], "a" * 64)
+
     def test_generation_is_idempotent_and_preserves_distinct_replacement_targets(self):
         source = self.root / "reference.png"
         duplicate = self.root / "duplicate.png"

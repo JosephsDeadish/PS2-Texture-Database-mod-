@@ -1,7 +1,9 @@
 import tempfile
 import time
+import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -79,6 +81,61 @@ class ReverseImageSearchGuiTests(unittest.TestCase):
                 if isinstance(item, app.ttk.Label) and item.cget("image")
             ]
             self.assertGreaterEqual(len(preview_labels), 2)
+
+            def search_status():
+                return " ".join(
+                    str(root.getvar(str(item.cget("textvariable"))))
+                    for item in widgets(dialog)
+                    if isinstance(item, app.ttk.Label) and item.cget("textvariable")
+                )
+
+            for change, expected in (
+                ("metadata", "Catalog changed"),
+                ("reference", "Search inputs changed"),
+                ("cancel", "Search cancelled"),
+            ):
+                started = threading.Event()
+                release = threading.Event()
+
+                def delayed_search(_catalog, *_args, **_kwargs):
+                    self.assertIsNot(threading.current_thread(), threading.main_thread())
+                    started.set()
+                    release.wait(3)
+                    return {"results": [], "total": 0, "candidate_count": 0,
+                            "candidates_truncated": False}
+
+                with patch.object(app.SQLiteCatalog, "search_similar_textures", delayed_search):
+                    next(
+                        item for item in controls
+                        if isinstance(item, app.ttk.Button) and item.cget("text") == "Search"
+                    ).invoke()
+                    deadline = time.monotonic() + 3
+                    while not started.is_set() and time.monotonic() < deadline:
+                        root.update()
+                        time.sleep(0.01)
+                    self.assertTrue(started.is_set())
+                    if change == "metadata":
+                        window.sqlite_catalog.update_texture_fields(
+                            "candidate", {"description": "Concurrent edit"},
+                        )
+                    elif change == "reference":
+                        entry = next(item for item in controls if isinstance(item, app.ttk.Entry))
+                        entry.insert("end", " changed")
+                    else:
+                        next(
+                            item for item in controls if isinstance(item, app.ttk.Button)
+                            and item.cget("text") == "Cancel search"
+                        ).invoke()
+                    release.set()
+                    deadline = time.monotonic() + 3
+                    while expected not in search_status() and time.monotonic() < deadline:
+                        root.update()
+                        time.sleep(0.01)
+                    self.assertIn(expected, search_status())
+                    self.assertEqual(len(table.get_children()), 1)
+                    if change == "reference":
+                        entry.delete(0, "end")
+                        entry.insert(0, str(path))
 
     def test_selected_fingerprint_generation_runs_off_the_tk_thread(self):
         with tempfile.TemporaryDirectory() as temporary:

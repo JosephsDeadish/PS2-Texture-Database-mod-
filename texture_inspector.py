@@ -1168,6 +1168,7 @@ class AtlasRegionSearchWindow:
         self._closed = False
         self._search_cancel = threading.Event()
         self._search_generation = 0
+        self._search_thread: threading.Thread | None = None
         self._search_results: queue.Queue[Any] = queue.Queue(maxsize=1)
         self._search_progress: queue.Queue[Any] = queue.Queue(maxsize=1)
         self.status = tk.StringVar(value="Select a rectangular area, then search.")
@@ -1313,18 +1314,28 @@ class AtlasRegionSearchWindow:
         self._draw()
 
     def _search(self, offset: int) -> None:
+        if self._search_thread is not None and self._search_thread.is_alive():
+            self._search_cancel.set()
+            self.status.set("Cancelling previous search; retry when it stops.")
+            return
         if self.image is None or self.selection is None:
             self.status.set("Select a rectangular query area first.")
             return
         from image_fingerprints import fingerprint_region_image
 
-        left, top, right, bottom = self.selection
+        selection = self.selection
+        left, top, right, bottom = selection
         crop = self.image.crop((left, top, right, bottom))
         try:
             query = fingerprint_region_image(crop)
         finally:
             crop.close()
         self._search_cancel.set()
+        for results in (self._search_results, self._search_progress):
+            try:
+                results.get_nowait()
+            except queue.Empty:
+                pass
         self._search_generation += 1
         generation = self._search_generation
         cancel = threading.Event()
@@ -1396,12 +1407,18 @@ class AtlasRegionSearchWindow:
             if current != marker or self.database.filename != filename:
                 self.status.set("Catalog changed; search again for current results.")
                 return
+            if self.selection != selection:
+                self.status.set("Query area changed; obsolete results discarded.")
+                return
             if error is not None:
                 messagebox.showerror("Region search failed", str(error), parent=self.window)
                 return
             self._apply_search_result(result)
 
-        threading.Thread(target=worker, name="atlas-region-search", daemon=True).start()
+        self._search_thread = threading.Thread(
+            target=worker, name="atlas-region-search", daemon=True,
+        )
+        self._search_thread.start()
         self.window.after(50, poll)
 
     def _cancel_search_on_destroy(self, event: Any) -> None:

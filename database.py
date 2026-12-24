@@ -4030,6 +4030,33 @@ class SQLiteCatalog:
         yield from rest
 
     @staticmethod
+    def _retain_search_fingerprint(
+        target: dict[str, list[dict[str, Any]]], algorithm: str,
+        item: dict[str, Any], queries: dict[str, list[dict[str, Any]]],
+    ) -> None:
+        """Retain only evidence-bearing digests, even for large version histories."""
+        from image_fingerprints import hamming_distance
+
+        references = queries.get(algorithm, [])
+        if algorithm in ("phash64", "alpha_phash64"):
+            references = [reference for reference in references if reference["version"] == 1]
+            if item["version"] != 1 or not references:
+                return
+            distance = min(hamming_distance(item["digest"], reference["digest"])
+                           for reference in references)
+            previous = target.get(algorithm)
+            if previous and previous[0]["search_distance"] <= distance:
+                return
+            item["search_distance"] = distance
+        elif not any(
+            reference["digest"] == item["digest"]
+            and (algorithm == "file_sha256" or reference["version"] == item["version"])
+            for reference in references
+        ):
+            return
+        target[algorithm] = [item]
+
+    @staticmethod
     def _fingerprint_search_rows(
         rows: Iterable[Any], cancel_event: Any,
     ) -> Iterator[Any]:
@@ -4260,14 +4287,14 @@ class SQLiteCatalog:
                     "fingerprints": {},
                 }
                 for fingerprint in self._fingerprint_group_rows(row, group):
-                    candidate["fingerprints"].setdefault(fingerprint["algorithm"], []).append({
+                    self._retain_search_fingerprint(candidate["fingerprints"], fingerprint["algorithm"], {
                         "version": fingerprint["algorithm_version"],
                         "digest": fingerprint["digest"],
                         "source_file_sha256": fingerprint["source_file_sha256"],
                         "width": fingerprint["fingerprint_width"],
                         "height": fingerprint["fingerprint_height"],
                         "characteristics": json.loads(fingerprint["characteristics_json"]),
-                    })
+                    }, query_by_algorithm)
                 yield candidate
 
         self._prepare_fingerprint_results()
@@ -6948,13 +6975,13 @@ class SQLiteCatalog:
                     "fingerprints": {},
                 }
                 for fingerprint in self._fingerprint_group_rows(row, group):
-                    candidate["fingerprints"].setdefault(fingerprint["algorithm"], []).append({
+                    self._retain_search_fingerprint(candidate["fingerprints"], fingerprint["algorithm"], {
                         "version": fingerprint["algorithm_version"],
                         "digest": fingerprint["digest"],
                         "width": fingerprint["width"],
                         "height": fingerprint["height"],
                         "characteristics": json.loads(fingerprint["characteristics_json"]),
-                    })
+                    }, query_by_algorithm)
                 yield candidate
         self._prepare_fingerprint_results()
         for processed, candidate in enumerate(candidates(), 1):
