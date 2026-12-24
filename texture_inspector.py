@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import queue
 import sqlite3
+import tempfile
 import threading
 from pathlib import Path
 from typing import Any
@@ -1171,6 +1172,9 @@ class AtlasRegionSearchWindow:
         self._search_thread: threading.Thread | None = None
         self._search_results: queue.Queue[Any] = queue.Queue(maxsize=1)
         self._search_progress: queue.Queue[Any] = queue.Queue(maxsize=1)
+        self._search_cache_directory = tempfile.TemporaryDirectory(
+            prefix="ps2tdb-region-search-"
+        )
         self.status = tk.StringVar(value="Select a rectangular area, then search.")
         self._build()
         self.window.protocol("WM_DELETE_WINDOW", self.close)
@@ -1364,10 +1368,17 @@ class AtlasRegionSearchWindow:
                     result = reader.search_similar_atlas_regions(
                         query, limit=25, offset=max(0, offset),
                         cancel_event=cancel, progress_callback=progress,
+                        result_cache_path=(
+                            Path(self._search_cache_directory.name) / "results.sqlite"
+                        ),
+                        result_cache_token=repr((filename, marker)),
                     )
                 outcome = (generation, result, None)
             except Exception as error:
                 outcome = (generation, None, error)
+            finally:
+                if self._closed:
+                    self._search_cache_directory.cleanup()
             if not cancel.is_set():
                 try:
                     self._search_results.put_nowait(outcome)
@@ -1425,6 +1436,8 @@ class AtlasRegionSearchWindow:
         if event.widget is self.window:
             self._closed = True
             self._search_cancel.set()
+            if self._search_thread is None or not self._search_thread.is_alive():
+                self._search_cache_directory.cleanup()
 
     def _apply_search_result(self, result: dict[str, Any]) -> None:
         self.results = result["results"]
@@ -1489,6 +1502,8 @@ class AtlasRegionSearchWindow:
             return
         self._closed = True
         self._search_cancel.set()
+        if self._search_thread is None or not self._search_thread.is_alive():
+            self._search_cache_directory.cleanup()
         if self.image is not None:
             self.image.close()
             self.image = None

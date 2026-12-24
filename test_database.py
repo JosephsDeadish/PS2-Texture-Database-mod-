@@ -2894,6 +2894,111 @@ class SQLiteCatalogTests(unittest.TestCase):
                     x=30, y=0, width=4, height=4,
                 )
 
+    def test_fingerprint_result_pages_reuse_disk_cache_and_invalidate_inputs(self):
+        query = [{"algorithm": "phash64", "version": 1, "digest": "0" * 16}]
+        cache = Path(self.temporary.name) / "fingerprint-results.sqlite"
+        progress = []
+        with SQLiteCatalog(self.path) as catalog:
+            for index in range(3):
+                texture_id = f"cache-texture-{index}"
+                catalog.import_records([self.record(
+                    id=texture_id, file_name=f"{index}.png",
+                    pcsx2_identifier=f"cache-target-{index}",
+                )])
+                catalog._insert_image_fingerprint(catalog.connection, texture_id, {
+                    "algorithm": "phash64", "version": 1,
+                    "digest": f"{index:016x}",
+                })
+            catalog.connection.commit()
+            exhaustive = catalog.search_similar_textures(
+                query, max_hamming=64, limit=3,
+            )
+
+            first = catalog.search_similar_textures(
+                query, max_hamming=64, limit=1, offset=0,
+                result_cache_path=cache, result_cache_token="catalog-state-a",
+                progress_callback=lambda done, total: progress.append((done, total)),
+            )
+            self.assertEqual(first["total"], 3)
+            self.assertTrue(progress)
+            progress.clear()
+            second = catalog.search_similar_textures(
+                query, max_hamming=64, limit=1, offset=1,
+                result_cache_path=cache, result_cache_token="catalog-state-a",
+                progress_callback=lambda done, total: progress.append((done, total)),
+            )
+            third = catalog.search_similar_textures(
+                query, max_hamming=64, limit=1, offset=2,
+                result_cache_path=cache, result_cache_token="catalog-state-a",
+                progress_callback=lambda done, total: progress.append((done, total)),
+            )
+            self.assertEqual(progress, [])
+            self.assertEqual(
+                [item["texture_id"] for item in (
+                    first["results"] + second["results"] + third["results"]
+                )],
+                [item["texture_id"] for item in exhaustive["results"]],
+            )
+
+            progress.clear()
+            invalidated = catalog.search_similar_textures(
+                query, max_hamming=64, limit=1, offset=1,
+                result_cache_path=cache, result_cache_token="catalog-state-b",
+                progress_callback=lambda done, total: progress.append((done, total)),
+            )
+            self.assertTrue(progress)
+            self.assertEqual(invalidated["total"], 3)
+            progress.clear()
+            changed_parameters = catalog.search_similar_textures(
+                query, max_hamming=0, limit=3,
+                result_cache_path=cache, result_cache_token="catalog-state-a",
+                progress_callback=lambda done, total: progress.append((done, total)),
+            )
+            self.assertTrue(progress)
+            self.assertEqual(changed_parameters["total"], 1)
+
+    def test_atlas_region_fingerprint_pages_reuse_disk_cache(self):
+        query = [{"algorithm": "phash64", "version": 1, "digest": "0" * 16}]
+        cache = Path(self.temporary.name) / "region-fingerprint-results.sqlite"
+        progress = []
+        with SQLiteCatalog(self.path) as catalog:
+            for index in range(3):
+                texture_id = f"cache-region-texture-{index}"
+                catalog.import_records([self.record(
+                    id=texture_id, file_name=f"region-{index}.png",
+                    pcsx2_identifier=f"region-target-{index}",
+                )])
+                region_id = catalog.create_atlas_region(
+                    texture_id, name=f"Region {index}", region_id=f"cache-region-{index}",
+                    reference_width=16, reference_height=16,
+                    x=0, y=0, width=8, height=8,
+                )
+                catalog._insert_atlas_region_fingerprint(
+                    catalog.connection, region_id, "a" * 64, {
+                        "algorithm": "phash64", "version": 1,
+                        "digest": f"{index:016x}", "width": 8, "height": 8,
+                    },
+                )
+            catalog.connection.commit()
+            first = catalog.search_similar_atlas_regions(
+                query, max_hamming=64, limit=1, offset=0,
+                result_cache_path=cache, result_cache_token="catalog-state-a",
+                progress_callback=lambda done, total: progress.append((done, total)),
+            )
+            self.assertEqual(first["total"], 3)
+            self.assertTrue(progress)
+            progress.clear()
+            second = catalog.search_similar_atlas_regions(
+                query, max_hamming=64, limit=1, offset=1,
+                result_cache_path=cache, result_cache_token="catalog-state-a",
+                progress_callback=lambda done, total: progress.append((done, total)),
+            )
+            self.assertEqual(progress, [])
+            self.assertEqual(
+                {first["results"][0]["region_id"], second["results"][0]["region_id"]},
+                {"cache-region-0", "cache-region-1"},
+            )
+
     def test_atlas_region_fingerprints_are_optional_searchable_and_portable(self):
         import hashlib
         import json

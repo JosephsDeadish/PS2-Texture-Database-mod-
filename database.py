@@ -43,6 +43,13 @@ def _cancellable_fingerprint_search(function: Any) -> Any:
             if cursor is not None:
                 cursor.close()
             self._fingerprint_search_cursor = None
+            cache_connection = getattr(
+                self, "_fingerprint_search_cache_connection", None
+            )
+            if cache_connection is not None:
+                cache_connection.close()
+            self._fingerprint_search_cache_connection = None
+            self._fingerprint_search_results_connection = None
             for table in (
                 "reverse_search_candidates", "atlas_region_search_candidates",
                 "fingerprint_search_results",
@@ -53,6 +60,7 @@ def _cancellable_fingerprint_search(function: Any) -> Any:
 
 SCHEMA_VERSION = 13
 MANIFEST_VERSION = 1
+FINGERPRINT_SEARCH_CACHE_MAX_BYTES = 512 * 1024 * 1024
 HASH_FIELDS = (
     "file_sha256",
     "decoded_pixel_hash",
@@ -4076,35 +4084,155 @@ class SQLiteCatalog:
         if cancel_event is not None and cancel_event.is_set():
             raise FingerprintGenerationCancelled("Fingerprint search cancelled.")
 
+    def _fingerprint_cache_key(
+        self, kind: str, fingerprints: list[dict[str, Any]], parameters: dict[str, Any],
+    ) -> str:
+        payload = _json({
+            "kind": kind, "fingerprints": fingerprints, "parameters": parameters,
+        })
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def _open_fingerprint_result_cache(
+        self, path: str | Path | None, key: str, cache_token: str,
+    ) -> tuple[sqlite3.Connection | None, dict[str, Any] | None]:
+        if path is None or not cache_token:
+            self._fingerprint_search_results_connection = None
+            return None, None
+        filename = Path(path).expanduser().resolve()
+        if filename == Path(self.filename).expanduser().resolve():
+            raise ValueError("Fingerprint search results must use a separate temporary file.")
+        filename.parent.mkdir(parents=True, exist_ok=True)
+        if filename.exists() and filename.stat().st_size > FINGERPRINT_SEARCH_CACHE_MAX_BYTES:
+            filename.unlink()
+        connection = sqlite3.connect(filename)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA journal_mode=DELETE")
+        connection.execute("PRAGMA synchronous=OFF")
+        page_size = connection.execute("PRAGMA page_size").fetchone()[0]
+        connection.execute(
+            f"PRAGMA max_page_count={FINGERPRINT_SEARCH_CACHE_MAX_BYTES // page_size}"
+        )
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS fingerprint_search_results(
+                   similarity REAL, evidence_count INTEGER,
+                   key1 TEXT,key2 TEXT,key3 TEXT,key4 TEXT,key5 TEXT,payload TEXT
+               )"""
+        )
+        connection.execute(
+            """CREATE INDEX IF NOT EXISTS fingerprint_search_results_order_idx
+               ON fingerprint_search_results(
+                   similarity DESC,evidence_count DESC,key1,key2,key3,key4,key5
+               )"""
+        )
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS fingerprint_search_cache(
+                   id INTEGER PRIMARY KEY CHECK(id=1),
+                   cache_key TEXT NOT NULL,cache_token TEXT NOT NULL,
+                   candidate_count INTEGER NOT NULL DEFAULT 0,
+                   result_count INTEGER NOT NULL DEFAULT 0,
+                   complete INTEGER NOT NULL DEFAULT 0
+               )"""
+        )
+        metadata = connection.execute(
+            "SELECT cache_key,cache_token,candidate_count,result_count,complete "
+            "FROM fingerprint_search_cache WHERE id=1"
+        ).fetchone()
+        if (
+            metadata is not None and metadata["cache_key"] == key
+            and metadata["cache_token"] == cache_token and metadata["complete"]
+        ):
+            self._fingerprint_search_cache_connection = connection
+            self._fingerprint_search_results_connection = connection
+            return connection, dict(metadata)
+        connection.execute("DELETE FROM fingerprint_search_results")
+        connection.execute(
+            """INSERT OR REPLACE INTO fingerprint_search_cache(
+                   id,cache_key,cache_token,candidate_count,result_count,complete
+               ) VALUES(1,?,?,0,0,0)""",
+            (key, cache_token),
+        )
+        connection.commit()
+        connection.execute("BEGIN")
+        self._fingerprint_search_cache_connection = connection
+        self._fingerprint_search_results_connection = connection
+        return connection, None
+
     def _prepare_fingerprint_results(self) -> None:
+        connection = getattr(
+            self, "_fingerprint_search_results_connection", None
+        ) or self.connection
+        table_kind = "" if connection is not self.connection else "TEMP "
+        connection.execute(
+            f"""CREATE {table_kind}TABLE IF NOT EXISTS fingerprint_search_results(
+                   similarity REAL, evidence_count INTEGER,
+                   key1 TEXT,key2 TEXT,key3 TEXT,key4 TEXT,key5 TEXT,payload TEXT
+               )"""
+        )
+        connection.execute("DELETE FROM fingerprint_search_results")
+
+    def _store_fingerprint_result(
+        self, candidate: dict[str, Any], keys: tuple[str, ...],
+    ) -> None:
+        connection = getattr(
+            self, "_fingerprint_search_results_connection", None
+        ) or self.connection
+        try:
+            connection.execute(
+                "INSERT INTO fingerprint_search_results VALUES(?,?,?,?,?,?,?,?)",
+                (candidate["similarity"], len(candidate["evidence"]), *keys, _json(candidate)),
+            )
+        except sqlite3.OperationalError as error:
+            if (
+                connection is self.connection
+                or getattr(error, "sqlite_errorcode", None) != sqlite3.SQLITE_FULL
+            ):
+                raise
+            self._fallback_fingerprint_results(connection)
+            self._store_fingerprint_result(candidate, keys)
+
+    def _fallback_fingerprint_results(self, cache_connection: sqlite3.Connection) -> None:
         self.connection.execute(
             """CREATE TEMP TABLE IF NOT EXISTS fingerprint_search_results(
                    similarity REAL, evidence_count INTEGER,
                    key1 TEXT,key2 TEXT,key3 TEXT,key4 TEXT,key5 TEXT,payload TEXT
                )"""
         )
-        self.connection.execute("DELETE FROM fingerprint_search_results")
-
-    def _store_fingerprint_result(
-        self, candidate: dict[str, Any], keys: tuple[str, ...],
-    ) -> None:
-        self.connection.execute(
-            "INSERT INTO fingerprint_search_results VALUES(?,?,?,?,?,?,?,?)",
-            (candidate["similarity"], len(candidate["evidence"]), *keys, _json(candidate)),
-        )
+        cursor = cache_connection.execute("SELECT * FROM fingerprint_search_results")
+        while rows := cursor.fetchmany(500):
+            self.connection.executemany(
+                "INSERT INTO fingerprint_search_results VALUES(?,?,?,?,?,?,?,?)",
+                (tuple(row) for row in rows),
+            )
+        cursor.close()
+        path = Path(cache_connection.execute("PRAGMA database_list").fetchone()[2])
+        cache_connection.close()
+        self._fingerprint_search_cache_connection = None
+        self._fingerprint_search_results_connection = None
+        path.unlink(missing_ok=True)
+        for suffix in ("-journal", "-wal", "-shm"):
+            Path(str(path) + suffix).unlink(missing_ok=True)
 
     def _fingerprint_result_page(self, offset: int, limit: int, count: int) -> dict[str, Any]:
-        total = self.connection.execute(
-            "SELECT COUNT(*) FROM fingerprint_search_results"
-        ).fetchone()[0]
+        connection = getattr(
+            self, "_fingerprint_search_results_connection", None
+        ) or self.connection
+        if connection is self.connection:
+            total = connection.execute(
+                "SELECT COUNT(*) FROM fingerprint_search_results"
+            ).fetchone()[0]
+        else:
+            total = connection.execute(
+                "SELECT result_count FROM fingerprint_search_cache WHERE id=1"
+            ).fetchone()[0]
         page = [
-            json.loads(row[0]) for row in self.connection.execute(
+            json.loads(row[0]) for row in connection.execute(
                 """SELECT payload FROM fingerprint_search_results
                    ORDER BY similarity DESC,evidence_count DESC,key1,key2,key3,key4,key5
                    LIMIT ? OFFSET ?""", (limit, offset),
             )
         ]
-        self.connection.execute("DELETE FROM fingerprint_search_results")
+        if connection is self.connection:
+            connection.execute("DELETE FROM fingerprint_search_results")
         return {
             "results": page, "total": total, "offset": offset, "limit": limit,
             "candidate_count": count, "candidate_limit": None,
@@ -4127,6 +4255,8 @@ class SQLiteCatalog:
         exclude_texture_id: str = "",
         progress_callback: Any = None,
         cancel_event: Any = None,
+        result_cache_path: str | Path | None = None,
+        result_cache_token: str = "",
     ) -> dict[str, Any]:
         """Search all compatible fingerprints with bounded, disk-backed pagination.
 
@@ -4150,6 +4280,18 @@ class SQLiteCatalog:
         query_by_algorithm: dict[str, list[dict[str, Any]]] = {}
         for item in query_items:
             query_by_algorithm.setdefault(item["algorithm"], []).append(item)
+        cache_key = self._fingerprint_cache_key("textures", query_items, {
+            "max_hamming": max_hamming, "game_serial": game_serial,
+            "region": region, "revision": revision, "image_role": image_role,
+            "exclude_texture_id": exclude_texture_id,
+        })
+        _cache_connection, cached = self._open_fingerprint_result_cache(
+            result_cache_path, cache_key, result_cache_token,
+        )
+        if cached is not None:
+            return self._fingerprint_result_page(
+                offset, limit, cached["candidate_count"],
+            )
 
         candidate_selects = []
         candidate_parameters: list[Any] = []
@@ -4372,6 +4514,19 @@ class SQLiteCatalog:
                 candidate["record"]["file_name"].casefold(), candidate["texture_id"],
                 candidate["version_id"] or "", "",
             ))
+        cache_connection = getattr(
+            self, "_fingerprint_search_cache_connection", None
+        )
+        if cache_connection is not None:
+            result_count = cache_connection.execute(
+                "SELECT COUNT(*) FROM fingerprint_search_results"
+            ).fetchone()[0]
+            cache_connection.execute(
+                """UPDATE fingerprint_search_cache
+                   SET candidate_count=?,result_count=?,complete=1 WHERE id=1""",
+                (candidate_count, result_count),
+            )
+            cache_connection.commit()
         return self._fingerprint_result_page(offset, limit, candidate_count)
 
     def set_preferred_file_version(self, texture_id: str, version_id: str) -> None:
@@ -6816,6 +6971,8 @@ class SQLiteCatalog:
         revision: str = "",
         progress_callback: Any = None,
         cancel_event: Any = None,
+        result_cache_path: str | Path | None = None,
+        result_cache_token: str = "",
     ) -> dict[str, Any]:
         """Search all compatible regions; similarity never decides texture identity.
 
@@ -6843,6 +7000,18 @@ class SQLiteCatalog:
         query_by_algorithm: dict[str, list[dict[str, Any]]] = {}
         for item in query_items:
             query_by_algorithm.setdefault(item["algorithm"], []).append(item)
+        cache_key = self._fingerprint_cache_key("atlas_regions", query_items, {
+            "max_hamming": max_hamming, "game_serial": game_serial,
+            "image_role": image_role, "exclude_region_id": exclude_region_id,
+            "region": region, "revision": revision,
+        })
+        _cache_connection, cached = self._open_fingerprint_result_cache(
+            result_cache_path, cache_key, result_cache_token,
+        )
+        if cached is not None:
+            return self._fingerprint_result_page(
+                offset, limit, cached["candidate_count"],
+            )
 
         selects: list[str] = []
         parameters: list[Any] = []
@@ -7040,6 +7209,19 @@ class SQLiteCatalog:
                 candidate["game"].casefold(), candidate["name"].casefold(),
                 candidate["texture_id"], candidate["region_id"], candidate["layout_sha256"],
             ))
+        cache_connection = getattr(
+            self, "_fingerprint_search_cache_connection", None
+        )
+        if cache_connection is not None:
+            result_count = cache_connection.execute(
+                "SELECT COUNT(*) FROM fingerprint_search_results"
+            ).fetchone()[0]
+            cache_connection.execute(
+                """UPDATE fingerprint_search_cache
+                   SET candidate_count=?,result_count=?,complete=1 WHERE id=1""",
+                (candidate_count, result_count),
+            )
+            cache_connection.commit()
         return self._fingerprint_result_page(offset, limit, candidate_count)
 
     def _record_atlas_region_revision(

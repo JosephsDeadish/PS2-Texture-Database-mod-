@@ -7178,9 +7178,19 @@ class TextureDatabaseApp:
         search_progress: queue.Queue[tuple[int, int]] = queue.Queue(maxsize=1)
         search_cancel = threading.Event()
         worker_active = {"value": False}
+        search_worker_done = threading.Event()
+        search_worker_done.set()
+        search_cache_directory = tempfile.TemporaryDirectory(
+            prefix="ps2tdb-reverse-search-"
+        )
+        cache_cleanup_pending = {"value": False}
 
         def cancel_search(_event: Any = None) -> None:
             search_cancel.set()
+            if search_worker_done.is_set():
+                search_cache_directory.cleanup()
+            else:
+                cache_cleanup_pending["value"] = True
 
         dialog.bind("<Destroy>", lambda event: cancel_search()
                     if event.widget is dialog else None, add="+")
@@ -7410,6 +7420,7 @@ class TextureDatabaseApp:
             if compute_reference:
                 reference_fingerprints = None
             worker_active["value"] = True
+            search_worker_done.clear()
             search_cancel.clear()
             search_filename = database.filename
             search_marker = (
@@ -7453,7 +7464,10 @@ class TextureDatabaseApp:
                         worker_catalog.connection.execute("BEGIN")
                         search_results = worker_catalog.search_similar_textures(
                             local_reference, limit=25, cancel_event=search_cancel,
-                            progress_callback=progress, **filters_value
+                            progress_callback=progress,
+                            result_cache_path=Path(search_cache_directory.name) / "results.sqlite",
+                            result_cache_token=repr((search_filename, search_marker)),
+                            **filters_value
                         )
                     for item in search_results["results"]:
                         item["preview"] = None
@@ -7473,6 +7487,10 @@ class TextureDatabaseApp:
                     )
                 except Exception as error:
                     job_queue.put(("error", error))
+                finally:
+                    search_worker_done.set()
+                    if cache_cleanup_pending["value"]:
+                        search_cache_directory.cleanup()
 
             threading.Thread(
                 target=worker, name="local-reverse-image-search", daemon=True,
