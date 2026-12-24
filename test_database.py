@@ -1863,6 +1863,64 @@ class SQLiteCatalogTests(unittest.TestCase):
             self.assertEqual(catalog.get_texture("cancel-b")["description"],
                              "A test tree texture")
 
+    def test_bulk_search_updates_scan_fts_once_and_remain_undoable(self):
+        with SQLiteCatalog(self.path) as catalog:
+            if not catalog.fts5_available:
+                self.skipTest("SQLite FTS5 is unavailable")
+            catalog.import_records([
+                self.record(id=f"batch-{index}", file_name=f"batch-{index}.png",
+                            pcsx2_identifier=f"batch-target-{index}", related=[])
+                for index in range(3)
+            ])
+            token = catalog.create_undo_capture(
+                ("description",), texture_ids=("batch-0", "batch-1")
+            )
+            statements = []
+            catalog.connection.set_trace_callback(statements.append)
+            try:
+                self.assertEqual(catalog.update_textures_fields(
+                    catalog.undo_capture_texture_ids(token),
+                    {"description": "uniquebatchsearch"},
+                ), 2)
+            finally:
+                catalog.connection.set_trace_callback(None)
+            deletes = [
+                sql for sql in statements
+                if sql.lstrip().upper().startswith("DELETE FROM TEXTURE_SEARCH ")
+            ]
+            self.assertEqual(len(deletes), 1)
+            self.assertEqual(
+                {row["id"] for row in catalog.search("uniquebatchsearch")},
+                {"batch-0", "batch-1"},
+            )
+            self.assertEqual(catalog.finalize_undo_capture(token), 2)
+            catalog.apply_undo_capture(token, undo=True)
+            self.assertEqual(catalog.search("uniquebatchsearch"), [])
+            catalog.apply_undo_capture(token, undo=False)
+            self.assertEqual(len(catalog.search("uniquebatchsearch")), 2)
+            self.assertEqual(len(catalog.revision_history("batch-0")), 1)
+
+    def test_bulk_search_updates_rollback_if_cancelled_after_last_record(self):
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([self.record(id="late-cancel", related=[])])
+
+            class CancelAtCommit:
+                checks = 0
+
+                def is_set(self):
+                    self.checks += 1
+                    return self.checks > 1
+
+            with self.assertRaises(InterruptedError):
+                catalog.update_textures_fields(
+                    ("late-cancel",), {"description": "uniquecancelsearch"},
+                    cancel_event=CancelAtCommit(),
+                )
+            self.assertEqual(catalog.get_texture("late-cancel")["description"],
+                             "A test tree texture")
+            self.assertEqual(catalog.search("uniquecancelsearch"), [])
+            self.assertEqual(catalog.revision_history("late-cancel"), [])
+
     def test_bulk_tag_append_and_remove_are_case_insensitive_and_transactional(self):
         with SQLiteCatalog(self.path) as catalog:
             catalog.import_records([self.record(id="tag-edit", tags=["Tree", "green"])])

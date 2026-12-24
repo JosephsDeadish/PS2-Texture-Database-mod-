@@ -9091,6 +9091,15 @@ class SQLiteCatalog:
         count = 0
         processed = 0
         with self.transaction() as connection:
+            search_batch = uuid.uuid4().hex if self.fts5_available else None
+            if search_batch is not None:
+                connection.execute(
+                    """CREATE TEMP TABLE IF NOT EXISTS bulk_search_updates(
+                           batch_id TEXT NOT NULL, texture_id TEXT NOT NULL,
+                           content TEXT NOT NULL,
+                           PRIMARY KEY(batch_id, texture_id)
+                       )"""
+                )
             for item in texture_ids:
                 texture_id = str(item)
                 if cancel_event is not None and cancel_event.is_set():
@@ -9118,10 +9127,29 @@ class SQLiteCatalog:
                 if tag_operation is not None:
                     choices["tags"] = "incoming"
                 count += int(self._update_merged_record(
-                    connection, current, normalized, choices, None
+                    connection, current, normalized, choices, None,
+                    search_batch=search_batch,
                 ))
                 if progress_callback is not None and processed % 100 == 0:
                     progress_callback(processed)
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Bulk edit cancelled; no changes were committed.")
+            if search_batch is not None:
+                connection.execute(
+                    """DELETE FROM texture_search WHERE texture_id IN (
+                           SELECT texture_id FROM temp.bulk_search_updates WHERE batch_id=?
+                       )""",
+                    (search_batch,),
+                )
+                connection.execute(
+                    """INSERT INTO texture_search(texture_id, content)
+                       SELECT texture_id, content FROM temp.bulk_search_updates
+                       WHERE batch_id=?""",
+                    (search_batch,),
+                )
+                connection.execute(
+                    "DELETE FROM temp.bulk_search_updates WHERE batch_id=?", (search_batch,)
+                )
         return count
 
     def relink_texture(self, texture_id: str, filename: str | Path, metadata: dict[str, Any]) -> dict[str, Any]:
@@ -9824,6 +9852,7 @@ class SQLiteCatalog:
         contributor_id: str | None,
         *,
         record_revision: bool = True,
+        search_batch: str | None = None,
     ) -> bool:
         allowed = {
             "description", "game", "game_serial", "executable_crc", "region", "revision",
@@ -10013,13 +10042,21 @@ class SQLiteCatalog:
             ((updated["id"], term) for term in terms),
         )
         if self.fts5_available:
-            connection.execute(
-                "DELETE FROM texture_search WHERE texture_id=?", (updated["id"],)
-            )
-            connection.execute(
-                "INSERT INTO texture_search(texture_id, content) VALUES (?, ?)",
-                (updated["id"], content),
-            )
+            if search_batch is None:
+                connection.execute(
+                    "DELETE FROM texture_search WHERE texture_id=?", (updated["id"],)
+                )
+                connection.execute(
+                    "INSERT INTO texture_search(texture_id, content) VALUES (?, ?)",
+                    (updated["id"], content),
+                )
+            else:
+                connection.execute(
+                    """INSERT INTO temp.bulk_search_updates(batch_id, texture_id, content)
+                       VALUES (?, ?, ?)
+                       ON CONFLICT(batch_id, texture_id) DO UPDATE SET content=excluded.content""",
+                    (search_batch, updated["id"], content),
+                )
 
         if not record_revision:
             return True
