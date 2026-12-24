@@ -203,6 +203,19 @@ def _path_is_within(path: Path, root: Path) -> bool:
         return False
 
 
+def _lexical_boundary(path: Path, real_root: Path) -> Path | None:
+    """Find the path's lexical root spelling while matching its resolved root."""
+    resolved = Path(os.path.realpath(path))
+    try:
+        relative = resolved.relative_to(real_root)
+    except ValueError:
+        return None
+    boundary = path
+    for _part in relative.parts:
+        boundary = boundary.parent
+    return boundary if Path(os.path.realpath(boundary)) == real_root else None
+
+
 def _reject_symlink_components(path: Path, boundary: Path) -> None:
     if not _path_is_within(path, boundary):
         raise OrganizationError("A path escapes its approved directory.")
@@ -422,18 +435,14 @@ def _approved_source(
     path: Path, roots: tuple[Path, ...], *, require_file: bool = True,
 ) -> Path:
     lexical = Path(os.path.abspath(path))
-    root_lexical = next(
-        (root for root in roots if _path_is_within(lexical, root)),
-        None,
-    )
-    if root_lexical is None:
+    resolved = Path(os.path.realpath(lexical))
+    root = next((root for root in roots if _path_is_within(resolved, root)), None)
+    if root is None:
         raise OrganizationError("A source file is outside the approved source directories.")
-    _reject_symlink_components(lexical, root_lexical)
-    resolved = Path(os.path.realpath(path))
-    if not _path_is_within(resolved, root_lexical):
+    lexical_root = _lexical_boundary(lexical, root)
+    if lexical_root is None:
         raise OrganizationError("A source file is outside the approved source directories.")
-    if path.is_symlink():
-        raise OrganizationError("Symbolic-link source files are not allowed.")
+    _reject_symlink_components(lexical, lexical_root)
     if require_file and not resolved.is_file():
         raise OrganizationError("A planned source file is no longer available.")
     return resolved
@@ -814,15 +823,19 @@ def recover_organization_operation(
     association_callback: Callable[[list[PlannedFile], str], None] | None = None,
 ) -> dict[str, Any]:
     """Recover an interrupted journal by completing a move or rolling back copies."""
-    path = Path(os.path.abspath(journal_path))
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    lexical_path = Path(os.path.abspath(journal_path))
+    payload = json.loads(lexical_path.read_text(encoding="utf-8"))
     if payload.get("version") != 1 or payload.get("state") == "complete":
         raise OrganizationError("This operation journal cannot be recovered.")
     root = _resolve_root(payload["destination_root"])
     journal_dir = root / ".texture-organization-operations"
-    if path.is_symlink() or not _path_is_within(Path(os.path.abspath(path)), journal_dir):
+    path = Path(os.path.realpath(lexical_path))
+    if not _path_is_within(path, journal_dir):
         raise OrganizationError("The operation journal is outside its destination directory.")
-    _reject_symlink_components(path, root)
+    lexical_root = _lexical_boundary(lexical_path, journal_dir)
+    if lexical_root is None:
+        raise OrganizationError("The operation journal is outside its destination directory.")
+    _reject_symlink_components(lexical_path, lexical_root)
     source_roots = tuple(
         _resolve_root(value) for value in payload.get("approved_source_roots", [])
     )

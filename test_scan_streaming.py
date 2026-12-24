@@ -109,7 +109,7 @@ class ScanGuiIntegrationTests(unittest.TestCase):
                 window._poll_scan_result()
                 finish_integration()
                 record = database.get_texture("documented")
-                self.assertEqual(record["path"], str(image))
+                self.assertTrue(Path(record["path"]).samefile(image))
                 self.assertEqual(record["file_sha256"], "a" * 64)
                 self.assertEqual(record["description"], "Manual documentation")
                 self.assertEqual(record["tags"], ["confirmed"])
