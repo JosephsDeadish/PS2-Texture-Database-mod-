@@ -21,11 +21,11 @@ class MonitoringGuiTests(unittest.TestCase):
             self.skipTest(f"Tk display is unavailable: {error}")
         self.root.withdraw()
         self.window = app.TextureDatabaseApp(self.root)
-        self.addCleanup(self.root.destroy)
-        self.addCleanup(self.window._directory_monitor.stop)
-        self.addCleanup(self.window._stop_thumbnail_workers)
-        self.addCleanup(self.window.sqlite_catalog.close)
         self.addCleanup(self.window._sqlite_working_directory.cleanup)
+        self.addCleanup(self.window.sqlite_catalog.close)
+        self.addCleanup(self.window._stop_thumbnail_workers)
+        self.addCleanup(self.window._directory_monitor.stop)
+        self.addCleanup(self.root.destroy)
 
     @staticmethod
     def png_bytes():
@@ -96,7 +96,7 @@ class MonitoringGuiTests(unittest.TestCase):
         self.assertEqual(record["tags"], ["confirmed"])
         versions = self.window.sqlite_catalog.file_versions("documented-target")
         self.assertTrue(any(
-            item["local_path"] == str(texture_path)
+            Path(item["local_path"]).resolve() == texture_path.resolve()
             and item["classification"] == "replacement" and item["available"]
             for item in versions
         ))

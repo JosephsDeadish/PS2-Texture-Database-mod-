@@ -290,7 +290,7 @@ class TextureCatalogTests(unittest.TestCase):
             with patch.object(app, "filedialog", dialogs), patch.object(app, "messagebox", messages):
                 window.open_database()
 
-            self.assertEqual(window.database_path, source.with_suffix(".ps2tdb"))
+            self.assertEqual(window.database_path, source.with_suffix(".ps2tdb").resolve())
             self.assertEqual(source.read_bytes(), original_bytes)
             self.assertEqual(source.with_suffix(".json.bak").read_bytes(), original_bytes)
             self.assertEqual(
@@ -1873,7 +1873,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             self.assertTrue(self.window._save_working_database(destination))
         self.assertFalse(self.window._sqlite_dirty)
         self.assertNotIn("Unsaved changes", self.window.status.get())
-        self.assertTrue(self.window.status.get().endswith(str(destination)))
+        self.assertTrue(self.window.status.get().endswith(str(destination.resolve())))
         self.assertEqual(self.root.title(), "PS2 Texture Database — metadata.ps2tdb")
         self.assertEqual(len(self.window._sqlite_undo_history), 1)
         with app.SQLiteCatalog(destination) as saved:
@@ -3673,7 +3673,9 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.window._encyclopedia_load_selected()
         if not self.window._gallery_entity_view:
             self.window._encyclopedia_toggle_gallery()
-        self.root.update()
+        self._pump_until(
+            lambda: self.window._encyclopedia_panes.sashpos(0) >= 240,
+        )
         self.window._gallery_cards[("entity", "Spyro-Body")]["canvas"].event_generate(
             "<Button-1>"
         )

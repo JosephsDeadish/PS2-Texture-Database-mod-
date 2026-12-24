@@ -543,18 +543,19 @@ class SQLiteCatalogTests(unittest.TestCase):
             self.assertIsNotNone(reopened.get_texture("unselected"))
 
     def test_scoped_export_protects_source_after_working_directory_changes(self):
-        relative = os.path.relpath(self.path)
-        with SQLiteCatalog(relative) as catalog:
-            catalog.import_records([self.record(id="selected")])
-            previous = os.getcwd()
-            try:
-                os.chdir(self.temporary.name)
+        previous = os.getcwd()
+        try:
+            os.chdir(self.path.parent)
+            relative = os.path.relpath(self.path)
+            with SQLiteCatalog(relative) as catalog:
+                catalog.import_records([self.record(id="selected")])
+                os.chdir(previous)
                 with patch.object(catalog, "backup_to") as backup:
                     with self.assertRaisesRegex(ValueError, "separate SQLite"):
                         catalog.export_subset(self.path, texture_ids=["selected"])
                     backup.assert_not_called()
-            finally:
-                os.chdir(previous)
+        finally:
+            os.chdir(previous)
 
     def test_manifest_export_rejects_source_path_and_filesystem_aliases(self):
         hardlink = Path(self.temporary.name) / "manifest-hardlink.json"
@@ -690,7 +691,7 @@ class SQLiteCatalogTests(unittest.TestCase):
 
             def checked_replace(source, target):
                 staged = Path(source)
-                self.assertEqual(staged.parent, destination.parent)
+                self.assertEqual(staged.parent.resolve(), destination.parent.resolve())
                 self.assertNotIn(b"private staged data", staged.read_bytes())
                 if os.name == "posix":
                     self.assertEqual(stat.S_IMODE(staged.stat().st_mode), 0o600)
@@ -1662,8 +1663,8 @@ class SQLiteCatalogTests(unittest.TestCase):
                           encoding="utf-8")
         original = source.read_bytes()
         destination, backup, count = migrate_legacy_catalog(source)
-        self.assertEqual(destination, source.with_suffix(".ps2tdb"))
-        self.assertEqual(backup, source.with_suffix(".json.bak"))
+        self.assertEqual(destination, source.with_suffix(".ps2tdb").resolve())
+        self.assertEqual(backup, source.with_suffix(".json.bak").resolve())
         self.assertEqual(source.read_bytes(), original)
         self.assertEqual(backup.read_bytes(), original)
         self.assertEqual(count, 1)

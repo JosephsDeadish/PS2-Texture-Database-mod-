@@ -287,7 +287,9 @@ class DetailScrollingTkTests(unittest.TestCase):
                   patch.object(app.messagebox, "showerror") as showerror):
                 self.window.open_database()
             showerror.assert_not_called()
-            self.assertEqual(self.window.database_path, source.with_suffix(".ps2tdb"))
+            self.assertEqual(
+                self.window.database_path, source.with_suffix(".ps2tdb").resolve(),
+            )
             self.assertTrue(source.exists())
             self.assertEqual(source.read_bytes(), original_bytes)
             self.assertEqual(source.with_suffix(".json.bak").read_bytes(), original_bytes)

@@ -51,11 +51,13 @@ class Pcsx2CoverTests(unittest.TestCase):
             ini_dir.mkdir(parents=True)
             config = ini_dir / "PCSX2.ini"
             config.write_text("[Folders]\nCovers = artwork\n", encoding="utf-8")
-            self.assertEqual(covers_directory_for_config(config), data_root / "artwork")
+            self.assertEqual(
+                covers_directory_for_config(config), (data_root / "artwork").resolve(),
+            )
 
             absolute = Path(temporary) / "custom covers"
             config.write_text(f"[Folders]\nCovers = {absolute}\n", encoding="utf-8")
-            self.assertEqual(covers_directory_for_config(config), absolute)
+            self.assertEqual(covers_directory_for_config(config), absolute.resolve())
 
     def test_detects_multiple_portable_config_roots(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -66,8 +68,8 @@ class Pcsx2CoverTests(unittest.TestCase):
                 config.write_text("[Folders]\nCovers = covers\n", encoding="utf-8")
             installations = discover_installations(roots)
             self.assertEqual(
-                {item.config_path for item in installations},
-                {root / "inis" / "PCSX2.ini" for root in roots},
+                {Path(item.config_path).resolve() for item in installations},
+                {(root / "inis" / "PCSX2.ini").resolve() for root in roots},
             )
 
     def test_recognizes_serial_format_variants_and_keeps_releases_distinct(self):

@@ -1735,6 +1735,7 @@ class TextureDatabaseApp:
         self._monitor_poll_after: str | None = None
         self._coverage_queries: list[dict[str, Any]] = []
         self._coverage_exports: list[dict[str, Any]] = []
+        self._sqlite_background_tasks: list[dict[str, Any]] = []
         self._organization_states: list[dict[str, Any]] = []
         self._integrity_task: dict[str, Any] | None = None
         self._recovery_roots_path = _title_mapping_config_path().with_name(
@@ -1827,17 +1828,63 @@ class TextureDatabaseApp:
     ) -> None:
         if directory is None:
             return
+        directory_path = Path(directory.name)
+        background_threads = [
+            task.get("thread")
+            for task in getattr(self, "_sqlite_background_tasks", ())
+            if _same_report_path(Path(task.get("filename", "")).parent, directory_path)
+            and isinstance(task.get("thread"), threading.Thread)
+            and task["thread"].is_alive()
+        ]
+        if background_threads:
+            def cleanup_after_readers() -> None:
+                for worker in background_threads:
+                    worker.join()
+                directory.cleanup()
+
+            threading.Thread(
+                target=cleanup_after_readers,
+                name="sqlite-workdir-cleanup",
+                daemon=False,
+            ).start()
+            return
         task = getattr(self, "_sqlite_query_task", None)
         if (
             task is not None
             and task["thread"].is_alive()
             and catalog is not None
-            and Path(task["filename"]).parent == Path(directory.name)
+            and _same_report_path(Path(task["filename"]).parent, directory_path)
         ):
             self._sqlite_retired_working_directories.append((task["thread"], directory))
             task.setdefault("cleanup_directories", []).append(directory)
         else:
             directory.cleanup()
+
+    def _stop_sqlite_background_tasks(
+        self, filename: str | Path | None = None, *, wait: bool = False,
+    ) -> None:
+        tasks = list(getattr(self, "_sqlite_background_tasks", ()))
+        threads: list[threading.Thread] = []
+        for task in tasks:
+            task_filename = task.get("filename")
+            if filename is not None and (
+                task_filename is None
+                or not _same_report_path(task_filename, filename)
+            ):
+                continue
+            task["closed"] = True
+            connection = task.get("connection")
+            if connection is not None:
+                try:
+                    connection.interrupt()
+                except sqlite3.Error:
+                    pass
+            thread = task.get("thread")
+            if isinstance(thread, threading.Thread) and thread.is_alive():
+                threads.append(thread)
+        if wait:
+            for thread in threads:
+                thread.join()
 
     def _schedule_sqlite_query_poll(self) -> None:
         if self._sqlite_query_poll_after is None and not self._sqlite_query_shutting_down:
@@ -2126,6 +2173,10 @@ class TextureDatabaseApp:
         if save_thread is not None and save_thread.is_alive():
             self._save_cancel.set()
             save_thread.join()
+        query_task = self._sqlite_query_task
+        query_thread = query_task.get("thread") if query_task is not None else None
+        if query_thread is not None and query_thread.is_alive():
+            query_thread.join()
         if self._monitor_poll_after:
             try:
                 self.root.after_cancel(self._monitor_poll_after)
@@ -2146,6 +2197,12 @@ class TextureDatabaseApp:
             self._recovery_detection_after = None
         for coverage_state in self._coverage_queries:
             coverage_state["closed"] = True
+            connection = coverage_state.get("connection")
+            if connection is not None:
+                try:
+                    connection.interrupt()
+                except sqlite3.Error:
+                    pass
             if coverage_state.get("poll_after") is not None:
                 try:
                     self.root.after_cancel(coverage_state["poll_after"])
@@ -2155,6 +2212,12 @@ class TextureDatabaseApp:
         self._coverage_queries.clear()
         for export_state in self._coverage_exports:
             export_state["closed"] = True
+            connection = export_state.get("connection")
+            if connection is not None:
+                try:
+                    connection.interrupt()
+                except sqlite3.Error:
+                    pass
             if export_state.get("after") is not None:
                 try:
                     self.root.after_cancel(export_state["after"])
@@ -2173,6 +2236,7 @@ class TextureDatabaseApp:
         capture_thread = self._monitor_capture_thread
         if capture_thread is not None and capture_thread.is_alive():
             capture_thread.join(1.0)
+        self._stop_sqlite_background_tasks(wait=True)
         try:
             pending_capture = self._monitor_capture_results.get_nowait()
             if pending_capture[0] is not None:
@@ -2198,15 +2262,11 @@ class TextureDatabaseApp:
         for filename in pending_reviews:
             self._remove_scan_review_database(filename)
         temporary = getattr(self, "_sqlite_working_directory", None)
-        query_task = self._sqlite_query_task
-        query_thread = query_task.get("thread") if query_task is not None else None
         self._defer_sqlite_directory_cleanup(temporary, database)
-        if query_thread is not None and query_thread.is_alive():
-            query_thread.join(0.25)
         workers = {worker for worker, _directory in self._sqlite_retired_working_directories}
         for worker in workers:
             if worker.is_alive() and worker is not query_thread:
-                worker.join(0.25)
+                worker.join()
         for worker, directory in self._sqlite_retired_working_directories:
             if not worker.is_alive():
                 directory.cleanup()
@@ -3034,6 +3094,8 @@ class TextureDatabaseApp:
         old_catalog = getattr(self, "sqlite_catalog", None)
         old_directory = getattr(self, "_sqlite_working_directory", None)
         self._cancel_sqlite_query()
+        if old_catalog is not None:
+            self._stop_sqlite_background_tasks(old_catalog.filename, wait=True)
         if old_catalog is not None:
             self._discard_sqlite_undo_history(old_catalog)
             old_catalog.close()
@@ -8123,7 +8185,8 @@ class TextureDatabaseApp:
         page = {
             "offset": 0, "total": 0, "records": [], "generation": 0,
             "query_pending": False, "query_results": queue.Queue(maxsize=1),
-            "poll_after": None, "closed": False,
+            "poll_after": None, "closed": False, "connection": None,
+            "thread": None, "filename": database.filename,
         }
         self._coverage_queries.append(page)
         row_ids: dict[str, str] = {}
@@ -8341,6 +8404,9 @@ class TextureDatabaseApp:
             def worker() -> None:
                 try:
                     with SQLiteCatalog(database.filename) as worker_catalog:
+                        page["connection"] = worker_catalog.connection
+                        if page["closed"]:
+                            raise InterruptedError("Coverage query was cancelled.")
                         records, total = worker_catalog.coverage_page(
                             limit=100, offset=offset, **filters,
                         )
@@ -8348,21 +8414,29 @@ class TextureDatabaseApp:
                     outcome = (generation, records, total, metrics, None)
                 except Exception as error:
                     outcome = (generation, [], 0, {}, error)
-                try:
-                    page["query_results"].put_nowait(outcome)
-                except queue.Full:
-                    try:
-                        page["query_results"].get_nowait()
-                    except queue.Empty:
-                        pass
+                finally:
+                    page["connection"] = None
+                    if page in self._sqlite_background_tasks:
+                        self._sqlite_background_tasks.remove(page)
+                if not page["closed"]:
                     try:
                         page["query_results"].put_nowait(outcome)
                     except queue.Full:
-                        pass
+                        try:
+                            page["query_results"].get_nowait()
+                        except queue.Empty:
+                            pass
+                        try:
+                            page["query_results"].put_nowait(outcome)
+                        except queue.Full:
+                            pass
 
-            threading.Thread(
+            thread = threading.Thread(
                 target=worker, name="texture-coverage-query", daemon=True,
-            ).start()
+            )
+            page["thread"] = thread
+            self._sqlite_background_tasks.append(page)
+            thread.start()
             schedule_coverage_poll()
 
         def change_page(delta: int) -> None:
@@ -8422,6 +8496,12 @@ class TextureDatabaseApp:
         search_var.trace_add("write", lambda *_args: None)
         def close_coverage() -> None:
             page["closed"] = True
+            connection = page.get("connection")
+            if connection is not None:
+                try:
+                    connection.interrupt()
+                except sqlite3.Error:
+                    pass
             if page in self._coverage_queries:
                 self._coverage_queries.remove(page)
             if page["poll_after"] is not None:
@@ -8448,6 +8528,7 @@ class TextureDatabaseApp:
         if selected_records is None:
             export_state: dict[str, Any] = {
                 "after": None, "closed": False, "result": queue.Queue(maxsize=1),
+                "connection": None, "thread": None, "filename": database.filename,
             }
             self._coverage_exports.append(export_state)
             self.status.set("Preparing metadata-only coverage export…")
@@ -8457,6 +8538,9 @@ class TextureDatabaseApp:
                 temporary_path: str | None = None
                 try:
                     catalog = SQLiteCatalog(database.filename, enable_fts=False)
+                    export_state["connection"] = catalog.connection
+                    if export_state["closed"]:
+                        raise InterruptedError("Coverage export was cancelled.")
                     metrics = catalog.coverage_summary(**filters)
                     rows, total = catalog.coverage_page(
                         limit=500, offset=0, **filters,
@@ -8506,11 +8590,14 @@ class TextureDatabaseApp:
                 finally:
                     if catalog is not None:
                         catalog.close()
+                    export_state["connection"] = None
                     if temporary_path is not None:
                         try:
                             os.unlink(temporary_path)
                         except OSError:
                             pass
+                    if export_state in self._sqlite_background_tasks:
+                        self._sqlite_background_tasks.remove(export_state)
 
             def poll_export() -> None:
                 export_state["after"] = None
@@ -8533,11 +8620,14 @@ class TextureDatabaseApp:
                         f"Exported metadata-only coverage report with {count} targets."
                     )
 
-            threading.Thread(
+            thread = threading.Thread(
                 target=export_worker,
                 name="coverage-export",
                 daemon=True,
-            ).start()
+            )
+            export_state["thread"] = thread
+            self._sqlite_background_tasks.append(export_state)
+            thread.start()
             export_state["after"] = _schedule_owned_callback(self.root, 100, poll_export)
             return
         try:
@@ -14179,7 +14269,8 @@ class TextureDatabaseApp:
             "recovery_required", "complete", "rolled_back",
         }
         for entry in self._recovery_roots:
-            if entry["database"] not in ("", current):
+            recorded_database = entry.get("database", "")
+            if recorded_database and not _same_report_path(recorded_database, current):
                 continue
             directory = Path(entry["root"]) / ".texture-organization-operations"
             try:

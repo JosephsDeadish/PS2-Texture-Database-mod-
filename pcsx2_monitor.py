@@ -264,15 +264,33 @@ class DirectoryMonitor:
                 current = self._walk(root)
             previous = self._snapshots.get(directory.root, {})
             previous_by_inode: dict[int, str] = {}
+            previous_by_signature: dict[tuple[int, int], list[str]] = {}
             for old_path, signature in previous.items():
                 if signature[3]:
                     previous_by_inode[signature[3]] = old_path
+                previous_by_signature.setdefault(
+                    (signature[0], signature[1]), []
+                ).append(old_path)
             old_paths = set(previous) - set(current)
             new_paths = set(current) - set(previous)
+            current_signature_counts: dict[tuple[int, int], int] = {}
+            for signature in current.values():
+                key = (signature[0], signature[1])
+                current_signature_counts[key] = current_signature_counts.get(key, 0) + 1
             renamed_from: dict[str, str] = {}
             for new_path in sorted(new_paths):
-                inode = current[new_path][3]
+                signature = current[new_path]
+                inode = signature[3]
                 old_path = previous_by_inode.get(inode) if inode else None
+                if old_path not in old_paths:
+                    signature_key = (signature[0], signature[1])
+                    candidates = previous_by_signature.get(signature_key, ())
+                    if (
+                        len(candidates) == 1
+                        and candidates[0] in old_paths
+                        and current_signature_counts.get(signature_key) == 1
+                    ):
+                        old_path = candidates[0]
                 if old_path in old_paths:
                     renamed_from[new_path] = old_path
 

@@ -540,7 +540,7 @@ organization.execute_organization_plan(
 
         def replace_before_final_check(path):
             nonlocal source_snapshots
-            if path == source:
+            if Path(path).resolve() == source.resolve():
                 source_snapshots += 1
                 if source_snapshots == 2:
                     replacement = self.sources / "replacement.png"
