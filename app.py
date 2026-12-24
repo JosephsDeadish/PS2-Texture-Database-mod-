@@ -5322,6 +5322,7 @@ class TextureDatabaseApp:
         panes = ttk.Panedwindow(window, orient="horizontal")
         panes.pack(fill="both", expand=True, padx=8, pady=(0, 8))
         self._encyclopedia_panes = panes
+        self._encyclopedia_results_split_initialized = False
         listing = ttk.Frame(panes, padding=6)
         right = ttk.Frame(panes, padding=6)
         panes.add(listing, weight=1)
@@ -5346,6 +5347,9 @@ class TextureDatabaseApp:
             style="Hint.TLabel",
         ).pack(side="right")
         panes.bind("<ButtonRelease-1>", self._encyclopedia_results_resized, add="+")
+        panes.bind(
+            "<Configure>", self._encyclopedia_results_configured, add="+",
+        )
         if not self._encyclopedia_results_visible:
             panes.forget(listing)
         else:
@@ -5365,7 +5369,7 @@ class TextureDatabaseApp:
             "Select an entity to edit it and browse its linked texture collection.",
         )
         entity_paging = ttk.Frame(listing)
-        entity_paging.pack(fill="x", pady=(6, 0))
+        entity_paging.pack(fill="x", before=self._encyclopedia_list, pady=(4, 0))
         ttk.Button(
             entity_paging, text="←", command=lambda: self._encyclopedia_search(page_delta=-1)
         ).pack(side="left")
@@ -5380,11 +5384,13 @@ class TextureDatabaseApp:
         summary = ttk.Frame(right)
         summary.pack(fill="x")
         self._encyclopedia_summary = tk.StringVar(value="Select an entity to explore.")
-        ttk.Label(summary, textvariable=self._encyclopedia_summary, wraplength=500).pack(
-            side="left", fill="x", expand=True
+        ttk.Label(summary, textvariable=self._encyclopedia_summary, wraplength=680).pack(
+            fill="x", expand=True
         )
+        summary_actions = ttk.Frame(summary)
+        summary_actions.pack(fill="x", pady=(3, 0))
         self._encyclopedia_edit_button = ttk.Button(
-            summary, text="Edit entity", command=self._encyclopedia_toggle_edit
+            summary_actions, text="Edit entity", command=self._encyclopedia_toggle_edit
         )
         self._encyclopedia_edit_button.pack(side="right")
         self._encyclopedia_editing = False
@@ -5535,9 +5541,17 @@ class TextureDatabaseApp:
         collection_frame.pack(fill="both", expand=True, pady=(8, 0))
         collection_toolbar = ttk.Frame(collection_frame)
         collection_toolbar.pack(fill="x")
+        collection_toolbar_filters = ttk.Frame(collection_toolbar)
+        collection_toolbar_filters.pack(fill="x")
+        collection_toolbar_navigation = ttk.Frame(collection_toolbar)
+        collection_toolbar_navigation.pack(fill="x", pady=(3, 0))
+        collection_toolbar_actions = ttk.Frame(collection_toolbar)
+        collection_toolbar_actions.pack(fill="x", pady=(3, 0))
+        collection_toolbar_classification = ttk.Frame(collection_toolbar)
+        collection_toolbar_classification.pack(fill="x", pady=(3, 0))
         self._encyclopedia_nested = tk.BooleanVar(value=False)
         nested_toggle = ttk.Checkbutton(
-            collection_toolbar, text="Include nested entities",
+            collection_toolbar_filters, text="Include nested entities",
             variable=self._encyclopedia_nested,
             command=lambda: self._encyclopedia_load_collection(reset=True),
         )
@@ -5547,7 +5561,7 @@ class TextureDatabaseApp:
         )
         self._encyclopedia_context = tk.StringVar(value="All uses")
         self._encyclopedia_context_picker = ttk.Combobox(
-            collection_toolbar, textvariable=self._encyclopedia_context,
+            collection_toolbar_filters, textvariable=self._encyclopedia_context,
             values=["All uses"], state="readonly", width=14,
         )
         self._encyclopedia_context_picker.pack(side="left", padx=(6, 0))
@@ -5558,7 +5572,7 @@ class TextureDatabaseApp:
             self._encyclopedia_context_picker, "Filter this collection by recorded usage, such as Interior or Exterior."
         )
         self._encyclopedia_collection_view_button = ttk.Button(
-            collection_toolbar,
+            collection_toolbar_navigation,
             text="Table view" if self._gallery_entity_view else "Gallery view",
             command=self._encyclopedia_toggle_gallery,
         )
@@ -5568,19 +5582,23 @@ class TextureDatabaseApp:
             "Switch linked textures between the table and thumbnail gallery.",
         )
         self._encyclopedia_collection_status = tk.StringVar(value="No entity selected")
-        ttk.Label(collection_toolbar, textvariable=self._encyclopedia_collection_status).pack(
-            side="left", padx=8
+        ttk.Label(
+            collection_toolbar_navigation, textvariable=self._encyclopedia_collection_status,
+        ).pack(
+            side="right", padx=(8, 0)
         )
         ttk.Button(
-            collection_toolbar, text="←", command=lambda: self._encyclopedia_collection_page(-1)
+            collection_toolbar_actions, text="Previous",
+            command=lambda: self._encyclopedia_collection_page(-1),
         ).pack(side="left")
         ttk.Button(
-            collection_toolbar, text="→", command=lambda: self._encyclopedia_collection_page(1)
+            collection_toolbar_actions, text="Next",
+            command=lambda: self._encyclopedia_collection_page(1),
         ).pack(side="left", padx=(4, 0))
         ttk.Button(
-            collection_toolbar, text="Classify selected texture",
+            collection_toolbar_classification, text="Classify selected texture",
             command=self._encyclopedia_classify_selected_texture,
-        ).pack(side="left", padx=(8, 0))
+        ).pack(side="left")
         collection_filters = ttk.Frame(collection_frame)
         collection_filters.pack(fill="x", pady=(5, 0))
         ttk.Label(collection_filters, text="Texture role").pack(side="left")
@@ -5705,6 +5723,8 @@ class TextureDatabaseApp:
         self._encyclopedia_clean_editor_state = self._encyclopedia_editor_state()
         if self._active_sqlite_catalog() is not None:
             self._encyclopedia_update_related_choices()
+        self.root.update_idletasks()
+        self._restore_entity_results_split()
 
     def _show_encyclopedia_workspace(self) -> None:
         self._workspace_overview.pack_forget()
@@ -5819,6 +5839,18 @@ class TextureDatabaseApp:
             panes.sashpos(0, position)
         except tk.TclError:
             return
+        self._encyclopedia_results_split_initialized = True
+
+    def _encyclopedia_results_configured(self, _event: Any = None) -> None:
+        panes = getattr(self, "_encyclopedia_panes", None)
+        if (
+            self._encyclopedia_results_split_initialized
+            or panes is None
+            or not self._encyclopedia_results_visible
+        ):
+            return
+        if panes.winfo_width() >= 400:
+            self._restore_entity_results_split()
 
     def _encyclopedia_results_resized(self, _event: Any = None) -> None:
         panes = getattr(self, "_encyclopedia_panes", None)

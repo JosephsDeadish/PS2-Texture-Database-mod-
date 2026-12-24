@@ -3458,14 +3458,13 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.window._gallery_cards[("entity", "Spyro-Body")]["canvas"].event_generate(
             "<Button-1>"
         )
-        time.sleep(0.1)
         self.root.update()
         self.assertEqual(len(self.window._encyclopedia_panes.panes()), 2)
+        self.window.detail_tabs.select(self.window.detail_edit_tab)
+        self._acceptance_screenshot("spyro-gallery-inspector")
         self.assertGreaterEqual(
             self.window._encyclopedia_panes.sashpos(0), 240,
         )
-        self.window.detail_tabs.select(self.window.detail_edit_tab)
-        self._acceptance_screenshot("spyro-gallery-inspector")
         collection = self.window._encyclopedia_collection
         self.assertEqual(len(collection.get_children()), 6)
         self.window._encyclopedia_role_filter.set("Eyes")
@@ -4444,7 +4443,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         status = next(
             widget for widget in dialog.winfo_children()[0].winfo_children()
             if isinstance(widget, app.ttk.Combobox)
-            and widget.grid_info().get("row") == 11
+            and widget.grid_info().get("row") == 12
         )
         self.assertEqual(status.get(), "unverified")
         dialog.destroy()
@@ -4475,7 +4474,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         status_picker = next(
             widget for widget in dialog.winfo_children()[0].winfo_children()
             if isinstance(widget, app.ttk.Combobox)
-            and widget.grid_info().get("row") == 11
+            and widget.grid_info().get("row") == 12
         )
         self.assertEqual(status_picker.get(), "unverified")
 
@@ -4488,22 +4487,22 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         category_picker = next(
             widget for widget in widgets
             if isinstance(widget, app.ttk.Combobox)
-            and widget.grid_info().get("row") == 6
+            and widget.grid_info().get("row") == 7
         )
         usage_picker = next(
             widget for widget in widgets
             if isinstance(widget, app.ttk.Combobox)
-            and widget.grid_info().get("row") == 10
+            and widget.grid_info().get("row") == 11
         )
         entity_picker = next(
             widget for widget in widgets
             if isinstance(widget, app.ttk.Combobox)
-            and widget.grid_info().get("row") == 7
+            and widget.grid_info().get("row") == 8
         )
         variant_picker = next(
             widget for widget in widgets
             if isinstance(widget, app.ttk.Combobox)
-            and widget.grid_info().get("row") == 8
+            and widget.grid_info().get("row") == 9
         )
         buttons = {
             widget.cget("text"): widget for widget in widgets
@@ -4521,8 +4520,8 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             and widget.cget("text") == "Create…"
         }
         with patch.object(app.simpledialog, "askstring", side_effect=["Buildings", "Farm"]):
-            create_buttons[6].invoke()
             create_buttons[7].invoke()
+            create_buttons[8].invoke()
         category_id = database.connection.execute(
             """SELECT id FROM categories
                WHERE name='Buildings' COLLATE NOCASE AND parent_id IS NULL"""
