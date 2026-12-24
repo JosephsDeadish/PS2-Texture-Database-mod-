@@ -1603,6 +1603,61 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             if child.winfo_class() == "TLabel"
         ]))
 
+    def test_game_library_filters_apply_before_pagination(self):
+        records = [
+            self.record(
+                id=f"library-filter-{index:02}",
+                game=f"Library Game {index:02}",
+                game_serial=f"SLUS-{30000 + index}",
+                description="Documented" if index == 29 else "",
+                related=[],
+            )
+            for index in range(30)
+        ]
+        self.window.sqlite_catalog.import_records(records)
+        self.window._universal_page_size = 5
+        self.window.open_game_library()
+        self.root.update()
+
+        self.assertEqual(len(self.window._game_library_rows), 30)
+        self.assertEqual(len(self.window._game_library_page_rows), 5)
+        self.assertEqual(
+            str(self.window._universal_next.cget("state")), "normal",
+        )
+
+        self.window._game_documentation_var.set("Fully documented")
+        self.window._change_game_documentation_filter()
+        self.root.update()
+        self.assertEqual(
+            [game["title"] for game in self.window._game_library_page_rows],
+            ["Library Game 29"],
+        )
+        self.assertEqual(
+            self.window._universal_page_status.get(),
+            "Games: 1 · Showing 1–1 in each category",
+        )
+
+        self.window._game_documentation_var.set("All games")
+        self.window._change_game_documentation_filter()
+        self.window._pcsx2_cover_directory = Path(self.temporary.name) / "covers"
+        self.window._game_library_missing_var.set(True)
+        with patch(
+            "app.find_cover",
+            side_effect=lambda _directory, title, *_args: (
+                None if title == "Library Game 29" else Path("cover.jpg")
+            ),
+        ):
+            self.window._toggle_game_library_missing_covers()
+        self.root.update()
+        self.assertEqual(
+            [game["title"] for game in self.window._game_library_page_rows],
+            ["Library Game 29"],
+        )
+        self.assertEqual(
+            self.window._universal_page_status.get(),
+            "Games: 1 · Showing 1–1 in each category",
+        )
+
     def test_game_overview_is_distinct_and_opens_release_scoped_views(self):
         self.window.sqlite_catalog.import_records([
             self.record(id="overview-release-texture", related=[]),
@@ -1614,7 +1669,10 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.root.update()
 
         self.assertTrue(self.window._game_overview_frame.winfo_ismapped())
-        self.assertFalse(self.window._encyclopedia_window.winfo_ismapped())
+        encyclopedia = getattr(self.window, "_encyclopedia_window", None)
+        self.assertTrue(
+            encyclopedia is None or not encyclopedia.winfo_ismapped()
+        )
         self.assertEqual(self.window._game_overview_title.get(), game["title"])
         self.assertIn("1 known catalog textures", self.window._game_overview_summary.get())
         self.window._overview_open_textures()

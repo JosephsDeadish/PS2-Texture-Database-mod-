@@ -1570,6 +1570,9 @@ class TextureDatabaseApp:
         self._cover_card_images: dict[str, Any] = {}
         self._cover_card_labels: dict[str, Any] = {}
         self._cover_card_signatures: dict[str, tuple[Any, ...] | None] = {}
+        self._game_library_rows: list[dict[str, Any]] = []
+        self._game_library_filtered_rows: list[dict[str, Any]] = []
+        self._game_library_page_rows: list[dict[str, Any]] = []
         try:
             cover_size = int(self._workspace_preferences.get("game_cover_size", 144))
         except (TypeError, ValueError):
@@ -4974,9 +4977,24 @@ class TextureDatabaseApp:
         self._universal_result_rows.clear()
         self._universal_results.delete(*self._universal_results.get_children())
         if game_library:
+            game_results = results.get("Games", {"items": [], "total": 0})
+            all_games: list[dict[str, Any]] = []
+            batch_size = max(100, self._universal_page_size)
+            for offset in range(0, game_results["total"], batch_size):
+                page = database.universal_search(
+                    self.universal_search_var.get(),
+                    result_type="Games",
+                    game_identity=game_identity,
+                    release_id=release_id,
+                    limit=batch_size,
+                    offset=offset,
+                )
+                all_games.extend(page["Games"]["items"])
             self._universal_results.pack_forget()
             self._universal_results_scrollbar.pack_forget()
-            self._render_game_library_cards(results.get("Games", {}).get("items", []))
+            self._render_game_library_cards(all_games)
+            game_results["items"] = self._game_library_page_rows
+            game_results["total"] = len(self._game_library_filtered_rows)
             self._game_library_frame.pack(
                 fill="both", expand=True, before=self._universal_previous.master,
             )
@@ -5086,26 +5104,31 @@ class TextureDatabaseApp:
         card_width = max(190, self._cover_size + 78)
         columns = max(1, min(6, width // card_width))
         database = self._active_sqlite_catalog()
-        if database is not None and games:
-            ids = [str(game["id"]) for game in games]
-            placeholders = ",".join("?" for _ in ids)
-            rows = database.connection.execute(
-                f"""SELECT t.game_id,
-                       COUNT(*) AS known_texture_count,
-                       SUM(CASE WHEN catalog_file_available(t.local_path)
-                                THEN 1 ELSE 0 END) AS local_texture_count,
-                           SUM(CASE WHEN TRIM(t.description)!=''
-                                 OR COALESCE(json_extract(t.metadata_json,'$.display_name'),'')!=''
-                                 OR EXISTS(SELECT 1 FROM texture_categories tc
-                                           WHERE tc.texture_id=t.id)
-                                 OR EXISTS(SELECT 1 FROM texture_entity_associations a
-                                           WHERE a.texture_id=t.id)
-                                    THEN 1 ELSE 0 END) AS documented_count
-                    FROM textures t WHERE t.game_id IN ({placeholders})
-                    GROUP BY t.game_id""",
-                ids,
-            ).fetchall()
-            counts = {row["game_id"]: row for row in rows}
+        if database is not None and any(
+            "documented_count" not in game for game in games
+        ):
+            counts: dict[str, Any] = {}
+            game_ids = [str(game["id"]) for game in games]
+            for start in range(0, len(game_ids), 500):
+                batch = game_ids[start:start + 500]
+                placeholders = ",".join("?" for _ in batch)
+                rows = database.connection.execute(
+                    f"""SELECT t.game_id,
+                           COUNT(*) AS known_texture_count,
+                           SUM(CASE WHEN catalog_file_available(t.local_path)
+                                    THEN 1 ELSE 0 END) AS local_texture_count,
+                               SUM(CASE WHEN TRIM(t.description)!=''
+                                     OR COALESCE(json_extract(t.metadata_json,'$.display_name'),'')!=''
+                                     OR EXISTS(SELECT 1 FROM texture_categories tc
+                                               WHERE tc.texture_id=t.id)
+                                     OR EXISTS(SELECT 1 FROM texture_entity_associations a
+                                               WHERE a.texture_id=t.id)
+                                        THEN 1 ELSE 0 END) AS documented_count
+                        FROM textures t WHERE t.game_id IN ({placeholders})
+                        GROUP BY t.game_id""",
+                    batch,
+                ).fetchall()
+                counts.update({row["game_id"]: row for row in rows})
             for game in games:
                 aggregate = counts.get(game["id"])
                 game["documented_count"] = (
@@ -5141,6 +5164,10 @@ class TextureDatabaseApp:
             str(game.get("title", "")).casefold(),
             str(game["id"]),
         ))
+        self._game_library_filtered_rows = games
+        page_start = self._universal_page * self._universal_page_size
+        games = games[page_start:page_start + self._universal_page_size]
+        self._game_library_page_rows = games
         visible_ids = {str(game["id"]) for game in games}
         for game_id in tuple(self._cover_card_signatures):
             if game_id not in visible_ids:
@@ -5445,7 +5472,7 @@ class TextureDatabaseApp:
     def _toggle_game_library_missing_covers(self) -> None:
         self._game_library_missing_covers = self._game_library_missing_var.get()
         self._save_workspace_preferences()
-        self._render_game_library_cards(self._game_library_rows)
+        self.run_universal_search(reset=True, game_library=True)
 
     def _change_game_documentation_filter(self, _event: Any = None) -> None:
         selected = self._game_documentation_var.get()
@@ -5456,7 +5483,7 @@ class TextureDatabaseApp:
             return
         self._game_documentation_filter = selected
         self._save_workspace_preferences()
-        self._render_game_library_cards(self._game_library_rows)
+        self.run_universal_search(reset=True, game_library=True)
 
     def _open_selected_game_library_row(self) -> None:
         selected = self._game_library_table.selection()
@@ -6249,19 +6276,23 @@ class TextureDatabaseApp:
             return
         if reset:
             self._universal_page = 0
+        search_options = (
+            {"game_id": self._collection_game_id}
+            if self._collection_game_id is not None else {}
+        )
         choices, total = database.search_collections(
             self._collection_search_var.get(),
-            game_id=self._collection_game_id,
             limit=self._universal_page_size,
             offset=self._universal_page * self._universal_page_size,
+            **search_options,
         )
         if not choices and total and self._universal_page:
             self._universal_page = (total - 1) // self._universal_page_size
             choices, total = database.search_collections(
                 self._collection_search_var.get(),
-                game_id=self._collection_game_id,
                 limit=self._universal_page_size,
                 offset=self._universal_page * self._universal_page_size,
+                **search_options,
             )
         self._universal_browse_title.set("Collections · virtual texture folders")
         self._universal_results.delete(*self._universal_results.get_children())
