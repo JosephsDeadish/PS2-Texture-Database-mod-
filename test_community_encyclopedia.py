@@ -1,5 +1,6 @@
 from contextlib import contextmanager
 import hashlib
+import os
 import tkinter as tk
 from tkinter import ttk
 import unittest
@@ -819,6 +820,18 @@ class EncyclopediaMergeGuiEndToEndTests(unittest.TestCase):
                             f"{chooser.cget('values')}"
                         )
                     chooser.set(keep_choice)
+                    screenshot_directory = os.environ.get(
+                        "PS2TDB_ACCEPTANCE_SCREENSHOTS"
+                    )
+                    if screenshot_directory:
+                        from PIL import ImageGrab
+
+                        root.update()
+                        with ImageGrab.grab() as screenshot:
+                            screenshot.save(
+                                Path(screenshot_directory)
+                                / "community-merge-review.png"
+                            )
                     apply_button = next(
                         button for label, button in buttons.items()
                         if label.startswith("Apply choice")

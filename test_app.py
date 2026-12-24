@@ -3694,6 +3694,17 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.window._encyclopedia_open_entity(entities["Tor's House"])
         self.assertEqual(self.window._encyclopedia_search_var.get(), "Tor's House")
         self.assertTrue(self.window._encyclopedia_list.curselection())
+        self.window._encyclopedia_context.set("Interior")
+        self.window._encyclopedia_load_collection(reset=True)
+        self.assertEqual(
+            set(collection.get_children()),
+            {"Tor's House-Walls", "Tor's House-Windows", "Tor's House-Furniture"},
+        )
+        self.root.update()
+        self.window._gallery_cards[("entity", "Tor's House-Walls")]["canvas"].event_generate(
+            "<Button-1>"
+        )
+        self._acceptance_screenshot("house-interior")
         self.window._encyclopedia_context.set("Exterior")
         self.window._encyclopedia_load_collection(reset=True)
         self.assertEqual(
