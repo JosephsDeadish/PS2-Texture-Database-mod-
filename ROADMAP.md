@@ -10,6 +10,9 @@ separately.
 - The full 553-test unittest suite passed on Linux under Xvfb using system
   Tkinter and the repository's pinned Pillow dependency in an isolated
   environment.
+- The full 553-test suite was rerun on the current checkout under Xvfb after
+  restoring the local Tk/Pillow environment; all tests passed, including the
+  GUI tests, with no resource warnings or Tk callback errors.
 - Game-library searches, documentation coverage filters, favorites, and page
   selection now use SQLite aggregation and pagination rather than loading the
   full game catalog into Python. Missing-cover filtering walks matching
@@ -29,6 +32,21 @@ separately.
   Compilation and `git diff --check` also passed for the current change.
 - GitHub Actions run 51642519806 passed Linux tests and produced a Linux
   package artifact; the packaged executable has not yet been smoke-tested.
+- Populated Linux screenshots have been captured and uploaded for the game
+  library, game overview, Spyro entity browsing, texture inspection,
+  Tor's House interior/exterior, Tor's Farm nested collections, batch
+  documentation, and community merge review. These show synthetic fixtures,
+  not production game documentation:
+  [game library](https://github.com/user-attachments/assets/3c470247-3518-4215-9cdb-c93d68bb0007),
+  [game overview](https://github.com/user-attachments/assets/14f55d60-7c4e-4ff8-8cf1-842d68d61292),
+  [Spyro entity page](https://github.com/user-attachments/assets/9baa8c72-a304-4064-a36b-7c263ae877f0),
+  [texture inspector](https://github.com/user-attachments/assets/dbb5b1ac-3113-449c-980c-fee02079c159),
+  [Tor's House interior](https://github.com/user-attachments/assets/1b63ffce-4997-4b6b-97d9-7a9d4c8c1bda),
+  [Tor's House exterior](https://github.com/user-attachments/assets/361ab9c7-dbd4-431f-8e34-b93421179d31),
+  [Tor's Farm nested collections](https://github.com/user-attachments/assets/41689b40-9011-40dc-a9a4-3035c7bf36c6),
+  [texture browser](https://github.com/user-attachments/assets/76de1885-bd62-459d-b632-f4b638a481f9),
+  [batch documentation](https://github.com/user-attachments/assets/f90fc646-1fc0-4fc3-9e0d-2de4ec144e83),
+  [community merge review](https://github.com/user-attachments/assets/a08fb4a6-5852-4d74-8efb-0e6ebe8b98ac).
 
 ## Implemented but not fully verified
 
@@ -90,13 +108,20 @@ separately.
   builds are unsigned and may trigger operating-system first-run warnings.
 - A passing source test suite does not establish successful cross-platform
   packaging or packaged application behavior.
-- GitHub Actions run 51642519806 still fails Windows tests (13 failures and 5
-  errors), including short-path comparisons and platform-sensitive GUI,
-  monitoring, image-fingerprint, and recovery cases; Windows packaging is
-  skipped. The macOS test process terminates with SIGBUS during
-  `test_external_change_during_save_is_not_overwritten`, so macOS packaging is
-  also skipped. Linux test/build/package steps pass, but packaged behavior
-  remains unverified.
+- GitHub Actions run 51649848852 passes Linux tests and creates a Linux
+  artifact, but the Windows test job still fails (13 failures and 5 errors),
+  including path spelling, GUI lifecycle, monitoring, image-fingerprint,
+  recovery, and filesystem timing cases. The macOS test process terminates
+  with SIGBUS during `test_database_switch_cancels_worker_and_discards_old_catalog_results`;
+  an earlier run crashed in a different SQLite save test. Neither native
+  crash has a stack trace that identifies a repository-level cause.
+- The Windows and macOS build steps were skipped in run 51649848852 because
+  the workflow stopped those jobs after test failures. The workflow now keeps
+  packaging and artifact upload independent of the test result while retaining
+  a failing overall status; a run for the updated workflow is still required.
+- The Linux artifact from run 51649848852 has not yet been smoke-tested.
+  Windows packaged create/open/browse/edit/save/reopen validation remains
+  required; no release-readiness claim is supported.
 
 ## Future enhancements
 

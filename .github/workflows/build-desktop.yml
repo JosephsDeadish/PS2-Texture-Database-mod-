@@ -58,27 +58,32 @@ jobs:
         run: python -m unittest -v
 
       - name: Build standalone Windows application
-        if: runner.os == 'Windows'
+        if: always() && !cancelled() && runner.os == 'Windows'
+        id: build-windows
         run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name PS2TextureDatabase --icon=assets/panda-icon.ico --add-data "assets/panda-icon.png;assets" --add-data "assets/ps2-serials.csv;assets" app.py
 
       - name: Build standalone macOS application
-        if: runner.os == 'macOS'
+        if: always() && !cancelled() && runner.os == 'macOS'
+        id: build-macos
         run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name PS2TextureDatabase --icon=assets/panda-icon.icns --add-data "assets/panda-icon.png:assets" --add-data "assets/ps2-serials.csv:assets" app.py
 
       - name: Build standalone Linux application
-        if: runner.os == 'Linux'
+        if: always() && !cancelled() && runner.os == 'Linux'
+        id: build-linux
         run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name PS2TextureDatabase --add-data "assets/panda-icon.png:assets" --add-data "assets/ps2-serials.csv:assets" app.py
 
       - name: Package Linux application
-        if: runner.os == 'Linux'
+        if: always() && !cancelled() && runner.os == 'Linux' && steps.build-linux.outcome == 'success'
+        id: package-linux
         run: tar -czf ps2-texture-database-linux.tar.gz -C dist PS2TextureDatabase
 
       - name: Package macOS application
-        if: runner.os == 'macOS'
+        if: always() && !cancelled() && runner.os == 'macOS' && steps.build-macos.outcome == 'success'
+        id: package-macos
         run: ditto -c -k --sequesterRsrc --keepParent dist/PS2TextureDatabase.app ps2-texture-database-macos.zip
 
       - name: Upload Windows application
-        if: runner.os == 'Windows'
+        if: always() && !cancelled() && runner.os == 'Windows' && steps.build-windows.outcome == 'success'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ps2-texture-database-windows
@@ -87,7 +92,7 @@ jobs:
           retention-days: 90
 
       - name: Upload Linux application
-        if: runner.os == 'Linux'
+        if: always() && !cancelled() && runner.os == 'Linux' && steps.package-linux.outcome == 'success'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ps2-texture-database-linux
@@ -96,7 +101,7 @@ jobs:
           retention-days: 90
 
       - name: Upload macOS application
-        if: runner.os == 'macOS'
+        if: always() && !cancelled() && runner.os == 'macOS' && steps.package-macos.outcome == 'success'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ps2-texture-database-macos
