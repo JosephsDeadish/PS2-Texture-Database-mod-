@@ -3098,6 +3098,7 @@ class TextureDatabaseApp:
             command=self.open_quick_documentation,
         )
         self.quick_document_button.pack(side="left", padx=(12, 0))
+        self.quick_document_button.state(["disabled"])
         self._attach_tooltip(
             self.quick_document_button,
             "Document the selected texture(s): name, description, categories, entities, roles, tags and folders. Ctrl+D.",
@@ -3455,9 +3456,11 @@ class TextureDatabaseApp:
             selection_tools, text="Select all matching", command=self.select_all_matching
         ).pack(side="left", padx=4)
         ttk.Button(selection_tools, text="Clear selection", command=self.clear_bulk_selection).pack(side="left")
-        ttk.Button(selection_tools, text="Bulk edit…", command=self.bulk_edit_selected).pack(
-            side="left", padx=4
+        self.bulk_edit_button = ttk.Button(
+            selection_tools, text="Bulk edit…", command=self.bulk_edit_selected,
         )
+        self.bulk_edit_button.pack(side="left", padx=4)
+        self.bulk_edit_button.state(["disabled"])
         self.selection_status = tk.StringVar(value="0 selected")
         ttk.Label(selection_tools, textvariable=self.selection_status).pack(side="right")
         self._attach_tooltip(
@@ -3516,9 +3519,18 @@ class TextureDatabaseApp:
             for name in (
                 "game", "game_serial", "display_name", "description", "tags",
                 "folder", "alpha_behavior", "category", "entity", "role",
-                "usage_context", "confirmation_status",
+                "usage_context", "confirmation_status", "variant",
             )
         }
+        self._detail_loading = False
+        self._detail_saved_category = ""
+        self._detail_saved_entity = ""
+        self._detail_saved_role = "Unspecified"
+        self._detail_saved_usage = ""
+        for name in ("category", "entity", "role", "usage_context"):
+            self.detail_vars[name].trace_add(
+                "write", self._detail_classification_changed,
+            )
         self.reference_vars = {
             name: tk.StringVar()
             for name in ("filename", "texture_stem", "sha256", "source_kind", "serial_candidates",
@@ -3580,6 +3592,11 @@ class TextureDatabaseApp:
             self.detail_edit_tab, text="Texture documentation", padding=8,
         )
         documentation.pack(fill="x", pady=(0, 8))
+        ttk.Label(
+            documentation,
+            text="New classifications start unverified. Blank category/entity values preserve existing links.",
+            style="Hint.TLabel", wraplength=320, justify="left",
+        ).pack(anchor="w", pady=(0, 6))
         for name, label in (
             ("display_name", "Display name"),
             ("description", "Description"),
@@ -3636,9 +3653,6 @@ class TextureDatabaseApp:
         )
         self.detail_entity_picker.pack(side="left", fill="x", expand=True)
         self.detail_entity_picker.bind("<KeyRelease>", self._search_detail_entities)
-        self.detail_entity_picker.bind(
-            "<<ComboboxSelected>>", self._search_detail_entities,
-        )
         entity_types = database.entity_types() if database is not None else []
         self.detail_entity_type_picker = ttk.Combobox(
             entity_row, textvariable=self.detail_entity_type,
@@ -3650,12 +3664,53 @@ class TextureDatabaseApp:
             entity_row, text="Create…",
             command=self._create_detail_entity,
         ).pack(side="left", padx=(5, 0))
+        ttk.Label(documentation, text="Variant of (optional)").pack(anchor="w")
+        self.detail_variant_picker = ttk.Combobox(
+            documentation, textvariable=self.detail_vars["variant"],
+        )
+        self.detail_variant_picker.pack(fill="x", pady=(2, 6))
+        self.detail_variant_picker.bind("<KeyRelease>", self._search_detail_variants)
         self._set_detail_category_choices(self._detail_category_choices)
         self._set_detail_entity_choices(self._detail_entity_choices)
+        self._detail_variant_labels: dict[str, str] = {}
+        self._set_detail_variant_choices(
+            database.search(limit=30) if database is not None else []
+        )
+        ttk.Label(documentation, text="Existing classifications").pack(anchor="w")
+        self.detail_associations = ttk.Treeview(
+            documentation, columns=("kind", "name", "details"),
+            show="headings", height=3, selectmode="extended",
+        )
+        for column, heading, width in (
+            ("kind", "Type", 60), ("name", "Name", 120), ("details", "Role / context", 120),
+        ):
+            self.detail_associations.heading(column, text=heading)
+            self.detail_associations.column(column, width=width, minwidth=45)
+        self.detail_associations.pack(fill="x", pady=(2, 4))
+        self.detail_associations.bind(
+            "<<TreeviewSelect>>", self._detail_association_selection_changed,
+        )
+        self._detail_association_items: dict[str, tuple[str, str]] = {}
+        self.remove_detail_associations_button = ttk.Button(
+            documentation, text="Remove selected association(s)",
+            command=self._remove_detail_associations,
+        )
+        self.remove_detail_associations_button.pack(anchor="w", pady=(0, 6))
+        self.remove_detail_associations_button.state(["disabled"])
 
+        recent_roles = self._detail_recent_values.get("role", [])
+        role_names = list(dict.fromkeys(
+            ["Unspecified", *recent_roles,
+             *([item["name"] for item in database.texture_roles()]
+               if database is not None else [])]
+        ))
+        recent_usages = self._detail_recent_values.get("usage", [])
+        usage_values = list(dict.fromkeys([
+            *recent_usages, "", "Interior", "Exterior", "Character", "Environment",
+        ]))
         for name, label, values in (
-            ("role", "Texture role", ("Unspecified",)),
-            ("usage_context", "Usage context", ("", "Interior", "Exterior", "Character", "Environment")),
+            ("role", "Texture role", role_names),
+            ("usage_context", "Usage context", usage_values),
             ("confirmation_status", "Documentation status", ("unverified", "suggested", "confirmed")),
         ):
             ttk.Label(documentation, text=label).pack(anchor="w")
@@ -3674,18 +3729,27 @@ class TextureDatabaseApp:
             command=self.save_details,
         )
         self.save_detail_button.pack(side="left")
-        ttk.Button(
+        self.save_detail_next_button = ttk.Button(
             documentation_actions, text="Save and next →",
             command=self._save_detail_and_next,
-        ).pack(side="left", padx=5)
-        ttk.Button(
+        )
+        self.save_detail_next_button.pack(side="left", padx=5)
+        self.discard_detail_button = ttk.Button(
             documentation_actions, text="Discard changes",
             command=self._discard_detail_draft,
-        ).pack(side="left")
-        ttk.Button(
+        )
+        self.discard_detail_button.pack(side="left")
+        self.more_documentation_button = ttk.Button(
             documentation_actions, text="More fields / batch…",
             command=self.open_quick_documentation,
-        ).pack(side="right")
+        )
+        self.more_documentation_button.pack(side="right")
+        self._detail_action_buttons = (
+            self.save_detail_button, self.save_detail_next_button,
+            self.discard_detail_button, self.more_documentation_button,
+        )
+        for button in self._detail_action_buttons:
+            button.state(["disabled"])
 
         ttk.Label(
             self.detail_advanced_tab, text="Quick folder assignment",
@@ -3774,6 +3838,7 @@ class TextureDatabaseApp:
             command=self.remove_texture,
         )
         self.remove_texture_button.pack(anchor="w", pady=(8, 0))
+        self.remove_texture_button.state(["disabled"])
         self._bind_detail_scrolling(self.detail_canvas)
 
         self._texture_workspace_widgets = (searchbar, filters, pane)
@@ -9554,11 +9619,128 @@ class TextureDatabaseApp:
               (
                   "game", "game_serial", "display_name", "description", "tags",
                   "folder", "alpha_behavior", "category", "entity", "role",
-                  "usage_context", "confirmation_status",
+                  "usage_context", "confirmation_status", "variant",
               )
               if name in values),
             self.alpha_notes_text.get("1.0", "end-1c"),
         )
+
+    def _detail_classification_changed(self, *_args: Any) -> None:
+        if getattr(self, "_detail_loading", False) or not getattr(self, "_detail_id", None):
+            return
+        changed = (
+            self.detail_vars["category"].get() != self._detail_saved_category
+            or self.detail_vars["entity"].get() != self._detail_saved_entity
+            or self.detail_vars["role"].get() != self._detail_saved_role
+            or self.detail_vars["usage_context"].get() != self._detail_saved_usage
+        )
+        if changed:
+            self.detail_vars["confirmation_status"].set("unverified")
+
+    def _set_detail_action_state(self, enabled: bool) -> None:
+        for button in getattr(self, "_detail_action_buttons", ()):
+            button.state(["!disabled"] if enabled else ["disabled"])
+        remove_button = getattr(self, "remove_texture_button", None)
+        if remove_button is not None:
+            remove_button.state(["!disabled"] if enabled else ["disabled"])
+        association_button = getattr(
+            self, "remove_detail_associations_button", None
+        )
+        if association_button is not None and not enabled:
+            association_button.state(["disabled"])
+        if enabled and self._active_sqlite_catalog() is None:
+            self.more_documentation_button.state(["disabled"])
+
+    def _refresh_detail_association_rows(
+        self,
+        texture_id: str,
+        categories: Iterable[dict[str, Any]],
+        associations: Iterable[dict[str, Any]],
+    ) -> None:
+        for item_id in self.detail_associations.get_children():
+            self.detail_associations.delete(item_id)
+        self._detail_association_items.clear()
+        category_names = []
+        entity_labels = []
+        for index, category in enumerate(categories):
+            name = (
+                f"{category['parent_name']} / {category['name']}"
+                if category.get("parent_name") else category["name"]
+            )
+            item_id = f"category-{index}"
+            self.detail_associations.insert(
+                "", "end", iid=item_id,
+                values=("Category", name, category["confirmation_status"]),
+            )
+            self._detail_association_items[item_id] = ("category", category["id"])
+            category_names.append(name)
+        for index, association in enumerate(associations):
+            details = association["role"]
+            if association["usage_context"]:
+                details += f" · {association['usage_context']}"
+            details += f" · {association['confirmation_status']}"
+            item_id = f"entity-{index}"
+            self.detail_associations.insert(
+                "", "end", iid=item_id,
+                values=(
+                    association["entity_type"], association["name"], details,
+                ),
+            )
+            self._detail_association_items[item_id] = (
+                "entity", association["association_id"],
+            )
+            entity_labels.append(
+                f"{association['name']} ({association['entity_type']}) · "
+                f"{association['role']}"
+                + (
+                    f" · {association['usage_context']}"
+                    if association["usage_context"] else ""
+                )
+            )
+        self._detail_classification.set(
+            f"Categories: {', '.join(category_names) or 'none'}\n"
+            f"Entity uses: {'; '.join(entity_labels) or 'none'}"
+        )
+        self.remove_detail_associations_button.state(["disabled"])
+
+    def _detail_association_selection_changed(self, _event: Any = None) -> None:
+        button = getattr(self, "remove_detail_associations_button", None)
+        if button is None:
+            return
+        if getattr(self, "_detail_id", None) and self.detail_associations.selection():
+            button.state(["!disabled"])
+        else:
+            button.state(["disabled"])
+
+    def _remove_detail_associations(self) -> None:
+        database = self._active_sqlite_catalog()
+        texture_id = getattr(self, "_detail_id", None)
+        selected = [
+            self._detail_association_items[item_id]
+            for item_id in self.detail_associations.selection()
+            if item_id in self._detail_association_items
+        ]
+        if database is None or texture_id is None or not selected:
+            return
+        if not self._confirm_detail_draft():
+            return
+        token = database.create_documentation_undo_capture((texture_id,))
+        try:
+            with database.transaction():
+                for kind, identifier in selected:
+                    if kind == "category":
+                        database.remove_texture_category(texture_id, identifier)
+                    else:
+                        database.remove_texture_entity_association(identifier)
+        except (ValueError, sqlite3.Error) as error:
+            database.discard_documentation_undo_capture(token)
+            messagebox.showerror(
+                "Could not remove classifications", str(error), parent=self.root,
+            )
+            return
+        self._push_sqlite_documentation_delta(token)
+        self._detail_id = None
+        self.on_select()
 
     def _set_detail_category_choices(
         self, choices: Iterable[dict[str, Any]], query: str = "",
@@ -9620,6 +9802,32 @@ class TextureDatabaseApp:
         query = self.detail_vars["entity"].get().strip()
         choices, _count = database.search_entities(query, limit=30)
         self._set_detail_entity_choices(choices)
+
+    def _set_detail_variant_choices(
+        self, choices: Iterable[dict[str, Any]],
+    ) -> None:
+        self._detail_variant_labels.clear()
+        labels = []
+        for item in choices:
+            if item["id"] == getattr(self, "_detail_id", None):
+                continue
+            label = (
+                f"{_texture_display_title(item)} · {item['file_name']} · "
+                f"{item['game']} [{item['id'][:6]}]"
+            )
+            if label in self._detail_variant_labels:
+                label = f"{label} [{item['id']}]"
+            self._detail_variant_labels[label] = item["id"]
+            labels.append(label)
+        self.detail_variant_picker.configure(values=labels)
+
+    def _search_detail_variants(self, _event: Any = None) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            return
+        query = self.detail_vars["variant"].get().strip()
+        choices = database.search(query, limit=30) if query else database.search(limit=30)
+        self._set_detail_variant_choices(choices)
 
     def _create_detail_category(self) -> None:
         database = self._active_sqlite_catalog()
@@ -9880,6 +10088,7 @@ class TextureDatabaseApp:
         if entry["id"] == self._detail_id:
             return
         self._detail_id = entry["id"]
+        self._detail_loading = True
         self.path_label.configure(text=entry["path"])
         available = TextureCatalog.file_available(entry)
         self.file_status.configure(
@@ -9912,14 +10121,39 @@ class TextureDatabaseApp:
                         self._detail_entity_choices.append(entity)
                         entity_ids.add(entity["id"])
             self._set_detail_entity_choices(self._detail_entity_choices)
-            category_rows = list(database.connection.execute(
-                """SELECT c.id,c.name,c.parent_id,p.name AS parent_name
+            self._set_detail_variant_choices(database.search(limit=30))
+            variant_row = database.connection.execute(
+                """SELECT target_texture_id FROM texture_relationships
+                   WHERE source_texture_id=? AND relation_type='variant_of'
+                   ORDER BY target_texture_id LIMIT 1""",
+                (entry["id"],),
+            ).fetchone()
+            if variant_row is not None:
+                variant_target = database.get_texture(variant_row["target_texture_id"])
+                if variant_target is not None:
+                    if variant_target["id"] not in self._detail_variant_labels.values():
+                        self._set_detail_variant_choices(
+                            [*database.search(limit=30), variant_target]
+                        )
+                    self.detail_vars["variant"].set(next(
+                        (
+                            label for label, texture_id
+                            in self._detail_variant_labels.items()
+                            if texture_id == variant_target["id"]
+                        ),
+                        "",
+                    ))
+            else:
+                self.detail_vars["variant"].set("")
+            category_rows = [dict(row) for row in database.connection.execute(
+                """SELECT c.id,c.name,c.parent_id,p.name AS parent_name,
+                          tc.confirmation_status
                    FROM texture_categories tc
                    JOIN categories c ON c.id=tc.category_id
                    LEFT JOIN categories p ON p.id=c.parent_id
                    WHERE tc.texture_id=? ORDER BY c.name COLLATE NOCASE""",
                 (entry["id"],),
-            ))
+            )]
             category_ids = {row["id"] for row in category_rows}
             self.detail_vars["category"].set(next(
                 (label for label, item_id in self._detail_category_labels.items()
@@ -9962,27 +10196,17 @@ class TextureDatabaseApp:
             self.detail_vars["confirmation_status"].set(
                 status_row["confirmation_status"] if status_row else "unverified"
             )
-            categories = [
-                row["name"] for row in database.connection.execute(
-                    """SELECT c.name FROM texture_categories tc
-                       JOIN categories c ON c.id=tc.category_id
-                       WHERE tc.texture_id=? ORDER BY c.name COLLATE NOCASE""",
-                    (entry["id"],),
-                )
-            ]
-            associations = database.texture_entities(entry["id"])
-            association_labels = [
-                f"{item['name']} ({item['entity_type']}) · {item['role']}"
-                + (f" · {item['usage_context']}" if item["usage_context"] else "")
-                for item in associations
-            ]
-            if hasattr(self, "_detail_classification"):
-                self._detail_classification.set(
-                    f"Categories: {', '.join(categories) or 'none'}\n"
-                    f"Entity uses: {'; '.join(association_labels) or 'none'}"
-                )
+            self._refresh_detail_association_rows(
+                entry["id"], category_rows, associations,
+            )
         elif hasattr(self, "_detail_classification"):
             self._detail_classification.set("Classification is available in SQLite catalogs.")
+            for name in ("category", "entity", "usage_context", "variant"):
+                self.detail_vars[name].set("")
+            self.detail_vars["role"].set("Unspecified")
+            self.detail_vars["confirmation_status"].set("unverified")
+            self._detail_category_labels.clear()
+            self._detail_entity_labels.clear()
         filename = entry["file_name"]
         serial = entry.get("game_serial", "")
         conflicts = conflicting_database_titles(serial)
@@ -10018,7 +10242,13 @@ class TextureDatabaseApp:
                 reference_vars[field].set(value)
         self.alpha_notes_text.delete("1.0", "end")
         self.alpha_notes_text.insert("1.0", entry["alpha_notes"])
+        self._detail_saved_category = self.detail_vars["category"].get()
+        self._detail_saved_entity = self.detail_vars["entity"].get()
+        self._detail_saved_role = self.detail_vars["role"].get()
+        self._detail_saved_usage = self.detail_vars["usage_context"].get()
+        self._detail_loading = False
         self._detail_baseline = self._detail_values()
+        self._set_detail_action_state(True)
         self._cancel_thumbnail_requests("main-detail")
         self._detail_preview_image = None
         self._queue_local_preview(
@@ -10054,7 +10284,19 @@ class TextureDatabaseApp:
             count = matching_count if matching_count is not None else self._matching_texture_count()
             self.selection_status.set(f"{count:,} matching selected")
         else:
-            self.selection_status.set(f"{len(self._selected_texture_ids):,} selected")
+            count = len(self._selected_texture_ids)
+            self.selection_status.set(f"{count:,} selected")
+        has_selection = bool(count or self._current_main_selection())
+        if hasattr(self, "bulk_edit_button"):
+            self.bulk_edit_button.state(
+                ["!disabled"] if has_selection else ["disabled"]
+            )
+        if hasattr(self, "quick_document_button"):
+            self.quick_document_button.state(
+                ["!disabled"]
+                if has_selection and self._active_sqlite_catalog() is not None
+                else ["disabled"]
+            )
 
     def select_current_page(self) -> None:
         self._select_all_matching = False
@@ -10453,7 +10695,6 @@ class TextureDatabaseApp:
             entity_picker.configure(values=refresh_entity_choices(matches))
 
         entity_picker.bind("<KeyRelease>", search_entity_choices)
-        entity_picker.bind("<<ComboboxSelected>>", search_entity_choices)
 
         row += 1
         ttk.Label(wrapper, text="Variant of").grid(row=row, column=0, sticky="w", pady=3)
@@ -10594,7 +10835,20 @@ class TextureDatabaseApp:
             entity.set("")
             role.set("Unspecified")
             usage.set("")
-            status.set("unverified")
+            saved_status = database.connection.execute(
+                """SELECT confirmation_status FROM texture_entity_associations
+                   WHERE texture_id=? ORDER BY entity_id,role_id LIMIT 1""",
+                (texture_id,),
+            ).fetchone()
+            if saved_status is None:
+                saved_status = database.connection.execute(
+                    """SELECT confirmation_status FROM texture_categories
+                       WHERE texture_id=? ORDER BY category_id LIMIT 1""",
+                    (texture_id,),
+                ).fetchone()
+            status.set(
+                saved_status["confirmation_status"] if saved_status else "unverified"
+            )
             variant.set("")
 
         def build_patch(*, include_text: bool) -> dict[str, Any]:
@@ -10743,7 +10997,7 @@ class TextureDatabaseApp:
         try:
             identifier = database.create_entity(
                 name.strip(), entity_type.get().strip() or "Other",
-                confirmation_status="confirmed"
+                confirmation_status="unverified"
             )
             choices, _ = database.search_entities(name.strip(), limit=30)
             by_label.clear()
@@ -10908,6 +11162,7 @@ class TextureDatabaseApp:
     def clear_details(self) -> None:
         self._detail_id = None
         self._detail_baseline = None
+        self._set_detail_action_state(False)
         self._cancel_thumbnail_requests("main-detail")
         self._detail_preview_image = None
         if hasattr(self, "_detail_preview_canvas"):
@@ -10918,6 +11173,13 @@ class TextureDatabaseApp:
             self._detail_classification.set("No categories or entity associations.")
         for variable in self.detail_vars.values():
             variable.set("")
+        for item_id in self.detail_associations.get_children():
+            self.detail_associations.delete(item_id)
+        self._detail_association_items.clear()
+        self._detail_category_labels.clear()
+        self._detail_entity_labels.clear()
+        self._detail_variant_labels.clear()
+        self.remove_detail_associations_button.state(["disabled"])
         for variable in getattr(self, "reference_vars", {}).values():
             variable.set("")
         self.folder_picker.set("")
@@ -11224,6 +11486,13 @@ class TextureDatabaseApp:
         entry["game"] = self.detail_vars["game"].get().strip() or "Unassigned"
         entry["game_serial"] = serial
         entry["description"] = self.detail_vars["description"].get().strip()
+        metadata = dict(entry.get("metadata") or {})
+        display_name = self.detail_vars["display_name"].get().strip()
+        if display_name:
+            metadata["display_name"] = display_name
+        else:
+            metadata.pop("display_name", None)
+        entry["metadata"] = metadata
         entry["tags"] = list(dict.fromkeys(
             tag.strip() for tag in re.split(r"[,;]", self.detail_vars["tags"].get()) if tag.strip()
         ))
@@ -11278,10 +11547,7 @@ class TextureDatabaseApp:
         fields = {
             "game": self.detail_vars["game"].get().strip() or "Unassigned",
             "game_serial": serial,
-            "alpha_behavior": (
-                self.detail_vars["alpha_behavior"].get().strip()
-                or ALPHA_BEHAVIOR_OPTIONS[0]
-            ),
+            "alpha_behavior": self.detail_vars["alpha_behavior"].get().strip(),
             "alpha_notes": self.alpha_notes_text.get("1.0", "end-1c").strip(),
         }
         category_text = self.detail_vars["category"].get().strip()
@@ -11300,6 +11566,29 @@ class TextureDatabaseApp:
                 parent=self.root,
             )
             return False
+        variant_text = self.detail_vars["variant"].get().strip()
+        variant_id = self._detail_variant_labels.get(variant_text)
+        if variant_text and variant_id is None:
+            messagebox.showerror(
+                "Choose a variant", "Choose a texture suggestion from the list.",
+                parent=self.root,
+            )
+            return False
+        existing_variants = {
+            row["target_texture_id"] for row in database.connection.execute(
+                """SELECT target_texture_id FROM texture_relationships
+                   WHERE source_texture_id=? AND relation_type='variant_of'""",
+                (entry["id"],),
+            )
+        }
+        if variant_id and existing_variants and variant_id not in existing_variants:
+            messagebox.showerror(
+                "Existing variant association",
+                "This texture already has a different variant association. "
+                "The inspector preserves existing relationships rather than replacing them.",
+                parent=self.root,
+            )
+            return False
         documentation_fields = {
             "display_name": self.detail_vars["display_name"].get().strip(),
             "description": self.detail_vars["description"].get().strip(),
@@ -11313,43 +11602,42 @@ class TextureDatabaseApp:
         documentation_token = database.create_documentation_undo_capture(
             (entry["id"],)
         )
+        token = database.create_undo_capture(
+            tuple(fields), texture_ids=(entry["id"],)
+        )
         try:
-            database.apply_documentation(
-                (entry["id"],), fields=documentation_fields,
-                category_id=category_id, entity_id=entity_id,
-                role=self.detail_vars["role"].get().strip() or "Unspecified",
-                usage_context=self.detail_vars["usage_context"].get().strip(),
-                confirmation_status=(
-                    self.detail_vars["confirmation_status"].get().strip()
-                    or "unverified"
-                ),
-            )
-            if category_id or entity_id:
-                database.remember_documentation_values({
-                    "category": category_id or "",
-                    "entity": entity_id or "",
-                    "role": self.detail_vars["role"].get().strip() if entity_id else "",
-                    "usage": (
-                        self.detail_vars["usage_context"].get().strip()
-                        if entity_id else ""
+            with database.transaction():
+                database.apply_documentation(
+                    (entry["id"],), fields=documentation_fields,
+                    category_id=category_id, entity_id=entity_id,
+                    variant_of=variant_id,
+                    role=self.detail_vars["role"].get().strip() or "Unspecified",
+                    usage_context=self.detail_vars["usage_context"].get().strip(),
+                    confirmation_status=(
+                        self.detail_vars["confirmation_status"].get().strip()
+                        or "unverified"
                     ),
-                })
-                self._detail_recent_values = database.recent_documentation_values()
+                )
+                changed = database.update_texture_fields(entry["id"], fields)
         except (ValueError, sqlite3.Error) as error:
             database.discard_documentation_undo_capture(documentation_token)
+            database.discard_undo_capture(token)
             messagebox.showerror(
                 "Could not save documentation", str(error), parent=self.root,
             )
             return False
         self._push_sqlite_documentation_delta(documentation_token)
-
-        token = database.create_undo_capture(tuple(fields), texture_ids=(entry["id"],))
-        try:
-            changed = database.update_texture_fields(entry["id"], fields)
-        except (ValueError, sqlite3.Error) as error:
-            database.discard_undo_capture(token)
-            messagebox.showerror("Could not save texture details", str(error), parent=self.root)
-            return False
+        if category_id or entity_id:
+            database.remember_documentation_values({
+                "category": category_id or "",
+                "entity": entity_id or "",
+                "role": self.detail_vars["role"].get().strip() if entity_id else "",
+                "usage": (
+                    self.detail_vars["usage_context"].get().strip()
+                    if entity_id else ""
+                ),
+            })
+            self._detail_recent_values = database.recent_documentation_values()
         if changed:
             self._push_sqlite_delta("Texture details", token)
         else:

@@ -4004,6 +4004,94 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         for dialog in dialogs:
             dialog.destroy()
 
+    def test_inspector_documentation_saves_and_undoes_classifications(self):
+        database = self.window.sqlite_catalog
+        self.assertIn("disabled", self.window.save_detail_button.state())
+        database.import_records([
+            self.record(id="inspector-documentation", related=[]),
+        ])
+        entity_id = database.create_entity("Spyro", "Character")
+        category_id = database.add_category("Character")
+        self.window.refresh()
+        self._pump_until(lambda: self.window.table.exists("inspector-documentation"))
+        self.window.table.selection_set("inspector-documentation")
+        self.window.on_select()
+
+        self.assertEqual(self.window.detail_vars["confirmation_status"].get(), "unverified")
+        self.assertIn("display_name", self.window.detail_entries)
+        category_label = next(
+            label for label, identifier in self.window._detail_category_labels.items()
+            if identifier == category_id
+        )
+        entity_label = next(
+            label for label, identifier in self.window._detail_entity_labels.items()
+            if identifier == entity_id
+        )
+        self.window.detail_vars["display_name"].set("Spyro body")
+        self.window.detail_vars["description"].set("Main character body texture")
+        self.window.detail_vars["tags"].set("character, body")
+        self.window.detail_vars["folder"].set("Characters/Spyro")
+        self.window.detail_vars["category"].set(category_label)
+        self.window.detail_vars["entity"].set(entity_label)
+        self.window.detail_vars["role"].set("Body")
+        self.window.detail_vars["usage_context"].set("Exterior")
+        self.window.detail_vars["confirmation_status"].set("confirmed")
+
+        self.assertTrue(self.window.save_details())
+        record = database.get_texture("inspector-documentation")
+        self.assertEqual(record["metadata"]["display_name"], "Spyro body")
+        self.assertEqual(record["description"], "Main character body texture")
+        self.assertEqual(record["tags"], ["character", "body"])
+        self.assertEqual(record["folder"], "Characters/Spyro")
+        self.assertEqual(database.texture_entities("inspector-documentation")[0]["role"], "Body")
+        self.assertEqual(
+            database.texture_entities("inspector-documentation")[0]["usage_context"],
+            "Exterior",
+        )
+        self.assertEqual(
+            database.connection.execute(
+                "SELECT confirmation_status FROM texture_categories WHERE texture_id=?",
+                ("inspector-documentation",),
+            ).fetchone()["confirmation_status"],
+            "confirmed",
+        )
+
+        associations = self.window.detail_associations.get_children()
+        self.window.detail_associations.selection_set(*associations)
+        self.root.update()
+        self.window.remove_detail_associations_button.invoke()
+        self.assertEqual(database.texture_entities("inspector-documentation"), [])
+        self.assertEqual(
+            database.connection.execute(
+                "SELECT COUNT(*) FROM texture_categories WHERE texture_id=?",
+                ("inspector-documentation",),
+            ).fetchone()[0],
+            0,
+        )
+        self.window.undo_catalog_change()
+        self.assertEqual(
+            database.texture_entities("inspector-documentation")[0]["role"], "Body",
+        )
+
+        self.window.undo_catalog_change()
+        self.assertNotIn(
+            "display_name", database.get_texture("inspector-documentation")["metadata"],
+        )
+        self.assertEqual(database.get_texture("inspector-documentation")["description"], "Original description")
+        self.assertEqual(database.texture_entities("inspector-documentation"), [])
+        self.assertEqual(
+            database.connection.execute(
+                "SELECT COUNT(*) FROM texture_categories WHERE texture_id=?",
+                ("inspector-documentation",),
+            ).fetchone()[0],
+            0,
+        )
+        self.window.redo_catalog_change()
+        self.assertEqual(
+            database.get_texture("inspector-documentation")["metadata"]["display_name"],
+            "Spyro body",
+        )
+
     def test_quick_documentation_dialog_applies_shared_and_individual_fields(self):
         first_path = Path(self.temporary.name) / "textures" / "a.png"
         second_path = Path(self.temporary.name) / "textures" / "b.png"
@@ -4027,6 +4115,12 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             if isinstance(widget, app.tk.Toplevel)
             and widget.title() == "Quick documentation"
         )
+        status_picker = next(
+            widget for widget in dialog.winfo_children()[0].winfo_children()
+            if isinstance(widget, app.ttk.Combobox)
+            and widget.grid_info().get("row") == 11
+        )
+        self.assertEqual(status_picker.get(), "unverified")
 
         def all_widgets(parent):
             for child in parent.winfo_children():
