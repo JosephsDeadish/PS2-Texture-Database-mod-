@@ -18,7 +18,9 @@ class BackgroundShutdownTests(unittest.TestCase):
             self.skipTest(f"Tk display is unavailable: {error}")
         self.root.withdraw()
         self.window = app.TextureDatabaseApp(self.root)
-        self.window._toggle_gallery_view()
+        if self.window.view_mode != "table":
+            self.window._toggle_gallery_view()
+        self.assertEqual(self.window.view_mode, "table")
         self.addCleanup(self.root.destroy)
 
     def test_close_refuses_to_interrupt_organization(self):
