@@ -2426,13 +2426,27 @@ class TextureDatabaseApp:
         filename = Path(temporary.name) / "working.ps2tdb"
         try:
             if source is not None:
-                read_only = sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)
+                sidecars = (Path(f"{source}-wal"), Path(f"{source}-shm"),
+                            Path(f"{source}-journal"))
+                immutable = not any(os.path.lexists(path) for path in sidecars)
+                signature = TextureDatabaseApp._file_signature(source) if immutable else None
+                uri = source.resolve().as_uri() + "?mode=ro"
+                if immutable:
+                    uri += "&immutable=1"
+                read_only = sqlite3.connect(uri, uri=True)
                 destination = sqlite3.connect(filename)
                 try:
                     read_only.backup(destination)
                 finally:
                     destination.close()
                     read_only.close()
+                if immutable and (
+                    any(os.path.lexists(path) for path in sidecars)
+                    or TextureDatabaseApp._file_signature(source) != signature
+                ):
+                    raise ValueError(
+                        "The database changed while it was being opened. Try again."
+                    )
             catalog = SQLiteCatalog(filename)
             return temporary, catalog
         except BaseException:

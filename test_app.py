@@ -1608,6 +1608,54 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             self.assertTrue(self.window._save_working_database(destination))
         self.assertEqual(checks, [False, 1])
 
+    def test_opening_closed_wal_catalog_does_not_leave_sidecars(self):
+        source = Path(self.temporary.name) / "wal-source.ps2tdb"
+        with app.SQLiteCatalog(source) as catalog:
+            catalog.import_records([self.record(id="wal-source", related=[])])
+        self.window._install_working_database(source)
+        self.window.database_path = source
+        self.assertFalse(Path(f"{source}-wal").exists())
+        self.assertFalse(Path(f"{source}-shm").exists())
+        self.assertTrue(self.window._save_working_database(source))
+        with app.SQLiteCatalog(source) as catalog:
+            self.assertIsNotNone(catalog.get_texture("wal-source"))
+
+    def test_opening_live_wal_catalog_includes_uncheckpointed_records(self):
+        source = Path(self.temporary.name) / "live-source.ps2tdb"
+        with app.SQLiteCatalog(source) as writer:
+            writer.import_records([self.record(id="live-source", related=[])])
+            self.window._install_working_database(source)
+            self.assertIsNotNone(self.window.sqlite_catalog.get_texture("live-source"))
+
+    def test_cancel_after_snapshot_preserves_existing_destination(self):
+        destination = Path(self.temporary.name) / "cancel.ps2tdb"
+        destination.write_bytes(b"previous")
+        original_backup = app.SQLiteCatalog.backup_to
+        started = threading.Event()
+        release = threading.Event()
+
+        def delayed_backup(catalog, *args, **kwargs):
+            result = original_backup(catalog, *args, **kwargs)
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError("test did not release save worker")
+            return result
+
+        def cancel_save():
+            if not started.is_set():
+                self.root.after(25, cancel_save)
+                return
+            self.window._save_cancel.set()
+            release.set()
+
+        self.window._sqlite_dirty = True
+        with patch.object(app.SQLiteCatalog, "backup_to", delayed_backup):
+            self.root.after(50, cancel_save)
+            self.assertFalse(self.window._save_working_database(destination))
+        self.assertEqual(destination.read_bytes(), b"previous")
+        self.assertTrue(self.window._sqlite_dirty)
+        self.assertEqual(list(destination.parent.glob(".cancel.ps2tdb.*")), [])
+
     def test_failed_or_canceled_save_preserves_destination_and_dirty_history(self):
         database = self.window.sqlite_catalog
         database.import_records([self.record(id="failure-target", related=[])])

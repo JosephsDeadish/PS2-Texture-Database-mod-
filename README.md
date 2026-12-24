@@ -338,8 +338,8 @@ because their historical normalization cannot be established.
   for supported edits, including SQLite texture detail and bulk documentation
   changes. Coverage is not universal: SQLite texture removal, relinking and
   community merges cannot currently be undone; save a backup first. Undo never
-  restores externally changed files. Opening or saving a database clears the
-  SQLite session history. Pending detail edits are checked before undo; if you
+  restores externally changed files. Opening another database clears the SQLite
+  session history; SQLite saves retain it. Pending detail edits are checked before undo; if you
   save pending details, choose Undo again to undo that save. Undo is unavailable
   while a scan is running.
 - Alpha-channel presence is file metadata, not a prediction of game rendering.
@@ -384,8 +384,12 @@ because their historical normalization cannot be established.
   existing folder or mark it unfiled.
 - Save a catalog as JSON (recommended), CSV, or tab-separated `.txt`. JSON and
   tabular files can be opened in an editor or spreadsheet and re-imported.
-  Database saves write a temporary file beside the destination and replace it
-  only after writing succeeds. **File → Save backup copy** saves a separate
+  SQLite saves run in the background with progress and safe cancellation before
+  publication. They verify a temporary snapshot before replacing the destination;
+  unchanged saves check for external changes without making a new copy. Changed
+  saves still copy the entire catalog. Close other applications using the
+  destination before saving; SQLite sidecar files prevent safe replacement.
+  **File → Save backup copy** saves a separate
   snapshot without changing the open database or its unsaved status; first save
   any pending texture detail edits. Backups and selected-game exports reject the
   open database and cataloged texture paths, including identifiable aliases.
