@@ -1455,6 +1455,7 @@ class TextureDatabaseApp:
     def catalog(self, value: TextureCatalog) -> None:
         self._catalog = value
         if hasattr(self, "sqlite_catalog"):
+            self._cancel_sqlite_query()
             self._sqlite_compat_override = True
 
     def __init__(self, root: tk.Tk) -> None:
@@ -1603,6 +1604,18 @@ class TextureDatabaseApp:
         self.page_size = 100
         self.current_page = 1
         self._suppress_search_refresh = False
+        self._sqlite_query_generation = 0
+        self._sqlite_query_task: dict[str, Any] | None = None
+        self._sqlite_query_pending: dict[str, Any] | None = None
+        self._sqlite_query_results: queue.Queue[tuple[dict[str, Any], Any, Exception | None]] = (
+            queue.Queue(maxsize=1)
+        )
+        self._sqlite_query_poll_after: str | None = None
+        self._sqlite_search_debounce_after: str | None = None
+        self._sqlite_retired_working_directories: list[
+            tuple[threading.Thread, tempfile.TemporaryDirectory[str]]
+        ] = []
+        self._sqlite_query_shutting_down = False
         self._build_ui()
         self.sort_column = "game"
         self.sort_descending = False
@@ -1619,9 +1632,285 @@ class TextureDatabaseApp:
             return None
         return getattr(self, "sqlite_catalog", None)
 
+    def _cancel_sqlite_query(self, *, discard_pending: bool = True) -> None:
+        self._sqlite_query_generation = getattr(self, "_sqlite_query_generation", 0) + 1
+        debounce_after = getattr(self, "_sqlite_search_debounce_after", None)
+        if debounce_after is not None:
+            try:
+                self.root.after_cancel(debounce_after)
+            except tk.TclError:
+                pass
+            self._sqlite_search_debounce_after = None
+        if discard_pending:
+            self._sqlite_query_pending = None
+        task = getattr(self, "_sqlite_query_task", None)
+        if task is not None:
+            task["cancel"].set()
+            connection = task.get("connection")
+            if connection is not None:
+                try:
+                    connection.interrupt()
+                except sqlite3.Error:
+                    pass
+
+    def _defer_sqlite_directory_cleanup(
+        self,
+        directory: tempfile.TemporaryDirectory[str] | None,
+        catalog: SQLiteCatalog | None,
+    ) -> None:
+        if directory is None:
+            return
+        task = getattr(self, "_sqlite_query_task", None)
+        if (
+            task is not None
+            and task["thread"].is_alive()
+            and catalog is not None
+            and Path(task["filename"]).parent == Path(directory.name)
+        ):
+            self._sqlite_retired_working_directories.append((task["thread"], directory))
+            task.setdefault("cleanup_directories", []).append(directory)
+        else:
+            directory.cleanup()
+
+    def _schedule_sqlite_query_poll(self) -> None:
+        if self._sqlite_query_poll_after is None and not self._sqlite_query_shutting_down:
+            self._sqlite_query_poll_after = _schedule_owned_callback(
+                self.root, 25, self._poll_sqlite_query,
+            )
+
+    def _fire_sqlite_search_debounce(self) -> None:
+        self._sqlite_search_debounce_after = None
+        self._start_pending_sqlite_refresh()
+
+    def _request_sqlite_refresh(self, *, debounce_ms: int = 0) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            return
+        if self._sqlite_search_debounce_after is not None:
+            try:
+                self.root.after_cancel(self._sqlite_search_debounce_after)
+            except tk.TclError:
+                pass
+            self._sqlite_search_debounce_after = None
+        self._sqlite_query_generation += 1
+        request = {
+            "generation": self._sqlite_query_generation,
+            "filename": database.filename,
+            "query": self.search_var.get(),
+            "game_filter": self.game_filter.get(),
+            "release_filter": self.release_filter.get(),
+            "folder_filter": self.folder_filter.get(),
+            "dimensions": self.dimension_filter.get(),
+            "missing_serial_only": self.missing_serial_only.get(),
+            "unclassified_only": self._unclassified_only,
+            "review_missing": tuple(self._review_missing_filters),
+            "virtual_collection": self._virtual_collection_filter,
+            "sort_column": self.sort_column,
+            "descending": self.sort_descending,
+            "page": self.current_page,
+            "page_size": (
+                MAX_GALLERY_ITEMS if getattr(self, "view_mode", "table") == "gallery"
+                else self.page_size
+            ),
+            "debounce_ms": debounce_ms,
+        }
+        task = self._sqlite_query_task
+        if task is not None:
+            task["cancel"].set()
+            connection = task.get("connection")
+            if connection is not None:
+                try:
+                    connection.interrupt()
+                except sqlite3.Error:
+                    pass
+        self._sqlite_query_pending = request
+        if getattr(self, "view_mode", "table") == "gallery":
+            self._cancel_thumbnail_requests("main")
+        self.page_status.set("Loading results…")
+        self.status.set("Searching catalog…")
+        if debounce_ms:
+            self._sqlite_search_debounce_after = _schedule_owned_callback(
+                self.root, debounce_ms, self._fire_sqlite_search_debounce,
+            )
+        else:
+            self._start_pending_sqlite_refresh()
+
+    def _start_pending_sqlite_refresh(self) -> None:
+        request = self._sqlite_query_pending
+        if request is None or self._sqlite_query_shutting_down:
+            return
+        if self._sqlite_search_debounce_after is not None:
+            return
+        current_task = self._sqlite_query_task
+        if current_task is not None:
+            return
+        self._sqlite_query_pending = None
+        task: dict[str, Any] = {
+            **request,
+            "cancel": threading.Event(),
+            "complete": threading.Event(),
+            "connection": None,
+        }
+        self._sqlite_query_task = task
+
+        def worker() -> None:
+            result = None
+            error: Exception | None = None
+            reader: SQLiteCatalog | None = None
+            try:
+                if task["cancel"].is_set():
+                    return
+                reader = SQLiteCatalog.open_reader(task["filename"])
+                task["connection"] = reader.connection
+                reader.connection.set_progress_handler(
+                    lambda: int(task["cancel"].is_set()), 1000,
+                )
+                reader.connection.execute("BEGIN")
+                choices = reader.game_choices()
+                game_filters = dict(choices)
+                selected_game = task["game_filter"]
+                if selected_game != "All games" and selected_game not in game_filters:
+                    selected_game = "All games"
+                game_identity = game_filters.get(selected_game)
+                releases = reader.game_release_choices(game_identity)
+                release_filters = {item["label"]: item["id"] for item in releases}
+                selected_release = task["release_filter"]
+                if selected_release != "All releases" and selected_release not in release_filters:
+                    selected_release = "All releases"
+                folders = reader.folders()
+                selected_folder = task["folder_filter"]
+                if selected_folder not in ("All folders", UNFILED_LABEL) and selected_folder not in folders:
+                    selected_folder = "All folders"
+                page_size = task["page_size"]
+                page, count = reader.query_page(
+                    query=task["query"],
+                    game_identity=game_identity,
+                    release_id=release_filters.get(selected_release),
+                    folder=selected_folder,
+                    unfiled_label=UNFILED_LABEL,
+                    dimensions=task["dimensions"],
+                    missing_serial_only=task["missing_serial_only"],
+                    unclassified_only=task["unclassified_only"],
+                    review_missing=task["review_missing"],
+                    virtual_collection=task["virtual_collection"],
+                    sort_column=task["sort_column"],
+                    descending=task["descending"],
+                    limit=page_size,
+                    offset=(task["page"] - 1) * page_size,
+                )
+                last_page = max(1, (count + page_size - 1) // page_size)
+                page_number = min(task["page"], last_page)
+                if page_number != task["page"]:
+                    page, count = reader.query_page(
+                        query=task["query"],
+                        game_identity=game_identity,
+                        release_id=release_filters.get(selected_release),
+                        folder=selected_folder,
+                        unfiled_label=UNFILED_LABEL,
+                        dimensions=task["dimensions"],
+                        missing_serial_only=task["missing_serial_only"],
+                        unclassified_only=task["unclassified_only"],
+                        review_missing=task["review_missing"],
+                        virtual_collection=task["virtual_collection"],
+                        sort_column=task["sort_column"],
+                        descending=task["descending"],
+                        limit=page_size,
+                        offset=(page_number - 1) * page_size,
+                    )
+                if not task["cancel"].is_set():
+                    result = {
+                        "choices": choices,
+                        "game_filter": selected_game,
+                        "release_filter": selected_release,
+                        "release_filters": release_filters,
+                        "folders": folders,
+                        "folder_filter": selected_folder,
+                        "page": page_number,
+                        "page_size": page_size,
+                        "page_results": page,
+                        "result_count": count,
+                        "texture_count": reader.table_count("textures"),
+                    }
+            except Exception as caught:
+                if not task["cancel"].is_set():
+                    error = caught
+            finally:
+                if reader is not None:
+                    reader.close()
+                task["connection"] = None
+                if self._sqlite_query_shutting_down:
+                    for directory in task.get("cleanup_directories", ()):
+                        directory.cleanup()
+                try:
+                    self._sqlite_query_results.put_nowait((task, result, error))
+                except queue.Full:
+                    pass
+                task["complete"].set()
+
+        thread = threading.Thread(target=worker, name="sqlite-texture-query", daemon=True)
+        task["thread"] = thread
+        thread.start()
+        if request.get("debounce_ms", 0) == 0 and task["complete"].wait(0.025):
+            self._poll_sqlite_query()
+        else:
+            self._schedule_sqlite_query_poll()
+
+    def _poll_sqlite_query(self) -> None:
+        self._sqlite_query_poll_after = None
+        try:
+            task, result, error = self._sqlite_query_results.get_nowait()
+        except queue.Empty:
+            self._schedule_sqlite_query_poll()
+        else:
+            if task is self._sqlite_query_task:
+                self._sqlite_query_task = None
+                database = self._active_sqlite_catalog()
+                if (
+                    not task["cancel"].is_set()
+                    and task["generation"] == self._sqlite_query_generation
+                    and database is not None
+                    and Path(database.filename) == Path(task["filename"])
+                ):
+                    if error is not None:
+                        self._refreshing_table = False
+                        self.status.set("Could not load catalog results.")
+                        messagebox.showerror(
+                            "Could not refresh catalog", str(error), parent=self.root,
+                        )
+                    elif result is not None:
+                        self._apply_sqlite_refresh_result(database, task, result)
+            remaining: list[tuple[threading.Thread, tempfile.TemporaryDirectory[str]]] = []
+            for worker, directory in self._sqlite_retired_working_directories:
+                if worker.is_alive():
+                    remaining.append((worker, directory))
+                else:
+                    directory.cleanup()
+            self._sqlite_retired_working_directories = remaining
+            if (
+                self._sqlite_query_pending is not None
+                and self._sqlite_search_debounce_after is None
+            ):
+                self._start_pending_sqlite_refresh()
+        if (
+            self._sqlite_query_task is not None
+            or (
+                self._sqlite_query_pending is not None
+                and self._sqlite_search_debounce_after is None
+            )
+        ):
+            self._schedule_sqlite_query_poll()
+
     def _cleanup_working_database_on_destroy(self, event: Any) -> None:
         if event.widget is not self.root:
             return
+        self._sqlite_query_shutting_down = True
+        self._cancel_sqlite_query()
+        if self._sqlite_query_poll_after is not None:
+            try:
+                self.root.after_cancel(self._sqlite_query_poll_after)
+            except tk.TclError:
+                pass
+            self._sqlite_query_poll_after = None
         save_thread = getattr(self, "_save_thread", None)
         if save_thread is not None and save_thread.is_alive():
             self._save_cancel.set()
@@ -1698,8 +1987,23 @@ class TextureDatabaseApp:
         for filename in pending_reviews:
             self._remove_scan_review_database(filename)
         temporary = getattr(self, "_sqlite_working_directory", None)
-        if temporary is not None:
-            temporary.cleanup()
+        query_task = self._sqlite_query_task
+        query_thread = query_task.get("thread") if query_task is not None else None
+        self._defer_sqlite_directory_cleanup(temporary, database)
+        if query_thread is not None and query_thread.is_alive():
+            query_thread.join(0.25)
+        workers = {worker for worker, _directory in self._sqlite_retired_working_directories}
+        for worker in workers:
+            if worker.is_alive() and worker is not query_thread:
+                worker.join(0.25)
+        for worker, directory in self._sqlite_retired_working_directories:
+            if not worker.is_alive():
+                directory.cleanup()
+        self._sqlite_retired_working_directories = [
+            (worker, directory)
+            for worker, directory in self._sqlite_retired_working_directories
+            if worker.is_alive()
+        ]
 
     def _ensure_thumbnail_workers(self) -> None:
         if self._thumbnail_threads or self._thumbnail_stop.is_set():
@@ -2457,11 +2761,11 @@ class TextureDatabaseApp:
         temporary, catalog = self._working_database_from(source)
         old_catalog = getattr(self, "sqlite_catalog", None)
         old_directory = getattr(self, "_sqlite_working_directory", None)
+        self._cancel_sqlite_query()
         if old_catalog is not None:
             self._discard_sqlite_undo_history(old_catalog)
             old_catalog.close()
-        if old_directory is not None:
-            old_directory.cleanup()
+        self._defer_sqlite_directory_cleanup(old_directory, old_catalog)
         self.sqlite_catalog = catalog
         self._sqlite_working_directory = temporary
         self._sqlite_dirty = False
@@ -7809,177 +8113,7 @@ class TextureDatabaseApp:
         selected = selected_ids[0] if selected_ids else None
         database = self._active_sqlite_catalog()
         if database is not None:
-            self._refreshing_table = True
-            view_page_size = (
-                MAX_GALLERY_ITEMS if getattr(self, "view_mode", "table") == "gallery"
-                else self.page_size
-            )
-            if self._detail_draft_dirty() and self._detail_id:
-                options = dict(database.game_choices())
-                release_id = next(
-                    (item["id"] for item in database.game_release_choices(
-                        options.get(self.game_filter.get())
-                    ) if item["label"] == self.release_filter.get()),
-                    None,
-                )
-                page_rows, _ = database.query_page(
-                    query=self.search_var.get(),
-                    game_identity=options.get(self.game_filter.get()),
-                    release_id=release_id,
-                    folder=self.folder_filter.get(),
-                    unfiled_label=UNFILED_LABEL,
-                    dimensions=self.dimension_filter.get(),
-                    missing_serial_only=self.missing_serial_only.get(),
-                    unclassified_only=self._unclassified_only,
-                    review_missing=self._review_missing_filters,
-                    virtual_collection=self._virtual_collection_filter,
-                    sort_column=self.sort_column,
-                    descending=self.sort_descending,
-                    limit=view_page_size,
-                    offset=(self.current_page - 1) * view_page_size,
-                )
-                if self._detail_id not in {entry["id"] for entry in page_rows}:
-                    if not self._confirm_detail_draft():
-                        self._refreshing_table = False
-                        self._restore_view_state()
-                        return
-            for row in self.table.get_children():
-                self.table.delete(row)
-            game_choices = database.game_choices()
-            self._sqlite_game_filters = dict(game_choices)
-            games = [label for label, _identity in game_choices]
-            options = ["All games", *games]
-            current_filter = self.game_filter.get() if hasattr(self, "game_filter") else "All games"
-            self.game_filter["values"] = options
-            self.game_filter.set(current_filter if current_filter in options else "All games")
-            releases = database.game_release_choices(
-                self._sqlite_game_filters.get(self.game_filter.get())
-            )
-            self._sqlite_release_filters = {
-                item["label"]: item["id"] for item in releases
-            }
-            release_options = ["All releases", *self._sqlite_release_filters]
-            current_release = self.release_filter.get()
-            self.release_filter["values"] = release_options
-            self.release_filter.set(
-                current_release if current_release in release_options else "All releases"
-            )
-            folders = database.folders()
-            folder_options = ["All folders", UNFILED_LABEL, *folders]
-            current_folder = self.folder_filter.get() if hasattr(self, "folder_filter") else "All folders"
-            self.folder_filter["values"] = folder_options
-            self.folder_filter.set(current_folder if current_folder in folder_options else "All folders")
-            if self.dimension_filter.get() not in DIMENSION_FILTERS:
-                self.dimension_filter.set(DIMENSION_FILTERS[0])
-            self.folder_picker["values"] = [UNFILED_LABEL, *folders]
-            page_results, result_count = database.query_page(
-                query=self.search_var.get(),
-                game_identity=self._sqlite_game_filters.get(self.game_filter.get()),
-                release_id=self._sqlite_release_filters.get(self.release_filter.get()),
-                folder=self.folder_filter.get(),
-                unfiled_label=UNFILED_LABEL,
-                dimensions=self.dimension_filter.get(),
-                missing_serial_only=self.missing_serial_only.get(),
-                unclassified_only=self._unclassified_only,
-                review_missing=self._review_missing_filters,
-                virtual_collection=self._virtual_collection_filter,
-                sort_column=self.sort_column,
-                descending=self.sort_descending,
-                limit=view_page_size,
-                offset=(self.current_page - 1) * view_page_size,
-            )
-            total_pages = max(1, (result_count + view_page_size - 1) // view_page_size)
-            clamped_page = min(self.current_page, total_pages)
-            if clamped_page != self.current_page:
-                self.current_page = clamped_page
-                page_results, result_count = database.query_page(
-                    query=self.search_var.get(),
-                    game_identity=self._sqlite_game_filters.get(self.game_filter.get()),
-                    release_id=self._sqlite_release_filters.get(self.release_filter.get()),
-                    folder=self.folder_filter.get(),
-                    unfiled_label=UNFILED_LABEL,
-                    dimensions=self.dimension_filter.get(),
-                    missing_serial_only=self.missing_serial_only.get(),
-                    unclassified_only=self._unclassified_only,
-                    review_missing=self._review_missing_filters,
-                    virtual_collection=self._virtual_collection_filter,
-                    sort_column=self.sort_column,
-                    descending=self.sort_descending,
-                    limit=view_page_size,
-                    offset=(self.current_page - 1) * view_page_size,
-                )
-            for entry in page_results:
-                dimensions = (f'{entry["width"]}×{entry["height"]}'
-                              if entry["width"] and entry["height"] else "Unknown")
-                alpha = "Yes" if entry["alpha"] is True else "No" if entry["alpha"] is False else "Unknown"
-                file_status = "Available" if database._file_available(entry["path"]) else "Missing"
-                self.table.insert("", "end", iid=entry["id"], values=(
-                    _game_label(entry), entry["file_name"], dimensions, alpha, file_status, entry["folder"],
-                ))
-            if selected and self.table.exists(selected):
-                self.table.selection_set(selected)
-            retained = [
-                texture_id for texture_id in self._selected_texture_ids
-                if self.table.exists(texture_id)
-            ]
-            if retained:
-                self.table.selection_add(*retained)
-            elif selected:
-                self.clear_details()
-            if getattr(self, "view_mode", "table") == "gallery":
-                self.table.grid_remove()
-                self.main_gallery_frame.grid()
-                self._gallery_selection = set(retained)
-                if selected and self.table.exists(selected):
-                    self._gallery_selection.add(selected)
-                self._render_gallery(
-                    "main", self.main_gallery_contents, page_results,
-                    self._gallery_selection,
-                )
-            elif hasattr(self, "main_gallery_frame"):
-                self.main_gallery_frame.grid_remove()
-                self.table.grid()
-                self._cancel_thumbnail_requests("main")
-                for key in [key for key in self._gallery_cards if key[0] == "main"]:
-                    self._gallery_cards.pop(key, None)
-                for child in self.main_gallery_contents.winfo_children():
-                    child.destroy()
-                self._gallery_entries["main"] = {}
-                self._gallery_visible_ids = []
-            texture_count = database.table_count("textures")
-            game_count = len(games)
-            folder_count = len(folders)
-            self.status.set(
-                f"{texture_count} textures · {game_count} games · {folder_count} folders · "
-                f"{result_count} matching"
-                + ("" if result_count else " · No matches — adjust the search or filters")
-                + (" · Unsaved changes" if self._sqlite_dirty else "")
-                + (f" · {self.database_path}" if self.database_path else " · New database")
-            )
-            for column, label in self.column_labels.items():
-                marker = (" ▼" if self.sort_descending else " ▲") if column == self.sort_column else ""
-                self.table.heading(column, text=label + marker)
-            self.page_status.set(
-                f"Page {self.current_page} of {total_pages} · Showing "
-                f"{len(page_results)} of {result_count}"
-            )
-            self.previous_page_button.configure(state="normal" if self.current_page > 1 else "disabled")
-            self.next_page_button.configure(state="normal" if self.current_page < total_pages else "disabled")
-            self.root.title(
-                ("* " if self._sqlite_dirty else "") + "PS2 Texture Database"
-                + (f" — {self.database_path.name}" if self.database_path else "")
-            )
-            self._view_state = (
-                self.search_var.get(), self.game_filter.get(), self.folder_filter.get(),
-                self.release_filter.get() if hasattr(self, "release_filter") else "All releases",
-                self.dimension_filter.get(), self.missing_serial_only.get(),
-                getattr(self, "_unclassified_only", False),
-                getattr(self, "_review_missing_filters", ()),
-                getattr(self, "_virtual_collection_filter", None),
-                self.current_page, self.page_size,
-            )
-            self._refreshing_table = False
-            self._update_selection_status(result_count)
+            self._request_sqlite_refresh()
             return
         if self._detail_draft_dirty() and self._detail_id:
             results_before_render = sort_textures(
@@ -8097,6 +8231,122 @@ class TextureDatabaseApp:
             self.current_page, self.page_size,
         )
 
+    def _apply_sqlite_refresh_result(
+        self, database: SQLiteCatalog, request: dict[str, Any], result: dict[str, Any],
+    ) -> None:
+        page_results = result["page_results"]
+        if self._detail_draft_dirty() and self._detail_id not in {
+            entry["id"] for entry in page_results
+        }:
+            if not self._confirm_detail_draft():
+                self._refreshing_table = False
+                self._restore_view_state()
+                return
+
+        self._refreshing_table = True
+        selected_ids = self._current_main_selection()
+        selected = selected_ids[0] if selected_ids else None
+        self.current_page = result["page"]
+        game_choices = result["choices"]
+        self._sqlite_game_filters = dict(game_choices)
+        games = [label for label, _identity in game_choices]
+        self.game_filter["values"] = ["All games", *games]
+        self.game_filter.set(result["game_filter"])
+        self._sqlite_release_filters = result["release_filters"]
+        self.release_filter["values"] = [
+            "All releases", *self._sqlite_release_filters,
+        ]
+        self.release_filter.set(result["release_filter"])
+        folders = result["folders"]
+        self.folder_filter["values"] = ["All folders", UNFILED_LABEL, *folders]
+        self.folder_filter.set(result["folder_filter"])
+        self.folder_picker["values"] = [UNFILED_LABEL, *folders]
+        if self.dimension_filter.get() not in DIMENSION_FILTERS:
+            self.dimension_filter.set(DIMENSION_FILTERS[0])
+
+        for row in self.table.get_children():
+            self.table.delete(row)
+        for entry in page_results:
+            dimensions = (
+                f'{entry["width"]}×{entry["height"]}'
+                if entry["width"] and entry["height"] else "Unknown"
+            )
+            alpha = (
+                "Yes" if entry["alpha"] is True
+                else "No" if entry["alpha"] is False else "Unknown"
+            )
+            file_status = "Available" if database._file_available(entry["path"]) else "Missing"
+            self.table.insert("", "end", iid=entry["id"], values=(
+                _game_label(entry), entry["file_name"], dimensions, alpha, file_status,
+                entry["folder"],
+            ))
+        if selected and self.table.exists(selected):
+            self.table.selection_set(selected)
+        retained = [
+            texture_id for texture_id in self._selected_texture_ids
+            if self.table.exists(texture_id)
+        ]
+        if retained:
+            self.table.selection_add(*retained)
+        elif selected:
+            self.clear_details()
+        if getattr(self, "view_mode", "table") == "gallery":
+            self.table.grid_remove()
+            self.main_gallery_frame.grid()
+            self._gallery_selection = set(retained)
+            if selected and self.table.exists(selected):
+                self._gallery_selection.add(selected)
+            self._render_gallery(
+                "main", self.main_gallery_contents, page_results, self._gallery_selection,
+            )
+        elif hasattr(self, "main_gallery_frame"):
+            self.main_gallery_frame.grid_remove()
+            self.table.grid()
+            self._cancel_thumbnail_requests("main")
+            for key in [key for key in self._gallery_cards if key[0] == "main"]:
+                self._gallery_cards.pop(key, None)
+            for child in self.main_gallery_contents.winfo_children():
+                child.destroy()
+            self._gallery_entries["main"] = {}
+            self._gallery_visible_ids = []
+
+        result_count = result["result_count"]
+        page_size = result["page_size"]
+        total_pages = max(1, (result_count + page_size - 1) // page_size)
+        self.status.set(
+            f'{result["texture_count"]} textures · {len(games)} games · '
+            f'{len(folders)} folders · {result_count} matching'
+            + ("" if result_count else " · No matches — adjust the search or filters")
+            + (" · Unsaved changes" if self._sqlite_dirty else "")
+            + (f" · {self.database_path}" if self.database_path else " · New database")
+        )
+        for column, label in self.column_labels.items():
+            marker = (" ▼" if self.sort_descending else " ▲") if column == self.sort_column else ""
+            self.table.heading(column, text=label + marker)
+        self.page_status.set(
+            f'Page {self.current_page} of {total_pages} · Showing '
+            f'{len(page_results)} of {result_count}'
+        )
+        self.previous_page_button.configure(
+            state="normal" if self.current_page > 1 else "disabled",
+        )
+        self.next_page_button.configure(
+            state="normal" if self.current_page < total_pages else "disabled",
+        )
+        self.root.title(
+            ("* " if self._sqlite_dirty else "") + "PS2 Texture Database"
+            + (f" — {self.database_path.name}" if self.database_path else "")
+        )
+        self._view_state = (
+            self.search_var.get(), self.game_filter.get(), self.folder_filter.get(),
+            self.release_filter.get(), self.dimension_filter.get(),
+            self.missing_serial_only.get(), self._unclassified_only,
+            self._review_missing_filters, self._virtual_collection_filter,
+            self.current_page, self.page_size,
+        )
+        self._refreshing_table = False
+        self._update_selection_status(result_count)
+
     def _detail_values(self) -> tuple[str, ...]:
         values = getattr(self, "detail_vars", {})
         return (
@@ -8176,7 +8426,11 @@ class TextureDatabaseApp:
 
     def _search_changed(self, *_args: str) -> None:
         if not self._suppress_search_refresh:
-            self.reset_page()
+            self.current_page = 1
+            if self._active_sqlite_catalog() is not None:
+                self._request_sqlite_refresh(debounce_ms=250)
+            else:
+                self.reset_page()
 
     def clear_filters(self) -> None:
         if not self._confirm_detail_draft():

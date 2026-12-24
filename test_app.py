@@ -1486,6 +1486,15 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         record.update(overrides)
         return record
 
+    def _pump_until(self, predicate, timeout=3.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.root.update()
+            if predicate():
+                return
+            time.sleep(0.005)
+        self.fail("Timed out waiting for the SQLite refresh worker.")
+
     def test_destroyed_dialog_cancels_owned_callbacks_without_tk_errors(self):
         callback_errors = []
         self.root.report_callback_exception = lambda *error: callback_errors.append(error)
@@ -1792,19 +1801,170 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
                 self.assertEqual(saved.get_texture(f"bounded-{index}")["description"], "Edited")
 
     def test_refresh_queries_sqlite_without_searching_compatibility_catalog(self):
+        query_count = []
+        original_query_page = app.SQLiteCatalog.query_page
+
+        def query_page(database, **options):
+            query_count.append(options)
+            return original_query_page(database, **options)
+
         with (
             patch.object(
-                self.window.sqlite_catalog, "query_page",
-                wraps=self.window.sqlite_catalog.query_page,
-            ) as query_page,
+                app.SQLiteCatalog, "query_page", query_page,
+            ),
             patch.object(
                 TextureCatalog, "search",
                 side_effect=AssertionError("in-memory catalog search used"),
             ),
         ):
             self.window.refresh()
-        query_page.assert_called_once()
+        self.assertEqual(len(query_count), 1)
         self.assertEqual(self.window.catalog.textures, [])
+
+    def test_rapid_search_debounces_and_stale_query_cannot_replace_newer_results(self):
+        database = self.window.sqlite_catalog
+        database.import_records([
+            self.record(id="slow-match", game="SlowToken", file_name="slow.png",
+                        pcsx2_identifier="slow-target", related=[]),
+            self.record(id="wanted-match", game="WantedToken", file_name="wanted.png",
+                        pcsx2_identifier="wanted-target", related=[]),
+        ])
+        self.window.refresh()
+        self.root.update()
+        query_started = threading.Event()
+        release_query = threading.Event()
+        queried = []
+        original_query_page = app.SQLiteCatalog.query_page
+
+        def delayed_query(reader, **options):
+            query = options["query"]
+            queried.append(query)
+            if query == "SlowToken":
+                query_started.set()
+                release_query.wait(2)
+            return original_query_page(reader, **options)
+
+        with patch.object(app.SQLiteCatalog, "query_page", delayed_query):
+            self.window.search_var.set("SlowToken")
+            self._pump_until(query_started.is_set)
+            old_task = self.window._sqlite_query_task
+            self.window.search_var.set("WantedToken")
+            self.window.search_var.set("WantedToken ")
+            self.assertTrue(old_task["cancel"].is_set())
+            release_query.set()
+            debounce_start = time.monotonic()
+            while time.monotonic() - debounce_start < 0.1:
+                self.root.update()
+                time.sleep(0.005)
+            self.assertEqual(queried, ["SlowToken"])
+            self._pump_until(
+                lambda: self.window._sqlite_query_task is None
+                and self.window._sqlite_query_pending is None
+                and self.window._sqlite_search_debounce_after is None
+            )
+        self.assertEqual(queried.count("SlowToken"), 1)
+        self.assertEqual(queried[-1], "WantedToken ")
+        self.assertEqual(self.window.table.get_children(), ("wanted-match",))
+        self.assertIn("1 matching", self.window.status.get())
+
+    def test_database_switch_cancels_worker_and_discards_old_catalog_results(self):
+        source = Path(self.temporary.name) / "replacement.ps2tdb"
+        with app.SQLiteCatalog(source) as incoming:
+            incoming.import_records([
+                self.record(id="new-database-row", game="NewDatabase",
+                            file_name="new.png", pcsx2_identifier="new-target", related=[]),
+            ])
+        self.window.sqlite_catalog.import_records([
+            self.record(id="old-database-row", game="OldDatabase",
+                        file_name="old.png", pcsx2_identifier="old-target", related=[]),
+        ])
+        self.window.refresh()
+        self.root.update()
+        query_started = threading.Event()
+        release_query = threading.Event()
+        original_query_page = app.SQLiteCatalog.query_page
+
+        def blocked_query(reader, **options):
+            if options["query"] == "OldDatabase":
+                query_started.set()
+                release_query.wait(2)
+            return original_query_page(reader, **options)
+
+        with (
+            patch.object(app.SQLiteCatalog, "query_page", blocked_query),
+            patch.object(app.filedialog, "askopenfilename", return_value=str(source)),
+            patch.object(self.window, "confirm_replace_catalog", return_value=True),
+        ):
+            self.window.search_var.set("OldDatabase")
+            self._pump_until(query_started.is_set)
+            self.window.open_database()
+            self.assertTrue(self.window._sqlite_query_task["cancel"].is_set())
+            release_query.set()
+            self.window.search_var.set("")
+            self._pump_until(
+                lambda: self.window._sqlite_query_task is None
+                and self.window._sqlite_query_pending is None
+                and self.window._sqlite_search_debounce_after is None
+            )
+        self.assertEqual(self.window.table.get_children(), ("new-database-row",))
+        self.assertEqual(self.window.sqlite_catalog.table_count("textures"), 1)
+
+    def test_stale_refresh_is_discarded_after_concurrent_metadata_edit(self):
+        database = self.window.sqlite_catalog
+        database.import_records([
+            self.record(id="concurrent-row", game="BeforeEdit", related=[]),
+        ])
+        self.window.refresh()
+        self.root.update()
+        query_started = threading.Event()
+        release_query = threading.Event()
+        original_query_page = app.SQLiteCatalog.query_page
+        first_query = True
+
+        def blocked_query(reader, **options):
+            nonlocal first_query
+            if options["query"] == "BeforeEdit" and first_query:
+                first_query = False
+                query_started.set()
+                release_query.wait(2)
+            return original_query_page(reader, **options)
+
+        with patch.object(app.SQLiteCatalog, "query_page", blocked_query):
+            self.window.search_var.set("BeforeEdit")
+            self._pump_until(query_started.is_set)
+            database.update_texture_fields("concurrent-row", {"game": "AfterEdit"})
+            self.window.refresh()
+            release_query.set()
+            self._pump_until(
+                lambda: self.window._sqlite_query_task is None
+                and self.window._sqlite_query_pending is None
+                and self.window._sqlite_search_debounce_after is None
+            )
+        self.assertEqual(database.get_texture("concurrent-row")["game"], "AfterEdit")
+        self.assertEqual(self.window.table.get_children(), ())
+
+    def test_shutdown_interrupts_and_joins_refresh_worker(self):
+        database = self.window.sqlite_catalog
+        database.import_records([self.record(id="closing-row", related=[])])
+        query_started = threading.Event()
+        original_query_page = app.SQLiteCatalog.query_page
+
+        def waiting_query(reader, **options):
+            query_started.set()
+            task = self.window._sqlite_query_task
+            task["cancel"].wait(2)
+            if task["cancel"].is_set():
+                raise sqlite3.OperationalError("interrupted")
+            return original_query_page(reader, **options)
+
+        with patch.object(app.SQLiteCatalog, "query_page", waiting_query):
+            self.window.refresh()
+            self._pump_until(query_started.is_set)
+            thread = self.window._sqlite_query_task["thread"]
+            self.window._cleanup_working_database_on_destroy(
+                SimpleNamespace(widget=self.root)
+            )
+        self.assertFalse(thread.is_alive())
 
     def test_organization_workspace_previews_cataloged_file_and_folder_tree(self):
         source = Path(self.temporary.name) / "textures" / "00000000ABCDEF01.png"
@@ -3311,13 +3471,20 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
     def test_gallery_switch_is_sqlite_paged_and_selection_survives_view_changes(self):
         texture_ids = self._import_gallery_records(30, png_ids={0, 1})
         started = time.perf_counter()
-        with patch.object(
-            self.window.sqlite_catalog, "query_page",
-            wraps=self.window.sqlite_catalog.query_page,
-        ) as query_page:
+        query_calls = []
+        original_query_page = app.SQLiteCatalog.query_page
+
+        def query_page(reader, **options):
+            query_calls.append(options)
+            return original_query_page(reader, **options)
+
+        with patch.object(app.SQLiteCatalog, "query_page", query_page):
             self.window._toggle_gallery_view()
-            self.root.update_idletasks()
-            self.assertEqual(query_page.call_args.kwargs["limit"], MAX_GALLERY_ITEMS)
+            self._pump_until(
+                lambda: self.window._sqlite_query_task is None
+                and self.window._sqlite_query_pending is None
+            )
+        self.assertEqual(query_calls[-1]["limit"], MAX_GALLERY_ITEMS)
         display_seconds = time.perf_counter() - started
         self.assertGreaterEqual(display_seconds, 0)
         self.assertEqual(self.window.view_mode, "gallery")
@@ -3540,9 +3707,10 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             self.window._toggle_gallery_view()
             first_generation = self.window._thumbnail_generations["main"]
             self.window.search_var.set("Readable texture 5")
-            self.root.update_idletasks()
             self.assertGreater(self.window._thumbnail_generations["main"], first_generation)
-            self.assertEqual(self.window._gallery_visible_ids, [texture_ids[5]])
+            self._pump_until(
+                lambda: self.window._gallery_visible_ids == [texture_ids[5]]
+            )
             deadline = time.monotonic() + 2
             while time.monotonic() < deadline and self.window._thumbnail_pending["main"]:
                 self.root.update()

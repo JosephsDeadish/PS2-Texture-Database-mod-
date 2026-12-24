@@ -504,6 +504,26 @@ class SQLiteCatalog:
             self.connection.close()
             raise
 
+    @classmethod
+    def open_reader(cls, filename: str | Path) -> "SQLiteCatalog":
+        """Open an independent read-only connection without running schema migrations."""
+        instance = cls.__new__(cls)
+        path = Path(filename).expanduser().resolve()
+        instance.filename = str(path)
+        instance.connection = sqlite3.connect(
+            f"{path.as_uri()}?mode=ro", uri=True, timeout=5.0,
+        )
+        instance.connection.row_factory = sqlite3.Row
+        instance.connection.create_function(
+            "catalog_file_available", 1, cls._file_available,
+        )
+        instance.connection.execute("PRAGMA busy_timeout = 5000")
+        instance._enable_fts = True
+        instance.fts5_available = bool(instance.connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='texture_search'"
+        ).fetchone())
+        return instance
+
     def close(self) -> None:
         self.connection.close()
 
