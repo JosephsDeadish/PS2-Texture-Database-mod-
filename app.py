@@ -3513,7 +3513,11 @@ class TextureDatabaseApp:
         )
         self.detail_vars = {
             name: tk.StringVar()
-            for name in ("game", "game_serial", "description", "tags", "folder", "alpha_behavior")
+            for name in (
+                "game", "game_serial", "display_name", "description", "tags",
+                "folder", "alpha_behavior", "category", "entity", "role",
+                "usage_context", "confirmation_status",
+            )
         }
         self.reference_vars = {
             name: tk.StringVar()
@@ -3572,9 +3576,122 @@ class TextureDatabaseApp:
                 f"Select and copy the {label.lower()}."
             )
             self._attach_tooltip(value, tooltip)
-        ttk.Label(self.detail_edit_tab, text="Quick folder assignment").pack(anchor="w")
+        documentation = ttk.LabelFrame(
+            self.detail_edit_tab, text="Texture documentation", padding=8,
+        )
+        documentation.pack(fill="x", pady=(0, 8))
+        for name, label in (
+            ("display_name", "Display name"),
+            ("description", "Description"),
+            ("tags", "Tags (comma-separated)"),
+            ("folder", "Virtual folder"),
+        ):
+            ttk.Label(documentation, text=label).pack(anchor="w")
+            entry = ttk.Entry(documentation, textvariable=self.detail_vars[name])
+            entry.pack(fill="x", pady=(2, 6))
+            self.detail_entries[name] = entry
+            self._bind_copy_menu(entry, editable=True)
+            self._attach_tooltip(entry, f"Edit {label.lower()}.")
+
+        database = self._active_sqlite_catalog()
+        self._detail_category_choices = (
+            database.categories() if database is not None else []
+        )
+        self._detail_entity_choices = (
+            database.search_entities(limit=100)[0] if database is not None else []
+        )
+        self._detail_recent_values = (
+            database.recent_documentation_values() if database is not None else {}
+        )
+        self._detail_category_labels: dict[str, str] = {}
+        self._detail_entity_labels: dict[str, str] = {}
+        self.detail_entity_type = tk.StringVar(
+            value=next(
+                (item["name"] for item in database.entity_types()
+                 if item["name"].casefold() == "building"),
+                "Object",
+            ) if database is not None else "Object"
+        )
+        ttk.Label(documentation, text="Category").pack(anchor="w")
+        category_row = ttk.Frame(documentation)
+        category_row.pack(fill="x", pady=(2, 6))
+        self.detail_category_picker = ttk.Combobox(
+            category_row, textvariable=self.detail_vars["category"],
+        )
+        self.detail_category_picker.pack(side="left", fill="x", expand=True)
+        self.detail_category_picker.bind("<KeyRelease>", self._search_detail_categories)
+        self.detail_category_picker.bind(
+            "<<ComboboxSelected>>", self._search_detail_categories,
+        )
+        ttk.Button(
+            category_row, text="Create…",
+            command=self._create_detail_category,
+        ).pack(side="left", padx=(5, 0))
+
+        ttk.Label(documentation, text="Entity").pack(anchor="w")
+        entity_row = ttk.Frame(documentation)
+        entity_row.pack(fill="x", pady=(2, 6))
+        self.detail_entity_picker = ttk.Combobox(
+            entity_row, textvariable=self.detail_vars["entity"],
+        )
+        self.detail_entity_picker.pack(side="left", fill="x", expand=True)
+        self.detail_entity_picker.bind("<KeyRelease>", self._search_detail_entities)
+        self.detail_entity_picker.bind(
+            "<<ComboboxSelected>>", self._search_detail_entities,
+        )
+        entity_types = database.entity_types() if database is not None else []
+        self.detail_entity_type_picker = ttk.Combobox(
+            entity_row, textvariable=self.detail_entity_type,
+            values=[item["name"] for item in entity_types],
+            state="readonly", width=12,
+        )
+        self.detail_entity_type_picker.pack(side="left", padx=(5, 0))
+        ttk.Button(
+            entity_row, text="Create…",
+            command=self._create_detail_entity,
+        ).pack(side="left", padx=(5, 0))
+        self._set_detail_category_choices(self._detail_category_choices)
+        self._set_detail_entity_choices(self._detail_entity_choices)
+
+        for name, label, values in (
+            ("role", "Texture role", ("Unspecified",)),
+            ("usage_context", "Usage context", ("", "Interior", "Exterior", "Character", "Environment")),
+            ("confirmation_status", "Documentation status", ("unverified", "suggested", "confirmed")),
+        ):
+            ttk.Label(documentation, text=label).pack(anchor="w")
+            picker = ttk.Combobox(
+                documentation, textvariable=self.detail_vars[name], values=values,
+                state="readonly" if name == "confirmation_status" else "normal",
+            )
+            picker.pack(fill="x", pady=(2, 6))
+            if name == "role":
+                self.detail_role_picker = picker
+            self._bind_copy_menu(picker, editable=name != "confirmation_status")
+        documentation_actions = ttk.Frame(documentation)
+        documentation_actions.pack(fill="x", pady=(4, 0))
+        self.save_detail_button = ttk.Button(
+            documentation_actions, text="Save documentation",
+            command=self.save_details,
+        )
+        self.save_detail_button.pack(side="left")
+        ttk.Button(
+            documentation_actions, text="Save and next →",
+            command=self._save_detail_and_next,
+        ).pack(side="left", padx=5)
+        ttk.Button(
+            documentation_actions, text="Discard changes",
+            command=self._discard_detail_draft,
+        ).pack(side="left")
+        ttk.Button(
+            documentation_actions, text="More fields / batch…",
+            command=self.open_quick_documentation,
+        ).pack(side="right")
+
+        ttk.Label(
+            self.detail_advanced_tab, text="Quick folder assignment",
+        ).pack(anchor="w")
         self.folder_picker = ttk.Combobox(
-            self.detail_edit_tab, state="readonly", width=34,
+            self.detail_advanced_tab, state="readonly", width=34,
         )
         self.folder_picker.pack(fill="x", pady=(2, 8))
         self.folder_picker.bind("<<ComboboxSelected>>", self.assign_selected_folder)
@@ -3605,51 +3722,53 @@ class TextureDatabaseApp:
             "Inspect locally available original and replacement files for this target and "
             "choose which local version is used for preview.",
         )
+        ttk.Label(
+            self.detail_advanced_tab, text="Game identity and rendering notes",
+        ).pack(anchor="w", pady=(4, 6))
         for name, label in (
-            ("game", "Game"), ("game_serial", "Game serial (e.g. SLUS-12345)"),
-            ("description", "Display name / description"),
-            ("tags", "Search tags (comma separated)"), ("folder", "Database subfolder"),
+            ("game", "Game"),
+            ("game_serial", "Game serial (e.g. SLUS-12345)"),
         ):
-            ttk.Label(self.detail_edit_tab, text=label).pack(anchor="w")
-            entry = ttk.Entry(self.detail_edit_tab, textvariable=self.detail_vars[name])
+            ttk.Label(self.detail_advanced_tab, text=label).pack(anchor="w")
+            entry = ttk.Entry(
+                self.detail_advanced_tab, textvariable=self.detail_vars[name],
+            )
             entry.pack(fill="x", pady=(2, 8))
             self.detail_entries[name] = entry
             self._bind_copy_menu(entry, editable=True)
             self._attach_tooltip(entry, f"Edit {label.lower()}. Right-click for copy and paste options.")
         ttk.Label(
-            self.detail_edit_tab, text="Observed in-game alpha behavior",
+            self.detail_advanced_tab, text="Observed in-game alpha behavior",
         ).pack(anchor="w")
         behavior = ttk.Combobox(
-            self.detail_edit_tab, textvariable=self.detail_vars["alpha_behavior"],
+            self.detail_advanced_tab, textvariable=self.detail_vars["alpha_behavior"],
             values=ALPHA_BEHAVIOR_OPTIONS,
         )
         behavior.pack(fill="x", pady=(2, 4))
         self._bind_copy_menu(behavior, editable=True)
         self._attach_tooltip(behavior, "Describe how the game renders this texture's alpha channel.")
         ttk.Label(
-            self.detail_edit_tab,
+            self.detail_advanced_tab,
             text="A texture's alpha channel alone cannot predict how a game renders it.",
             style="Hint.TLabel",
             wraplength=340,
         ).pack(anchor="w", pady=(0, 6))
-        ttk.Label(self.detail_edit_tab, text="Alpha test notes").pack(anchor="w")
+        ttk.Label(self.detail_advanced_tab, text="Alpha test notes").pack(anchor="w")
         self.alpha_notes_text = tk.Text(
-            self.detail_edit_tab, height=3, wrap="word",
+            self.detail_advanced_tab, height=3, wrap="word",
         )
         self.alpha_notes_text.pack(fill="x", pady=(2, 8))
         self._bind_copy_menu(self.alpha_notes_text, editable=True)
         self._attach_tooltip(self.alpha_notes_text, "Add notes about alpha testing. Right-click for copy and paste.")
         self.folder_hint = ttk.Label(
-            self.detail_edit_tab,
+            self.detail_advanced_tab,
             text="Tip: use paths like Characters/Player to nest folders.",
             style="Hint.TLabel",
         )
         self.folder_hint.pack(anchor="w", pady=(0, 8))
-        self.save_detail_button = ttk.Button(
-            self.detail_edit_tab, text="Save changes", command=self.save_details,
+        self._attach_tooltip(
+            self.save_detail_button, "Save documentation for the selected texture."
         )
-        self.save_detail_button.pack(anchor="w")
-        self._attach_tooltip(self.save_detail_button, "Save edits to the selected texture record.")
         self.remove_texture_button = ttk.Button(
             self.detail_advanced_tab, text="Remove texture from database…",
             command=self.remove_texture,
@@ -9432,10 +9551,119 @@ class TextureDatabaseApp:
         values = getattr(self, "detail_vars", {})
         return (
             *(values[name].get() for name in
-              ("game", "game_serial", "description", "tags", "folder", "alpha_behavior")
+              (
+                  "game", "game_serial", "display_name", "description", "tags",
+                  "folder", "alpha_behavior", "category", "entity", "role",
+                  "usage_context", "confirmation_status",
+              )
               if name in values),
             self.alpha_notes_text.get("1.0", "end-1c"),
         )
+
+    def _set_detail_category_choices(
+        self, choices: Iterable[dict[str, Any]], query: str = "",
+    ) -> None:
+        self._detail_category_labels.clear()
+        labels = []
+        folded_query = query.casefold()
+        recent_ids = self._detail_recent_values.get("category", [])
+        ordered_choices = sorted(
+            choices,
+            key=lambda item: (
+                recent_ids.index(item["id"]) if item["id"] in recent_ids
+                else len(recent_ids),
+                item["name"].casefold(),
+            ),
+        )
+        for item in ordered_choices:
+            name = item["name"]
+            label = f"{item['parent_name']} / {name}" if item.get("parent_name") else name
+            if label in self._detail_category_labels:
+                label = f"{label} [{item['id'][:6]}]"
+            if folded_query and folded_query not in label.casefold():
+                continue
+            self._detail_category_labels[label] = item["id"]
+            labels.append(label)
+        self.detail_category_picker.configure(values=labels)
+
+    def _search_detail_categories(self, _event: Any = None) -> None:
+        self._set_detail_category_choices(
+            self._detail_category_choices, self.detail_vars["category"].get().strip(),
+        )
+
+    def _set_detail_entity_choices(
+        self, choices: Iterable[dict[str, Any]],
+    ) -> None:
+        self._detail_entity_labels.clear()
+        labels = []
+        recent_ids = self._detail_recent_values.get("entity", [])
+        ordered_choices = sorted(
+            choices,
+            key=lambda item: (
+                recent_ids.index(item["id"]) if item["id"] in recent_ids
+                else len(recent_ids),
+                item["name"].casefold(),
+            ),
+        )
+        for item in ordered_choices:
+            label = f"{item['name']} · {item['entity_type']}"
+            if label in self._detail_entity_labels:
+                label = f"{label} [{item['id'][:6]}]"
+            self._detail_entity_labels[label] = item["id"]
+            labels.append(label)
+        self.detail_entity_picker.configure(values=labels)
+
+    def _search_detail_entities(self, _event: Any = None) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            return
+        query = self.detail_vars["entity"].get().strip()
+        choices, _count = database.search_entities(query, limit=30)
+        self._set_detail_entity_choices(choices)
+
+    def _create_detail_category(self) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            return
+        self._quick_document_create_category(
+            database, self._detail_category_choices, self.detail_vars["category"],
+            self.detail_category_picker, self._detail_category_labels,
+            lambda item: (
+                f"{item['parent_name']} / {item['name']}"
+                if item.get("parent_name") else item["name"]
+            ),
+        )
+
+    def _create_detail_entity(self) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            return
+        self._quick_document_create_entity(
+            database, self.detail_vars["entity"], self.detail_entity_picker,
+            self._detail_entity_labels, self.detail_entity_type,
+        )
+
+    def _discard_detail_draft(self) -> None:
+        if getattr(self, "_detail_id", None) is None:
+            return
+        texture_id = self._detail_id
+        self.clear_details()
+        if self.table.exists(texture_id):
+            self.table.selection_set(texture_id)
+            self.on_select()
+
+    def _save_detail_and_next(self) -> None:
+        texture_id = getattr(self, "_detail_id", None)
+        if texture_id is None or not self.save_details():
+            return
+        visible_ids = self._current_main_visible_ids()
+        try:
+            next_index = visible_ids.index(texture_id) + 1
+        except ValueError:
+            return
+        if next_index < len(visible_ids):
+            self._set_current_main_selection((visible_ids[next_index],))
+            self.on_select()
 
     def _detail_draft_dirty(self) -> bool:
         return (
@@ -9663,12 +9891,77 @@ class TextureDatabaseApp:
         if "game_serial" in self.detail_vars:
             self.detail_vars["game_serial"].set(entry.get("game_serial", ""))
         self.detail_vars["description"].set(entry["description"])
+        self.detail_vars["display_name"].set(
+            (entry.get("metadata") or {}).get("display_name", "")
+        )
         self.detail_vars["tags"].set(", ".join(entry["tags"]))
         self.detail_vars["folder"].set(entry["folder"])
         self.folder_picker.set(entry["folder"] or UNFILED_LABEL)
         self.detail_vars["alpha_behavior"].set(entry["alpha_behavior"])
         database = self._active_sqlite_catalog()
         if database is not None:
+            self._detail_category_choices = database.categories()
+            self._set_detail_category_choices(self._detail_category_choices)
+            self._detail_entity_choices = database.search_entities(limit=100)[0]
+            associations = database.texture_entities(entry["id"])
+            entity_ids = {item["id"] for item in self._detail_entity_choices}
+            for association in associations:
+                if association["entity_id"] not in entity_ids:
+                    entity = database.get_entity(association["entity_id"])
+                    if entity is not None:
+                        self._detail_entity_choices.append(entity)
+                        entity_ids.add(entity["id"])
+            self._set_detail_entity_choices(self._detail_entity_choices)
+            category_rows = list(database.connection.execute(
+                """SELECT c.id,c.name,c.parent_id,p.name AS parent_name
+                   FROM texture_categories tc
+                   JOIN categories c ON c.id=tc.category_id
+                   LEFT JOIN categories p ON p.id=c.parent_id
+                   WHERE tc.texture_id=? ORDER BY c.name COLLATE NOCASE""",
+                (entry["id"],),
+            ))
+            category_ids = {row["id"] for row in category_rows}
+            self.detail_vars["category"].set(next(
+                (label for label, item_id in self._detail_category_labels.items()
+                 if item_id in category_ids),
+                "",
+            ))
+            self.detail_vars["entity"].set(
+                next((
+                    label for label, entity_id in self._detail_entity_labels.items()
+                    if associations and entity_id == associations[0]["entity_id"]
+                ), "")
+            )
+            if associations:
+                self.detail_vars["role"].set(associations[0]["role"])
+                self.detail_vars["usage_context"].set(
+                    associations[0]["usage_context"] or ""
+                )
+            else:
+                self.detail_vars["role"].set("Unspecified")
+                self.detail_vars["usage_context"].set("")
+            self._detail_recent_values = database.recent_documentation_values()
+            recent_roles = self._detail_recent_values.get("role", [])
+            role_names = list(dict.fromkeys(
+                [*recent_roles, *[item["name"] for item in database.texture_roles()]]
+            ))
+            if self.detail_vars["role"].get() not in role_names:
+                role_names.insert(0, self.detail_vars["role"].get())
+            self.detail_role_picker.configure(values=role_names)
+            status_row = database.connection.execute(
+                """SELECT confirmation_status FROM texture_entity_associations
+                   WHERE texture_id=? ORDER BY entity_id,role_id LIMIT 1""",
+                (entry["id"],),
+            ).fetchone()
+            if status_row is None:
+                status_row = database.connection.execute(
+                    """SELECT confirmation_status FROM texture_categories
+                       WHERE texture_id=? ORDER BY category_id LIMIT 1""",
+                    (entry["id"],),
+                ).fetchone()
+            self.detail_vars["confirmation_status"].set(
+                status_row["confirmation_status"] if status_row else "unverified"
+            )
             categories = [
                 row["name"] for row in database.connection.execute(
                     """SELECT c.name FROM texture_categories tc
@@ -10065,7 +10358,7 @@ class TextureDatabaseApp:
         )
         role = tk.StringVar(value="Unspecified")
         usage = tk.StringVar()
-        status = tk.StringVar(value="confirmed")
+        status = tk.StringVar(value="unverified")
         preset = tk.StringVar()
         operations: dict[str, tk.StringVar] = {}
         value_vars = {
@@ -10245,7 +10538,7 @@ class TextureDatabaseApp:
             role.set(values.get("role", "Unspecified"))
             entity_type.set(values.get("entity_type", entity_type.get()))
             usage.set(values.get("usage", ""))
-            status.set(values.get("status", "confirmed"))
+            status.set(values.get("status", "unverified"))
 
         preset_picker.bind("<<ComboboxSelected>>", load_preset)
 
@@ -10301,7 +10594,7 @@ class TextureDatabaseApp:
             entity.set("")
             role.set("Unspecified")
             usage.set("")
-            status.set("confirmed")
+            status.set("unverified")
             variant.set("")
 
         def build_patch(*, include_text: bool) -> dict[str, Any]:
@@ -10985,6 +11278,30 @@ class TextureDatabaseApp:
         fields = {
             "game": self.detail_vars["game"].get().strip() or "Unassigned",
             "game_serial": serial,
+            "alpha_behavior": (
+                self.detail_vars["alpha_behavior"].get().strip()
+                or ALPHA_BEHAVIOR_OPTIONS[0]
+            ),
+            "alpha_notes": self.alpha_notes_text.get("1.0", "end-1c").strip(),
+        }
+        category_text = self.detail_vars["category"].get().strip()
+        entity_text = self.detail_vars["entity"].get().strip()
+        category_id = self._detail_category_labels.get(category_text)
+        entity_id = self._detail_entity_labels.get(entity_text)
+        if category_text and category_id is None:
+            messagebox.showerror(
+                "Choose a category", "Choose a category suggestion or create it first.",
+                parent=self.root,
+            )
+            return False
+        if entity_text and entity_id is None:
+            messagebox.showerror(
+                "Choose an entity", "Choose an entity suggestion or create it first.",
+                parent=self.root,
+            )
+            return False
+        documentation_fields = {
+            "display_name": self.detail_vars["display_name"].get().strip(),
             "description": self.detail_vars["description"].get().strip(),
             "tags": list(dict.fromkeys(
                 tag.strip() for tag in re.split(
@@ -10992,12 +11309,40 @@ class TextureDatabaseApp:
                 ) if tag.strip()
             )),
             "folder": self.detail_vars["folder"].get().strip().strip("/\\"),
-            "alpha_behavior": (
-                self.detail_vars["alpha_behavior"].get().strip()
-                or ALPHA_BEHAVIOR_OPTIONS[0]
-            ),
-            "alpha_notes": self.alpha_notes_text.get("1.0", "end-1c").strip(),
         }
+        documentation_token = database.create_documentation_undo_capture(
+            (entry["id"],)
+        )
+        try:
+            database.apply_documentation(
+                (entry["id"],), fields=documentation_fields,
+                category_id=category_id, entity_id=entity_id,
+                role=self.detail_vars["role"].get().strip() or "Unspecified",
+                usage_context=self.detail_vars["usage_context"].get().strip(),
+                confirmation_status=(
+                    self.detail_vars["confirmation_status"].get().strip()
+                    or "unverified"
+                ),
+            )
+            if category_id or entity_id:
+                database.remember_documentation_values({
+                    "category": category_id or "",
+                    "entity": entity_id or "",
+                    "role": self.detail_vars["role"].get().strip() if entity_id else "",
+                    "usage": (
+                        self.detail_vars["usage_context"].get().strip()
+                        if entity_id else ""
+                    ),
+                })
+                self._detail_recent_values = database.recent_documentation_values()
+        except (ValueError, sqlite3.Error) as error:
+            database.discard_documentation_undo_capture(documentation_token)
+            messagebox.showerror(
+                "Could not save documentation", str(error), parent=self.root,
+            )
+            return False
+        self._push_sqlite_documentation_delta(documentation_token)
+
         token = database.create_undo_capture(tuple(fields), texture_ids=(entry["id"],))
         try:
             changed = database.update_texture_fields(entry["id"], fields)
