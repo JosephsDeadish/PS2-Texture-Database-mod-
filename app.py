@@ -12453,14 +12453,14 @@ class TextureDatabaseApp:
             try:
                 outcome.append(results.get_nowait())
             except queue.Empty:
-                dialog.after(50, poll)
+                _schedule_owned_callback(dialog, 50, poll)
                 return
             dialog.destroy()
 
         try:
             dialog.grab_set()
             thread.start()
-            dialog.after(50, poll)
+            _schedule_owned_callback(dialog, 50, poll)
             self.root.wait_window(dialog)
         finally:
             if thread.is_alive():
