@@ -53,6 +53,36 @@ def write_test_png(path: Path, *, alpha: bool = True) -> None:
     path.write_bytes(data)
 
 
+def write_test_dds(path: Path, *, width: int, height: int, pixel_format: str) -> None:
+    if pixel_format not in {"DXT1", "DXT3", "DXT5"}:
+        raise ValueError("Unsupported test DDS pixel format.")
+    blocks_wide = max(1, (width + 3) // 4)
+    blocks_high = max(1, (height + 3) // 4)
+    block_size = 8 if pixel_format == "DXT1" else 16
+    header = struct.pack(
+        "<7I11I",
+        124, 0x81007, height, width, blocks_wide * blocks_high * block_size,
+        0, 0, *(0 for _ in range(11)),
+    )
+    pixel_format_header = struct.pack(
+        "<II4s5I", 32, 4, pixel_format.encode("ascii"), 0, 0, 0, 0, 0,
+    )
+    caps = struct.pack("<5I", 0x1000, 0, 0, 0, 0)
+    if pixel_format == "DXT1":
+        block = struct.pack("<HHI", 0xF800, 0xF800, 0)
+    elif pixel_format == "DXT3":
+        block = (0xFFFFFFFFFFFFFFF0).to_bytes(8, "little")
+        block += struct.pack("<HHI", 0xF800, 0xF800, 0)
+    else:
+        alpha_indices = sum(1 << (3 * index) for index in range(1, 16))
+        block = bytes((0, 255)) + alpha_indices.to_bytes(6, "little")
+        block += struct.pack("<HHI", 0xF800, 0xF800, 0)
+    path.write_bytes(
+        b"DDS " + header + pixel_format_header + caps
+        + block * blocks_wide * blocks_high
+    )
+
+
 class ReadableReportTests(unittest.TestCase):
     def test_support_creator_opens_patron_link_only_when_action_is_invoked(self):
         with patch("app.webbrowser.open") as open_browser:
@@ -4218,10 +4248,16 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         original_bytes = {}
         for index, (suffix, image_format, options) in enumerate(formats):
             path = Path(self.temporary.name) / f"preview-{index}.{suffix}"
-            mode = "RGB" if image_format == "JPEG" else "RGBA"
-            color = (230, 40, 20) if mode == "RGB" else (230, 40, 20, 0)
-            with Image.new(mode, (16, 8), color) as image:
-                image.save(path, format=image_format, **options)
+            if image_format == "DDS":
+                write_test_dds(
+                    path, width=16, height=8,
+                    pixel_format=options["pixel_format"],
+                )
+            else:
+                mode = "RGB" if image_format == "JPEG" else "RGBA"
+                color = (230, 40, 20) if mode == "RGB" else (230, 40, 20, 0)
+                with Image.new(mode, (16, 8), color) as image:
+                    image.save(path, format=image_format, **options)
             original_bytes[path] = path.read_bytes()
             records.append(self.record(
                 id=f"preview-{index}", path=str(path), file_name=path.name,
@@ -4249,8 +4285,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         oversized = Path(self.temporary.name) / "oversized.png"
         unsupported = Path(self.temporary.name) / "unsupported.dds"
         write_test_png(valid)
-        with Image.new("RGBA", (4, 4), (100, 30, 20, 255)) as image:
-            image.save(unsupported, pixel_format="DXT1")
+        write_test_dds(unsupported, width=4, height=4, pixel_format="DXT1")
         unsupported_data = bytearray(unsupported.read_bytes())
         unsupported_data[84:88] = b"ZZZZ"
         unsupported.write_bytes(unsupported_data)
@@ -4809,8 +4844,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
 
     def test_inspector_and_entity_preview_share_bounded_background_decoder(self):
         path = Path(self.temporary.name) / "shared-preview.dds"
-        with Image.new("RGBA", (32, 16), (90, 40, 200, 0)) as source:
-            source.save(path, pixel_format="DXT5")
+        write_test_dds(path, width=32, height=16, pixel_format="DXT5")
         original_bytes = path.read_bytes()
         database = self.window.sqlite_catalog
         database.import_records([
