@@ -57,7 +57,7 @@ The application can open and save standalone SQLite `.ps2tdb` catalogs while
 retaining JSON/CSV/TXT import and export compatibility. Opening an existing
 JSON/CSV/TXT catalog automatically creates an adjacent SQLite database and a
 SHA-256-verified `.bak` copy of the original; it never deletes or overwrites
-That legacy source. `SQLiteCatalog` provides schema version 11, transactional
+that legacy source. `SQLiteCatalog` provides schema version 14, transactional
 imports, SQLite WAL journaling, indexed lookups, paginated search, FTS5 when
 available, and a normalized token-index fallback. `export_legacy(...)` writes
 the existing JSON/CSV/TXT formats, and SQLite's online backup API is exposed as
@@ -100,6 +100,49 @@ metadata, contributors, moderation status, and revision history are represented
 in the schema. `export_manifest(...)` writes a versioned, path-redacted JSON
 contribution manifest, including relationships; it can be imported with
 `import_manifest(...)`. No network service is used.
+
+#### Portable manifest v1 exchange contract
+
+The `.ps2tdb.json` manifest is also the offline metadata exchange contract for
+PS2 Texture Database integrations, including the separate PS2 Texture and Mod
+Manager. The manifest schema version (`manifest_version: 1`) is independent of
+the SQLite catalog schema version. `examples/portable-manifest-v1.json` is a
+small importable compatibility fixture. The top-level JSON object contains a
+`textures` array and optional metadata arrays for contributors, texture
+revisions, categories, roles, entities and their relationships/associations,
+and atlas regions. Missing optional arrays are empty; consumers must ignore
+unknown fields so optional metadata can be added without changing v1.
+Consumers must reject missing, malformed, or unsupported manifest versions
+rather than guessing a schema. This release writes v1 and does not silently
+upgrade unknown future versions.
+
+Each texture keeps a distinct record and exact `pcsx2_identifier`, even if
+another texture has identical image hashes. `game_serial` is normalized;
+`executable_crc`, `region`, and `revision` remain part of the release identity.
+Do not reconcile records by hash, filename, serial alone, or foreign record ID:
+use the complete release identity and replacement identifier, then present
+ambiguities for explicit review. Entity, category, role, tag, usage-context,
+interior/exterior, contributor, and revision data travel through their
+corresponding arrays and texture metadata. Confirmed LOD families are entities
+of type `LOD family`, scoped to one release and linked to their member textures
+through confirmed associations.
+
+Manifests contain documentation metadata, identifiers, hashes, dimensions,
+transparency and any available fingerprints, but no image/thumbnail bytes or
+local filesystem paths. `folder` is a catalog classification label, not a
+local path. The exporter redacts paths in free-form metadata and revision
+payloads as well. Scoped `export_manifest(...)` exports can select exact
+`game_identities`, catalog-local `game_ids`, `entity_ids`, `texture_ids`, or
+folders; `include_nested_entities` and `include_related_entities` control
+additional entity context. For a read-only consumer, parse the UTF-8 JSON
+object and process its arrays by array name; large consumers should stream or
+spool each array rather than load all textures into memory. This contract has
+no runtime dependency or network requirement.
+
+The Texture Database remains authoritative for texture documentation and
+classification. The Mod Manager is authoritative for installed packs, load
+order, profiles, conflict winners, and deployment. Manifest exchange does not
+install or deploy mods and does not transfer private local paths.
 
 ### Temporary space for large imports and exports
 
@@ -385,7 +428,11 @@ because their historical normalization cannot be established.
   versions under a selected folder in pages of 100. Exact semantic folder
   labels at multiple depths suggest encyclopedia categories with confidence,
   folder evidence, and local previews. Select rows to accept, edit or reject,
-  and save reviewed labels as reusable local category rules. Rejections are
+  and save reviewed labels as reusable local category rules. Rules can include
+  comma-separated aliases, a required immediate parent, required ancestors,
+  and a slash-delimited hierarchy pattern (`*` matches one folder and `**`
+  matches zero or more). All configured context conditions must match before
+  a suggestion appears. Rules remain local workspace preferences. Rejections are
   stored per file version and folder evidence; acceptance adds confirmed links
   without replacing existing classifications. The review can create an entity
   or associate an existing entity from the exact game release as suggested

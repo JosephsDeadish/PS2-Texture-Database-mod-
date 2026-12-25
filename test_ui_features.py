@@ -7,6 +7,31 @@ import app
 from app import TextureDatabaseApp
 
 
+class ContributionExportScopeTests(unittest.TestCase):
+    def test_exact_release_scope_takes_precedence_over_broad_game_identity(self):
+        self.assertEqual(
+            TextureDatabaseApp._contribution_export_filters(
+                release_id="release-1",
+                game_identity=("serial", "SLUS-12345"),
+            ),
+            {"game_ids": ("release-1",)},
+        )
+
+    def test_explicit_texture_selection_and_folder_scope_remain_precise(self):
+        self.assertEqual(
+            TextureDatabaseApp._contribution_export_filters(
+                selected_ids=("texture-1",), release_id="release-1",
+            ),
+            {"texture_ids": ("texture-1",)},
+        )
+        self.assertEqual(
+            TextureDatabaseApp._contribution_export_filters(
+                folder="World", release_id="release-1",
+            ),
+            {"folders": ("World",)},
+        )
+
+
 class TextureReferenceFieldTests(unittest.TestCase):
     def setUp(self):
         self.window = object.__new__(TextureDatabaseApp)

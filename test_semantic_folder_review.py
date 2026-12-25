@@ -62,6 +62,34 @@ class SemanticFolderReviewTests(unittest.TestCase):
         self.assertEqual(custom[0]["confidence"], "medium")
         self.assertTrue(all(item["confidence"] == "high" for item in custom[1:]))
 
+    def test_contextual_rules_match_aliases_and_multiple_hierarchy_conditions(self):
+        rules = [{
+            "name": "Rooms",
+            "aliases": ["Interior", "Chambers"],
+            "category_id": "custom:house-interiors",
+            "parent": "House",
+            "ancestors": ["World", "Forest"],
+            "path_pattern": ["World", "**", "Forest", "House", "*"],
+        }]
+
+        matched = suggest_semantic_folder_categories(
+            ["World", "Game", "Forest", "House", "Interior"], rules,
+        )
+        wrong_parent = suggest_semantic_folder_categories(
+            ["World", "Game", "Forest", "Castle", "Interior"], rules,
+        )
+        missing_ancestor = suggest_semantic_folder_categories(
+            ["World", "Game", "House", "Interior"], rules,
+        )
+        sibling_alias = suggest_semantic_folder_categories(
+            ["World", "Game", "Forest", "House", "Chambers"], rules,
+        )
+
+        self.assertIn("custom:house-interiors", {item["category_id"] for item in matched})
+        self.assertIn("custom:house-interiors", {item["category_id"] for item in sibling_alias})
+        self.assertNotIn("custom:house-interiors", {item["category_id"] for item in wrong_parent})
+        self.assertNotIn("custom:house-interiors", {item["category_id"] for item in missing_ancestor})
+
     def test_scan_review_accept_additive_and_portable(self):
         texture_id = self.scan("Characters/NPC/one.png", "red")
         self.catalog.set_texture_category(
@@ -307,6 +335,29 @@ class SemanticFolderReviewTests(unittest.TestCase):
         self.assertEqual(len(preferences["semantic_folder_rules"]), 2)
         self.assertNotIn(str(self.root), path.read_text(encoding="utf-8"))
 
+    def test_contextual_semantic_rules_round_trip_and_invalid_conditions_are_dropped(self):
+        path = Path(self.directory.name) / "contextual-workspace.json"
+        expected = {
+            "name": "Room", "category_id": "custom:room",
+            "aliases": ["Interior", "Chamber"], "parent": "House",
+            "ancestors": ["World", "Region"],
+            "path_pattern": ["World", "**", "House", "*"],
+        }
+        with patch("app._workspace_preferences_path", return_value=path):
+            app._write_workspace_preferences({
+                "semantic_folder_rules": [
+                    expected,
+                    {"name": "Room", "category_id": "custom:bad",
+                     "path_pattern": ["bad/segment"]},
+                    {"name": "Room", "category_id": "custom:room",
+                     "aliases": ["Interior", "interior"]},
+                ],
+            })
+            rules = app._read_workspace_preferences()["semantic_folder_rules"]
+        self.assertEqual(rules[0], expected)
+        self.assertEqual(len(rules), 2)
+        self.assertEqual(rules[1]["aliases"], ["Interior"])
+
     @unittest.skipIf(tk is None, "Tk is unavailable")
     def test_semantic_rule_manager_adds_removes_and_persists_rules(self):
         try:
@@ -335,8 +386,9 @@ class SemanticFolderReviewTests(unittest.TestCase):
                            if isinstance(child, tk.Listbox))
             fields = next(child for child in frame.winfo_children()
                           if isinstance(child, ttk.Frame))
-            entry = next(child for child in fields.winfo_children()
-                         if isinstance(child, ttk.Entry))
+            entries = [child for child in fields.winfo_children()
+                       if isinstance(child, ttk.Entry)]
+            entry = entries[0]
             picker = next(child for child in fields.winfo_children()
                           if isinstance(child, ttk.Combobox))
             actions = next(child for child in frame.winfo_children()
@@ -345,10 +397,21 @@ class SemanticFolderReviewTests(unittest.TestCase):
                        if isinstance(child, ttk.Button)}
 
             entry.insert(0, "Arena")
+            entries[1].insert(0, "Battle room,Coliseum")
+            entries[2].insert(0, "Building")
+            entries[3].insert(0, "World,Region")
+            entries[4].insert(0, "World/**/Building/*/Arena")
             picker.set(picker["values"][0])
             buttons["Add rule"].invoke()
             self.assertEqual(listing.size(), 1)
-            self.assertEqual(len(app._read_workspace_preferences()["semantic_folder_rules"]), 1)
+            saved_rule = app._read_workspace_preferences()["semantic_folder_rules"][0]
+            self.assertEqual(saved_rule["aliases"], ["Battle room", "Coliseum"])
+            self.assertEqual(saved_rule["parent"], "Building")
+            self.assertEqual(saved_rule["ancestors"], ["World", "Region"])
+            self.assertEqual(
+                saved_rule["path_pattern"],
+                ["World", "**", "Building", "*", "Arena"],
+            )
 
             listing.selection_set(0)
             buttons["Remove selected"].invoke()

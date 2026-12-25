@@ -136,9 +136,26 @@ separately.
   local image inspection, navigation history, and shared workspace inspector
   are implemented. The complete requested Spyro, Tor's House, and Tor's Farm
   journeys have not all been exercised with full synthetic catalogs.
-- Portable manifests and scoped game/entity export, import, comparison, and
-  conflict-aware merge support exist; full cross-catalog acceptance scenarios
-  covering relationships, attribution, and revision preservation remain.
+- Portable manifest v1 is now documented as the offline exchange contract
+  for PS2 Texture Database integrations. It documents release/target identity,
+  path redaction, optional metadata arrays, unsupported-version rejection,
+  streaming parser expectations, and the separate Database/Mod Manager
+  authority boundaries. A checked-in v1 fixture exercises metadata-only import
+  and idempotence. `export_manifest(..., game_ids=...)` now supports exact
+  catalog release scope as well as serial/name identities, entity, texture,
+  and folder scopes. The GUI contribution export prioritizes selected texture
+  IDs, folder scope, then the selected exact release before a broader game
+  identity; the legacy-catalog fallback now forwards the same selected scope.
+  Focused tests verify same-hash replacement targets remain separate across
+  revisions/regions, and LOD family associations, contexts, contributor
+  attribution, revision history, and no-path export survive an import round
+  trip. `python -m unittest -v test_database test_semantic_folder_review
+  test_ui_features` passed 153 tests with 3 Tk-dependent GUI tests skipped in
+  this container. The full suite attempted 611 tests but had seven errors
+  because Tk is unavailable (including GUI-only modules and packaged smoke
+  tests); it reported no assertion failures. No Mod Manager files or Mod
+  Manager acceptance tests were changed; cross-application acceptance and
+  consumer implementation remain outstanding.
 - Batch documentation, undo/redo, classification suggestions, and review
   queues have implementation and test coverage, but the full multi-texture
   workflow and persistence round-trip need additional end-to-end verification.
@@ -165,7 +182,14 @@ separately.
   coverage includes local previews, entity creation and encyclopedia
   association, rule reuse and management, rejection/undo, bulk review, and
   preservation of confirmed categories. The 18 semantic-review tests pass under
-  Xvfb. Broader context-aware entity inference and richer rule conditions remain
+  Xvfb. Rules now additionally support aliases, a required immediate parent,
+  multiple required ancestors, and a reusable segment-based hierarchy pattern
+  (`*` and `**`); all configured conditions must match. Legacy exact-name rules
+  still work, while per-version rejections remain explicit local exceptions and
+  accepted suggestions remain review-gated/additive. New focused matcher and
+  preference round-trip tests pass. The GUI rule-editor acceptance test now
+  covers the advanced fields but could not run in this container because Tk is
+  unavailable. Broader entity inference and game/release-dependent rules remain
   future work.
 - Local version review compares selected linked files, including two competing
   replacements, using existing bounded side-by-side/overlay inspection.

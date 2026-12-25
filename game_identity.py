@@ -11,6 +11,7 @@ import re
 from collections import Counter
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 
 # Known PlayStation product-code prefixes used on PS2 releases and discs.
@@ -108,26 +109,112 @@ _SEMANTIC_FOLDER_CATEGORIES = {
 
 def suggest_semantic_folder_categories(
     components: list[str],
-    rules: tuple[dict[str, str], ...] | list[dict[str, str]] = (),
+    rules: tuple[dict[str, Any], ...] | list[dict[str, Any]] = (),
 ) -> list[dict[str, str]]:
-    """Suggest categories from exact directory labels and explicit local rules."""
-    custom: dict[str, list[str]] = {}
+    """Suggest categories from exact labels and contextual local hierarchy rules."""
+    def path_matches(pattern: list[str], candidate: list[str]) -> bool:
+        normalized_pattern = [
+            part if part in ("*", "**") else normalize_folder_component(part)
+            for part in pattern
+        ]
+        normalized_candidate = [normalize_folder_component(part) for part in candidate]
+        memo: dict[tuple[int, int], bool] = {}
+
+        def match(pattern_index: int, candidate_index: int) -> bool:
+            key = (pattern_index, candidate_index)
+            if key in memo:
+                return memo[key]
+            if pattern_index == len(normalized_pattern):
+                result = candidate_index == len(normalized_candidate)
+            elif normalized_pattern[pattern_index] == "**":
+                result = match(pattern_index + 1, candidate_index) or (
+                    candidate_index < len(normalized_candidate)
+                    and match(pattern_index, candidate_index + 1)
+                )
+            else:
+                result = (
+                    candidate_index < len(normalized_candidate)
+                    and normalized_pattern[pattern_index] in ("*", normalized_candidate[candidate_index])
+                    and match(pattern_index + 1, candidate_index + 1)
+                )
+            memo[key] = result
+            return result
+
+        return match(0, 0)
+
+    custom: list[tuple[dict[str, Any], set[str]]] = []
     for rule in rules:
         if (
             isinstance(rule, dict) and isinstance(rule.get("name"), str)
             and isinstance(rule.get("category_id"), str) and rule["category_id"]
         ):
-            values = custom.setdefault(normalize_folder_component(rule["name"]), [])
-            if rule["category_id"] not in values:
-                values.append(rule["category_id"])
+            parent = rule.get("parent")
+            ancestors = rule.get("ancestors", ())
+            pattern = rule.get("path_pattern", ())
+            if (
+                ("parent" in rule and (
+                    not isinstance(parent, str) or not parent.strip()
+                ))
+                or ("ancestors" in rule and (
+                    not isinstance(ancestors, (list, tuple))
+                    or any(not isinstance(item, str) or not item.strip()
+                           for item in ancestors)
+                ))
+                or ("path_pattern" in rule and (
+                    not isinstance(pattern, (list, tuple))
+                    or len(pattern) > 32
+                    or any(
+                        not isinstance(part, str) or not part.strip()
+                        or (part not in ("*", "**") and
+                            any(char in part for char in "/\\\x00"))
+                        for part in pattern
+                    )
+                ))
+            ):
+                continue
+            labels = [rule["name"]]
+            aliases = rule.get("aliases", ())
+            if isinstance(aliases, (list, tuple)):
+                labels.extend(alias for alias in aliases if isinstance(alias, str))
+            normalized_labels = {
+                normalize_folder_component(label) for label in labels
+                if normalize_folder_component(label)
+            }
+            if normalized_labels:
+                custom.append((rule, normalized_labels))
     suggestions = []
     seen = set()
-    for component in components:
+    for component_index, component in enumerate(components):
         normalized = normalize_folder_component(component)
         categories = []
         if normalized in _SEMANTIC_FOLDER_CATEGORIES:
             categories.append(("builtin:" + _SEMANTIC_FOLDER_CATEGORIES[normalized], "medium"))
-        categories.extend((category_id, "high") for category_id in custom.get(normalized, ()))
+        for rule, labels in custom:
+            if normalized not in labels:
+                continue
+            parent = rule.get("parent")
+            if isinstance(parent, str) and (
+                component_index == 0
+                or normalize_folder_component(components[component_index - 1])
+                != normalize_folder_component(parent)
+            ):
+                continue
+            ancestors = rule.get("ancestors", ())
+            if isinstance(ancestors, (list, tuple)) and any(
+                not any(
+                    normalize_folder_component(required) ==
+                    normalize_folder_component(actual)
+                    for actual in components[:component_index]
+                )
+                for required in ancestors if isinstance(required, str)
+            ):
+                continue
+            pattern = rule.get("path_pattern")
+            if isinstance(pattern, (list, tuple)) and pattern and not path_matches(
+                list(pattern), components[:component_index + 1]
+            ):
+                continue
+            categories.append((rule["category_id"], "high"))
         for category, confidence in categories:
             if category not in seen:
                 seen.add(category)

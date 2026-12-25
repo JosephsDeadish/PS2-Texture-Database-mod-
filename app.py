@@ -643,10 +643,87 @@ def _read_workspace_preferences() -> dict[str, Any]:
             ):
                 continue
             normalized = normalize_folder_component(name)
-            if not normalized or (normalized, category_id) in seen:
+            if not normalized:
                 continue
-            seen.add((normalized, category_id))
-            rules.append({"name": name.strip(), "category_id": category_id})
+            aliases = rule.get("aliases", [])
+            if not isinstance(aliases, list):
+                if "aliases" in rule:
+                    continue
+                aliases = []
+            clean_aliases = []
+            alias_seen = {normalized}
+            for alias in aliases[:20]:
+                if (
+                    not isinstance(alias, str) or not alias.strip()
+                    or len(alias) > 120 or any(char in alias for char in "/\\\x00")
+                ):
+                    continue
+                alias_key = normalize_folder_component(alias)
+                if alias_key and alias_key not in alias_seen:
+                    alias_seen.add(alias_key)
+                    clean_aliases.append(alias.strip())
+            parent = rule.get("parent")
+            if (
+                "parent" in rule and (
+                    not isinstance(parent, str) or not parent.strip() or len(parent) > 120
+                    or any(char in parent for char in "/\\\x00")
+                )
+            ):
+                continue
+            ancestors = rule.get("ancestors", [])
+            if not isinstance(ancestors, list):
+                if "ancestors" in rule:
+                    continue
+                ancestors = []
+            clean_ancestors = []
+            for ancestor in ancestors[:20]:
+                if (
+                    isinstance(ancestor, str) and ancestor.strip()
+                    and len(ancestor) <= 120
+                    and not any(char in ancestor for char in "/\\\x00")
+                    and normalize_folder_component(ancestor)
+                    not in {normalize_folder_component(item) for item in clean_ancestors}
+                ):
+                    clean_ancestors.append(ancestor.strip())
+            pattern = rule.get("path_pattern", [])
+            if isinstance(pattern, str):
+                pattern = pattern.split("/")
+            if not isinstance(pattern, list):
+                pattern = []
+            clean_pattern = []
+            if len(pattern) > 32 or any(
+                not isinstance(part, str) or not part.strip()
+                or (part not in ("*", "**") and
+                    (len(part) > 120 or any(char in part for char in "/\\\x00")))
+                for part in pattern
+            ):
+                if "path_pattern" in rule:
+                    continue
+                pattern = []
+            for part in pattern:
+                clean_pattern.append(
+                    part if part in ("*", "**") else part.strip()
+                )
+            signature = (
+                normalized, category_id,
+                tuple(normalize_folder_component(item) for item in clean_aliases),
+                normalize_folder_component(parent) if parent else "",
+                tuple(normalize_folder_component(item) for item in clean_ancestors),
+                tuple(
+                    part if part in ("*", "**") else normalize_folder_component(part)
+                    for part in clean_pattern
+                ),
+            )
+            if signature in seen:
+                continue
+            seen.add(signature)
+            rules.append({
+                "name": name.strip(), "category_id": category_id,
+                **({"aliases": clean_aliases} if clean_aliases else {}),
+                **({"parent": parent.strip()} if parent else {}),
+                **({"ancestors": clean_ancestors} if clean_ancestors else {}),
+                **({"path_pattern": clean_pattern} if clean_pattern else {}),
+            })
         preferences["semantic_folder_rules"] = rules
     return preferences
 
@@ -5489,7 +5566,7 @@ class TextureDatabaseApp:
         frame.pack(fill="both", expand=True)
         ttk.Label(
             frame,
-            text="Rules add a category suggestion when an exact folder name is found.",
+            text="Rules add review suggestions when folder labels and optional hierarchy conditions match.",
             wraplength=480,
         ).pack(fill="x", pady=(0, 8))
         listing = tk.Listbox(frame, height=10, width=64, exportselection=False)
@@ -5503,13 +5580,45 @@ class TextureDatabaseApp:
         category = tk.StringVar()
         fields = ttk.Frame(frame)
         fields.pack(fill="x", pady=(8, 0))
-        ttk.Label(fields, text="Exact folder name").pack(side="left")
-        ttk.Entry(fields, textvariable=name, width=24).pack(side="left", padx=5)
-        ttk.Label(fields, text="Suggest category").pack(side="left")
+        ttk.Label(fields, text="Folder name").grid(row=0, column=0, sticky="w")
+        ttk.Entry(fields, textvariable=name, width=20).grid(
+            row=0, column=1, sticky="ew", padx=5,
+        )
+        ttk.Label(fields, text="Suggest category").grid(row=0, column=2, sticky="w")
         ttk.Combobox(
             fields, textvariable=category, values=list(category_labels),
             state="readonly", width=28,
-        ).pack(side="left", padx=5)
+        ).grid(row=0, column=3, sticky="ew", padx=5)
+        aliases = tk.StringVar()
+        ttk.Label(fields, text="Aliases (comma-separated)").grid(
+            row=1, column=0, sticky="w", pady=(5, 0),
+        )
+        ttk.Entry(fields, textvariable=aliases, width=30).grid(
+            row=1, column=1, sticky="ew", padx=5, pady=(5, 0),
+        )
+        parent = tk.StringVar()
+        ttk.Label(fields, text="Required parent").grid(
+            row=1, column=2, sticky="w", pady=(5, 0),
+        )
+        ttk.Entry(fields, textvariable=parent, width=24).grid(
+            row=1, column=3, sticky="ew", padx=5, pady=(5, 0),
+        )
+        ancestors = tk.StringVar()
+        ttk.Label(fields, text="Required ancestors").grid(
+            row=2, column=0, sticky="w", pady=(5, 0),
+        )
+        ttk.Entry(fields, textvariable=ancestors, width=30).grid(
+            row=2, column=1, sticky="ew", padx=5, pady=(5, 0),
+        )
+        path_pattern = tk.StringVar()
+        ttk.Label(fields, text="Path pattern (/; * and ** wildcards)").grid(
+            row=2, column=2, sticky="w", pady=(5, 0),
+        )
+        ttk.Entry(fields, textvariable=path_pattern, width=24).grid(
+            row=2, column=3, sticky="ew", padx=5, pady=(5, 0),
+        )
+        fields.columnconfigure(1, weight=1)
+        fields.columnconfigure(3, weight=1)
         status = tk.StringVar()
 
         def refresh(selected: int | None = None) -> None:
@@ -5519,7 +5628,11 @@ class TextureDatabaseApp:
                     "end",
                     f"{rule['name']}  →  "
                     f"{category_names.get(rule['category_id'], rule['category_id'])} "
-                    f"({rule['category_id']})",
+                    f"({rule['category_id']})"
+                    + (f" · aliases: {', '.join(rule['aliases'])}"
+                       if rule.get("aliases") else "")
+                    + (f" · path: {'/'.join(rule['path_pattern'])}"
+                       if rule.get("path_pattern") else ""),
                 )
             if selected is not None and selected < listing.size():
                 listing.selection_set(selected)
@@ -5528,6 +5641,19 @@ class TextureDatabaseApp:
             folder_name = name.get().strip()
             category_id = category_labels.get(category.get())
             normalized = normalize_folder_component(folder_name)
+            alias_values = [
+                value.strip() for value in aliases.get().split(",")
+                if value.strip()
+            ]
+            parent_value = parent.get().strip()
+            ancestor_values = [
+                value.strip() for value in ancestors.get().split(",")
+                if value.strip()
+            ]
+            pattern_parts = [
+                value.strip() for value in path_pattern.get().split("/")
+                if value.strip()
+            ]
             if (
                 not normalized or len(folder_name) > 120
                 or any(char in folder_name for char in "/\\\x00")
@@ -5535,20 +5661,45 @@ class TextureDatabaseApp:
             ):
                 status.set("Enter one folder name and choose a category.")
                 return
-            rules = self._semantic_folder_rules
-            if any(
-                normalize_folder_component(rule["name"]) == normalized
-                and rule["category_id"] == category_id
-                for rule in rules
+            if (
+                len(alias_values) > 20
+                or any(len(alias) > 120 or any(char in alias for char in "/\\\x00")
+                       for alias in alias_values)
+                or len(parent_value) > 120
+                or any(char in parent_value for char in "/\\\x00")
+                or len(ancestor_values) > 20
+                or any(len(item) > 120 or any(char in item for char in "/\\\x00")
+                       for item in ancestor_values)
+                or len(pattern_parts) > 32
+                or any(part not in ("*", "**") and (
+                    len(part) > 120 or any(char in part for char in "\\\x00")
+                ) for part in pattern_parts)
             ):
-                status.set("That folder and category rule already exists.")
+                status.set("Aliases or path pattern contain an invalid folder component.")
+                return
+            rules = self._semantic_folder_rules
+            new_rule = {"name": folder_name, "category_id": category_id}
+            if alias_values:
+                new_rule["aliases"] = list(dict.fromkeys(alias_values))
+            if parent_value:
+                new_rule["parent"] = parent_value
+            if ancestor_values:
+                new_rule["ancestors"] = list(dict.fromkeys(ancestor_values))
+            if pattern_parts:
+                new_rule["path_pattern"] = pattern_parts
+            if new_rule in rules:
+                status.set("That semantic folder rule already exists.")
                 return
             if len(rules) >= 100:
                 status.set("The workspace supports at most 100 semantic rules.")
                 return
-            rules.append({"name": folder_name, "category_id": category_id})
+            rules.append(new_rule)
             self._save_workspace_preferences()
             name.set("")
+            aliases.set("")
+            parent.set("")
+            ancestors.set("")
+            path_pattern.set("")
             refresh(len(rules) - 1)
             status.set("Saved semantic folder rule.")
 
@@ -16112,6 +16263,24 @@ class TextureDatabaseApp:
         with TextureDatabaseApp._staged_sqlite_catalog(path) as database:
             return TextureCatalog(database._export_rows(), database.folders())
 
+    @staticmethod
+    def _contribution_export_filters(
+        *,
+        selected_ids: tuple[str, ...] = (),
+        folder: str = "All folders",
+        release_id: str | None = None,
+        game_identity: tuple[str, str] | None = None,
+    ) -> dict[str, Any]:
+        if selected_ids:
+            return {"texture_ids": selected_ids}
+        if folder not in ("All folders", UNFILED_LABEL):
+            return {"folders": (folder,)}
+        if release_id:
+            return {"game_ids": (release_id,)}
+        if game_identity:
+            return {"game_identities": (game_identity,)}
+        return {}
+
     def export_contribution(self) -> None:
         if not self._confirm_detail_draft():
             return
@@ -16136,13 +16305,12 @@ class TextureDatabaseApp:
             identity = self._sqlite_game_filters.get(self.game_filter.get()) \
                 if database is not None and hasattr(self, "game_filter") else None
             folder = self.folder_filter.get() if hasattr(self, "folder_filter") else "All folders"
-            filters: dict[str, Any] = {}
-            if selected_ids:
-                filters["texture_ids"] = selected_ids
-            elif folder not in ("All folders", UNFILED_LABEL):
-                filters["folders"] = (folder,)
-            elif identity is not None:
-                filters["game_identities"] = (identity,)
+            release_id = self._sqlite_release_filters.get(self.release_filter.get()) \
+                if database is not None and hasattr(self, "release_filter") else None
+            filters = self._contribution_export_filters(
+                selected_ids=selected_ids, folder=folder,
+                release_id=release_id, game_identity=identity,
+            )
             if database is None:
                 with tempfile.TemporaryDirectory(prefix="ps2tdb-export-") as temporary:
                     database_path = Path(temporary) / "catalog.ps2tdb"
@@ -16150,7 +16318,9 @@ class TextureDatabaseApp:
                         compatibility_database.import_records(
                             self.catalog.textures, self.catalog.folders
                         )
-                        exported = compatibility_database.export_manifest(filename)
+                        exported = compatibility_database.export_manifest(
+                            filename, **filters,
+                        )
             else:
                 exported = database.export_manifest(filename, **filters)
         except (OSError, ValueError, sqlite3.Error) as error:

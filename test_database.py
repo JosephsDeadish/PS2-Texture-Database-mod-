@@ -165,6 +165,124 @@ class SQLiteCatalogTests(unittest.TestCase):
             self.assertNotIn("/private/unrelated.png", destination.read_text(encoding="utf-8"))
             self.assertEqual(manifest["source_catalog_id"], catalog._catalog_identity())
 
+    def test_manifest_release_id_scope_keeps_regions_and_replacement_targets_distinct(self):
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([
+                self.record(
+                    id="selected-target-a", revision="1.00",
+                    pcsx2_identifier="target-a", path="/private/a.png",
+                ),
+                self.record(
+                    id="selected-target-b", revision="1.00",
+                    pcsx2_identifier="target-b", path="/private/b.png",
+                ),
+                self.record(
+                    id="other-revision", revision="2.00",
+                    pcsx2_identifier="target-a", path="/private/revision.png",
+                ),
+                self.record(
+                    id="other-region", region="PAL", pcsx2_identifier="target-a",
+                    path="/private/region.png",
+                ),
+            ])
+            release_id = catalog.connection.execute(
+                """SELECT id FROM games
+                   WHERE disc_serial='SLUS-12345' AND executable_crc='AB12CD34'
+                     AND region='NTSC-U' AND revision='1.00'"""
+            ).fetchone()["id"]
+            destination = Path(self.temporary.name) / "release.json"
+
+            count = catalog.export_manifest(destination, game_ids=(release_id,))
+
+            payload = json.loads(destination.read_text(encoding="utf-8"))
+            self.assertEqual(count, 2)
+            self.assertEqual(
+                {record["id"] for record in payload["textures"]},
+                {"selected-target-a", "selected-target-b"},
+            )
+            self.assertEqual(
+                {record["pcsx2_identifier"] for record in payload["textures"]},
+                {"target-a", "target-b"},
+            )
+            text = destination.read_text(encoding="utf-8")
+            self.assertNotIn("/private/", text)
+
+    def test_manifest_round_trip_preserves_lod_family_attribution_and_context(self):
+        exported = Path(self.temporary.name) / "lod-family.json"
+        destination_path = Path(self.temporary.name) / "recipient.sqlite"
+        records = [
+            self.record(
+                id=f"lod-{context}", pcsx2_identifier=f"target-{context}",
+                description=f"{context} wall", tags=["wall", context],
+                path=f"/private/{context}.png",
+            )
+            for context in ("interior", "exterior")
+        ]
+        with SQLiteCatalog(self.path) as source:
+            source.import_records(records)
+            game_id = source.connection.execute(
+                "SELECT id FROM games WHERE disc_serial='SLUS-12345'"
+            ).fetchone()["id"]
+            family = source.create_entity(
+                "Wall LOD family", "LOD family", game_id=game_id,
+                confirmation_status="confirmed",
+                metadata={"lod_release_game_id": game_id},
+            )
+            for context in ("interior", "exterior"):
+                source.associate_texture(
+                    f"lod-{context}", family, role="LOD member",
+                    usage_context=context, confirmation_status="confirmed",
+                )
+            source.register_contributor("curator", "Local Curator")
+            source.record_revision(
+                "lod-interior", {"description": "Reviewed family member"},
+                contributor_id="curator", moderation_status="accepted",
+            )
+            source.export_manifest(exported)
+
+        with SQLiteCatalog(destination_path) as recipient:
+            self.assertEqual(recipient.import_manifest(exported), 2)
+            imported_family = recipient.get_entity(family)
+            self.assertEqual(imported_family["entity_type"], "LOD family")
+            self.assertEqual(imported_family["confirmation_status"], "confirmed")
+            self.assertEqual(
+                {item["usage_context"] for texture_id in ("lod-interior", "lod-exterior")
+                 for item in recipient.texture_entities(texture_id)
+                 if item["entity_id"] == family},
+                {"interior", "exterior"},
+            )
+            self.assertEqual(recipient.revision_history("lod-interior")[0]["contributor_id"],
+                             "curator")
+            self.assertEqual(recipient.import_manifest(exported), 0)
+        self.assertNotIn("/private/", exported.read_text(encoding="utf-8"))
+
+    def test_example_manifest_v1_is_importable_and_path_redacted(self):
+        example = Path(__file__).parent / "examples" / "portable-manifest-v1.json"
+        payload = json.loads(example.read_text(encoding="utf-8"))
+        with SQLiteCatalog(self.path) as catalog:
+            self.assertEqual(catalog.import_manifest(example), 2)
+            self.assertEqual(catalog.import_manifest(example), 0)
+            textures = catalog.search(limit=10)
+            self.assertEqual(
+                {item["pcsx2_identifier"] for item in textures},
+                {"F00D0001", "F00D0002"},
+            )
+            self.assertEqual(
+                {item["description"] for item in textures},
+                {"House exterior wall texture", "House interior wall texture"},
+            )
+            self.assertEqual(
+                {(item["game_serial"], item["revision"], item["region"])
+                 for item in textures},
+                {("SLUS-12345", "1.00", "NTSC-U")},
+            )
+            self.assertEqual(payload["manifest_version"], 1)
+            self.assertEqual(len(payload["textures"]), 2)
+            self.assertEqual(payload["textures"][0]["width"], 256)
+            self.assertTrue(payload["textures"][0]["transparency"]["has_transparency"])
+        self.assertNotIn("local_path", payload["textures"][0])
+        self.assertNotIn("/private/", example.read_text(encoding="utf-8"))
+
     def test_schema_version_and_identity_fields_round_trip(self):
         record = self.record(pcsx2_identifier="different-replacement-target")
         with SQLiteCatalog(self.path) as catalog:

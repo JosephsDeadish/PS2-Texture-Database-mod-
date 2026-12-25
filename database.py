@@ -13049,6 +13049,7 @@ class SQLiteCatalog:
         filename: str | Path,
         *,
         game_identities: Iterable[tuple[str, str]] | None = None,
+        game_ids: Iterable[str] | None = None,
         texture_ids: Iterable[str] | None = None,
         folders: Iterable[str] | None = None,
         entity_ids: Iterable[str] | None = None,
@@ -13061,10 +13062,11 @@ class SQLiteCatalog:
         self._require_separate_export_destination(destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
         game_identities = tuple(game_identities or ())
+        game_ids = tuple(game_ids or ())
         texture_ids = tuple(texture_ids or ())
         folders = tuple(folders or ())
         entity_ids = tuple(entity_ids or ())
-        if game_identities or texture_ids or folders or entity_ids:
+        if game_identities or game_ids or texture_ids or folders or entity_ids:
             temporary_database = destination.with_name(
                 f".{destination.name}.{uuid.uuid4().hex}.ps2tdb"
             )
@@ -13072,6 +13074,7 @@ class SQLiteCatalog:
                 count = self.export_subset(
                     temporary_database,
                     game_identities=game_identities or None,
+                    game_ids=game_ids or None,
                     texture_ids=texture_ids or None,
                     folders=folders or None,
                     entity_ids=entity_ids or None,
