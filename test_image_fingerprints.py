@@ -377,6 +377,11 @@ class SQLiteImageFingerprintTests(unittest.TestCase):
             ("surface-hi", "surface-low"), "Stone arch LODs",
             "Shared notes about the arch surface.",
         )
+        with self.assertRaisesRegex(ValueError, "same game release"):
+            self.catalog.save_lod_family(
+                ("surface-hi", "surface-regional"), "Cross-release family",
+                family_id=family_id,
+            )
         self.assertGreater(self.catalog.finalize_catalog_undo_capture(token), 0)
         family = self.catalog.get_entity(family_id)
         self.assertEqual(family["description"], "Shared notes about the arch surface.")
@@ -395,6 +400,18 @@ class SQLiteImageFingerprintTests(unittest.TestCase):
 
         manifest_path = self.root / "lod-family.ps2tdb.json"
         self.catalog.export_manifest(manifest_path)
+        malformed = json.loads(manifest_path.read_text(encoding="utf-8"))
+        family_record = next(
+            item for item in malformed["entities"] if item["id"] == family_id
+        )
+        family_record["metadata"]["lod_release_game_id"] = (
+            self.catalog.get_texture("surface-regional")["game_id"]
+        )
+        malformed_path = self.root / "malformed-lod-family.ps2tdb.json"
+        malformed_path.write_text(json.dumps(malformed), encoding="utf-8")
+        with SQLiteCatalog(self.root / "malformed-family-recipient.ps2tdb") as recipient:
+            with self.assertRaisesRegex(ValueError, "cannot cross game releases"):
+                recipient.import_manifest(malformed_path)
         recipient_path = self.root / "lod-recipient.ps2tdb"
         with SQLiteCatalog(recipient_path) as recipient:
             recipient.import_manifest(manifest_path)

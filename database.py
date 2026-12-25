@@ -4766,26 +4766,39 @@ class SQLiteCatalog:
         return candidates[:limit]
 
     def lod_families_for_texture(self, texture_id: str) -> list[dict[str, Any]]:
-        return [
-            dict(row) for row in self.connection.execute(
+        texture = self.get_texture(texture_id)
+        if texture is None:
+            return []
+        families = []
+        for row in self.connection.execute(
                 """SELECT e.id,e.name,e.description,e.confirmation_status,
-                          a.id AS association_id
+                          e.metadata_json,a.id AS association_id
                    FROM texture_entity_associations a
                    JOIN entities e ON e.id=a.entity_id
                    JOIN entity_types t ON t.id=e.entity_type_id
                    WHERE a.texture_id=? AND t.name='LOD family' COLLATE NOCASE
                    ORDER BY e.name COLLATE NOCASE,e.id""",
                 (texture_id,),
-            )
-        ]
+        ):
+            metadata = json.loads(row["metadata_json"])
+            if metadata.get("lod_release_game_id") == texture["game_id"]:
+                item = dict(row)
+                item.pop("metadata_json", None)
+                families.append(item)
+        return families
 
     def lod_family_members(self, family_id: str) -> list[dict[str, Any]]:
         family = self.get_entity(family_id)
         if family is None or family["entity_type"].casefold() != "lod family":
             raise ValueError("The selected LOD family no longer exists.")
         release_id = family["metadata"].get("lod_release_game_id")
-        if not isinstance(release_id, str):
-            release_id = None
+        if (
+            not isinstance(release_id, str)
+            or not self.connection.execute(
+                "SELECT 1 FROM games WHERE id=?", (release_id,)
+            ).fetchone()
+        ):
+            raise ValueError("LOD family is missing a valid game-release identity.")
         return [
             dict(row) for row in self.connection.execute(
                 """SELECT t.id,t.pcsx2_identifier,t.pcsx2_filename AS file_name,
@@ -4796,9 +4809,9 @@ class SQLiteCatalog:
                    JOIN textures t ON t.id=a.texture_id
                    JOIN games g ON g.id=t.game_id
                    WHERE a.entity_id=?
-                     AND (? IS NULL OR t.game_id=?)
+                     AND t.game_id=?
                    ORDER BY t.width*t.height DESC,t.id""",
-                (family_id, release_id, release_id),
+                (family_id, release_id),
             )
         ]
 
@@ -4834,9 +4847,14 @@ class SQLiteCatalog:
                 if family is None or family["entity_type"].casefold() != "lod family":
                     raise ValueError("The selected LOD family no longer exists.")
                 release_id = family["metadata"].get("lod_release_game_id")
-                if release_id is not None and not isinstance(release_id, str):
-                    raise ValueError("LOD family release metadata is malformed.")
-                if release_id and any(record["game_id"] != release_id for record in records):
+                if (
+                    not isinstance(release_id, str)
+                    or not self.connection.execute(
+                        "SELECT 1 FROM games WHERE id=?", (release_id,)
+                    ).fetchone()
+                ):
+                    raise ValueError("LOD family is missing a valid game-release identity.")
+                if any(record["game_id"] != release_id for record in records):
                     raise ValueError("LOD family members must match its recorded game release.")
                 self.update_entity(
                     family_id, name=clean_name, description=description,
@@ -6338,6 +6356,16 @@ class SQLiteCatalog:
         entity = self.get_entity(entity_id)
         if texture is None or entity is None:
             raise ValueError("The selected texture or entity no longer exists.")
+        if entity["entity_type"].casefold() == "lod family":
+            release_id = entity["metadata"].get("lod_release_game_id")
+            if (
+                not isinstance(release_id, str)
+                or not self.connection.execute(
+                    "SELECT 1 FROM games WHERE id=?", (release_id,)
+                ).fetchone()
+                or texture["game_id"] != release_id
+            ):
+                raise ValueError("LOD family members must match its recorded game release.")
         entity_game_ids = {game["id"] for game in entity["games"]}
         if entity_game_ids and texture["game_id"] not in entity_game_ids:
             raise ValueError("Choose an entity associated with the texture's game.")
@@ -8594,6 +8622,17 @@ class SQLiteCatalog:
                     or item.get("confirmation_status", "unverified") not in valid_statuses
                     or not isinstance(item.get("metadata", {}), dict)):
                 raise ValueError("Malformed entity in contribution manifest.")
+            if entity_type.strip().casefold() == "lod family":
+                release_id = item.get("metadata", {}).get("lod_release_game_id")
+                if (
+                    not isinstance(release_id, str)
+                    or not self.connection.execute(
+                        "SELECT 1 FROM games WHERE id=?", (release_id,)
+                    ).fetchone()
+                ):
+                    raise ValueError(
+                        "LOD family entities require a valid game-release identity."
+                    )
             type_row = self.connection.execute(
                 "SELECT id FROM entity_types WHERE name=? COLLATE NOCASE",
                 (entity_type.strip(),),
@@ -8707,6 +8746,20 @@ class SQLiteCatalog:
                         "SELECT 1 FROM entities WHERE id=?", (entity_id,)
                     ).fetchone()):
                 raise ValueError("Malformed texture-to-entity association.")
+            family = self.connection.execute(
+                """SELECT t.name,e.metadata_json FROM entities e
+                   JOIN entity_types t ON t.id=e.entity_type_id WHERE e.id=?""",
+                (entity_id,),
+            ).fetchone()
+            if family["name"].casefold() == "lod family":
+                release_id = json.loads(family["metadata_json"]).get("lod_release_game_id")
+                texture_release = self.connection.execute(
+                    "SELECT game_id FROM textures WHERE id=?", (texture_id,)
+                ).fetchone()["game_id"]
+                if release_id != texture_release:
+                    raise ValueError(
+                        "LOD family associations cannot cross game releases."
+                    )
             values = (
                 texture_id, entity_id, role_id, str(item.get("usage_context") or ""),
                 item.get("confirmation_status", "unverified"),
@@ -11342,6 +11395,18 @@ class SQLiteCatalog:
         for row in other.connection.execute("SELECT * FROM texture_entity_associations"):
             if row["entity_id"] not in entity_map:
                 continue
+            target_texture = self.get_texture(texture(row["texture_id"]))
+            target_entity = self.get_entity(entity_map[row["entity_id"]])
+            if target_entity and target_entity["entity_type"].casefold() == "lod family":
+                release_id = target_entity["metadata"].get("lod_release_game_id")
+                if (
+                    target_texture is None
+                    or not isinstance(release_id, str)
+                    or target_texture["game_id"] != release_id
+                ):
+                    raise ValueError(
+                        "LOD family associations cannot cross game releases."
+                    )
             values = (row["id"], texture(row["texture_id"]), entity_map[row["entity_id"]],
                       vocabulary_maps["texture_roles"][row["role_id"]],
                       _portable(row["usage_context"]), row["confirmation_status"],
