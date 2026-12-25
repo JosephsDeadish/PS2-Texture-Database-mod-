@@ -1996,6 +1996,7 @@ class TextureDatabaseApp:
         self.sort_descending = False
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.bind("<Destroy>", self._cleanup_working_database_on_destroy, add="+")
+        self.root.bind_all("<Map>", self._position_mapped_toplevel, add="+")
         self.root.bind_all("<Control-d>", self.open_quick_documentation)
         self.root.bind_all("<Command-d>", self.open_quick_documentation)
         self.refresh()
@@ -13115,6 +13116,7 @@ class TextureDatabaseApp:
         if not widget.winfo_exists():
             return
         tip = tk.Toplevel(widget)
+        tip._skip_dialog_position = True
         tip.wm_overrideredirect(True)
         background = "#30343b" if self.dark_mode.get() else "#fff8d5"
         foreground = "#f4f4f4" if self.dark_mode.get() else "#222222"
@@ -13144,6 +13146,54 @@ class TextureDatabaseApp:
         tooltip_windows.add(tip)
         self._tooltip_windows = tooltip_windows
         widget._tooltip_after_id = None
+
+    def _position_mapped_toplevel(self, event: Any) -> None:
+        window = event.widget
+        if (
+            not isinstance(window, tk.Toplevel)
+            or window is self.root
+            or getattr(window, "_skip_dialog_position", False)
+            or getattr(window, "_ps2tdb_position_scheduled", False)
+        ):
+            return
+        window._ps2tdb_position_scheduled = True
+        _schedule_owned_callback(
+            window, 0, lambda target=window: self._center_toplevel(target),
+        )
+
+    def _center_toplevel(self, window: Any) -> None:
+        try:
+            if not window.winfo_exists():
+                return
+            window.update_idletasks()
+            screen_width = max(1, int(window.winfo_screenwidth()))
+            screen_height = max(1, int(window.winfo_screenheight()))
+            width = min(
+                screen_width,
+                max(int(window.winfo_width()), int(window.winfo_reqwidth())),
+            )
+            height = min(
+                screen_height,
+                max(int(window.winfo_height()), int(window.winfo_reqheight())),
+            )
+            minimum_width, minimum_height = window.wm_minsize()
+            window.minsize(
+                min(int(minimum_width), width),
+                min(int(minimum_height), height),
+            )
+            owner = window.master
+            if owner is not None and owner.winfo_exists():
+                owner.update_idletasks()
+                x = owner.winfo_rootx() + (owner.winfo_width() - width) // 2
+                y = owner.winfo_rooty() + (owner.winfo_height() - height) // 2
+            else:
+                x = (screen_width - width) // 2
+                y = (screen_height - height) // 2
+            x = max(0, min(x, screen_width - width))
+            y = max(0, min(y, screen_height - height))
+            window.geometry(f"{width}x{height}+{x}+{y}")
+        except (tk.TclError, TypeError, ValueError):
+            return
 
     def _bind_copy_menu(self, widget: Any, editable: bool = False) -> None:
         treeview_type = getattr(ttk, "Treeview", ()) if ttk is not None else ()
@@ -13368,11 +13418,32 @@ class TextureDatabaseApp:
         while pending:
             widget = pending.pop()
             pending.extend(widget.winfo_children())
-            if isinstance(widget, tk.Canvas):
-                try:
+            try:
+                if isinstance(widget, tk.Toplevel):
                     widget.configure(background=background)
-                except tk.TclError:
-                    pass
+                elif isinstance(widget, tk.Canvas):
+                    widget.configure(background=background)
+                elif isinstance(widget, tk.Text):
+                    widget.configure(
+                        background=field, foreground=foreground,
+                        insertbackground=foreground, selectbackground=selected,
+                        selectforeground=foreground,
+                    )
+                elif isinstance(widget, tk.Listbox):
+                    widget.configure(
+                        background=field, foreground=foreground,
+                        selectbackground=selected, selectforeground=foreground,
+                    )
+                elif isinstance(widget, tk.Entry):
+                    widget.configure(
+                        background=field, foreground=foreground,
+                        insertbackground=foreground, selectbackground=selected,
+                        selectforeground=foreground,
+                    )
+                elif isinstance(widget, tk.Label):
+                    widget.configure(background=background, foreground=foreground)
+            except tk.TclError:
+                continue
         entity_list = getattr(self, "_encyclopedia_list", None)
         if entity_list is not None and entity_list.winfo_exists():
             entity_list.configure(

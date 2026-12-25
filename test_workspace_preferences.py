@@ -125,6 +125,82 @@ class DefaultGalleryGuiTests(unittest.TestCase):
         self.assertFalse(window._texture_filters_frame.winfo_ismapped())
         self.assertFalse(window._texture_actions_options.winfo_ismapped())
 
+
+@unittest.skipIf(app.tk is None, "Tkinter is unavailable")
+class ResponsiveWindowGuiTests(unittest.TestCase):
+    def setUp(self):
+        try:
+        self.root = app.tk.Tk()
+        except app.tk.TclError as error:
+        self.skipTest(f"Tk display is unavailable: {error}")
+        self.addCleanup(self.root.destroy)
+        self.root.geometry("1000x700+20+20")
+        with patch("app._read_workspace_preferences", return_value={}):
+        self.window = app.TextureDatabaseApp(self.root)
+
+        def cleanup_window():
+        self.window._stop_thumbnail_workers()
+        self.window.sqlite_catalog.close()
+        self.window._sqlite_working_directory.cleanup()
+
+        self.addCleanup(cleanup_window)
+        self.root.update()
+
+    def test_theme_updates_secondary_windows_and_classic_tk_widgets(self):
+        self.window.dark_mode.set(False)
+        self.window._apply_theme()
+        secondary = app.tk.Toplevel(self.root)
+        classic_label = app.tk.Label(secondary, text="Details")
+        classic_label.pack()
+        classic_text = app.tk.Text(secondary, height=2, width=16)
+        classic_text.pack()
+        classic_entry = app.tk.Entry(secondary)
+        classic_entry.pack()
+        classic_list = app.tk.Listbox(secondary, height=2)
+        classic_list.pack()
+        secondary.update_idletasks()
+        self.root.update()
+
+        with patch("app._save_dark_mode"):
+        self.window.toggle_theme()
+        self.root.update_idletasks()
+        self.assertEqual(secondary.cget("background"), "#171c24")
+        self.assertEqual(classic_label.cget("background"), "#171c24")
+        self.assertEqual(classic_label.cget("foreground"), "#e8edf5")
+        self.assertEqual(classic_text.cget("background"), "#252e3a")
+        self.assertEqual(classic_entry.cget("insertbackground"), "#e8edf5")
+        self.assertEqual(classic_list.cget("selectbackground"), "#314a66")
+
+        self.window.toggle_theme()
+        self.root.update_idletasks()
+        self.assertEqual(secondary.cget("background"), "#f4f6fa")
+        self.assertEqual(classic_label.cget("foreground"), "#1c2430")
+        self.assertEqual(classic_text.cget("background"), "#ffffff")
+        self.assertEqual(classic_list.cget("selectbackground"), "#dce9fa")
+
+    def test_oversized_dialog_is_clamped_and_centered_on_its_owner(self):
+        dialog = app.tk.Toplevel(self.root)
+        dialog.transient(self.root)
+        dialog.minsize(1400, 1100)
+        dialog.geometry("1500x1200")
+        app.ttk.Label(dialog, text="A review dialog").pack(padx=12, pady=12)
+        self.root.update()
+
+        screen_width = self.root.winfo_screenwidth()
+        screen_height = self.root.winfo_screenheight()
+        self.assertLessEqual(dialog.winfo_width(), screen_width)
+        self.assertLessEqual(dialog.winfo_height(), screen_height)
+        self.assertGreaterEqual(dialog.winfo_rootx(), 0)
+        self.assertGreaterEqual(dialog.winfo_rooty(), 0)
+        self.assertLessEqual(dialog.winfo_rootx() + dialog.winfo_width(), screen_width)
+        self.assertLessEqual(dialog.winfo_rooty() + dialog.winfo_height(), screen_height)
+        self.assertLessEqual(
+        abs(
+            (dialog.winfo_rootx() + dialog.winfo_width() // 2)
+            - (self.root.winfo_rootx() + self.root.winfo_width() // 2)
+        ),
+        2,
+        )
         with patch("app._write_workspace_preferences") as write_preferences:
             window._toggle_texture_filters()
             window._toggle_toolbar_options()
