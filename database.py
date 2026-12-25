@@ -4513,11 +4513,23 @@ class SQLiteCatalog:
                 similarity = round(100.0 - min(distances) * 100.0 / 64.0, 1)
             else:
                 similarity = 0.0
+            image_info = next(
+                (items[0] for algorithm in (
+                    "phash64", "rgba_sha256", "rgb_sha256", "file_sha256",
+                    "alpha_phash64", "alpha_sha256",
+                ) if (items := target_fingerprints.get(algorithm))),
+                {},
+            )
             candidate.pop("fingerprints")
             candidate.update({
                 "evidence": evidence,
                 "similarity": similarity,
                 "record": candidate["record"],
+                "image_info": {
+                    "width": image_info.get("width"),
+                    "height": image_info.get("height"),
+                    "characteristics": image_info.get("characteristics", {}),
+                },
             })
             self._store_fingerprint_result(candidate, (
                 candidate["record"]["game"].casefold(),

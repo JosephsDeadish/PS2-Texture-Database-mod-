@@ -10363,6 +10363,10 @@ class TextureDatabaseApp:
             relief="groove", width=42,
         )
         match_preview_label.grid(row=1, column=1, sticky="ew", padx=(6, 0))
+        reference_info_var = tk.StringVar(value="Resolution: unknown")
+        match_info_var = tk.StringVar(value="Resolution: unknown")
+        ttk.Label(preview_frame, textvariable=reference_info_var).grid(row=2, column=0)
+        ttk.Label(preview_frame, textvariable=match_info_var).grid(row=2, column=1)
         evidence_var = tk.StringVar(value="Similarity is evidence only; it never merges records.")
         ttk.Label(dialog, textvariable=evidence_var, padding=(10, 0, 10, 4)).grid(
             row=5, column=0, sticky="ew"
@@ -10415,10 +10419,22 @@ class TextureDatabaseApp:
                 match_preview_label, item.get("preview"),
                 "Matching record has no local image", "match",
             )
+            match_info_var.set(image_info_text(item.get("image_info", {})))
             evidence_var.set(
                 f"{item['record']['game']} · {item['record']['file_name']} · "
-                f"{'; '.join(item['evidence'])}. Visual similarity does not prove identity."
+                f"{'; '.join(item['evidence'])}. Different resolutions can be LODs, "
+                "mipmaps or resized replacements; similarity does not prove identity."
             )
+
+        def image_info_text(info: dict[str, Any]) -> str:
+            width, height = info.get("width"), info.get("height")
+            resolution = f"{width} × {height}" if width and height else "unknown"
+            alpha_min = info.get("characteristics", {}).get("alpha_min")
+            transparency = (
+                "unknown" if not isinstance(alpha_min, int)
+                else "present" if alpha_min < 255 else "none"
+            )
+            return f"Resolution: {resolution} · Transparency: {transparency}"
 
         table.bind("<<TreeviewSelect>>", selected_result)
 
@@ -10595,6 +10611,7 @@ class TextureDatabaseApp:
                     reference_preview_label, reference_preview,
                     "Reference preview unavailable", "reference",
                 )
+                reference_info_var.set(image_info_text(reference_fingerprints or {}))
                 status_var.set(
                     f"{results['total']} matches · page {query_offset // 25 + 1} · "
                     f"{results['candidate_count']} indexed candidates"
@@ -10610,6 +10627,7 @@ class TextureDatabaseApp:
                     set_image_preview(
                         match_preview_label, None, "No matching records", "match"
                     )
+                    match_info_var.set("Resolution: unknown")
                     evidence_var.set(
                         "No match exceeded the selected threshold. Try a higher distance."
                     )
