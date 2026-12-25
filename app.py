@@ -34,7 +34,8 @@ from PIL import Image
 from game_identity import (
     classify_folder, classify_folder_location, conflicting_database_titles,
     extract_serial, extract_serials, known_title, normalize_serial,
-    normalize_folder_component, suggest_folder_classifications, title_from_serial_folder,
+    local_file_parent, normalize_folder_component, suggest_folder_classifications,
+    title_from_serial_folder,
 )
 from database import SCHEMA_VERSION, SQLiteCatalog, migrate_legacy_catalog
 from automatic_backups import (
@@ -20061,6 +20062,15 @@ class TextureDatabaseApp:
         ):
             table.heading(column, text=title)
             table.column(column, width=width, minwidth=80, stretch=column == "reason")
+        ttk.Label(
+            container,
+            text="Folder states are exact-name evidence only; unspecified or conflicting "
+                 "signals require human review and never change a texture's target identity.",
+            wraplength=1000, justify="left",
+        ).pack(fill="x", pady=(0, 5))
+        horizontal = ttk.Scrollbar(container, orient="horizontal", command=table.xview)
+        table.configure(xscrollcommand=horizontal.set)
+        horizontal.pack(fill="x")
         table.pack(fill="both", expand=True)
         self._bind_copy_menu(table)
 
@@ -20128,7 +20138,8 @@ class TextureDatabaseApp:
                     else "filename-derived: "
                 ) + str(record.get("pcsx2_identifier") or "unknown")
                 location = classify_folder_location(
-                    Path(str(record.get("path") or "")).parent,
+                    local_file_parent(str(record.get("path") or "")),
+                    source_kind=record.get("source_kind"),
                 )
                 location_evidence = " · ".join(
                     item for item in (
@@ -20196,7 +20207,8 @@ class TextureDatabaseApp:
             record = json.loads(row["record_json"])
             evidence = json.loads(row["evidence_json"])
             folder_location = classify_folder_location(
-                Path(str(record.get("path") or "")).parent,
+                local_file_parent(str(record.get("path") or "")),
+                source_kind=record.get("source_kind"),
             )
             folder_status = ", ".join(
                 value for value in (

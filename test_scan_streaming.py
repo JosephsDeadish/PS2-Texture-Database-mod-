@@ -496,6 +496,11 @@ class ScanGuiIntegrationTests(unittest.TestCase):
                 widget for widget in all_widgets(review_dialog)
                 if isinstance(widget, app.ttk.Treeview)
             )
+            self.assertTrue(any(
+                isinstance(widget, app.ttk.Scrollbar)
+                and widget.cget("orient") == "horizontal"
+                for widget in all_widgets(review_dialog)
+            ))
             self.assertEqual(len(table.get_children()), 50)
             row_values = table.item("1", "values")
             self.assertIn("filename-derived: not-the-filename-stem", row_values[2])

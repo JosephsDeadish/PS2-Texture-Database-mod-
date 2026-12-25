@@ -9,6 +9,8 @@ from game_identity import (
     classify_folder_location,
     extract_serial,
     extract_serials,
+    local_file_name,
+    local_file_parent,
     known_title,
     normalize_serial,
     serial_for_title,
@@ -198,6 +200,46 @@ class FolderTests(unittest.TestCase):
                 "replacement_location": "unspecified",
             },
         )
+        self.assertEqual(
+            classify_folder_location(
+                "/games/SLUS-20884/custom-tree/active",
+                source_kind="replacement",
+            )["replacement_location"],
+            "active",
+        )
+        self.assertEqual(
+            classify_folder_location(
+                "/games/SLUS-20884/replacements/backup",
+                source_kind="dump",
+            )["replacement_location"],
+            "unspecified",
+        )
+        self.assertEqual(
+            classify_folder_location(
+                "/games/SLUS-20884/organized dumps",
+                source_kind="replacement",
+            )["dump_organization"],
+            "unspecified",
+        )
+
+    def test_local_file_paths_split_windows_and_posix_separators(self):
+        self.assertEqual(
+            local_file_parent(r"C:\Games\Replacements\Active\texture.png"),
+            r"C:\Games\Replacements\Active",
+        )
+        self.assertEqual(
+            local_file_name(r"C:\Games\Replacements\Active\texture.png"),
+            "texture.png",
+        )
+        self.assertEqual(
+            classify_folder_location(
+                local_file_parent(r"C:\Games\Replacements\Active\texture.png"),
+                source_kind="replacement",
+            )["replacement_location"],
+            "active",
+        )
+        self.assertEqual(local_file_parent("/games/dumps/texture.png"), "/games/dumps")
+        self.assertEqual(local_file_name("/games/dumps/texture.png"), "texture.png")
 
     def test_title_from_serial_folder_preserves_user_label(self):
         for path, expected in (

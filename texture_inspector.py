@@ -16,12 +16,15 @@ from tkinter import colorchooser, filedialog, messagebox, simpledialog, ttk
 from image_decoding import (
     MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, decode_local_image, inspection_mode_image,
 )
-from game_identity import classify_folder_location
+from game_identity import classify_folder_location, local_file_name, local_file_parent
+
 INSPECTION_MODES = ("RGBA", "RGB", "Alpha", "Red", "Green", "Blue")
 
 
-def _folder_location_evidence(path: str | Path) -> str:
-    location = classify_folder_location(Path(path).parent)
+def _folder_location_evidence(path: str | Path, source_kind: str | None = None) -> str:
+    location = classify_folder_location(
+        local_file_parent(path), source_kind=source_kind,
+    )
     return " · ".join(
         value for value in (
             location["dump_organization"]
@@ -35,7 +38,7 @@ def _folder_location_evidence(path: str | Path) -> str:
 def _label(version: dict[str, Any]) -> str:
     role = version.get("classification", "unknown").capitalize()
     dimensions = f"{version.get('width') or '?'}×{version.get('height') or '?'}"
-    return f"{role} · {dimensions} · {Path(version['local_path']).name}"
+    return f"{role} · {dimensions} · {local_file_name(version['local_path'])}"
 
 
 def _texture_documentation(texture: dict[str, Any] | None) -> str:
@@ -181,7 +184,7 @@ class TextureInspectorWindow:
         version = self.versions[selected]
         self._load_generation += 1
         generation = self._load_generation
-        self.status.set(f"Loading {Path(version['local_path']).name}…")
+        self.status.set(f"Loading {local_file_name(version['local_path'])}…")
 
         def load() -> None:
             try:
@@ -243,7 +246,8 @@ class TextureInspectorWindow:
         )
         self.image_info.set(
             f"{version.get('classification', 'unknown').capitalize()} · "
-            f"{_folder_location_evidence(version['local_path'])} · "
+            f"{_folder_location_evidence(version['local_path'], version.get('source_kind'))} "
+            "· "
             f"{self.metadata['width']} × {self.metadata['height']} · "
             f"{self.metadata['format']}{transparency} · "
             f"SHA-256 {version.get('file_sha256') or 'unavailable'} · "
@@ -451,7 +455,7 @@ class TextureComparisonWindow:
                 pane,
                 text=f"{version['classification'].capitalize()} · "
                      f"{version.get('width') or '?'}×{version.get('height') or '?'} · "
-                     f"{Path(version['local_path']).name}",
+                     f"{local_file_name(version['local_path'])}",
             ).pack(fill="x")
             canvas = tk.Canvas(pane, background="#777777", highlightthickness=0)
             canvas.pack(fill="both", expand=True)
@@ -689,7 +693,8 @@ class FileVersionReviewWindow:
         ttk.Label(
             container,
             text="Select two version records to compare. Recorded hashes and roles are "
-                 "evidence, not proof of identity; files may have changed since scanning.",
+                 "evidence, not proof of identity; files may have changed since scanning. "
+                 "Folder states are exact-name hints, not confirmed workflow status.",
             wraplength=1050,
         ).pack(fill="x")
         self.documentation_frame.pack(fill="x")
@@ -753,7 +758,7 @@ class FileVersionReviewWindow:
         for item_id, item in self.versions.items():
             self.table.insert("", "end", iid=item_id, values=(
                 item.get("classification") or "unknown",
-            _folder_location_evidence(item["local_path"]),
+                _folder_location_evidence(item["local_path"], item.get("source_kind")),
                 "Available" if item.get("available") else "Unavailable",
                 "Preferred" if item.get("is_preferred") else "",
                 item.get("local_path") or "",
@@ -789,7 +794,10 @@ class FileVersionReviewWindow:
         return "\n".join((
             f"Version ID: {value('id')}",
             f"Role: {value('classification')} · Source: {value('source_kind')}",
-            f"Folder evidence: {_folder_location_evidence(str(version.get('local_path') or ''))}",
+            "Folder evidence: "
+            + _folder_location_evidence(
+                str(version.get("local_path") or ""), version.get("source_kind"),
+            ),
             f"Availability: {'available' if version.get('available') else 'unavailable'}"
             f" · Preferred preview: {'yes' if version.get('is_preferred') else 'no'}",
             f"Local path: {value('local_path')}",

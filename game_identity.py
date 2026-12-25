@@ -10,7 +10,7 @@ import os
 import re
 from collections import Counter
 from functools import lru_cache
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 
@@ -522,6 +522,8 @@ def classify_folder(
 def classify_folder_location(
     path: str | os.PathLike[str],
     rules: tuple[dict[str, str], ...] | list[dict[str, str]] = (),
+    *,
+    source_kind: str | None = None,
 ) -> dict[str, str]:
     """Describe exact folder-name evidence without treating it as confirmation."""
     components = [
@@ -529,7 +531,10 @@ def classify_folder_location(
         for part in re.split(r"[/\\]", os.fspath(path))
         if normalize_folder_component(part)
     ]
-    source_kind = classify_folder(path, rules) or "unknown"
+    source_kind = (
+        source_kind if source_kind in ("dump", "replacement")
+        else classify_folder(path, rules) or "unknown"
+    )
     dump_organized = {
         "organized", "organised", "organized dump", "organized dumps",
         "organised dump", "organised dumps", "sorted dump", "sorted dumps",
@@ -563,15 +568,16 @@ def classify_folder_location(
     organization_signals = set()
     location_signals = set()
     for component in components:
-        if component in dump_organized:
-            organization_signals.add("organized")
-        if component in dump_unorganized:
-            organization_signals.add("unorganized")
-        if component in backup:
-            location_signals.add("backup")
-        if component in work_in_progress:
-            location_signals.add("work in progress")
-        if source_kind == "replacement":
+        if source_kind == "dump":
+            if component in dump_organized:
+                organization_signals.add("organized")
+            if component in dump_unorganized:
+                organization_signals.add("unorganized")
+        elif source_kind == "replacement":
+            if component in backup:
+                location_signals.add("backup")
+            if component in work_in_progress:
+                location_signals.add("work in progress")
             if component in active:
                 location_signals.add("active")
             if component in inactive:
@@ -592,6 +598,24 @@ def classify_folder_location(
         "dump_organization": organization,
         "replacement_location": location,
     }
+
+
+def local_file_parent(path: str | os.PathLike[str]) -> str:
+    """Return a file's parent using Windows syntax when the path is Windows-shaped."""
+    value = os.fspath(path)
+    windows_path = "\\" in value or bool(
+        re.match(r"^[A-Za-z]:[/\\]", value)
+    )
+    return str(PureWindowsPath(value).parent if windows_path else Path(value).parent)
+
+
+def local_file_name(path: str | os.PathLike[str]) -> str:
+    """Return a filename consistently for POSIX and Windows local-path strings."""
+    value = os.fspath(path)
+    windows_path = "\\" in value or bool(
+        re.match(r"^[A-Za-z]:[/\\]", value)
+    )
+    return PureWindowsPath(value).name if windows_path else Path(value).name
 
 
 def suggest_folder_classifications(

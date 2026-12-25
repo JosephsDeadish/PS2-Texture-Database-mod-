@@ -70,6 +70,22 @@ separately.
   unavailable in this runtime. The non-GUI role inference regression passed,
   but the newly added toolbar and updated dialog-interaction regressions still
   need a Tk-enabled run.
+- Source/location review now derives display-only state from exact folder
+  components: organized versus unorganized dumps, plus backup, WIP, active,
+  and inactive replacement locations. Conflicting signals are reported as
+  conflicting; no matching component remains unspecified. Scan-recognition
+  review labels PCSX2 identifiers as explicit or filename-derived and shows
+  source/location hints. Local-version review shows the same hints beside
+  original/replacement role, availability, and preferred-preview status.
+  These path-derived states are evidence only: they do not change the stored
+  target identity, release, source kind, or authored documentation. Dump
+  organization hints are shown only for dump-classified files, and replacement
+  location hints only for replacement-classified files. Windows-style paths
+  are parsed consistently even in POSIX tests. The focused
+  `python -m unittest -v test_game_identity test_scan_recognition
+  test_scan_streaming` run passed 62 tests with 4 Tk-dependent skips. The new
+  scan and local-version GUI assertions require a Tk-enabled run, and exact
+  production folder trees remain unvalidated.
 - A broader focused run,
   `xvfb-run -a python -m unittest -v test_game_identity
   test_semantic_folder_review test_database test_ui_features`, ran 184 tests:
@@ -99,6 +115,13 @@ separately.
   or replacement terms. Explicit PCSX2 targets with the same filename stem and
   supported image extensions now share one texture record while retaining
   distinct local file versions.
+- Scan and local-version review now expose source-kind and local-path status
+  evidence without persisting inferred backup/WIP/activity labels or changing
+  release-scoped texture identity. Exact folder labels can distinguish
+  organized/unorganized dumps and backup, WIP, active, or inactive replacement
+  locations; conflicting and absent evidence remain explicit. Tests use
+  representative nested folder fixtures; real Windows folder-tree acceptance
+  is still pending.
 - On commit `26fb746`, [run 51714245423, attempt 2](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51714245423)
   passed its Windows and Linux jobs, including the Windows packaged smoke test.
   The overall run failed on macOS, which is deferred until release preparation.
