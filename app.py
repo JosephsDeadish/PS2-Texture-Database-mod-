@@ -8384,8 +8384,12 @@ class TextureDatabaseApp:
         if encyclopedia is not None:
             encyclopedia.pack_forget()
         self._encyclopedia_inspector_active = False
-        if str(self._texture_list_pane) not in self._workspace_pane.panes():
-            self._workspace_pane.insert(0, self._texture_list_pane, weight=3)
+        workspace_panes = self._workspace_pane.panes()
+        if str(self._texture_list_pane) not in workspace_panes:
+            if workspace_panes:
+                self._workspace_pane.insert(0, self._texture_list_pane, weight=3)
+            else:
+                self._workspace_pane.add(self._texture_list_pane, weight=3)
         self._universal_search_frame.pack_forget()
         if not self._texture_actions_frame.winfo_manager():
             before = (

@@ -170,6 +170,11 @@ class StreamingScanTests(unittest.TestCase):
                         scan_cache_lookup=catalog.scan_cache_entry,
                     )
 
+                def is_path(version, path):
+                    return os.path.normcase(os.path.normpath(version["local_path"])) == (
+                        os.path.normcase(os.path.normpath(str(path)))
+                    )
+
                 imported = catalog.integrate_scanned_records([scan(dump, "dump")])
                 texture_id = imported.decisions[0].texture_id
                 category_id = catalog.add_category("Character body")
@@ -214,17 +219,17 @@ class StreamingScanTests(unittest.TestCase):
                 self.assertEqual(len(versions), 4)
                 self.assertFalse(next(
                     version for version in versions
-                    if version["local_path"] == str(replacement_b)
+                    if is_path(version, replacement_b)
                 )["available"])
                 self.assertTrue(next(
                     version for version in versions
-                    if version["local_path"] == str(moved_replacement)
+                    if is_path(version, moved_replacement)
                 )["available"])
 
                 replacement_a.unlink()
                 self.assertFalse(next(
                     version for version in catalog.file_versions(texture_id)
-                    if version["local_path"] == str(replacement_a)
+                    if is_path(version, replacement_a)
                 )["available"])
                 replacement_a.parent.mkdir(parents=True, exist_ok=True)
                 Image.new("RGB", (8, 8), "green").save(replacement_a)
