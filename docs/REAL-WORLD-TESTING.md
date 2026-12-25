@@ -21,8 +21,11 @@ any non-empty description as completed documentation. New scans now tag this
 text as `folder_filename_suggestion`; coverage and game-library counts exclude
 it, and gallery cards label it as a suggestion. Editing that description
 promotes the text to authored documentation. Historical rows created before
-this provenance marker may still need to be rescanned or reviewed; their
-original description provenance cannot be inferred with certainty.
+this provenance marker are not automatically backfilled: their original
+description provenance cannot be inferred with certainty, and rescanning an
+already recognized target preserves its existing metadata. They require
+explicit review; silently relabeling legacy descriptions could demote
+user-authored documentation.
 
 ## Requirements and current status
 
@@ -52,8 +55,9 @@ folder-generated descriptions not counting as documented, editing such a
 description, common dump-folder spellings, and CRC-suffixed cover candidates.
 They do not establish complete acceptance for the broader requirements above.
 
-- Focused tests: pending.
-- Full suite: pending.
+- `python -m unittest test_texture_coverage test_game_identity test_scan_streaming test_pcsx2_covers test_database` — **160 tests passed, 4 skipped**.
+- `python -m unittest test_app test_scan_recognition` — **185 tests passed, 83 skipped** because Tk is unavailable in this Python runtime.
+- `xvfb-run -a python -m unittest` — **not a valid full-suite result in this environment**: 630 tests were attempted, but seven GUI/import or packaged-smoke errors occurred because Python has no `tkinter`; Xvfb alone cannot provide the missing Python Tk bindings.
 - Native Windows build / populated real-catalog acceptance: pending.
 - New screenshots / native Windows scaling: pending.
 

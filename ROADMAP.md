@@ -21,6 +21,29 @@ separately.
 - Defer macOS compatibility investigation, including the recorded native
   test exit code 139, until final release preparation.
 
+## Real-world Windows retest follow-up
+
+- The user-reported Spyro scan exposed that folder/filename suggestions were
+  stored in the description field and counted as completed documentation.
+  Newly scanned suggestions now carry `description_origin` provenance; the
+  overview, game library, target coverage, and gallery status exclude them
+  from authored documentation. Editing the description clears the suggestion
+  marker. Existing rows from older catalogs are deliberately not rewritten or
+  backfilled automatically because their description provenance is unknown;
+  explicit review is still required.
+- Exact normalized dump-folder recognition now includes “dumps not organized,”
+  its British spelling, “unorganized dumps,” and “sorted dumps.” PCSX2 cover
+  lookup now tests CRC suffixes against every supported serial spelling.
+- Focused Linux validation passed: **160 catalog/folder/scan/cover tests**
+  (4 skipped) and **185 application/scan-recognition tests** (83 skipped
+  because this Python runtime lacks Tk). A full Xvfb invocation attempted 630
+  tests but could not import/use Tk and is not a full-suite pass. See
+  [`docs/REAL-WORLD-TESTING.md`](docs/REAL-WORLD-TESTING.md) for all 15
+  requirements, evidence boundaries, and unresolved acceptance work.
+- The user's reported catalog has not been independently retested. Native
+  Windows layouts/DPI, real cover-directory discovery, 217,000-file scanning,
+  UI-wide usability, and an updated Windows executable remain unverified.
+
 ## Completed and verified
 
 - Folder scanning supports persistent, exact-name user rules; nested rules
