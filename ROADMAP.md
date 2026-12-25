@@ -86,8 +86,23 @@ separately.
   After that successful run, the inspector gained paged navigation across
   explicit, transitive `variant_of` families and schema v15 adds the reverse
   relationship index. Its database, migration, and GUI acceptance regressions
-  were added; native GUI/build verification is pending the next manual Windows
-  workflow.
+  were added. Windows workflow
+  [51768915407](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51768915407)
+  ran the new inspector navigation test successfully. Its full native test step
+  later marked
+  `test_scan_streaming.ScanGuiIntegrationTests.test_integration_runs_in_worker_and_review_is_searchable_and_paginated`
+  as `ERROR`; repeated Tk destructor errors ended with
+  `Tcl_AsyncDelete: async handler deleted by the wrong thread`. The log contains
+  no unittest traceback for the original exception, so its exact trigger is not
+  established. This points to a test synchronization/teardown failure, not a
+  confirmed product defect. The standalone Windows build, packaged
+  startup/shutdown smoke test, and both artifact uploads passed. The
+  [executable](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51768915407/artifacts/17843040162)
+  and [smoke logs](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51768915407/artifacts/17842267726)
+  are available. The scan GUI test now bounds its waits, releases and joins its
+  integration worker on cleanup, suppresses modal error paths, and closes its
+  review dialog through the application handler; repeat native verification is
+  pending.
 - Scan recognition now skips the bundled serial-title lookup when the scanned
   title already matches the catalog title. This avoids unnecessary bundled
   database loading in the background worker while preserving title-conflict
@@ -164,7 +179,9 @@ separately.
   [Windows executable](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51740521231/artifacts/17830683071)
   was built from `4cc24fc`; it predates later release-isolation hardening.
   Windows run 51765450160 subsequently passed the then-current 633-test suite
-  and packaged acceptance, but predates the new variant-family navigator.
+  and packaged acceptance, but predates the new variant-family navigator. The
+  navigator's dedicated GUI traversal passed on Windows in run 51768915407;
+  the full test job's separate scan-review teardown error is recorded above.
   The LOD workflow is functionally tested, but heuristic
   separation of true LODs from resizes, mipmaps, and similar textures still
   requires human review.
@@ -178,9 +195,10 @@ separately.
   navigation, nested texture associations, interior/exterior filters,
   off-page texture editing, and history; populated screenshots also cover
   Spyro, Tor's House, and Tor's Farm. The newly added variant-family GUI
-  traversal awaits native execution. The six requested journeys have not yet
-  all been exercised end-to-end with persisted synthetic catalogs, batch edits,
-  missing-image review, and portable export/import/merge in one acceptance pass.
+  traversal passed its native Windows test in run 51768915407. The six
+  requested journeys have not yet all been exercised end-to-end with persisted
+  synthetic catalogs, batch edits, missing-image review, and portable
+  export/import/merge in one acceptance pass.
 - Portable manifest v1 is now documented as the offline exchange contract
   for PS2 Texture Database integrations. It documents release/target identity,
   path redaction, optional metadata arrays, unsupported-version rejection,
@@ -217,7 +235,7 @@ separately.
   `xvfb-run -a python -m unittest -v test_image_fingerprints test_reverse_image_search_gui`
   (18 tests). Subsequent Windows run 51765450160 passed the native suite and
   packaged smoke acceptance for these earlier changes; the later variant
-  navigator is still pending native verification.
+  navigator's GUI acceptance passed on Windows in run 51768915407.
 - User-defined exact-folder scan rules persist and apply to future scans.
   Semantic folder review suggests multiple categories using nested labels and
   reusable exact-name rules, with local previews and bulk review. Rejections
@@ -272,8 +290,10 @@ separately.
   path mismatch, the complete Xvfb suite passed all 619 tests. Windows run
   51765450160 later passed 633 native tests with one expected skip, plus
   standalone packaging and startup/shutdown smoke acceptance for the semantic,
-  scan-cache, and LOD-navigation changes. The subsequent variant-family change
-  still needs native Windows tests and packaged smoke acceptance. No source files are automatically
+  scan-cache, and LOD-navigation changes. The subsequent variant-family GUI test
+  and packaged smoke acceptance passed in run 51768915407, although its full
+  native test step encountered the separate scan-review teardown error above.
+  No source files are automatically
   renamed, deleted, or overwritten.
 - Cover downloads have cancellable background work and image validation. The
   bulk workflow still needs populated-catalog responsiveness, cancellation,
