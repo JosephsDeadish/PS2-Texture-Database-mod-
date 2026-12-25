@@ -1,0 +1,71 @@
+# Real-world testing requirements and evidence
+
+This document tracks the user's Windows catalog findings separately from
+synthetic acceptance tests. A backend API or isolated test is not evidence that
+a complete real-catalog workflow is usable. Statuses below describe verified
+scope, not release readiness.
+
+## Reported catalog baseline
+
+The user reports that scanning Spyro: A Hero's Tail (`SLUS-20884`) found 2,134
+files, created 2,130 texture records and 97 folders, and left 1,111 files with
+unknown source classification. The user also reports zero category
+assignments, entity associations, tags, perceptual hashes, or decoded-pixel
+hashes, although the application displayed all 2,130 textures as documented.
+These values are user-provided and have not been independently reproduced
+against that Windows catalog.
+
+The confirmed false-positive mechanism is that scans populate `description`
+from folder labels and the filename stem, while documentation counts treated
+any non-empty description as completed documentation. New scans now tag this
+text as `folder_filename_suggestion`; coverage and game-library counts exclude
+it, and gallery cards label it as a suggestion. Editing that description
+promotes the text to authored documentation. Historical rows created before
+this provenance marker may still need to be rescanned or reviewed; their
+original description provenance cannot be inferred with certainty.
+
+## Requirements and current status
+
+| Area | Requirement / acceptance evidence | Status |
+| --- | --- | --- |
+| 1. UI overhaul | Responsive, readable layouts and synchronized light/dark styling in every workspace and dialog; verify populated Windows layouts at 1280×720 and 1920×1080. | **Open.** Prior Linux/Xvfb screenshots at both sizes and themes are linked in `ROADMAP.md`; they are synthetic, are not native Windows/DPI evidence, and do not validate every dialog. |
+| 2. Navigation and usability | Correct active-workspace state; directly accessible Encyclopedia; categorized settings, onboarding/contextual help, and consistent copy/context menus. | **Partial.** Some navigation, onboarding, tooltips, and copy menus exist. Systematic real-user workflow and all-workspace verification remain open. |
+| 3. Folder recognition | Recognize common dump/replacement spellings and nesting; distinguish backup/WIP and active/inactive locations; reclassify without full rescans. | **Partial.** Exact component rules remain conservative. `dumps not organized`, spelling variants, `unorganized dumps`, and `sorted dumps` now classify as dumps. Backups/WIP/active state and real folder-tree acceptance remain open. |
+| 4. Intelligent classification | Turn nested folders into reviewable semantic category/entity/role/usage suggestions with reusable rules and persistent rejection. | **Partial.** Existing semantic category suggestion/review and rejection mechanisms have synthetic coverage. Reliable entity/role/usage inference, typo-heavy real paths, and the reported hierarchy have not been validated on the user's catalog. |
+| 5. Texture identity | Group local file versions by release-scoped PCSX2 target; retain original/replacement/backup versions and surface conflicts without hash-only merging. | **Partial.** Existing scan integration tracks versions and protects release/target identity in tests. Real database duplicate reconciliation, backup roles, explicit-identifier usability, and conflict review remain open. |
+| 6. Visual recognition | Generate decoded-pixel/RGB/alpha/perceptual fingerprints; provide offline, evidence-based suggestions with confidence, confirmation, and rejection. | **Partial.** Fingerprint generation and reverse search exist as explicit workflows. The reported catalog had none; automatic/configurable background coverage, practical semantic suggestions, and real-catalog performance/evidence remain unverified. |
+| 7. LOD and variants | Show visual/dimension/detail comparisons in ordinary browsing; distinguish LODs, mipmaps, alternatives, and unrelated matches; permit correction. | **Partial.** LOD/variant relationships and navigation exist with synthetic tests. Real-target evidence and reliable distinction from mipmaps/resizes remain open. |
+| 8. Encyclopedia and gallery | Browse game → release → category → entity/location → texture with nested locations, meaningful thumbnails/names, version badges, and original/replacement comparison. | **Partial.** Existing entity/gallery workflows and populated synthetic screenshots cover selected paths. The requested Spyro and Tor hierarchy, realistic images, and complete version/source comparisons remain unverified. |
+| 9. Documentation accuracy | Separate undocumented, suggested, partial, and confirmed states; do not count generated names/folder descriptions as documentation; distinguish targets, versions, backups, missing files, and conflicts. | **In progress.** Newly generated folder/filename text is marked as a suggestion and excluded from the documented counts. Focused regression tests cover the false-positive and promotion on edit. Legacy description provenance, richer partial/confirmed states, and consistent status labels in every workspace remain open. |
+| 10. Cover artwork | Match serial+CRC and serial-only covers; discover redirected/custom PCSX2 roots; provide assignment, refresh/counts/errors, and explicit optional GameTDB/xlenore downloads. | **Partial.** Existing offline PCSX2 discovery and user-initiated downloads are tested. CRC-suffixed filenames now match all supported serial spellings. The reported Windows directory, OneDrive/custom-root discovery, manual assignment, and full count/error workflow remain unverified. |
+| 11. Scanning and performance | Keep progress/cancel accessible in every workspace; expose meaningful stages and counts; preserve staged/committed safety and responsiveness on 217,000+ files. | **Partial.** Background scanning, cancellation, transactional review, and incremental cache mechanisms exist. A real 217,000-file Windows run, cross-workspace progress access, and measured responsiveness remain open. |
+| 12. Review workflows | Consolidate serial/source/documentation/semantic/LOD/conflict/missing-file work into a paginated, previewable queue with bulk decisions and undo/redo. | **Partial.** Separate review mechanisms exist, including semantic and scan review. One discoverable, unified review center with all requested queues, evidence, and undo/redo has not been validated. |
+| 13. Existing tools | Make reverse search, monitoring, inspector, atlas, and file organization understandable, copyable, previewable, and safe. | **Partial.** Existing tools have focused tests. End-to-end usability, missing-fingerprint explanations, guided organization previews, and diagnostic copying remain open. |
+| 14. Database and sharing | Keep SQLite authoritative; explain backup/report/legacy export/portable contributions; preserve versions and metadata without switching active DB or leaking private paths/images. | **Partial.** SQLite catalog and metadata-only portable manifest contract are documented and tested. Real large-catalog legacy export/import memory, format fidelity, active-database behavior, and complete interoperability acceptance remain open. |
+| 15. Integrated validation | Exercise realistic populated multi-game/release catalogs, nested/duplicate/backup files, LODs, missing images, long names, and serial+CRC covers; capture native Windows layouts/themes/DPI. | **Open.** Existing synthetic GUI/database tests and screenshots cover subsets. They do not replace the reported real-catalog workflows. Native Windows DPI at 100%, 125%, and 150% remains unverified. |
+
+## New focused acceptance evidence
+
+Record results here only after actually running the tests; retain the exact
+command, outcome, and platform. The regressions added for this report cover
+folder-generated descriptions not counting as documented, editing such a
+description, common dump-folder spellings, and CRC-suffixed cover candidates.
+They do not establish complete acceptance for the broader requirements above.
+
+- Focused tests: pending.
+- Full suite: pending.
+- Native Windows build / populated real-catalog acceptance: pending.
+- New screenshots / native Windows scaling: pending.
+
+## Remaining limitations and next validation
+
+- Reopen/rescan a copy of the reported Spyro catalog and compare source
+  classification, documentation counts, target/version counts, and pending
+  fingerprints against the reported baseline. Preserve the original catalog.
+- Review pre-marker generated descriptions conservatively; do not silently
+  rewrite authored documentation.
+- Validate the user's PCSX2 `covers` directory and effective configuration
+  path, including redirected Documents and portable/custom installations.
+- Perform the remaining UI, review-center, large-scan, export-memory, and
+  Windows DPI workflows listed above. Do not report synthetic Linux scaling as
+  native Windows verification.

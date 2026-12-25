@@ -58,11 +58,17 @@ _DUMP_COMPONENTS = frozenset({
     "organized dump", "organized dumps", "organized dumped textures",
     "organized texture dump", "organized texture dumps",
     "dump organized", "dumps organized", "dumped textures organized",
+    "dump not organized", "dumps not organized",
+    "unorganized dump", "unorganized dumps",
+    "sorted dump", "sorted dumps",
     "texture dump organized", "texture dumps organized",
     "organised", "organised texture", "organised textures",
     "organised dump", "organised dumps", "organised dumped textures",
     "organised texture dump", "organised texture dumps",
     "dump organised", "dumps organised", "dumped textures organised",
+    "dump not organised", "dumps not organised",
+    "unorganised dump", "unorganised dumps",
+    "sorted dump", "sorted dumps",
     "texture dump organised", "texture dumps organised",
 })
 _REPLACEMENT_COMPONENTS = frozenset({

@@ -1297,6 +1297,7 @@ class TextureCatalog:
             "file_name": path.name,
             "description": _guess_description(path, root_path),
             "tags": [],
+            "metadata": {"description_origin": "folder_filename_suggestion"},
             "folder": "" if folder == "." else folder,
             **metadata,
             "file_size": stat.st_size,
@@ -3055,15 +3056,26 @@ class TextureDatabaseApp:
             )
             if (self.show_gallery_metadata or context == "entity") and role_line:
                 role_label.pack(fill="x")
-            has_documentation = bool(
+            metadata = row.get("metadata") or {}
+            has_authored_description = bool(
                 row.get("description")
+                and metadata.get("description_origin")
+                != "folder_filename_suggestion"
+            )
+            has_documentation = bool(
+                has_authored_description
                 or row.get("tags")
                 or row.get("texture_roles")
                 or row.get("usage_contexts")
                 or row.get("display_name")
+                or metadata.get("display_name")
             )
             has_local_file = Path(str(row.get("path") or "")).is_file()
-            status_text = "Documented" if has_documentation else "Needs documentation"
+            status_text = (
+                "Documented" if has_documentation
+                else "Suggested · folder / filename" if row.get("description")
+                else "Needs documentation"
+            )
             status_text += "  ·  Local" if has_local_file else "  ·  Missing"
             status = ttk.Label(
                 frame, text=status_text, anchor="center", justify="center",
@@ -6108,7 +6120,11 @@ class TextureDatabaseApp:
                  (SELECT COUNT(*) FROM games) AS games,
                  (SELECT COUNT(*) FROM textures) AS textures,
                  (SELECT COUNT(*) FROM textures t
-                  WHERE TRIM(t.description)!=''
+                  WHERE (TRIM(t.description)!=''
+                         AND COALESCE(json_extract(
+                             t.metadata_json,'$.description_origin'),'')
+                             !='folder_filename_suggestion')
+                      OR json_array_length(t.tags_json)>0
                      OR COALESCE(json_extract(t.metadata_json,'$.display_name'),'')!=''
                      OR EXISTS(SELECT 1 FROM texture_categories tc
                                WHERE tc.texture_id=t.id)
@@ -6478,8 +6494,12 @@ class TextureDatabaseApp:
                            COUNT(*) AS known_texture_count,
                            SUM(CASE WHEN catalog_file_available(t.local_path)
                                     THEN 1 ELSE 0 END) AS local_texture_count,
-                               SUM(CASE WHEN TRIM(t.description)!=''
+                               SUM(CASE WHEN (TRIM(t.description)!=''
+                                         AND COALESCE(json_extract(
+                                             t.metadata_json,'$.description_origin'),'')
+                                             !='folder_filename_suggestion')
                                      OR COALESCE(json_extract(t.metadata_json,'$.display_name'),'')!=''
+                                         OR json_array_length(t.tags_json)>0
                                      OR EXISTS(SELECT 1 FROM texture_categories tc
                                                WHERE tc.texture_id=t.id)
                                      OR EXISTS(SELECT 1 FROM texture_entity_associations a

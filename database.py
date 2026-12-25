@@ -3434,8 +3434,13 @@ class SQLiteCatalog:
                        WHEN v.id IS NOT NULL AND (v.available=0
                          OR catalog_file_available(v.local_path)=0) THEN v.id END)
                        AS missing_version_count,
-                   MAX(CASE WHEN TRIM(t.description)!=''
+                   MAX(CASE WHEN (TRIM(t.description)!=''
+                         AND COALESCE(json_extract(
+                             t.metadata_json,'$.description_origin'),'')
+                             !='folder_filename_suggestion')
                          OR json_array_length(t.tags_json)>0
+                         OR COALESCE(json_extract(
+                             t.metadata_json,'$.display_name'),'')!=''
                          OR EXISTS(SELECT 1 FROM texture_categories tc
                                    WHERE tc.texture_id=t.id)
                          OR EXISTS(SELECT 1 FROM texture_entity_associations ea
@@ -6612,9 +6617,13 @@ class SQLiteCatalog:
         selected_games = f"""SELECT g.id,g.title,g.disc_serial,g.executable_crc,
                                     g.region,g.revision,COUNT(t.id) AS texture_count,
                                     COALESCE(SUM(CASE
-                                      WHEN TRIM(t.description)!=''
+                                      WHEN (TRIM(t.description)!=''
+                                            AND COALESCE(json_extract(
+                                                t.metadata_json,'$.description_origin'),'')
+                                                !='folder_filename_suggestion')
                                         OR COALESCE(json_extract(
                                              t.metadata_json,'$.display_name'),'')!=''
+                                        OR json_array_length(t.tags_json)>0
                                         OR EXISTS(SELECT 1 FROM texture_categories tc
                                                   WHERE tc.texture_id=t.id)
                                         OR EXISTS(SELECT 1 FROM texture_entity_associations a
@@ -11330,6 +11339,14 @@ class SQLiteCatalog:
                     raise ValueError("Only parent/child folder categories can be combined.")
             elif selected not in ("current", "combine"):
                 raise ValueError(f"Unsupported field choice for {field}.")
+        if (
+            fields.get("description") == "incoming"
+            and fields.get("metadata") != "incoming"
+            and updated["metadata"].get("description_origin")
+            == "folder_filename_suggestion"
+        ):
+            updated["metadata"] = dict(updated["metadata"])
+            updated["metadata"].pop("description_origin", None)
         updated = _clean_record(updated)
         if updated == previous and not update_asset_metadata:
             return False

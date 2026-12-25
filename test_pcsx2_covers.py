@@ -80,6 +80,20 @@ class Pcsx2CoverTests(unittest.TestCase):
             self.assertEqual(find_cover(covers, "Example", "SLUS-21306"), cover)
             self.assertIsNone(find_cover(covers, "Example", "SLES-21306"))
 
+    def test_crc_suffix_matches_supported_serial_spellings(self):
+        for filename in (
+            "SLUS_213.06_AB12CD34.png",
+            "SLUS_213_06_AB12CD34.png",
+        ):
+            with self.subTest(filename=filename), tempfile.TemporaryDirectory() as temporary:
+                covers = Path(temporary)
+                cover = covers / filename
+                cover.write_bytes(png_bytes())
+                self.assertEqual(
+                    find_cover(covers, "Example", "SLUS-21306", "AB12CD34"),
+                    cover,
+                )
+
     def test_pcxs2_lookup_extensions_precede_filename_specificity(self):
         with tempfile.TemporaryDirectory() as temporary:
             covers = Path(temporary)

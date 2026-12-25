@@ -174,7 +174,7 @@ def cover_candidates(
         crc = ""
     stems: list[str] = []
     if crc:
-        stems.extend(f"{stem}_{crc}" for stem in serial_stems[:1])
+        stems.extend(f"{stem}_{crc}" for stem in serial_stems)
     stems.extend(serial_stems)
     clean_title = _safe_title(title)
     clean_english_title = _safe_title(english_title)

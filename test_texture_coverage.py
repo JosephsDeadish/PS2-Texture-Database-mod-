@@ -23,6 +23,7 @@ class TextureCoverageTests(unittest.TestCase):
         source_kind="",
         description="",
         tags=(),
+        metadata=None,
         filename="00000000ABCDEF01.png",
     ):
         return {
@@ -40,6 +41,7 @@ class TextureCoverageTests(unittest.TestCase):
             "source_kind": source_kind,
             "description": description,
             "tags": list(tags),
+            "metadata": metadata or {},
             "related": [],
         }
 
@@ -141,6 +143,33 @@ class TextureCoverageTests(unittest.TestCase):
             self.assertEqual([row["texture_id"] for row in rows],
                              ["target-with-associations"], filters)
             self.assertIn("Temple", rows[0]["usage_associations"])
+
+    def test_folder_filename_suggestion_is_not_documentation(self):
+        self.catalog.import_records([
+            self.record(
+                "suggested-only",
+                description="Organized dumps / Characters / Dragon Nanny",
+                metadata={"description_origin": "folder_filename_suggestion"},
+            ),
+        ])
+
+        self.assertEqual(self.catalog.coverage_summary()["documented_targets"], 0)
+        self.assertEqual(self.catalog.coverage_summary()["undocumented_targets"], 1)
+        rows, total = self.catalog.game_library_page(
+            documentation_filter="No documentation",
+        )
+        self.assertEqual(total, 1)
+        self.assertEqual(rows[0]["documented_count"], 0)
+
+        self.catalog.update_texture_fields(
+            "suggested-only",
+            {"description": "A character texture showing Dragon Nanny."},
+        )
+        self.assertEqual(self.catalog.coverage_summary()["documented_targets"], 1)
+        self.assertNotIn(
+            "description_origin",
+            self.catalog.get_texture("suggested-only")["metadata"],
+        )
 
 
 if __name__ == "__main__":

@@ -27,6 +27,10 @@ class StreamingScanTests(unittest.TestCase):
         self.assertEqual(record["pcsx2_identifier"], "00000000ABCDEF01")
         self.assertEqual(record["game_serial"], "SLUS-12345")
         self.assertEqual(record["source_kind"], "replacement")
+        self.assertEqual(
+            record["metadata"]["description_origin"],
+            "folder_filename_suggestion",
+        )
         self.assertFalse(record["scan_identity_conflict"])
 
     def test_flat_folder_accepts_selected_serial_and_keeps_equal_content(self):
