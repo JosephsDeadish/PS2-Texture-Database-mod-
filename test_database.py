@@ -546,7 +546,7 @@ class SQLiteCatalogTests(unittest.TestCase):
         previous = os.getcwd()
         try:
             os.chdir(self.path.parent)
-            relative = os.path.relpath(self.path)
+            relative = os.path.relpath(self.path, start=self.path.parent)
             with SQLiteCatalog(relative) as catalog:
                 catalog.import_records([self.record(id="selected")])
                 os.chdir(previous)

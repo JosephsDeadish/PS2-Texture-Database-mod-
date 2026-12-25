@@ -1781,6 +1781,7 @@ class TextureDatabaseApp:
         )
         self._sqlite_query_poll_after: str | None = None
         self._sqlite_search_debounce_after: str | None = None
+        self._working_database_shutdown = False
         self._sqlite_retired_working_directories: list[
             tuple[threading.Thread, tempfile.TemporaryDirectory[str]]
         ] = []
@@ -2162,6 +2163,12 @@ class TextureDatabaseApp:
     def _cleanup_working_database_on_destroy(self, event: Any) -> None:
         if event.widget is not self.root:
             return
+        self._cleanup_working_database()
+
+    def _cleanup_working_database(self) -> None:
+        if getattr(self, "_working_database_shutdown", False):
+            return
+        self._working_database_shutdown = True
         self._sqlite_query_shutting_down = True
         self._cancel_sqlite_query()
         if self._sqlite_query_poll_after is not None:
@@ -2236,7 +2243,7 @@ class TextureDatabaseApp:
         self._monitor_capture_cancel.set()
         capture_thread = self._monitor_capture_thread
         if capture_thread is not None and capture_thread.is_alive():
-            capture_thread.join(1.0)
+            capture_thread.join()
         self._stop_sqlite_background_tasks(wait=True)
         try:
             pending_capture = self._monitor_capture_results.get_nowait()
@@ -2249,6 +2256,16 @@ class TextureDatabaseApp:
         except TimeoutError:
             pass
         self._stop_thumbnail_workers()
+        self._cover_thumbnail_stop.set()
+        for _worker in self._cover_thumbnail_workers:
+            try:
+                self._cover_thumbnail_requests.put_nowait(None)
+            except queue.Full:
+                break
+        for worker in self._cover_thumbnail_workers:
+            if worker.is_alive():
+                worker.join()
+        self._cover_thumbnail_workers.clear()
         database = getattr(self, "sqlite_catalog", None)
         if database is not None:
             database.close()
@@ -2454,7 +2471,7 @@ class TextureDatabaseApp:
                 pass
             self._thumbnail_poll_after = None
         for thread in threads:
-            thread.join(timeout=0.1)
+            thread.join()
         threads.clear()
 
     def _cancel_thumbnail_requests(self, context: str) -> None:
@@ -14858,25 +14875,8 @@ class TextureDatabaseApp:
             return
         if self.confirm_replace_catalog():
             self._save_workspace_preferences()
-            self._stop_thumbnail_workers()
-            cover_stop = getattr(self, "_cover_thumbnail_stop", None)
-            if cover_stop is not None:
-                cover_stop.set()
-            cover_cancel = getattr(self, "_cover_download_cancel", None)
-            if cover_cancel is not None:
-                cover_cancel.set()
-            for _worker in getattr(self, "_cover_thumbnail_workers", ()):
-                try:
-                    self._cover_thumbnail_requests.put_nowait(None)
-                except queue.Full:
-                    break
-            database = getattr(self, "sqlite_catalog", None)
-            if database is not None:
-                database.close()
-            temporary = getattr(self, "_sqlite_working_directory", None)
+            self._cleanup_working_database()
             self.root.destroy()
-            if temporary is not None:
-                temporary.cleanup()
 
     def _resolve_sqlite_merge_conflicts(
         self, result: dict[str, Any]
