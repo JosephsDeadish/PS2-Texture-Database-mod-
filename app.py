@@ -19764,21 +19764,28 @@ class TextureDatabaseApp:
 def main() -> None:
     if tk is None:
         raise RuntimeError("Tk support is required to launch the desktop app. Install Python with Tk support.")
-    root = tk.Tk()
-    application = TextureDatabaseApp(root)
     if "--packaged-smoke-test" in sys.argv:
+        root = None
         try:
-            from packaged_windows_smoke import run_packaged_smoke
+            from packaged_windows_smoke import (
+                reject_network_connections, run_packaged_smoke,
+            )
 
-            run_packaged_smoke(root, application)
+            with reject_network_connections():
+                root = tk.Tk()
+                application = TextureDatabaseApp(root)
+                run_packaged_smoke(root, application)
         except BaseException:
             log_path = os.environ.get("PS2TDB_PACKAGED_SMOKE_LOG")
             if log_path:
                 with open(log_path, "a", encoding="utf-8") as stream:
                     stream.write(traceback.format_exc())
-            root.destroy()
+            if root is not None:
+                root.destroy()
             raise SystemExit(1)
         return
+    root = tk.Tk()
+    application = TextureDatabaseApp(root)
     root.mainloop()
 
 

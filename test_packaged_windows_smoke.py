@@ -14,6 +14,39 @@ from packaged_windows_smoke import _pump_until, run_packaged_smoke
 
 
 class PackagedWindowsSmokeTests(unittest.TestCase):
+    def test_packaged_smoke_blocks_network_before_application_construction(self):
+        if app.tk is None:
+            self.skipTest("Tk is unavailable")
+        try:
+            root = app.tk.Tk()
+        except app.tk.TclError:
+            self.skipTest("Tk display is unavailable")
+        root.destroy()
+
+        def try_network(_root):
+            with socket.socket() as connection:
+                connection.connect(("127.0.0.1", 1))
+
+        with tempfile.TemporaryDirectory() as directory:
+            stage_log = Path(directory) / "stages.log"
+            with (
+                patch.object(app, "TextureDatabaseApp", side_effect=try_network),
+                patch.object(sys, "argv", ["app.py", "--packaged-smoke-test"]),
+                patch.dict(os.environ, {
+                    "PS2TDB_PACKAGED_SMOKE_LOG": str(stage_log),
+                    "PS2TDB_PACKAGED_SMOKE_DIAGNOSTICS": "",
+                }),
+                patch("packaged_windows_smoke.run_packaged_smoke") as smoke,
+            ):
+                with self.assertRaises(SystemExit) as raised:
+                    app.main()
+            self.assertEqual(raised.exception.code, 1)
+            self.assertIn(
+                "The packaged smoke test attempted a network connection",
+                stage_log.read_text(encoding="utf-8"),
+            )
+            smoke.assert_not_called()
+
     def test_network_is_rejected_during_startup_checks(self):
         root = Mock()
         root.title.return_value = "PS2 Texture Database"

@@ -369,6 +369,36 @@ separately.
   those bounds. A 1280×720 GUI regression checks the list-width target. Native
   Windows scaling at 100%, 125%, and 150% remains unverified, and narrower
   windows may still require hiding the inspector.
+- The latest populated UI pass made the game-library cards more compact,
+  separated filters from cover actions, clarified unavailable-cover and
+  documentation states, and split game-overview actions so **Download cover**
+  remains fully visible at 1280×720. Encyclopedia collection context, role,
+  pagination and actions use a more compact toolbar. Entity conflict review
+  now compares field values side by side, filters review states, reports
+  resolved/unresolved totals, supports guarded bulk Keep Existing/Skip, and
+  hides internal IDs behind an advanced-details disclosure. A final prompt
+  summarizes merge choices before applying them; ambiguous entities still
+  require explicit per-record handling.
+- Packaged smoke mode now blocks socket and DNS calls before constructing Tk
+  or the application, then keeps that guard through the local scan/save smoke.
+  A GUI regression injects a socket attempt from the application constructor
+  and confirms startup fails closed. Native Windows packaged verification is
+  pending the next Windows workflow run.
+- Fresh screenshots of the persisted synthetic catalog were captured and
+  visually inspected with Linux/Xvfb at both requested resolutions. These are
+  virtual-display captures, not native Windows scaling validation:
+  - Game overview: [1280×720 light](https://github.com/user-attachments/assets/097b61a8-5a2d-47e0-8a7d-a79d8b9d9850),
+    [1280×720 dark](https://github.com/user-attachments/assets/7e47c1dd-716e-4b89-be0d-2cd5e1f1ff44),
+    [1920×1080 light](https://github.com/user-attachments/assets/594f70b8-c974-40c4-ad05-f15e8eaa6d84),
+    [1920×1080 dark](https://github.com/user-attachments/assets/e3ee411b-a8a7-4364-940c-e1498522fa8e).
+  - Spyro gallery and inspector: [1280×720 light](https://github.com/user-attachments/assets/2e404ffc-68d8-48e3-9330-17be9c48151a),
+    [1280×720 dark](https://github.com/user-attachments/assets/118111a6-361d-4d61-9d09-3b401f61e14f),
+    [1920×1080 light](https://github.com/user-attachments/assets/295b3353-9914-47e9-929e-6f32b1ccbaec),
+    [1920×1080 dark](https://github.com/user-attachments/assets/baaf6b78-5654-4363-92c7-c3ce6ea06da5).
+  - Community merge review: [1280×720](https://github.com/user-attachments/assets/3303f24e-4711-45bb-9b4d-02d1acb4d2f5),
+    [1920×1080](https://github.com/user-attachments/assets/77ca6d9c-bfe4-4b48-b97e-06a585966db1).
+  The 1280×720 merge-review capture confirmed that the final controls remain
+  visible and that candidate IDs are absent until advanced details are opened.
 - Native Windows run [51782846529](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51782846529)
   ran 639 tests after the adaptive splitter change. The new workspace sizing
   regression and populated GUI acceptance passed; one separate scan-streaming
@@ -377,6 +407,18 @@ separately.
   startup/shutdown smoke test passed:
   [Windows executable](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51782846529/artifacts/17847217484).
   The workflow remains failed because of that scan-streaming test error.
+- The `StopIteration` is consistent with a fixture path-spelling mismatch:
+  the test derived expected paths from the unresolved temporary directory,
+  while scanning resolves its root and file paths. The fixture now resolves
+  the root before creating paths; move assertions still require exactly one
+  unavailable original version and one available moved version, with stored
+  paths included in any failure message. The focused Linux/Xvfb regression
+  passes. The Windows workflow must rerun to confirm the cause on the affected
+  native filesystem; the earlier log did not include stored path spellings.
+- The latest complete Linux/Xvfb source run passed all 641 tests in 63 seconds,
+  including the populated GUI flows, merge dialog, streaming legacy import,
+  offline-startup guard, and move/delete/restore regression. The updated
+  Windows-only workflow has not yet run on this code revision.
 - Linux packaged launch and catalog persistence passed the populated-fixture
   smoke test above. Windows packaged acceptance also passed; macOS native
   packaged validation is deferred until release preparation.
@@ -413,8 +455,13 @@ separately.
   entity association. The complete move/delete/restore and individual
   scan-conflict decisions remain covered by focused regressions rather than
   this GUI journey; users can always choose **Force rescan**.
-- README documents remaining scaling limits: legacy JSON import materializes
-  its input and some legacy export/comparison paths materialize data.
+- Legacy JSON import now incrementally spools top-level array members to
+  temporary SQLite storage; top-level lists, schema-v1 objects, id-less legacy
+  records, and unique-ID validation through import are preserved. CSV/TXT folder
+  rows and SQLite-backed legacy/manifest export records are also streamed.
+  Temporary disk space and memory for the largest JSON value are still needed.
+  Some in-memory compatibility, comparison, and merge paths remain
+  materializing; see README for current boundaries.
 - Linux packaged builds require compatible system display libraries; packaged
   builds are unsigned and may trigger operating-system first-run warnings.
 - A passing source test suite does not establish successful cross-platform
@@ -464,11 +511,9 @@ separately.
   but its packaged acceptance test timed out after three minutes without
   reporting which checks completed. It is not verified release-ready.
   The test's network-blocking check covers scanning, not application startup.
-- Historical environment note: an earlier checkpoint could not run GUI tests
-  because Tkinter was unavailable and recorded GUI import/runtime errors. Tk
-  and the repository's pinned Pillow dependency are now installed for Linux
-  testing; the latest full Xvfb run passed all 639 tests. This does not replace
-  native Windows GUI, DPI-scaling, or packaged acceptance.
+- Linux Tk/Xvfb and the repository's pinned Pillow dependency are available for
+  source validation. The full Xvfb run does not replace native Windows GUI,
+  DPI-scaling, or packaged acceptance.
 
 ## Future enhancements
 

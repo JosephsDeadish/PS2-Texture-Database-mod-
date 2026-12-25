@@ -1707,7 +1707,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
                 for child in cards[0].winfo_children()
             )
         )
-        self.assertTrue(any("1 known catalog textures" in text for text in [
+        self.assertTrue(any("Documented 1 / 1 · 0 local" in text for text in [
             child.cget("text") for child in cards[0].winfo_children()
             if child.winfo_class() == "TLabel"
         ]))
@@ -3222,7 +3222,6 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             keep_choice = next(
                 value for value in chooser.cget("values")
                 if value.startswith("Keep existing:")
-                and "current-same-id" in value
             )
             chooser.set(keep_choice)
             buttons["Apply choice to selected entity"].invoke()
@@ -3333,10 +3332,11 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             status_label = next(
                 widget for widget in widgets
                 if isinstance(widget, app.ttk.Label) and widget.cget("textvariable")
+                and window.getvar(widget.cget("textvariable")).startswith("Conflicts ")
             )
             self.assertEqual(
                 window.getvar(status_label.cget("textvariable")),
-                "Entities 51–51 of 51",
+                "Conflicts 51–51 of 51 shown (51 total)",
             )
             buttons["← Previous"].invoke()
             self.assertEqual(
@@ -3428,7 +3428,8 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         content = text.get("1.0", "end")
         for expected in (
             "Encyclopedia entities:", "New: 1", "Metadata records",
-            "Forest", "Incoming bio", "Existing bio", "Castle", "castle-a",
+            "Forest", "Incoming bio", "Existing bio", "Castle",
+            "Existing entity unavailable",
         ):
             self.assertIn(expected, content)
 

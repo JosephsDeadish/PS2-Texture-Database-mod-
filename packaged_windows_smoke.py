@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import faulthandler
 import os
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 import socket
 import sqlite3
@@ -15,6 +15,23 @@ import traceback
 from unittest.mock import patch
 
 from PIL import Image
+
+
+@contextmanager
+def reject_network_connections():
+    def reject_network(*_args, **_kwargs):
+        raise AssertionError("The packaged smoke test attempted a network connection.")
+
+    with ExitStack() as guards:
+        for name in ("connect", "connect_ex", "send", "sendall", "sendto", "sendmsg"):
+            if hasattr(socket.socket, name):
+                guards.enter_context(
+                    patch.object(socket.socket, name, reject_network)
+                )
+        for name in ("getaddrinfo", "gethostbyname", "gethostbyname_ex",
+                     "gethostbyaddr", "getnameinfo"):
+            guards.enter_context(patch.object(socket, name, reject_network))
+        yield
 
 
 def _log(message: str) -> None:
@@ -56,9 +73,6 @@ def run_packaged_smoke(root, application) -> None:
     def unexpected_dialog(title, message, **_kwargs):
         raise AssertionError(f"Unexpected dialog: {title}: {message}")
 
-    def reject_network(*_args, **_kwargs):
-        raise AssertionError("The packaged smoke test attempted a network connection.")
-
     def scan_notice(title, message, **kwargs):
         if title != "Scan complete":
             unexpected_dialog(title, message, **kwargs)
@@ -95,12 +109,7 @@ def run_packaged_smoke(root, application) -> None:
             dialogs.enter_context(
                 patch.object(app_module.messagebox, name, side_effect=unexpected_dialog)
             )
-        for name in ("connect", "connect_ex", "send", "sendall", "sendto", "sendmsg"):
-            if hasattr(socket.socket, name):
-                dialogs.enter_context(patch.object(socket.socket, name, reject_network))
-        for name in ("getaddrinfo", "gethostbyname", "gethostbyname_ex",
-                     "gethostbyaddr", "getnameinfo"):
-            dialogs.enter_context(patch.object(socket, name, reject_network))
+        dialogs.enter_context(reject_network_connections())
         _log("START: startup")
         root.update()
         check_callback_errors()

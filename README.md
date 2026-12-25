@@ -174,9 +174,20 @@ the current database, existing outputs, and other temporary files.
 The SQLite catalog is authoritative for texture browsing, release-aware filters,
 collections, unclassified textures, and paginated universal search across games,
 entities, and textures. The GUI also supports game-library navigation, entity
-browsing, local previews, and per-field merge conflict choices. The
-`TextureCatalog` adapter remains for legacy compatibility. JSON import still
-materializes its input, as do several legacy export and comparison paths.
+browsing, local previews, and per-field merge conflict choices. Entity merge
+review compares incoming and existing fields side by side; raw internal IDs are
+available only through its advanced-details control. The final merge prompt
+summarizes the selected actions and any unresolved conflicts.
+
+Legacy JSON import incrementally decodes array members into a temporary SQLite
+spool and imports one record at a time; both top-level record lists and
+schema-v1 catalog objects remain supported. This avoids holding the complete
+JSON catalog in memory, but requires temporary disk space and memory for the
+largest individual JSON value. CSV/TXT imports and SQLite-backed legacy and
+manifest exports also process records incrementally. The `TextureCatalog`
+adapter remains for legacy compatibility, and some in-memory compatibility,
+comparison, and merge paths still materialize catalog data.
+
 Incremental scan caching reuses stored hashes and image metadata only when the
 same local path has a unique, non-coarse signature matching its size,
 nanosecond modification/change times, and file identity. Missing, ambiguous,
@@ -693,4 +704,6 @@ On headless Linux, install the development/test packages `python3-tk`, `xvfb`,
 and `xauth`, then run `xvfb-run -a python -m unittest -v`. The desktop build
 workflow uses this virtual display for its Linux tests; a Tk display probe
 fails the job if GUI tests cannot run. These tools are not runtime requirements
-for packaged applications.
+for packaged applications. The packaged Windows smoke mode blocks Python
+socket and DNS operations before creating Tk or the application, then repeats
+the guard while checking a local scan, save/reopen, and clean shutdown.

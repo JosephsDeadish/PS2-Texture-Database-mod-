@@ -217,14 +217,26 @@ class StreamingScanTests(unittest.TestCase):
                 catalog.integrate_scanned_records([scan(moved_replacement, "replacement")])
                 versions = catalog.file_versions(texture_id)
                 self.assertEqual(len(versions), 4)
-                self.assertFalse(next(
+                original_versions = [
                     version for version in versions
                     if is_path(version, replacement_b)
-                )["available"])
-                self.assertTrue(next(
+                ]
+                self.assertEqual(
+                    len(original_versions), 1,
+                    f"Expected one original version at {replacement_b}; stored paths: "
+                    f"{[version['local_path'] for version in versions]}",
+                )
+                self.assertFalse(original_versions[0]["available"])
+                moved_versions = [
                     version for version in versions
                     if is_path(version, moved_replacement)
-                )["available"])
+                ]
+                self.assertEqual(
+                    len(moved_versions), 1,
+                    f"Expected one moved version at {moved_replacement}; stored paths: "
+                    f"{[version['local_path'] for version in versions]}",
+                )
+                self.assertTrue(moved_versions[0]["available"])
 
                 replacement_a.unlink()
                 self.assertFalse(next(
