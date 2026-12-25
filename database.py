@@ -12396,12 +12396,13 @@ class SQLiteCatalog:
                         f"Unknown game release selected for export: "
                         f"{unknown_release['id']}."
                     )
-                self.connection.execute(
-                    """INSERT OR IGNORE INTO scoped_export_ids
-                       SELECT id FROM main.textures
-                       WHERE game_id IN (SELECT id FROM scoped_export_release_ids)"""
-                )
-            if folders:
+                if not folders:
+                    self.connection.execute(
+                        """INSERT OR IGNORE INTO scoped_export_ids
+                           SELECT id FROM main.textures
+                           WHERE game_id IN (SELECT id FROM scoped_export_release_ids)"""
+                    )
+            if folders and not game_ids:
                 self.connection.execute(
                     """INSERT OR IGNORE INTO scoped_export_ids
                        SELECT t.id FROM main.textures t
@@ -12410,6 +12411,17 @@ class SQLiteCatalog:
                            WHERE t.folder=sf.name
                               OR substr(t.folder,1,length(sf.name)+1)=sf.name||'/'
                        )"""
+                )
+            elif game_ids and folders:
+                self.connection.execute(
+                    """INSERT OR IGNORE INTO scoped_export_ids
+                       SELECT t.id FROM main.textures t
+                       WHERE t.game_id IN (SELECT id FROM scoped_export_release_ids)
+                         AND EXISTS(
+                           SELECT 1 FROM scoped_export_folders sf
+                           WHERE t.folder=sf.name
+                              OR substr(t.folder,1,length(sf.name)+1)=sf.name||'/'
+                         )"""
                 )
             if entity_ids:
                 self.connection.execute(

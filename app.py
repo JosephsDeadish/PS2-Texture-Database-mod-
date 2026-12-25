@@ -16274,6 +16274,8 @@ class TextureDatabaseApp:
         if selected_ids:
             return {"texture_ids": selected_ids}
         if folder not in ("All folders", UNFILED_LABEL):
+            if release_id:
+                return {"game_ids": (release_id,), "folders": (folder,)}
             return {"folders": (folder,)}
         if release_id:
             return {"game_ids": (release_id,)}

@@ -28,7 +28,7 @@ class ContributionExportScopeTests(unittest.TestCase):
             TextureDatabaseApp._contribution_export_filters(
                 folder="World", release_id="release-1",
             ),
-            {"folders": ("World",)},
+            {"game_ids": ("release-1",), "folders": ("World",)},
         )
 
 

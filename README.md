@@ -134,10 +134,11 @@ local path. The exporter redacts paths in free-form metadata and revision
 payloads as well. Scoped `export_manifest(...)` exports can select exact
 `game_identities`, catalog-local `game_ids`, `entity_ids`, `texture_ids`, or
 folders; `include_nested_entities` and `include_related_entities` control
-additional entity context. For a read-only consumer, parse the UTF-8 JSON
-object and process its arrays by array name; large consumers should stream or
-spool each array rather than load all textures into memory. This contract has
-no runtime dependency or network requirement.
+additional entity context. When both an exact release ID and folders are
+provided, folder selection is constrained to that release. For a read-only
+consumer, parse the UTF-8 JSON object and process its arrays by array name;
+large consumers should stream or spool each array rather than load all textures
+into memory. This contract has no runtime dependency or network requirement.
 
 The Texture Database remains authoritative for texture documentation and
 classification. The Mod Manager is authoritative for installed packs, load

@@ -207,6 +207,34 @@ class SQLiteCatalogTests(unittest.TestCase):
             text = destination.read_text(encoding="utf-8")
             self.assertNotIn("/private/", text)
 
+    def test_manifest_release_and_folder_scopes_intersect(self):
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([
+                self.record(id="selected-folder-release", revision="1.00",
+                            folder="World/Trees/Forest"),
+                self.record(id="wrong-folder", revision="1.00",
+                            folder="World/Buildings"),
+                self.record(id="wrong-release", revision="2.00",
+                            folder="World/Trees/Forest"),
+            ])
+            release_id = catalog.connection.execute(
+                """SELECT id FROM games
+                   WHERE disc_serial='SLUS-12345' AND revision='1.00'"""
+            ).fetchone()["id"]
+            destination = Path(self.temporary.name) / "release-folder.json"
+
+            self.assertEqual(
+                catalog.export_manifest(
+                    destination, game_ids=(release_id,), folders=("World/Trees",),
+                ),
+                1,
+            )
+            payload = json.loads(destination.read_text(encoding="utf-8"))
+            self.assertEqual(
+                [item["id"] for item in payload["textures"]],
+                ["selected-folder-release"],
+            )
+
     def test_manifest_round_trip_preserves_lod_family_attribution_and_context(self):
         exported = Path(self.temporary.name) / "lod-family.json"
         destination_path = Path(self.temporary.name) / "recipient.sqlite"

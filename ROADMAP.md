@@ -143,14 +143,15 @@ separately.
   authority boundaries. A checked-in v1 fixture exercises metadata-only import
   and idempotence. `export_manifest(..., game_ids=...)` now supports exact
   catalog release scope as well as serial/name identities, entity, texture,
-  and folder scopes. The GUI contribution export prioritizes selected texture
-  IDs, folder scope, then the selected exact release before a broader game
-  identity; the legacy-catalog fallback now forwards the same selected scope.
+  and folder scopes; combined release and folder filters intersect. The GUI
+  contribution export prioritizes selected texture IDs, then exact release and
+  folder scope, then folder alone, before a broader game identity; the
+  legacy-catalog fallback now forwards the same selected scope.
   Focused tests verify same-hash replacement targets remain separate across
   revisions/regions, and LOD family associations, contexts, contributor
   attribution, revision history, and no-path export survive an import round
   trip. `python -m unittest -v test_database test_semantic_folder_review
-  test_ui_features` passed 153 tests with 3 Tk-dependent GUI tests skipped in
+  test_ui_features` passed 154 tests with 3 Tk-dependent GUI tests skipped in
   this container. The full suite attempted 611 tests but had seven errors
   because Tk is unavailable (including GUI-only modules and packaged smoke
   tests); it reported no assertion failures. No Mod Manager files or Mod
