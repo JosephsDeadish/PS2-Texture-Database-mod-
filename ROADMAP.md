@@ -226,7 +226,8 @@ separately.
 - The game library has cover cards and table view, configurable cover size,
   favorites, recent games, sorting, local PCSX2 cover discovery, and
   user-initiated cover downloads. GUI regressions verify exact regional /
-  revision browsing; native packaged verification remains pending.
+  revision browsing; Windows packaged startup/shutdown and offline smoke
+  verification passed in run 51800713810.
 - Dedicated game overviews and entity browsing, related texture galleries,
   local image inspection, navigation history, and shared workspace inspector
   are implemented. Existing GUI coverage exercises location/building/entity
@@ -358,8 +359,9 @@ separately.
   pass locally. The integrated populated Linux/Xvfb journey now exercises
   variant navigation, missing-image review, collection merging,
   batch-edit persistence, and screenshots at 1280×720 and 1920×1080 in light
-  and dark themes. Native Windows testing and 100%, 125%, and 150% display
-  scaling have not been validated.
+  and dark themes. The populated journey also passes on native Windows;
+  Windows screenshot review and 100%, 125%, and 150% display scaling remain
+  unvalidated.
 - UI layout, light/dark themes, and saved preferences are implemented.
   Populated screens were reviewed at 1280×720 and 1920×1080 using Linux/Xvfb.
   Navigation, selection, bulk-edit, and inspector-gesture guidance was added.
