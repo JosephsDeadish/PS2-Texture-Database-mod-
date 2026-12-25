@@ -94,19 +94,19 @@ class AutomaticFingerprintPreferenceTests(unittest.TestCase):
         window._workspace_preferences = {"fingerprint_auto_after_scan": False}
         with patch.object(window, "_active_sqlite_catalog", return_value=object()), \
                 patch("app._schedule_owned_callback") as schedule:
-            window._maybe_start_automatic_fingerprinting(("scan-texture",))
+            window._maybe_start_automatic_fingerprinting(path_root="/scan-root")
         schedule.assert_not_called()
 
         window._workspace_preferences["fingerprint_auto_after_scan"] = True
         with patch.object(window, "_active_sqlite_catalog", return_value=object()), \
                 patch("app._schedule_owned_callback") as schedule, \
                 patch.object(window, "generate_missing_fingerprints") as generate:
-            window._maybe_start_automatic_fingerprinting(("scan-texture",))
+            window._maybe_start_automatic_fingerprinting(path_root="/scan-root")
             schedule.assert_called_once()
             self.assertEqual(schedule.call_args.args[:2], (window.root, 1200))
             schedule.call_args.args[2]()
             generate.assert_called_once_with(
-                automatic=True, texture_ids=("scan-texture",),
+                automatic=True, texture_ids=None, path_root="/scan-root",
             )
 
 

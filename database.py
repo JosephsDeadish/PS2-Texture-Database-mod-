@@ -442,6 +442,25 @@ def _path_key(value: str) -> str:
     return posixpath.normpath(value.replace("\\", "/")).casefold()
 
 
+def _local_path_root_scope(
+    path_root: str | Path, alias: str,
+) -> tuple[str, tuple[str, str, str]]:
+    try:
+        root = Path(path_root).expanduser().resolve(strict=True)
+    except (OSError, RuntimeError, ValueError) as error:
+        raise ValueError("Choose an existing local scan folder.") from error
+    if not root.is_dir():
+        raise ValueError("Choose an existing local scan folder.")
+    key = _path_key(str(root))
+    prefix = key if key.endswith("/") else key + "/"
+    upper_bound = prefix[:-1] + "0"
+    return (
+        f"({alias}.local_path_key=? OR "
+        f"({alias}.local_path_key>=? AND {alias}.local_path_key<?))",
+        (key, prefix, upper_bound),
+    )
+
+
 _TARGET_IMAGE_EXTENSIONS = frozenset({
     ".bmp", ".dds", ".gif", ".jpeg", ".jpg", ".png", ".tga", ".webp",
 })
@@ -5441,6 +5460,7 @@ class SQLiteCatalog:
         *,
         game_serial: str = "",
         folder: str = "",
+        path_root: str | Path | None = None,
         progress: Any = None,
         cancel_check: Any = None,
         batch_size: int = 50,
@@ -5454,10 +5474,10 @@ class SQLiteCatalog:
         )
         if len(selected_ids) > 5000:
             raise ValueError("Fingerprint generation is limited to 5,000 selected textures.")
-        if selected_ids and (game_serial or folder):
-            raise ValueError("Choose texture IDs, a game serial, or a folder scope.")
-        if game_serial and folder:
-            raise ValueError("Choose a game serial or a folder scope, not both.")
+        if selected_ids and (game_serial or folder or path_root):
+            raise ValueError("Choose texture IDs, a game serial, a folder, or a scan root.")
+        if sum(bool(value) for value in (game_serial, folder, path_root)) > 1:
+            raise ValueError("Choose only one game, folder, or scan-root scope.")
         if game_serial:
             normalized = re.sub(r"[\s-]", "", game_serial).upper()
             if not re.fullmatch(r"[A-Z]{2,5}\d{5}", normalized):
@@ -5465,6 +5485,7 @@ class SQLiteCatalog:
             game_serial = f"{normalized[:-5]}-{normalized[-5:]}"
         if folder:
             folder = _clean_folder(folder)
+        path_scope = _local_path_root_scope(path_root, "fv") if path_root else None
         if selected_ids:
             self.connection.execute(
                 """CREATE TEMP TABLE IF NOT EXISTS fingerprint_selected_textures(
@@ -5512,6 +5533,10 @@ class SQLiteCatalog:
                         "(t.folder=? OR t.folder LIKE ? ESCAPE '\\')"
                     )
                     scope_parameters.extend((folder, escaped_folder + "/%"))
+                if path_scope:
+                    path_clause, path_parameters = path_scope
+                    scope_clauses.append(path_clause)
+                    scope_parameters.extend(path_parameters)
                 scope_sql = (
                     " AND " + " AND ".join(scope_clauses) if scope_clauses else ""
                 )
@@ -7313,18 +7338,34 @@ class SQLiteCatalog:
             return cursor.rowcount > 0
 
     def _image_content_fingerprint(
-        self, texture_id: str, row: Any = None,
+        self, texture_id: str, row: Any = None, *,
+        path_root: str | Path | None = None,
     ) -> dict[str, Any] | None:
         if row is None:
+            scope_sql = ""
+            parameters: tuple[Any, ...] = (texture_id,)
+            if path_root:
+                path_clause, path_parameters = _local_path_root_scope(path_root, "v")
+                scope_sql = (
+                    f"AND v.available=1 AND catalog_file_available(v.local_path)=1 "
+                    f"AND {path_clause}"
+                )
+                parameters += path_parameters
+            version_join = (
+                "JOIN texture_file_versions v ON v.id=f.file_version_id"
+                if path_root else
+                "LEFT JOIN texture_file_versions v ON v.id=f.file_version_id"
+            )
             row = self.connection.execute(
-                """SELECT f.* FROM image_fingerprints f
+                f"""SELECT f.* FROM image_fingerprints f
                    JOIN textures t ON t.id=f.texture_id
-                   LEFT JOIN texture_file_versions v ON v.id=f.file_version_id
+                   {version_join}
                    WHERE f.texture_id=? AND f.algorithm='phash64' AND f.algorithm_version=1
+                     {scope_sql}
                    ORDER BY CASE WHEN v.local_path_key=t.local_path_key THEN 1 ELSE 0 END DESC,
                             CASE f.image_role WHEN 'original' THEN 0
                               WHEN 'unknown' THEN 1 ELSE 2 END, f.id LIMIT 1""",
-                (texture_id,),
+                parameters,
             ).fetchone()
         if row is None:
             return None
@@ -7381,6 +7422,7 @@ class SQLiteCatalog:
     def suggest_texture_image_content(
         self, texture_id: str, *, folder_components: Sequence[str] | None = None,
         _confirmed_examples: list[dict[str, Any]] | None = None,
+        path_root: str | Path | None = None,
     ) -> list[dict[str, Any]]:
         """Persist reviewable evidence only; scanning and manual metadata stay untouched."""
         from image_fingerprints import suggest_image_content
@@ -7390,7 +7432,7 @@ class SQLiteCatalog:
         ).fetchone()
         if row is None:
             raise ValueError("The selected texture no longer exists.")
-        fingerprint = self._image_content_fingerprint(texture_id)
+        fingerprint = self._image_content_fingerprint(texture_id, path_root=path_root)
         if fingerprint is None:
             return self.image_content_suggestions(texture_id)
         if folder_components is None:
@@ -7480,7 +7522,8 @@ class SQLiteCatalog:
 
     def generate_image_content_suggestions(
         self, texture_ids: Iterable[str] | None = None, *,
-        release_id: str = "", offset: int = 0, limit: int = 50,
+        release_id: str = "", path_root: str | Path | None = None,
+        offset: int = 0, limit: int = 50,
         progress: Any = None, cancel_check: Any = None,
     ) -> dict[str, Any]:
         """Explicitly generate one bounded page, checking cancellation between textures."""
@@ -7493,9 +7536,20 @@ class SQLiteCatalog:
             "EXISTS(SELECT 1 FROM image_fingerprints f WHERE f.texture_id=textures.id "
             "AND f.algorithm='phash64' AND f.algorithm_version=1)"
         ]
+        parameters: tuple[Any, ...] = ()
+        path_scope = _local_path_root_scope(path_root, "fv") if path_root else None
+        if path_scope:
+            path_clause, path_parameters = path_scope
+            clauses.append(
+                "EXISTS(SELECT 1 FROM texture_file_versions fv "
+                "WHERE fv.texture_id=textures.id AND fv.available=1 "
+                "AND catalog_file_available(fv.local_path)=1 AND "
+                + path_clause + ")"
+            )
+            parameters += path_parameters
         if release_id:
             clauses.append("game_id=?")
-        parameters: tuple[Any, ...] = (release_id,) if release_id else ()
+            parameters += (release_id,)
         if texture_ids is not None:
             if isinstance(texture_ids, (str, bytes)):
                 raise ValueError("Choose a bounded collection of texture IDs.")
@@ -7530,6 +7584,7 @@ class SQLiteCatalog:
                 examples_by_release[release] = self.get_confirmed_image_content_examples(release)
             self.suggest_texture_image_content(
                 row["id"], _confirmed_examples=examples_by_release[release],
+                path_root=path_root,
             )
             processed += 1
             if progress is not None:

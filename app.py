@@ -14325,6 +14325,7 @@ class TextureDatabaseApp:
     def generate_missing_fingerprints(
         self, *, automatic: bool = False,
         texture_ids: Iterable[str] | None = None,
+        path_root: str | Path | None = None,
     ) -> None:
         database = self._active_sqlite_catalog()
         if database is None:
@@ -14340,7 +14341,10 @@ class TextureDatabaseApp:
             ))
             if automatic and texture_ids is not None else None
         )
-        if automatic_ids == []:
+        automatic_path_root = (
+            str(path_root) if automatic and path_root is not None else None
+        )
+        if automatic_ids == [] and automatic_path_root is None:
             return
         visible_ids = list(dict.fromkeys(self._current_main_visible_ids()))
         selected_ids = list(dict.fromkeys(
@@ -14524,11 +14528,12 @@ class TextureDatabaseApp:
                                 ids,
                                 game_serial=serial,
                                 folder=folder,
+                                path_root=automatic_path_root,
                                 progress=progress,
                                 cancel_check=cancel_event,
                             )
                         should_suggest = (
-                            automatic and ids is not None
+                            automatic and (ids is not None or automatic_path_root is not None)
                             and bool(self._workspace_preferences.get(
                                 "image_content_auto_after_scan", False,
                             ))
@@ -14540,17 +14545,22 @@ class TextureDatabaseApp:
                                 "processed": 0,
                                 "cancelled": False,
                             }
-                            for start in range(0, len(ids), 200):
-                                batch = ids[start:start + 200]
+                            def classify(
+                                *, selected_ids: list[str] | None = None,
+                                offset: int = 0, limit: int = 50,
+                            ) -> dict[str, Any]:
                                 base = classified
+                                denominator = (
+                                    len(automatic_ids) if automatic_ids is not None else None
+                                )
 
                                 def report_classification(
-                                    processed: int, _batch_total: int,
-                                    *, base: int = base,
+                                    processed: int, page_total: int,
                                 ) -> None:
                                     try:
                                         progress_queue.put_nowait((
-                                            "classification", base + processed, len(ids),
+                                            "classification", base + processed,
+                                            denominator or page_total,
                                         ))
                                     except queue.Full:
                                         try:
@@ -14559,20 +14569,45 @@ class TextureDatabaseApp:
                                             pass
                                         try:
                                             progress_queue.put_nowait((
-                                                "classification", base + processed, len(ids),
+                                                "classification", base + processed,
+                                                denominator or page_total,
                                             ))
                                         except queue.Full:
                                             pass
 
-                                partial = worker_catalog.generate_image_content_suggestions(
-                                    texture_ids=batch, limit=200,
+                                return worker_catalog.generate_image_content_suggestions(
+                                    texture_ids=selected_ids,
+                                    path_root=automatic_path_root,
+                                    offset=offset, limit=limit,
                                     progress=report_classification,
                                     cancel_check=cancel_event.is_set,
                                 )
-                                classified += partial["processed"]
-                                image_content_result["cancelled"] = partial["cancelled"]
-                                if partial["cancelled"]:
-                                    break
+
+                            if automatic_ids is not None:
+                                for start in range(0, len(automatic_ids), 200):
+                                    partial = classify(
+                                        selected_ids=automatic_ids[start:start + 200],
+                                        limit=200,
+                                    )
+                                    classified += partial["processed"]
+                                    image_content_result["cancelled"] = partial["cancelled"]
+                                    if partial["cancelled"]:
+                                        break
+                            else:
+                                offset = 0
+                                while not cancel_event.is_set():
+                                    partial = classify(offset=offset, limit=50)
+                                    classified += partial["processed"]
+                                    image_content_result["cancelled"] = partial["cancelled"]
+                                    if (
+                                        partial["cancelled"]
+                                        or partial["next_offset"] is None
+                                    ):
+                                        break
+                                    offset = partial["next_offset"]
+                            image_content_result["cancelled"] = (
+                                image_content_result["cancelled"] or cancel_event.is_set()
+                            )
                             image_content_result["processed"] = classified
                     progress_queue.put(("done", result, image_content_result))
                 except Exception as error:
@@ -22136,6 +22171,7 @@ class TextureDatabaseApp:
         )
         if not game or not game.strip():
             return
+        self._scan_root = folder
         self._scan_title_suggestions = self._title_suggestions()
         self._scan_folder_rules = tuple(
             dict(rule) for rule in getattr(self, "_folder_classification_rules", ())
@@ -22464,6 +22500,7 @@ class TextureDatabaseApp:
 
     def _maybe_start_automatic_fingerprinting(
         self, texture_ids: Iterable[str] | None = None,
+        *, path_root: str | Path | None = None,
     ) -> None:
         if not getattr(self, "_workspace_preferences", {}).get(
             "fingerprint_auto_after_scan", False,
@@ -22475,7 +22512,10 @@ class TextureDatabaseApp:
             ))
             if texture_ids is not None else None
         )
-        if scan_texture_ids == ():
+        scan_path_root = str(path_root) if path_root else None
+        if scan_texture_ids == () and scan_path_root is None:
+            return
+        if scan_texture_ids is None and scan_path_root is None:
             return
         current = getattr(self, "_fingerprint_generation_dialog", None)
         if current is not None:
@@ -22488,6 +22528,7 @@ class TextureDatabaseApp:
             self.root, 1200,
             lambda: self.generate_missing_fingerprints(
                 automatic=True, texture_ids=scan_texture_ids,
+                path_root=scan_path_root,
             ),
         )
 
@@ -22541,11 +22582,9 @@ class TextureDatabaseApp:
             _schedule_owned_callback(
                 self.root, 500, self._review_folder_classification_suggestions
             )
-            scanned_texture_ids = (
-                decision.texture_id for decision in getattr(result, "decisions", ())
-                if decision.action in ("recognized", "imported") and decision.texture_id
+            self._maybe_start_automatic_fingerprinting(
+                path_root=getattr(self, "_scan_root", None),
             )
-            self._maybe_start_automatic_fingerprinting(scanned_texture_ids)
         if quiet and self._monitor_import_batch:
             self._monitor_counts["recognized"] += result.recognized
             self._monitor_counts["undocumented"] += result.imported
@@ -22736,7 +22775,7 @@ class TextureDatabaseApp:
             )
             self._review_folder_classification_suggestions()
             self._maybe_start_automatic_fingerprinting(
-                entry["id"] for entry in new_records
+                path_root=getattr(self, "_scan_root", None),
             )
             return
         before = self._catalog_snapshot()
@@ -22761,7 +22800,7 @@ class TextureDatabaseApp:
         )
         self._review_folder_classification_suggestions()
         self._maybe_start_automatic_fingerprinting(
-            entry["id"] for entry in scanned.textures
+            path_root=getattr(self, "_scan_root", None),
         )
 
     def _review_folder_classification_suggestions(self) -> None:

@@ -102,8 +102,8 @@ separately.
   pages, local previews, background counts, explicit bulk folder decisions,
   rejection persistence, and undo/redo. LOD comparison opens for the selected
   review item. Not every source yet has generalized bulk reject/confirm
-  controls; the real catalog, image-content semantic classification, large
-  catalog latency, and native Windows acceptance remain open. The focused
+  controls; real-catalog accuracy, large-catalog latency, and native Windows
+  acceptance remain open. The focused
   Linux command `python -m unittest -v test_texture_coverage
   test_image_fingerprints` passed 37 tests. The Review Center agent separately
   reports 20 passed and 1 Tk-dependent skip from
@@ -136,6 +136,29 @@ separately.
   both the Review & identification settings menu and the generation dialog.
   It reuses the existing background bounded-batch worker, progress reporting,
   and cooperative cancellation.
+- Offline image-content suggestions now use existing per-version fingerprints,
+  dimensions, alpha/color/pattern evidence, exact folder labels, and a bounded
+  set of confirmed examples from the same release. The classifier emits
+  explainable heuristic category rankings only; folder-derived entity, role,
+  and usage hints remain evidence and are not auto-confirmed. SQLite schema 19
+  persists review state without image bytes or local paths. The Review Center
+  can generate suggestions over fingerprinted records in cancellable pages,
+  search and preview them, then explicitly confirm or reject with persistent
+  decisions and undo/redo. A separate opt-in can suggest categories for local
+  versions under a successful scan's resolved root after auto-fingerprinting;
+  rerunning is safe because completed fingerprints and decisions are preserved.
+  `Diffuse` and
+  `Albedo` folder labels now suggest a texture role rather than incorrectly
+  becoming a usage context. Linux core validation passed 240 tests with 4
+  Tk-dependent skips, including database, semantic-folder, fingerprint,
+  scan-recognition, PCSX2 discovery, and headless Review Center regressions.
+  Rendered GUI, real-catalog confidence, large-catalog latency, and native
+  Windows acceptance remain open.
+- PCSX2 setup can inspect supported local configuration roots or a selected
+  `PCSX2.ini`, show effective texture and cover directories, and retain
+  explicit manual overrides. Folder browsing can start at an existing
+  configured texture directory. Discovery is read-only; synthetic tests do
+  not establish behavior on the user's Windows installation.
 - Responsive-layout follow-up addressed wrapped gallery metadata, inspector
   action labels, game-library/overview controls, encyclopedia filters, and the
   nested linked-collection toolbar. The latter stacks its toggle and narrows

@@ -467,6 +467,57 @@ class SQLiteImageFingerprintTests(unittest.TestCase):
         self.assertEqual(matches[0]["image_role"], "replacement")
         self.assertIn("Exact file SHA-256", matches[0]["evidence"])
 
+    def test_scan_root_scopes_fingerprints_and_image_suggestions(self):
+        scan_root = self.root / "scan"
+        nested = scan_root / "characters" / "Ada"
+        nested.mkdir(parents=True)
+        scanned_image = nested / "head.png"
+        outside_image = self.root / "outside.png"
+        Image.new("RGBA", (32, 32), (100, 130, 160, 255)).save(scanned_image)
+        Image.new("RGBA", (32, 32), (160, 130, 100, 255)).save(outside_image)
+        self.add_texture("scanned", scanned_image)
+        self.add_texture("outside", outside_image)
+
+        generated = self.catalog.generate_missing_fingerprints(path_root=scan_root)
+
+        self.assertEqual(generated["fingerprinted"], 1)
+        self.assertTrue(self.catalog.image_fingerprints("scanned"))
+        self.assertFalse(self.catalog.image_fingerprints("outside"))
+        suggestions = self.catalog.generate_image_content_suggestions(
+            path_root=scan_root, limit=10,
+        )
+        self.assertEqual(suggestions["total"], 1)
+        self.assertEqual(suggestions["processed"], 1)
+
+        with self.assertRaises(ValueError):
+            self.catalog.generate_missing_fingerprints(path_root=self.root / "missing")
+
+    def test_scan_root_suggestions_use_fingerprint_for_scanned_file_version(self):
+        scan_root = self.root / "scan"
+        scan_root.mkdir()
+        scanned_image = scan_root / "target.png"
+        preferred_image = self.root / "preferred.png"
+        Image.new("RGBA", (32, 32), (30, 80, 210, 255)).save(scanned_image)
+        Image.new("RGBA", (32, 32), (210, 80, 30, 255)).save(preferred_image)
+        self.add_texture("multi-version", preferred_image)
+
+        scanned_record = self.catalog.get_texture("multi-version")
+        scanned_record["path"] = str(scanned_image)
+        self.catalog.attach_file_versions([("multi-version", scanned_record)])
+        self.catalog.generate_missing_fingerprints()
+        self.catalog.generate_missing_fingerprints(path_root=scan_root)
+
+        preferred = self.catalog._image_content_fingerprint("multi-version")
+        scanned = self.catalog._image_content_fingerprint(
+            "multi-version", path_root=scan_root,
+        )
+        self.assertNotEqual(preferred["fingerprints"], scanned["fingerprints"])
+
+        with mock.patch("image_fingerprints.suggest_image_content", return_value=[]) as suggest:
+            self.catalog.generate_image_content_suggestions(path_root=scan_root, limit=10)
+
+        self.assertEqual(suggest.call_args.args[0]["fingerprints"], scanned["fingerprints"])
+
     def test_lod_suggestions_rejection_family_sharing_portability_and_undo(self):
         detailed = Image.new("RGBA", (128, 128), (40, 60, 90, 255))
         draw = ImageDraw.Draw(detailed)
