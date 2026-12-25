@@ -3859,6 +3859,8 @@ class TextureDatabaseApp:
         pane.add(details, weight=1)
         self._workspace_pane = pane
         self._workspace_inspector = details
+        self._workspace_pane_configured_width: int | None = None
+        pane.bind("<Configure>", self._workspace_pane_resized, add="+")
         if not self._workspace_inspector_visible:
             pane.forget(details)
             self.inspector_toggle_button.configure(text="Show inspector")
@@ -5110,6 +5112,9 @@ class TextureDatabaseApp:
             self._workspace_pane.add(self._workspace_inspector, weight=1)
             self._workspace_inspector_visible = True
             self.inspector_toggle_button.configure(text="Hide inspector")
+            _schedule_owned_callback(self.root, 0, self._restore_workspace_split)
+            _schedule_owned_callback(self.root, 0, self._save_workspace_preferences)
+            return
         self._save_workspace_preferences()
 
     def _toggle_toolbar_options(self) -> None:
@@ -6043,7 +6048,21 @@ class TextureDatabaseApp:
         width = self._workspace_preferences.get("inspector_width")
         if width and self._workspace_inspector_visible and self._workspace_pane.panes():
             available = self._workspace_pane.winfo_width()
-            position = max(120, min(available - 120, available - width))
+            minimum_inspector_width = min(280, available)
+            minimum_texture_list_width = min(
+                720, max(0, available - minimum_inspector_width),
+            )
+            maximum_position = max(
+                minimum_texture_list_width,
+                available - minimum_inspector_width,
+            )
+            position = max(
+                minimum_texture_list_width,
+                min(
+                    maximum_position,
+                    available - max(minimum_inspector_width, int(width)),
+                ),
+            )
             try:
                 self._workspace_pane.sashpos(0, position)
             except tk.TclError:
@@ -6061,6 +6080,18 @@ class TextureDatabaseApp:
                 pass
         if getattr(self, "_encyclopedia_panes", None) is not None:
             _schedule_owned_callback(self.root, 0, self._restore_entity_results_split)
+
+    def _workspace_pane_resized(self, event: Any) -> None:
+        if event.widget is not self._workspace_pane:
+            return
+        previous_width = self._workspace_pane_configured_width
+        self._workspace_pane_configured_width = event.width
+        if (
+            previous_width != event.width
+            and self._workspace_inspector_visible
+            and len(self._workspace_pane.panes()) >= 2
+        ):
+            _schedule_owned_callback(self.root, 0, self._restore_workspace_split)
 
     def _refresh_workspace_overview(self) -> None:
         database = self._active_sqlite_catalog()

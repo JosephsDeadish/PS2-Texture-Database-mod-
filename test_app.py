@@ -1645,6 +1645,11 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
     def test_workspace_navigation_and_collapsible_panels_preserve_state(self):
         self.root.geometry("1280x720")
         self.root.update()
+        pane_width = self.window._workspace_pane.winfo_width()
+        self.assertGreaterEqual(
+            self.window._workspace_pane.sashpos(0),
+            min(720, max(0, pane_width - 280)),
+        )
         self.assertTrue(self.window.inspector_toggle_button.winfo_ismapped())
         self.assertGreaterEqual(
             self.window.inspector_toggle_button.winfo_width(),
@@ -1662,7 +1667,14 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.assertFalse(self.window._sidebar_contents.winfo_manager())
         self.window._toggle_workspace_sidebar()
         self.window._toggle_workspace_inspector()
+        self.root.update()
         self.assertIn(str(self.window._workspace_inspector), self.window._workspace_pane.panes())
+        self.assertGreaterEqual(
+            self.window._workspace_pane.sashpos(0),
+            min(720, max(
+                0, self.window._workspace_pane.winfo_width() - 280,
+            )),
+        )
         self.assertEqual(self.window.detail_vars["description"].get(), "Unsaved description")
         self.assertEqual(self.window._detail_id, "workspace-row")
         with patch.object(self.window, "_confirm_detail_draft", return_value=False):

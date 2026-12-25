@@ -363,10 +363,12 @@ separately.
 - UI layout, light/dark themes, and saved preferences are implemented.
   Populated screens were reviewed at 1280×720 and 1920×1080 using Linux/Xvfb.
   Navigation, selection, bulk-edit, and inspector-gesture guidance was added.
-  This is not native Windows scaling validation; the 100%, 125%, and 150%
-  Windows scaling checks remain open. At 1280×720, the side-by-side inspector
-  can narrow the texture table enough to clip some column values; the Hide
-  inspector control is available, but adaptive panel sizing remains open.
+  The texture workspace now adapts its splitter to preserve up to 720 pixels
+  for the texture list while keeping at least 280 pixels for the inspector when
+  space permits; resizing the window reapplies the saved inspector width within
+  those bounds. A 1280×720 GUI regression checks the list-width target. Native
+  Windows scaling at 100%, 125%, and 150% remains unverified, and narrower
+  windows may still require hiding the inspector.
 - Linux packaged launch and catalog persistence passed the populated-fixture
   smoke test above. Windows packaged acceptance also passed; macOS native
   packaged validation is deferred until release preparation.
