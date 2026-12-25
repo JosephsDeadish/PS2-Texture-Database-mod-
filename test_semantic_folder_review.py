@@ -307,6 +307,55 @@ class SemanticFolderReviewTests(unittest.TestCase):
         self.assertEqual(len(preferences["semantic_folder_rules"]), 2)
         self.assertNotIn(str(self.root), path.read_text(encoding="utf-8"))
 
+    @unittest.skipIf(tk is None, "Tk is unavailable")
+    def test_semantic_rule_manager_adds_removes_and_persists_rules(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError as error:
+            self.skipTest(f"Tk display is unavailable: {error}")
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        path = Path(self.directory.name) / "semantic-rules.json"
+        window = object.__new__(TextureDatabaseApp)
+        window.root = root
+        window._active_sqlite_catalog = lambda: self.catalog
+        window._semantic_folder_rules = []
+        with patch("app._workspace_preferences_path", return_value=path):
+            window._save_workspace_preferences = lambda: app._write_workspace_preferences({
+                "semantic_folder_rules": list(window._semantic_folder_rules),
+            })
+            window._manage_semantic_folder_rules()
+            dialog = next(
+                child for child in root.winfo_children()
+                if isinstance(child, tk.Toplevel)
+                and child.title() == "Semantic folder rules"
+            )
+            frame = dialog.winfo_children()[0]
+            listing = next(child for child in frame.winfo_children()
+                           if isinstance(child, tk.Listbox))
+            fields = next(child for child in frame.winfo_children()
+                          if isinstance(child, ttk.Frame))
+            entry = next(child for child in fields.winfo_children()
+                         if isinstance(child, ttk.Entry))
+            picker = next(child for child in fields.winfo_children()
+                          if isinstance(child, ttk.Combobox))
+            actions = next(child for child in frame.winfo_children()
+                           if isinstance(child, ttk.Frame) and child is not fields)
+            buttons = {child.cget("text"): child for child in actions.winfo_children()
+                       if isinstance(child, ttk.Button)}
+
+            entry.insert(0, "Arena")
+            picker.set(picker["values"][0])
+            buttons["Add rule"].invoke()
+            self.assertEqual(listing.size(), 1)
+            self.assertEqual(len(app._read_workspace_preferences()["semantic_folder_rules"]), 1)
+
+            listing.selection_set(0)
+            buttons["Remove selected"].invoke()
+            self.assertEqual(listing.size(), 0)
+            self.assertEqual(app._read_workspace_preferences()["semantic_folder_rules"], [])
+            dialog.destroy()
+
     def test_empty_page_and_root_boundary(self):
         self.scan("aaa/a.png", "red")
         target = self.scan("characters/b.png", "blue")
@@ -324,6 +373,19 @@ class SemanticFolderReviewTests(unittest.TestCase):
         )
         self.assertEqual([item["texture_id"] for item in page], [target])
         self.assertIsNone(cursor)
+
+    def test_suggestions_resolve_symlinked_scan_root(self):
+        target = self.scan("characters/a.png", "red")
+        alias = self.root.parent / "scan-alias"
+        try:
+            alias.symlink_to(self.root, target_is_directory=True)
+        except (OSError, NotImplementedError) as error:
+            self.skipTest(f"Directory symlinks are unavailable: {error}")
+
+        page, cursor = self.catalog.semantic_folder_suggestions_page(alias)
+
+        self.assertIsNone(cursor)
+        self.assertIn(target, {item["texture_id"] for item in page})
 
     def test_stale_selection_is_atomic_and_does_not_change_categories(self):
         self.scan("characters/npc/a.png", "red")

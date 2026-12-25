@@ -3619,6 +3619,10 @@ class TextureDatabaseApp:
             command=self._review_semantic_folder_categories,
         ).pack(side="left", padx=(2, 2))
         ttk.Button(
+            self._texture_actions_options, text="Semantic rules…",
+            command=self._manage_semantic_folder_rules,
+        ).pack(side="left", padx=(2, 2))
+        ttk.Button(
             self._texture_actions_options, text="Review file conflicts…",
             command=self._open_conflict_review_workspace,
         ).pack(side="left", padx=(2, 2))
@@ -5470,6 +5474,101 @@ class TextureDatabaseApp:
         next_button = ttk.Button(navigation, text="Next page", command=next_page)
         next_button.pack(side="right", padx=4)
         load_page()
+
+    def _manage_semantic_folder_rules(self) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            messagebox.showinfo(
+                "Semantic folder rules", "Open a SQLite catalog first.", parent=self.root,
+            )
+            return
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Semantic folder rules")
+        dialog.transient(self.root)
+        frame = ttk.Frame(dialog, padding=12)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(
+            frame,
+            text="Rules add a category suggestion when an exact folder name is found.",
+            wraplength=480,
+        ).pack(fill="x", pady=(0, 8))
+        listing = tk.Listbox(frame, height=10, width=64, exportselection=False)
+        listing.pack(fill="both", expand=True)
+        categories = database.categories()
+        category_labels = {
+            f"{item['name']} ({item['id']})": item["id"] for item in categories
+        }
+        category_names = {item["id"]: item["name"] for item in categories}
+        name = tk.StringVar()
+        category = tk.StringVar()
+        fields = ttk.Frame(frame)
+        fields.pack(fill="x", pady=(8, 0))
+        ttk.Label(fields, text="Exact folder name").pack(side="left")
+        ttk.Entry(fields, textvariable=name, width=24).pack(side="left", padx=5)
+        ttk.Label(fields, text="Suggest category").pack(side="left")
+        ttk.Combobox(
+            fields, textvariable=category, values=list(category_labels),
+            state="readonly", width=28,
+        ).pack(side="left", padx=5)
+        status = tk.StringVar()
+
+        def refresh(selected: int | None = None) -> None:
+            listing.delete(0, "end")
+            for rule in self._semantic_folder_rules:
+                listing.insert(
+                    "end",
+                    f"{rule['name']}  →  "
+                    f"{category_names.get(rule['category_id'], rule['category_id'])} "
+                    f"({rule['category_id']})",
+                )
+            if selected is not None and selected < listing.size():
+                listing.selection_set(selected)
+
+        def add_rule() -> None:
+            folder_name = name.get().strip()
+            category_id = category_labels.get(category.get())
+            normalized = normalize_folder_component(folder_name)
+            if (
+                not normalized or len(folder_name) > 120
+                or any(char in folder_name for char in "/\\\x00")
+                or category_id is None
+            ):
+                status.set("Enter one folder name and choose a category.")
+                return
+            rules = self._semantic_folder_rules
+            if any(
+                normalize_folder_component(rule["name"]) == normalized
+                and rule["category_id"] == category_id
+                for rule in rules
+            ):
+                status.set("That folder and category rule already exists.")
+                return
+            if len(rules) >= 100:
+                status.set("The workspace supports at most 100 semantic rules.")
+                return
+            rules.append({"name": folder_name, "category_id": category_id})
+            self._save_workspace_preferences()
+            name.set("")
+            refresh(len(rules) - 1)
+            status.set("Saved semantic folder rule.")
+
+        def remove_selected() -> None:
+            selected = list(listing.curselection())
+            for index in reversed(selected):
+                del self._semantic_folder_rules[index]
+            if selected:
+                self._save_workspace_preferences()
+                refresh(min(selected[0], len(self._semantic_folder_rules) - 1))
+            status.set(f"Removed {len(selected)} semantic folder rule(s).")
+
+        actions = ttk.Frame(frame)
+        actions.pack(fill="x", pady=(8, 0))
+        ttk.Button(actions, text="Add rule", command=add_rule).pack(side="left")
+        ttk.Button(actions, text="Remove selected", command=remove_selected).pack(
+            side="left", padx=5,
+        )
+        ttk.Label(actions, textvariable=status).pack(side="left", padx=8)
+        refresh()
 
     def _manage_folder_classification_rules(self) -> None:
         dialog = tk.Toplevel(self.root)

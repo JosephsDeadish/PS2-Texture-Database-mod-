@@ -177,6 +177,9 @@ class ClearFiltersTkTests(unittest.TestCase):
             for name in ("z", "y", "a")
         ] + [{"game": "Game B", "path": "x_other.png", "width": 128, "height": 64}],
             ["Empty"])
+        self.window.view_mode = "table"
+        self.window._gallery_entity_view = False
+        self.window.gallery_button.configure(text="Gallery view")
         self.window.page_size = 2
         self.window.page_size_picker.set("2")
         self.window.sort_column = "file"
@@ -189,12 +192,16 @@ class ClearFiltersTkTests(unittest.TestCase):
         self.window.search_var.set("match")
         self.root.update()
 
+    def select_row(self, texture_id):
+        self.window.table.selection_set(texture_id)
+        self.window.table.event_generate("<<TreeviewSelect>>")
+        self.root.update()
+
     def test_button_clears_all_filters_in_one_refresh_and_resets_page(self):
         window = self.window
         window.next_page()
         selected = window.table.get_children()[0]
-        window.table.selection_set(selected)
-        self.root.update()
+        self.select_row(selected)
         self.assertEqual(window._detail_id, selected)
         original_textures = deepcopy(window.catalog.textures)
         original_folders = window.catalog.folders[:]
@@ -226,8 +233,7 @@ class ClearFiltersTkTests(unittest.TestCase):
     def test_selection_and_unsaved_details_survive_when_still_on_first_page(self):
         window = self.window
         selected = window.table.get_children()[0]
-        window.table.selection_set(selected)
-        self.root.update()
+        self.select_row(selected)
         window.detail_vars["description"].set("unsaved edit")
         with patch.object(app.messagebox, "askyesnocancel", return_value=None) as prompt:
             window.clear_filters_button.invoke()

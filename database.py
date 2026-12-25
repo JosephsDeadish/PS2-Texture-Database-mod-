@@ -3678,7 +3678,9 @@ class SQLiteCatalog:
         """
         if not 1 <= limit <= 200:
             raise ValueError("Folder review pages must contain 1–200 versions.")
-        root_path = posixpath.normpath(str(Path(root).expanduser().absolute()).replace("\\", "/"))
+        root_path = posixpath.normpath(
+            str(Path(root).expanduser().resolve()).replace("\\", "/")
+        )
         prefix = _path_key(root_path).rstrip("/") + "/"
         after = cursor or ("", "")
         rows = list(self.connection.execute(
