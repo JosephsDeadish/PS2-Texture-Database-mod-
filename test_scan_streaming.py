@@ -66,45 +66,43 @@ class StreamingScanTests(unittest.TestCase):
             path = root / "Characters" / "Spyro.png"
             path.parent.mkdir()
             Image.new("RGBA", (8, 8), (255, 0, 0, 128)).save(path)
-            catalog = SQLiteCatalog(root / "catalog.sqlite")
-            self.addCleanup(catalog.close)
-            original = TextureCatalog.scan_path_entry(path, root, "SLUS-12345")
-            catalog.integrate_scanned_records([original])
+            with SQLiteCatalog(root / "catalog.sqlite") as catalog:
+                original = TextureCatalog.scan_path_entry(path, root, "SLUS-12345")
+                catalog.integrate_scanned_records([original])
 
-            reader = SQLiteCatalog.open_reader(catalog.filename)
-            self.addCleanup(reader.close)
-            cached = reader.scan_cache_entry(path, path.stat())
-            if cached is None:
-                self.skipTest("Filesystem timestamps do not support safe cache reuse.")
-            with patch("app.image_metadata", side_effect=AssertionError("decoded")), \
-                    patch("app._file_sha256", side_effect=AssertionError("hashed")):
-                rescanned = TextureCatalog.scan_path_entry(
-                    path, root, "SLUS-12345",
-                    scan_cache_lookup=reader.scan_cache_entry,
-                )
+                with SQLiteCatalog.open_reader(catalog.filename) as reader:
+                    cached = reader.scan_cache_entry(path, path.stat())
+                    if cached is None:
+                        self.skipTest("Filesystem timestamps do not support safe cache reuse.")
+                    with patch("app.image_metadata", side_effect=AssertionError("decoded")), \
+                            patch("app._file_sha256", side_effect=AssertionError("hashed")):
+                        rescanned = TextureCatalog.scan_path_entry(
+                            path, root, "SLUS-12345",
+                            scan_cache_lookup=reader.scan_cache_entry,
+                        )
 
-            self.assertEqual(rescanned["sha256"], original["sha256"])
-            self.assertEqual(rescanned["width"], original["width"])
-            self.assertEqual(rescanned["height"], original["height"])
-            self.assertEqual(rescanned["file_mtime_ns"], path.stat().st_mtime_ns)
-            persisted = catalog.connection.execute(
-                """SELECT file_mtime_ns,file_ctime_ns,file_inode
-                   FROM texture_file_versions"""
-            ).fetchone()
-            self.assertEqual(
-                tuple(persisted),
-                (
-                    path.stat().st_mtime_ns, path.stat().st_ctime_ns,
-                    path.stat().st_ino,
-                ),
-            )
-            coarse_signature = SimpleNamespace(
-                st_size=path.stat().st_size,
-                st_mtime_ns=path.stat().st_mtime_ns // 1_000_000_000 * 1_000_000_000,
-                st_ctime_ns=path.stat().st_ctime_ns,
-                st_ino=path.stat().st_ino,
-            )
-            self.assertIsNone(reader.scan_cache_entry(path, coarse_signature))
+                    self.assertEqual(rescanned["sha256"], original["sha256"])
+                    self.assertEqual(rescanned["width"], original["width"])
+                    self.assertEqual(rescanned["height"], original["height"])
+                    self.assertEqual(rescanned["file_mtime_ns"], path.stat().st_mtime_ns)
+                    persisted = catalog.connection.execute(
+                        """SELECT file_mtime_ns,file_ctime_ns,file_inode
+                           FROM texture_file_versions"""
+                    ).fetchone()
+                    self.assertEqual(
+                        tuple(persisted),
+                        (
+                            path.stat().st_mtime_ns, path.stat().st_ctime_ns,
+                            path.stat().st_ino,
+                        ),
+                    )
+                    coarse_signature = SimpleNamespace(
+                        st_size=path.stat().st_size,
+                        st_mtime_ns=path.stat().st_mtime_ns // 1_000_000_000 * 1_000_000_000,
+                        st_ctime_ns=path.stat().st_ctime_ns,
+                        st_ino=path.stat().st_ino,
+                    )
+                    self.assertIsNone(reader.scan_cache_entry(path, coarse_signature))
 
     def test_changed_same_size_file_misses_cache_and_force_bypasses_lookup(self):
         with tempfile.TemporaryDirectory() as temporary:

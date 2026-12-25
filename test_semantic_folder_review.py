@@ -625,7 +625,8 @@ class SemanticFolderReviewTests(unittest.TestCase):
         self.assertEqual(len(children), 2)
         self.assertEqual(tree.item(children[0], "values")[1], "characters/npc/Ada")
         entity_suggestion = next(
-            iid for iid in children if tree.item(iid, "values")[4] == "Ada"
+            iid for iid in children
+            if tree.item(iid, "values")[4].startswith("Ada · Character")
         )
         tree.selection_set(entity_suggestion)
         window._ensure_thumbnail_workers()

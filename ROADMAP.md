@@ -62,8 +62,19 @@ separately.
   and [smoke logs](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51759736025/artifacts/17838252761)
   include the changes through that run. The semantic game/release scoping,
   contextual entity hints, scan metadata cache, and LOD-to-encyclopedia
-  navigation described below were added afterward and are awaiting a new
-  Windows native test and packaged build.
+  navigation described below were validated by Windows workflow
+  [51763998625](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51763998625).
+  Its native step ran 633 tests and reported two errors; the standalone
+  Windows build, startup/shutdown smoke test, and both artifact uploads passed.
+  The scan-cache test correctly skipped reuse on the runner's coarse timestamp
+  filesystem, but deferred SQLite cleanup until after its temporary directory
+  closed, causing a Windows file-lock error. The GUI review test expected the
+  entity hint to equal `Ada`, while the updated UI correctly displays
+  `Ada · Character`; neither error indicates a production defect. Test resource
+  lifetimes and the assertion are corrected; focused Windows rerun is pending.
+  The latest executable is available as
+  [artifact 17840357962](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51763998625/artifacts/17840357962),
+  with [smoke logs 17840201889](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51763998625/artifacts/17840201889).
 - Scan recognition now skips the bundled serial-title lookup when the scanned
   title already matches the catalog title. This avoids unnecessary bundled
   database loading in the background worker while preserving title-conflict
