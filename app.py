@@ -5112,8 +5112,9 @@ class TextureDatabaseApp:
             self._workspace_pane.add(self._workspace_inspector, weight=1)
             self._workspace_inspector_visible = True
             self.inspector_toggle_button.configure(text="Hide inspector")
-            _schedule_owned_callback(self.root, 0, self._restore_workspace_split)
-            _schedule_owned_callback(self.root, 0, self._save_workspace_preferences)
+            self.root.update_idletasks()
+            self._restore_workspace_split()
+            self._save_workspace_preferences()
             return
         self._save_workspace_preferences()
 
@@ -6091,7 +6092,7 @@ class TextureDatabaseApp:
             and self._workspace_inspector_visible
             and len(self._workspace_pane.panes()) >= 2
         ):
-            _schedule_owned_callback(self.root, 0, self._restore_workspace_split)
+            self._restore_workspace_split()
 
     def _refresh_workspace_overview(self) -> None:
         database = self._active_sqlite_catalog()
