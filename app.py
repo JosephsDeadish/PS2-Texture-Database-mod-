@@ -5346,6 +5346,7 @@ class TextureDatabaseApp:
         dialog = tk.Toplevel(self.root)
         dialog.title("Review folder category suggestions")
         dialog.transient(self.root)
+        dialog.minsize(720, 440)
         frame = ttk.Frame(dialog, padding=12)
         frame.pack(fill="both", expand=True)
         ttk.Label(
@@ -5355,17 +5356,22 @@ class TextureDatabaseApp:
                   "existing categories are never changed. Rejections apply only to the selected "
                   "file version and its current folder evidence."),
         ).pack(fill="x")
-        columns = ("file", "folder", "category", "confidence", "entity", "evidence")
+        columns = (
+            "file", "folder", "category", "confidence", "entity", "role", "evidence",
+        )
         table = ttk.Treeview(frame, columns=columns, show="headings", selectmode="extended")
         for column, title, width in (
             ("file", "File", 180), ("folder", "Relative folder (local)", 200),
             ("category", "Category", 180),
             ("confidence", "Confidence", 90), ("entity", "Entity suggestion", 150),
-            ("evidence", "Evidence", 280),
+            ("role", "Role suggestion", 130), ("evidence", "Evidence", 280),
         ):
             table.heading(column, text=title)
-            table.column(column, width=width)
+            table.column(column, width=width, minwidth=75)
         table.pack(fill="both", expand=True, pady=8)
+        horizontal = ttk.Scrollbar(frame, orient="horizontal", command=table.xview)
+        horizontal.pack(fill="x")
+        table.configure(xscrollcommand=horizontal.set)
         self._bind_copy_menu(table)
         preview = ttk.Label(frame, text="Select a suggestion to preview its local image.")
         preview.pack(fill="x", pady=(0, 8))
@@ -5432,7 +5438,8 @@ class TextureDatabaseApp:
                 table.insert("", "end", iid=iid, values=(
                     item["file_name"], item["relative_folder"],
                     names.get(item["category_id"], item["category_id"]),
-                    item["confidence"], entity_hint, item["evidence"],
+                    item["confidence"], entity_hint, item.get("role", "—"),
+                    item["evidence"],
                 ))
             next_button.configure(state="normal" if next_cursor else "disabled")
             status.set(f"{len(page)} suggestions in this page of up to 100 local versions.")
@@ -5598,22 +5605,27 @@ class TextureDatabaseApp:
                 str(item.get("usage_context", "")).strip()
                 for item in selected if item.get("entity_name")
             }
+            roles = {
+                str(item.get("role", "")).strip()
+                for item in selected if item.get("entity_name")
+            }
             game_ids = {str(item["game_id"]) for item in selected}
             texture_ids = list(dict.fromkeys(str(item["texture_id"]) for item in selected))
             if (
                 not selected or len(entity_names) != 1 or len(entity_types) != 1
-                or len(usage_contexts) > 1 or len(game_ids) != 1
+                or len(usage_contexts) > 1 or len(roles) > 1 or len(game_ids) != 1
             ):
                 messagebox.showinfo(
                     "Select entity suggestions",
                     "Select rows for one entity suggestion and exact game release; "
-                    "usage contexts must also agree.",
+                    "role and usage-context suggestions must also agree.",
                     parent=dialog,
                 )
                 return
             suggested_name = next(iter(entity_names))
             suggested_type = next(iter(entity_types))
             usage_context = next(iter(usage_contexts), "")
+            role = next(iter(roles), "") or "Unspecified"
             name = simpledialog.askstring(
                 "Create entity", "Review entity name:", initialvalue=suggested_name,
                 parent=dialog,
@@ -5634,7 +5646,7 @@ class TextureDatabaseApp:
                     )
                     for texture_id in texture_ids:
                         database.associate_texture(
-                            texture_id, entity_id, role="Unspecified",
+                            texture_id, entity_id, role=role,
                             usage_context=usage_context,
                             confirmation_status="suggested", preserve_existing=True,
                         )
@@ -5646,7 +5658,8 @@ class TextureDatabaseApp:
             self.refresh()
             load_page()
             status.set(
-                f"Created suggested entity {name.strip()!r} for {len(texture_ids)} texture(s)."
+                f"Created suggested entity {name.strip()!r} with role {role!r} "
+                f"for {len(texture_ids)} texture(s)."
             )
 
         def choose_existing_entity() -> None:
@@ -5655,13 +5668,27 @@ class TextureDatabaseApp:
             selected = [rows[iid] for iid in table.selection() if iid in rows]
             game_ids = {str(item["game_id"]) for item in selected}
             texture_ids = list(dict.fromkeys(str(item["texture_id"]) for item in selected))
-            if not selected or len(game_ids) != 1:
+            roles = {
+                str(item.get("role", "")).strip()
+                for item in selected if item.get("entity_name")
+            }
+            usage_contexts = {
+                str(item.get("usage_context", "")).strip()
+                for item in selected if item.get("entity_name")
+            }
+            if (
+                not selected or len(game_ids) != 1
+                or len(roles) > 1 or len(usage_contexts) > 1
+            ):
                 messagebox.showinfo(
-                    "Select textures from one release",
-                    "Select one or more suggestions belonging to the same exact game release.",
+                    "Select compatible suggestions",
+                    "Select suggestions from one exact release with matching role and "
+                    "usage-context evidence.",
                     parent=dialog,
                 )
                 return
+            role = next(iter(roles), "") or "Unspecified"
+            usage_context = next(iter(usage_contexts), "")
             query = simpledialog.askstring(
                 "Choose encyclopedia entity",
                 "Search entities associated with the selected exact game release:",
@@ -5758,7 +5785,8 @@ class TextureDatabaseApp:
                     with database.transaction():
                         for texture_id in texture_ids:
                             database.associate_texture(
-                                texture_id, entity_id, role="Unspecified",
+                                texture_id, entity_id, role=role,
+                                usage_context=usage_context,
                                 confirmation_status="suggested", preserve_existing=True,
                             )
                     self._push_sqlite_catalog_capture(
@@ -5825,6 +5853,7 @@ class TextureDatabaseApp:
         ttk.Button(
             controls, text="Choose entity…", command=choose_existing_entity,
         ).pack(side="left")
+        self._bind_responsive_toolbar(controls)
         navigation = ttk.Frame(frame)
         navigation.pack(fill="x", pady=(8, 0))
         ttk.Label(navigation, textvariable=status).pack(side="left")
@@ -6230,6 +6259,41 @@ class TextureDatabaseApp:
         )
         if self._overview_download_cover_button.cget("text") != cover_label:
             self._overview_download_cover_button.configure(text=cover_label)
+
+    def _bind_responsive_toolbar(
+        self, toolbar: Any, *, minimum_cell_width: int = 170,
+    ) -> None:
+        """Reflow packed toolbar controls into a grid as their window narrows."""
+        previous_columns: int | None = None
+
+        def reflow(event: Any = None) -> None:
+            nonlocal previous_columns
+            width = event.width if event is not None else toolbar.winfo_width()
+            controls = list(toolbar.winfo_children())
+            if not controls:
+                return
+            columns = max(1, min(len(controls), width // minimum_cell_width))
+            if columns == previous_columns:
+                return
+            previous_columns = columns
+            for control in controls:
+                manager = control.winfo_manager()
+                if manager == "pack":
+                    control.pack_forget()
+                elif manager == "grid":
+                    control.grid_forget()
+            for column in range(len(controls)):
+                toolbar.columnconfigure(
+                    column, weight=1 if column < columns else 0,
+                )
+            for index, control in enumerate(controls):
+                control.grid(
+                    row=index // columns, column=index % columns,
+                    sticky="ew", padx=3, pady=2,
+                )
+
+        toolbar.bind("<Configure>", reflow, add="+")
+        reflow()
 
     def _resize_encyclopedia_search_filters(self, event: Any) -> None:
         if event.width < 760:
@@ -8198,6 +8262,8 @@ class TextureDatabaseApp:
         ttk.Button(
             correction_actions, text="Set source…", command=set_source_kind,
         ).pack(side="left", padx=4)
+        self._bind_responsive_toolbar(actions, minimum_cell_width=150)
+        self._bind_responsive_toolbar(correction_actions, minimum_cell_width=190)
         def reset_page_and_load(_event: Any = None) -> None:
             page["offset"] = 0
             load_page()
@@ -11790,6 +11856,7 @@ class TextureDatabaseApp:
         ttk.Button(buttons, text="Cancel / close", name="close", command=finish_dialog).pack(
             side="left", padx=(8, 0)
         )
+        self._bind_responsive_toolbar(buttons, minimum_cell_width=150)
         dialog.bind("<Escape>", lambda _event: finish_dialog())
         self._fingerprint_generation_dialog = dialog
         dialog.bind("<Destroy>", lambda event: (

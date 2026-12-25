@@ -143,6 +143,13 @@ class SemanticFolderReviewTests(unittest.TestCase):
             ["Creatures", "Gnorc", "Portrait"]
         )
         self.assertEqual(creature[0]["entity_type"], "Creature")
+        character = suggest_semantic_folder_categories(
+            ["Characters", "NPC", "Ada", "Head", "Diffuse"]
+        )
+        self.assertEqual(
+            {item["role"] for item in character if "role" in item}, {"Head"},
+        )
+        self.assertTrue(all("role" not in item for item in suggestions))
 
     def test_scan_review_accept_additive_and_portable(self):
         texture_id = self.scan("Characters/NPC/one.png", "red")
@@ -571,7 +578,7 @@ class SemanticFolderReviewTests(unittest.TestCase):
 
     @unittest.skipIf(tk is None, "Tk is unavailable")
     def test_review_dialog_bulk_edit_reject_and_accept(self):
-        texture_id = self.scan("characters/npc/Ada/a.png", "red")
+        texture_id = self.scan("characters/npc/Ada/Head/a.png", "red")
         self.catalog.set_texture_category(
             texture_id, "builtin:objects", confirmation_status="confirmed",
         )
@@ -623,11 +630,14 @@ class SemanticFolderReviewTests(unittest.TestCase):
         )
         children = tree.get_children()
         self.assertEqual(len(children), 2)
-        self.assertEqual(tree.item(children[0], "values")[1], "characters/npc/Ada")
+        self.assertEqual(
+            tree.item(children[0], "values")[1], "characters/npc/Ada/Head",
+        )
         entity_suggestion = next(
             iid for iid in children
             if tree.item(iid, "values")[4].startswith("Ada · Character")
         )
+        self.assertEqual(tree.item(entity_suggestion, "values")[5], "Head")
         tree.selection_set(entity_suggestion)
         window._ensure_thumbnail_workers()
         self.addCleanup(window._stop_thumbnail_workers)
@@ -648,11 +658,14 @@ class SemanticFolderReviewTests(unittest.TestCase):
         self.assertIsNotNone(entity)
         self.assertEqual(entity["confirmation_status"], "suggested")
         association = self.catalog.connection.execute(
-            "SELECT confirmation_status FROM texture_entity_associations "
-            "WHERE texture_id=? AND entity_id=?",
+            """SELECT a.confirmation_status,r.name AS role
+               FROM texture_entity_associations a
+               JOIN texture_roles r ON r.id=a.role_id
+               WHERE a.texture_id=? AND a.entity_id=?""",
             (texture_id, entity["id"]),
         ).fetchone()
         self.assertEqual(association["confirmation_status"], "suggested")
+        self.assertEqual(association["role"], "Head")
 
         tree.selection_set(tree.get_children()[0])
         with patch.object(window, "_save_workspace_preferences"):
@@ -699,6 +712,40 @@ class SemanticFolderReviewTests(unittest.TestCase):
             {("builtin:objects", "confirmed"), ("builtin:effects", "confirmed")},
         )
         dialog.destroy()
+
+    @unittest.skipIf(tk is None, "Tk is unavailable")
+    def test_responsive_toolbar_reflows_and_restores_controls(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError as error:
+            self.skipTest(f"Tk display is unavailable: {error}")
+        root.geometry("420x300")
+        self.addCleanup(root.destroy)
+        toolbar = ttk.Frame(root)
+        toolbar.pack(fill="x")
+        for label in ("One", "Two", "Three", "Four", "Five"):
+            ttk.Button(toolbar, text=label).pack(side="left")
+        window = object.__new__(TextureDatabaseApp)
+
+        window._bind_responsive_toolbar(toolbar, minimum_cell_width=150)
+        root.update_idletasks()
+        compact_positions = [
+            toolbar.grid_slaves(row=row, column=column)
+            for row in range(5) for column in range(5)
+        ]
+        self.assertGreater(sum(bool(items) for items in compact_positions), 2)
+
+        root.geometry("900x300")
+        root.update_idletasks()
+        positions = [
+            child.grid_info()
+            for child in toolbar.winfo_children()
+        ]
+        self.assertEqual({position["row"] for position in positions}, {0})
+        self.assertEqual(len(positions), 5)
+        self.assertEqual({position["column"] for position in positions}, set(range(5)))
+        root.update()
+        self.assertEqual(len(toolbar.winfo_children()), 5)
 
     @unittest.skipIf(tk is None, "Tk is unavailable")
     def test_local_versions_opens_review_window(self):

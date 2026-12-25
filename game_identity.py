@@ -148,10 +148,27 @@ _SEMANTIC_USAGE_CONTEXTS = {
     "specular": "specular", "emissive": "emissive", "collision": "collision",
 }
 
+_SEMANTIC_TEXTURE_ROLES = {
+    "full body": "Full body atlas", "full body atlas": "Full body atlas",
+    "head": "Head", "heads": "Head", "face": "Face", "faces": "Face",
+    "eye": "Eyes", "eyes": "Eyes", "hair": "Hair", "limb": "Limbs",
+    "limbs": "Limbs", "wing": "Wings", "wings": "Wings", "tail": "Tail",
+    "tails": "Tail", "clothing": "Clothing", "outfit": "Clothing",
+    "object atlas": "Object atlas", "environment atlas": "Environment atlas",
+    "sprite atlas": "Sprite atlas", "roof": "Roof", "wall": "Wall",
+    "floor": "Floor", "ceiling": "Ceiling", "door": "Door", "window": "Window",
+    "furniture": "Furniture", "ground": "Ground",
+    "surface detail": "Surface detail", "alpha mask": "Alpha mask",
+    "transparency mask": "Transparency mask", "lightmap": "Lightmap",
+    "shadow": "Shadow", "reflection": "Reflection", "highlight": "Highlight",
+    "decal": "Decal", "detail overlay": "Detail overlay",
+    "animation frame": "Animation frame",
+}
+
 _NON_ENTITY_FOLDER_LABELS = {
     "texture", "textures", "image", "images", "files", "assets",
     "dump", "dumps", "replacement", "replacements",
-}
+} | set(_SEMANTIC_TEXTURE_ROLES)
 
 
 def suggest_semantic_folder_categories(
@@ -297,6 +314,16 @@ def suggest_semantic_folder_categories(
                 }
                 entity_type = _SEMANTIC_ENTITY_FOLDERS.get(normalized)
                 candidate_index = component_index + 1
+                role = next(
+                    (
+                        _SEMANTIC_TEXTURE_ROLES[normalize_folder_component(part)]
+                        for part in components[candidate_index + 1:]
+                        if normalize_folder_component(part) in _SEMANTIC_TEXTURE_ROLES
+                    ),
+                    None,
+                )
+                if role:
+                    suggestion["role"] = role
                 if entity_type and candidate_index < len(components):
                     candidate = components[candidate_index].strip()
                     candidate_normalized = normalize_folder_component(candidate)
