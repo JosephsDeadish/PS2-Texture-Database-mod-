@@ -611,6 +611,36 @@ class CatalogIdentityTests(unittest.TestCase):
             self.assertEqual([entry["path"] for entry in dumps], [str(dump.resolve())])
             self.assertEqual(skipped, [1])
 
+    def test_scan_applies_user_folder_rules_without_losing_nested_organization(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            dump = root / "My Texture Exports" / "World" / "tree.png"
+            replacement = root / "My Replacement Pack" / "World" / "tree.png"
+            for path in (dump, replacement):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(path.parent.name.encode())
+            rules = [
+                {"name": "My Texture Exports", "source_kind": "dump"},
+                {"name": "My Replacement Pack", "source_kind": "replacement"},
+            ]
+            scanned = list(TextureCatalog.scan_entries(
+                root, "Example Game", include_replacements=True, folder_rules=rules,
+            ))
+            self.assertEqual(
+                {entry["source_kind"]: entry["folder"] for entry in scanned},
+                {
+                    "dump": "My Texture Exports/World",
+                    "replacement": "My Replacement Pack/World",
+                },
+            )
+            skipped = [0]
+            dumps = list(TextureCatalog.scan_entries(
+                root, "Example Game", dumps_only=True, folder_rules=rules,
+                skipped=skipped,
+            ))
+            self.assertEqual([entry["path"] for entry in dumps], [str(dump.resolve())])
+            self.assertEqual(skipped, [1])
+
     def test_auto_scan_suggests_unverified_folder_label_only_for_unambiguous_serial(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

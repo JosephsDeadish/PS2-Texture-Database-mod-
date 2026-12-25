@@ -324,6 +324,19 @@ def _path_key(value: str) -> str:
     return posixpath.normpath(value.replace("\\", "/")).casefold()
 
 
+_TARGET_IMAGE_EXTENSIONS = frozenset({
+    ".bmp", ".dds", ".gif", ".jpeg", ".jpg", ".png", ".tga", ".webp",
+})
+
+
+def _pcsx2_filename_key(value: str) -> str:
+    filename = re.split(r"[/\\]", value)[-1]
+    suffix = Path(filename).suffix.casefold()
+    if suffix in _TARGET_IMAGE_EXTENSIONS:
+        filename = filename[:-len(suffix)]
+    return filename.casefold()
+
+
 def _redact_path(match: re.Match[str]) -> str:
     path = match.group()
     trimmed_path = path.rstrip(" \t)]}")
@@ -2478,7 +2491,7 @@ class SQLiteCatalog:
 
                 serial_key = record["game_serial"]
                 target_identifier = record["pcsx2_identifier"].casefold()
-                target_filename = record["file_name"].casefold()
+                target_filename = _pcsx2_filename_key(record["file_name"])
                 release_key = _json([
                     record["executable_crc"].casefold(),
                     record["region"].casefold(),
@@ -2528,18 +2541,16 @@ class SQLiteCatalog:
                 current_evidence = []
                 if staged_row["release_count"] > 1:
                     for candidate in connection.execute(
-                        """SELECT t.id,t.pcsx2_identifier_explicit,t.local_path,
+                        """SELECT t.id,t.pcsx2_filename,t.pcsx2_identifier_explicit,t.local_path,
                                   g.title,g.disc_serial,g.executable_crc,g.region,g.revision
                            FROM textures t JOIN games g ON g.id=t.game_id
                            WHERE g.disc_serial=?
                              AND t.pcsx2_identifier=? COLLATE NOCASE
-                             AND t.pcsx2_filename=? COLLATE NOCASE
                            ORDER BY t.id""",
-                        (
-                            staged_row["serial_key"], record["pcsx2_identifier"],
-                            record["file_name"],
-                        ),
+                        (staged_row["serial_key"], record["pcsx2_identifier"]),
                     ):
+                        if _pcsx2_filename_key(candidate["pcsx2_filename"]) != target_filename:
+                            continue
                         if len(current_evidence) < 50:
                             current_evidence.append({
                                 "texture_id": candidate["id"],
@@ -2563,18 +2574,17 @@ class SQLiteCatalog:
                 matching_candidate = None
                 matching_started = time.perf_counter()
                 for candidate in connection.execute(
-                    """SELECT t.id,t.game_id,t.pcsx2_identifier_explicit,t.local_path,
+                    """SELECT t.id,t.game_id,t.pcsx2_filename,
+                              t.pcsx2_identifier_explicit,t.local_path,
                               g.title,g.disc_serial,g.executable_crc,g.region,g.revision
                        FROM textures t JOIN games g ON g.id=t.game_id
                        WHERE g.disc_serial=?
                          AND t.pcsx2_identifier=? COLLATE NOCASE
-                         AND t.pcsx2_filename=? COLLATE NOCASE
                        ORDER BY t.id""",
-                    (
-                        staged_row["serial_key"], record["pcsx2_identifier"],
-                        record["file_name"],
-                    ),
+                    (staged_row["serial_key"], record["pcsx2_identifier"]),
                 ):
+                    if _pcsx2_filename_key(candidate["pcsx2_filename"]) != target_filename:
+                        continue
                     candidate_count += 1
                     status = self._scan_release_status(record, candidate)
                     if len(current_evidence) < 50:
@@ -7538,24 +7548,28 @@ class SQLiteCatalog:
                    "g.disc_serial='' AND g.title=? COLLATE NOCASE"]
         params: list[Any] = [record["game_serial"] or record["game"]]
         if record["pcsx2_identifier_explicit"]:
-            clauses.extend((
-                "t.pcsx2_identifier=? COLLATE NOCASE",
-                "t.pcsx2_filename=? COLLATE NOCASE",
-            ))
-            params.extend((record["pcsx2_identifier"], record["file_name"]))
+            clauses.append("t.pcsx2_identifier=? COLLATE NOCASE")
+            params.append(record["pcsx2_identifier"])
         elif record["file_sha256"]:
             clauses.append("t.file_sha256=?")
             params.append(record["file_sha256"])
         else:
             clauses.append("t.local_path_key=?")
             params.append(_path_key(record["path"]))
-        row = self.connection.execute(
+        rows = self.connection.execute(
             """SELECT t.id FROM textures t JOIN games g ON g.id=t.game_id
                WHERE """ + " AND ".join(f"({clause})" for clause in clauses) +
-            " ORDER BY t.id LIMIT 1",
+            " ORDER BY t.id",
             params,
-        ).fetchone()
-        return self.get_texture(row["id"]) if row else None
+        ).fetchall()
+        for row in rows:
+            candidate = self.get_texture(row["id"])
+            if (
+                not record["pcsx2_identifier_explicit"]
+                or self._same_texture_key(candidate, record)
+            ):
+                return candidate
+        return None
 
     def game_choices(self) -> list[tuple[str, tuple[str, str]]]:
         """Return bounded selector labels and their (identity kind, value) keys."""
@@ -9835,7 +9849,8 @@ class SQLiteCatalog:
     def _same_texture_key(left: dict[str, Any], right: dict[str, Any]) -> bool:
         return (
             left["pcsx2_identifier"].casefold() == right["pcsx2_identifier"].casefold()
-            and left["file_name"].casefold() == right["file_name"].casefold()
+            and _pcsx2_filename_key(left["file_name"])
+            == _pcsx2_filename_key(right["file_name"])
         )
 
     def _matching_records(self, record: dict[str, Any]) -> Iterator[dict[str, Any]]:
@@ -9844,9 +9859,8 @@ class SQLiteCatalog:
                       g.executable_crc, g.region, g.revision
                FROM textures t JOIN games g ON g.id=t.game_id
                WHERE t.pcsx2_identifier=? COLLATE NOCASE
-                 AND t.pcsx2_filename=? COLLATE NOCASE
                ORDER BY t.id""",
-            (record["pcsx2_identifier"], record["file_name"]),
+            (record["pcsx2_identifier"],),
         )
         for row in rows:
             candidate = self._row_to_record(row)

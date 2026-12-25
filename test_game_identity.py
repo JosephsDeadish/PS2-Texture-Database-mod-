@@ -11,6 +11,7 @@ from game_identity import (
     known_title,
     normalize_serial,
     serial_for_title,
+    suggest_folder_classifications,
     title_from_serial_folder,
 )
 
@@ -232,6 +233,32 @@ class FolderTests(unittest.TestCase):
         self.assertEqual(classify_folder("/replacements/game/organised dumps"), "dump")
         self.assertEqual(classify_folder("/dumps/game/organized replacements"), "replacement")
         self.assertEqual(classify_folder("/replacements/game/dumps organized"), "dump")
+
+    def test_user_rules_match_exact_components_and_deepest_folder(self):
+        rules = [
+            {"name": "Game Assets", "source_kind": "dump"},
+            {"name": "Custom Pack", "source_kind": "replacement"},
+            {"name": "dumps", "source_kind": "replacement"},
+        ]
+        self.assertEqual(classify_folder("/root/game_assets/World", rules), "dump")
+        self.assertEqual(
+            classify_folder("/root/Custom Pack/World", rules), "replacement"
+        )
+        self.assertEqual(classify_folder("/root/dumps/World", rules), "replacement")
+        self.assertIsNone(classify_folder("/root/custom-pack-extra/World", rules))
+        self.assertEqual(classify_folder("/root/Custom Pack/organized", rules), "dump")
+
+    def test_folder_rule_suggestions_are_unconfirmed_and_skip_ambiguous_labels(self):
+        suggestions = suggest_folder_classifications([
+            "My Dumps Organized/World/tree.png",
+            "my-dumps-organized/World/rock.png",
+            "Replacements/My Replacement Pack/World/rock.png",
+            "organized dumps/replacements/ambiguous.png",
+        ])
+        self.assertEqual(suggestions, [
+            {"name": "My Dumps Organized", "source_kind": "dump", "count": 2},
+            {"name": "My Replacement Pack", "source_kind": "replacement", "count": 1},
+        ])
 
     def test_does_not_match_substrings_or_generic_texture_folders(self):
         for path in (

@@ -22,7 +22,7 @@ import traceback
 import urllib.parse
 import uuid
 import webbrowser
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -33,7 +33,7 @@ from PIL import Image
 
 from game_identity import (
     classify_folder, conflicting_database_titles, extract_serial, extract_serials, known_title, normalize_serial,
-    title_from_serial_folder,
+    normalize_folder_component, suggest_folder_classifications, title_from_serial_folder,
 )
 from database import SCHEMA_VERSION, SQLiteCatalog, migrate_legacy_catalog
 from automatic_backups import (
@@ -603,6 +603,27 @@ def _read_workspace_preferences() -> dict[str, Any]:
             and all(isinstance(item.get(key), str) for key in ("id", "title", "serial"))
             and all("\x00" not in item[key] for key in ("id", "title", "serial"))
         ]
+    raw_folder_rules = payload.get("folder_classification_rules")
+    if isinstance(raw_folder_rules, list):
+        rules = []
+        seen = set()
+        for rule in raw_folder_rules[:100]:
+            if not isinstance(rule, dict):
+                continue
+            name = rule.get("name")
+            source_kind = rule.get("source_kind")
+            if (
+                not isinstance(name, str) or not name.strip()
+                or len(name) > 120 or any(char in name for char in "/\\\x00")
+                or source_kind not in {"dump", "replacement"}
+            ):
+                continue
+            normalized = normalize_folder_component(name)
+            if not normalized or normalized in seen:
+                continue
+            seen.add(normalized)
+            rules.append({"name": name.strip(), "source_kind": source_kind})
+        preferences["folder_classification_rules"] = rules
     return preferences
 
 
@@ -1093,6 +1114,7 @@ class TextureCatalog:
         *,
         title_suggestions: dict[str, str] | None = None,
         source_kind: str | None = None,
+        folder_rules: tuple[dict[str, str], ...] | list[dict[str, str]] = (),
     ) -> dict[str, Any]:
         """Create one scan record for a stable local texture file."""
         root_path = Path(root).expanduser().resolve()
@@ -1135,7 +1157,7 @@ class TextureCatalog:
         entry = _clean_entry({
             "game": texture_game,
             "game_serial": serial or "",
-            "source_kind": source_kind or classify_folder(path.parent) or "",
+            "source_kind": source_kind or classify_folder(path.parent, folder_rules) or "",
             "path": str(path),
             "file_name": path.name,
             "description": _guess_description(path, root_path),
@@ -1154,6 +1176,7 @@ class TextureCatalog:
         title_suggestions: dict[str, str] | None = None,
         dumps_only: bool = False, progress_callback: Any | None = None,
         cancel_event: Any | None = None, skipped: list[int] | None = None,
+        folder_rules: tuple[dict[str, str], ...] | list[dict[str, str]] = (),
     ) -> Iterator[dict[str, Any]]:
         root_path = Path(root).expanduser().resolve()
         if not root_path.is_dir():
@@ -1170,14 +1193,14 @@ class TextureCatalog:
             if progress_callback is not None:
                 progress_callback(processed)
             try:
-                source_kind = classify_folder(path.parent) or ""
+                source_kind = classify_folder(path.parent, folder_rules) or ""
                 if ((dumps_only and source_kind != "dump")
                         or (source_kind == "replacement" and not include_replacements)):
                     skipped[0] += 1
                     continue
                 yield TextureCatalog.scan_path_entry(
                     path, root_path, game, title_suggestions=catalog_titles,
-                    source_kind=source_kind,
+                    source_kind=source_kind, folder_rules=folder_rules,
                 )
             except (OSError, ValueError):
                 skipped[0] += 1
@@ -1188,6 +1211,7 @@ class TextureCatalog:
         dumps_only: bool = False,
         progress_callback: Any | None = None,
         cancel_event: Any | None = None,
+        folder_rules: tuple[dict[str, str], ...] | list[dict[str, str]] = (),
     ) -> tuple[int, int]:
         catalog_titles = (self.serial_title_suggestions() if title_suggestions is None
                           else title_suggestions)
@@ -1195,7 +1219,7 @@ class TextureCatalog:
         added = 0
         for entry in self.scan_entries(
             root, game, include_replacements, catalog_titles, dumps_only,
-            progress_callback, cancel_event, skipped,
+            progress_callback, cancel_event, skipped, folder_rules,
         ):
             _, was_added = self.add(entry)
             added += int(was_added)
@@ -1558,6 +1582,9 @@ class TextureDatabaseApp:
         self.root = root
         self.root.title("PS2 Texture Database")
         self._workspace_preferences = _read_workspace_preferences()
+        self._folder_classification_rules = list(
+            self._workspace_preferences.get("folder_classification_rules", ())
+        )
         self._recent_games = self._workspace_preferences.get("recent_games", [])
         saved_favorites = self._workspace_preferences.get("favorite_games", [])
         self._favorite_games = set(saved_favorites if isinstance(saved_favorites, list) else [])
@@ -3476,6 +3503,15 @@ class TextureDatabaseApp:
             dumps_only,
             "Scan only recognized dump/organized folders. Overrides Include replacements.",
         )
+        folder_rules_button = ttk.Button(
+            self._texture_actions_options, text="Folder rules…",
+            command=self._manage_folder_classification_rules,
+        )
+        folder_rules_button.pack(side="left", padx=(8, 2))
+        self._attach_tooltip(
+            folder_rules_button,
+            "Review exact folder-name rules used to classify scanned files.",
+        )
 
         searchbar = ttk.Frame(self.root, padding=(10, 4))
         searchbar.pack(fill="x")
@@ -4838,11 +4874,140 @@ class TextureDatabaseApp:
                 "game_documentation_filter": getattr(
                     self, "_game_documentation_filter", "All games",
                 ),
+                "folder_classification_rules": list(
+                    getattr(self, "_folder_classification_rules", ())
+                ),
             }
             _write_workspace_preferences(preferences)
             self._workspace_preferences = preferences
         except (OSError, tk.TclError, RuntimeError, ValueError):
             return
+
+    def _manage_folder_classification_rules(self) -> None:
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Folder classification rules")
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        frame = ttk.Frame(dialog, padding=12)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(
+            frame,
+            text="Rules match an exact directory name at any depth. The deepest matching folder wins.",
+            wraplength=440,
+        ).pack(fill="x", pady=(0, 8))
+        listing = tk.Listbox(frame, height=8, width=54, exportselection=False)
+        listing.pack(fill="x", expand=True)
+        rules = list(self._folder_classification_rules)
+
+        def refresh_rules(selected: int | None = None) -> None:
+            listing.delete(0, "end")
+            for rule in rules:
+                listing.insert(
+                    "end", f"{rule['name']}  →  {rule['source_kind'].title()}"
+                )
+            if selected is not None and selected < len(rules):
+                listing.selection_set(selected)
+
+        fields = ttk.Frame(frame)
+        fields.pack(fill="x", pady=(8, 0))
+        ttk.Label(fields, text="Folder name").grid(row=0, column=0, sticky="w")
+        name_var = tk.StringVar()
+        name_entry = ttk.Entry(fields, textvariable=name_var, width=30)
+        name_entry.grid(row=1, column=0, sticky="ew", padx=(0, 8))
+        ttk.Label(fields, text="Classify as").grid(row=0, column=1, sticky="w")
+        kind_var = tk.StringVar(value="Dump")
+        kind_select = ttk.Combobox(
+            fields, textvariable=kind_var, values=("Dump", "Replacement"),
+            state="readonly", width=14,
+        )
+        kind_select.grid(row=1, column=1, sticky="ew")
+        fields.columnconfigure(0, weight=1)
+
+        def select_rule(_event: Any = None) -> None:
+            selection = listing.curselection()
+            if selection:
+                rule = rules[selection[0]]
+                name_var.set(rule["name"])
+                kind_var.set(rule["source_kind"].title())
+
+        listing.bind("<<ListboxSelect>>", select_rule)
+
+        def add_rule() -> None:
+            name = name_var.get().strip()
+            kind = kind_var.get().casefold()
+            normalized = normalize_folder_component(name)
+            if (
+                not name or len(name) > 120 or any(char in name for char in "/\\\x00")
+                or kind not in {"dump", "replacement"}
+            ):
+                messagebox.showerror(
+                    "Invalid folder rule",
+                    "Enter one folder name (without path separators) and choose a classification.",
+                    parent=dialog,
+                )
+                return
+            selection = listing.curselection()
+            if selection:
+                index = selection[0]
+                duplicate = next(
+                    (i for i, rule in enumerate(rules)
+                     if i != index and normalize_folder_component(rule["name"]) == normalized),
+                    None,
+                )
+                if duplicate is not None:
+                    messagebox.showerror(
+                        "Duplicate folder rule", "That folder name already has a rule.",
+                        parent=dialog,
+                    )
+                    return
+                rules[index] = {"name": name, "source_kind": kind}
+                refresh_rules(index)
+                return
+            if any(normalize_folder_component(rule["name"]) == normalized for rule in rules):
+                messagebox.showerror(
+                    "Duplicate folder rule", "That folder name already has a rule.",
+                    parent=dialog,
+                )
+                return
+            if len(rules) >= 100:
+                messagebox.showerror(
+                    "Folder rule limit", "Remove a rule before adding another.",
+                    parent=dialog,
+                )
+                return
+            rules.append({"name": name, "source_kind": kind})
+            refresh_rules(len(rules) - 1)
+
+        def remove_rule() -> None:
+            selection = listing.curselection()
+            if selection:
+                index = selection[0]
+                rules.pop(index)
+                refresh_rules(min(index, len(rules) - 1) if rules else None)
+
+        actions = ttk.Frame(frame)
+        actions.pack(fill="x", pady=(8, 0))
+        ttk.Button(actions, text="Add / update", command=add_rule).pack(side="left")
+        ttk.Button(actions, text="Remove", command=remove_rule).pack(side="left", padx=6)
+
+        def save_and_close() -> None:
+            self._folder_classification_rules = rules
+            self._save_workspace_preferences()
+            dialog.destroy()
+
+        ttk.Button(
+            actions, text="Save", command=save_and_close,
+        ).pack(side="right")
+        ttk.Button(
+            actions, text="Cancel", command=dialog.destroy,
+        ).pack(side="right", padx=(0, 6))
+        refresh_rules()
+        name_entry.focus_set()
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+        try:
+            dialog.grab_set()
+        except tk.TclError:
+            pass
 
     def _restore_workspace_split(self) -> None:
         width = self._workspace_preferences.get("inspector_width")
@@ -7793,7 +7958,9 @@ class TextureDatabaseApp:
                 ]
                 if len(matching_releases) == 1:
                     release_var.set(matching_releases[0]["label"])
-                detected_kind = classify_folder(selected_path)
+                detected_kind = classify_folder(
+                    selected_path, getattr(self, "_folder_classification_rules", ())
+                )
                 if detected_kind == "replacement":
                     kind_var.set("Replacement")
                 elif detected_kind == "dump":
@@ -13662,7 +13829,9 @@ class TextureDatabaseApp:
                         "file_size": stat.st_size,
                         "file_sha256": _file_sha256(path),
                         "image_format": path.suffix.lstrip(".").lower(),
-                        "source_kind": classify_folder(path.parent) or entry["source_kind"],
+                        "source_kind": classify_folder(
+                            path.parent, getattr(self, "_folder_classification_rules", ())
+                        ) or entry["source_kind"],
                         **image_metadata(path),
                     },
                 )
@@ -16375,6 +16544,10 @@ class TextureDatabaseApp:
         if not game or not game.strip():
             return
         self._scan_title_suggestions = self._title_suggestions()
+        self._scan_folder_rules = tuple(
+            dict(rule) for rule in getattr(self, "_folder_classification_rules", ())
+        )
+        self._scan_folder_suggestions = []
         self._scan_use_sqlite = self._active_sqlite_catalog() is not None
         self._scan_include_replacements = (
             self.include_replacements.get() if hasattr(self, "include_replacements") else False
@@ -16435,6 +16608,8 @@ class TextureDatabaseApp:
                 pass
 
         spool = None
+        folder_suggestions: Counter[tuple[str, str]] = Counter()
+        suggestion_labels: dict[tuple[str, str], str] = {}
         try:
             if getattr(self, "_scan_use_sqlite", False):
                 spool = tempfile.TemporaryFile(mode="w+t", encoding="utf-8")
@@ -16446,9 +16621,27 @@ class TextureDatabaseApp:
                     dumps_only=getattr(self, "_scan_dumps_only", False),
                     progress_callback=progress,
                     cancel_event=self._scan_cancel_event, skipped=skipped,
+                    folder_rules=getattr(self, "_scan_folder_rules", ()),
                 ):
+                    for suggestion in suggest_folder_classifications(
+                        [entry.get("folder", "")],
+                        getattr(self, "_scan_folder_rules", ()),
+                    ):
+                        key = (str(suggestion["name"]).casefold(),
+                               str(suggestion["source_kind"]))
+                        if key in folder_suggestions or len(folder_suggestions) < 100:
+                            folder_suggestions[key] += 1
+                            suggestion_labels.setdefault(key, str(suggestion["name"]))
                     spool.write(json.dumps(entry, ensure_ascii=False) + "\n")
                 spool.seek(0)
+                self._scan_folder_suggestions = [
+                    {
+                        "name": suggestion_labels[key],
+                        "source_kind": key[1],
+                        "count": count,
+                    }
+                    for key, count in folder_suggestions.most_common()
+                ]
                 self._scan_results.put((spool, skipped[0], None))
                 return
             scanned = TextureCatalog()
@@ -16458,6 +16651,11 @@ class TextureDatabaseApp:
                 dumps_only=getattr(self, "_scan_dumps_only", False),
                 progress_callback=progress,
                 cancel_event=self._scan_cancel_event,
+                folder_rules=getattr(self, "_scan_folder_rules", ()),
+            )
+            self._scan_folder_suggestions = suggest_folder_classifications(
+                [entry.get("folder", "") for entry in scanned.textures],
+                getattr(self, "_scan_folder_rules", ()),
             )
         except Exception as error:
             if spool is not None:
@@ -16673,6 +16871,10 @@ class TextureDatabaseApp:
                     self._monitor_pending_review = review_filename
             else:
                 self._show_scan_review_dialog(review_filename)
+        if not quiet:
+            _schedule_owned_callback(
+                self.root, 500, self._review_folder_classification_suggestions
+            )
         if quiet and self._monitor_import_batch:
             self._monitor_counts["recognized"] += result.recognized
             self._monitor_counts["undocumented"] += result.imported
@@ -16858,6 +17060,7 @@ class TextureDatabaseApp:
                 f"skipped {skipped} duplicates, excluded, or unreadable files.",
                 parent=self.root,
             )
+            self._review_folder_classification_suggestions()
             return
         before = self._catalog_snapshot()
         added = 0
@@ -16876,6 +17079,87 @@ class TextureDatabaseApp:
             f"skipped {skipped} duplicates, excluded, or unreadable files.",
             parent=self.root,
         )
+        self._review_folder_classification_suggestions()
+
+    def _review_folder_classification_suggestions(self) -> None:
+        suggestions = getattr(self, "_scan_folder_suggestions", ())
+        if not suggestions:
+            return
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Review folder classification suggestions")
+        dialog.transient(self.root)
+        frame = ttk.Frame(dialog, padding=12)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(
+            frame,
+            text=(
+                "Folder names containing dump or replacement terms may indicate a source type. "
+                "Review selections before saving; accepted rules apply to future scans."
+            ),
+            wraplength=560,
+        ).pack(fill="x", pady=(0, 8))
+        table = ttk.Treeview(
+            frame, columns=("name", "kind", "count"), show="headings",
+            selectmode="extended", height=min(12, max(4, len(suggestions))),
+        )
+        table.heading("name", text="Folder name")
+        table.heading("kind", text="Suggested type")
+        table.heading("count", text="Scanned paths")
+        table.column("name", width=280)
+        table.column("kind", width=140, anchor="center")
+        table.column("count", width=100, anchor="center")
+        table.pack(fill="both", expand=True)
+        for index, suggestion in enumerate(suggestions):
+            table.insert(
+                "", "end", iid=str(index),
+                values=(
+                    suggestion["name"], str(suggestion["source_kind"]).title(),
+                    suggestion["count"],
+                ),
+            )
+
+        def accept_selected() -> None:
+            additions = []
+            existing = {
+                normalize_folder_component(rule["name"])
+                for rule in self._folder_classification_rules
+            }
+            for item in table.selection():
+                suggestion = suggestions[int(item)]
+                name = str(suggestion["name"])
+                normalized = normalize_folder_component(name)
+                if normalized in existing:
+                    continue
+                existing.add(normalized)
+                additions.append({
+                    "name": name,
+                    "source_kind": str(suggestion["source_kind"]),
+                })
+            if len(self._folder_classification_rules) + len(additions) > 100:
+                messagebox.showerror(
+                    "Folder rule limit",
+                    "Remove existing rules before accepting these suggestions.",
+                    parent=dialog,
+                )
+                return
+            self._folder_classification_rules.extend(additions)
+            self._save_workspace_preferences()
+            self.status.set(
+                f"Saved {len(additions)} reviewed folder classification rule(s) for future scans."
+            )
+            dialog.destroy()
+
+        actions = ttk.Frame(frame)
+        actions.pack(fill="x", pady=(8, 0))
+        ttk.Button(
+            actions, text="Accept selected", command=accept_selected,
+        ).pack(side="left")
+        ttk.Button(actions, text="Dismiss", command=dialog.destroy).pack(side="right")
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+        try:
+            dialog.grab_set()
+        except tk.TclError:
+            pass
 
     def _show_scan_review_dialog(self, filename: str) -> None:
         connection = sqlite3.connect(filename)
@@ -17348,7 +17632,9 @@ class TextureDatabaseApp:
                         extract_serial(game.strip()) or serial
                         or extract_serial(str(path.resolve())) or ""
                     ),
-                    "source_kind": classify_folder(path.parent) or "",
+                    "source_kind": classify_folder(
+                        path.parent, getattr(self, "_folder_classification_rules", ())
+                    ) or "",
                     "description": path.stem.replace("_", " ").replace("-", " "),
                     "file_size": stat.st_size,
                     "sha256": _file_sha256(path),
@@ -17383,7 +17669,9 @@ class TextureDatabaseApp:
             entry, added = self.catalog.add({
                 "game": game.strip(), "path": str(path.resolve()), "file_name": path.name,
                 "game_serial": extract_serial(game.strip()) or serial or extract_serial(str(path.resolve())) or "",
-                "source_kind": classify_folder(path.parent) or "",
+                "source_kind": classify_folder(
+                    path.parent, getattr(self, "_folder_classification_rules", ())
+                ) or "",
                 "description": path.stem.replace("_", " ").replace("-", " "),
                 "file_size": stat.st_size, "sha256": digest, **metadata,
             })

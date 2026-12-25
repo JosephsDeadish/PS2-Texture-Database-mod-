@@ -32,6 +32,9 @@ class WorkspacePreferenceTests(unittest.TestCase):
             "entity_results_width": 300,
             "inspector_tab": "Versions",
             "recent_games": [{"id": "game-1", "title": "Game", "serial": "SLUS-00000"}],
+            "folder_classification_rules": [
+                {"name": "My Texture Exports", "source_kind": "dump"},
+            ],
         }
 
         app._write_workspace_preferences(preferences)
@@ -54,11 +57,22 @@ class WorkspacePreferenceTests(unittest.TestCase):
                 {"id": "valid", "title": "Title", "serial": ""},
                 {"id": "\u0000", "title": "bad", "serial": ""},
             ],
+            "folder_classification_rules": [
+                {"name": "Custom Dump", "source_kind": "dump"},
+                {"name": " custom_dump ", "source_kind": "replacement"},
+                {"name": "../unsafe", "source_kind": "dump"},
+                {"name": "Custom Replacement", "source_kind": "unknown"},
+            ],
         }))
 
         self.assertEqual(
             app._read_workspace_preferences(),
-            {"recent_games": [{"id": "valid", "title": "Title", "serial": ""}]},
+            {
+                "recent_games": [{"id": "valid", "title": "Title", "serial": ""}],
+                "folder_classification_rules": [
+                    {"name": "Custom Dump", "source_kind": "dump"},
+                ],
+            },
         )
 
     def test_missing_or_unsupported_workspace_preferences_use_defaults(self):

@@ -190,6 +190,37 @@ class SQLiteScanRecognitionTests(unittest.TestCase):
                      if item["id"] == preferred["id"])["is_preferred"]
             )
 
+    def test_scan_recognizes_same_explicit_target_across_image_extensions(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            png = root / "source" / "000000000000ABCD.png"
+            dds = root / "organized replacement" / "000000000000ABCD.DDS"
+            for path, data in ((png, b"png bytes"), (dds, b"dds bytes")):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+            original = self.record(
+                id="same-target", file_name=png.name, path=str(png),
+                file_sha256="1" * 64,
+            )
+            self.catalog.import_records([original])
+            incoming = self.record(
+                id="scan-dds", file_name=dds.name, path=str(dds),
+                source_kind="replacement", file_sha256="2" * 64,
+                decoded_pixel_hash="3" * 64,
+            )
+
+            result = self.catalog.integrate_scanned_records([incoming])
+
+            self.assertEqual((result.recognized, result.imported), (1, 0))
+            self.assertEqual(result.versions_added, 1)
+            self.assertIsNone(self.catalog.get_texture("scan-dds"))
+            versions = self.catalog.file_versions("same-target")
+            self.assertEqual(
+                {Path(item["local_path"]).suffix.lower() for item in versions},
+                {".png", ".dds"},
+            )
+            self.assertEqual(self.catalog.table_count("textures"), 1)
+
     def test_worker_connection_scan_undo_is_visible_to_primary_connection(self):
         with tempfile.TemporaryDirectory() as temporary:
             filename = Path(temporary) / "catalog.sqlite"

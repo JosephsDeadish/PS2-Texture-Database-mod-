@@ -8,6 +8,7 @@ are also used by other PlayStation systems.
 import csv
 import os
 import re
+from collections import Counter
 from functools import lru_cache
 from pathlib import Path
 
@@ -73,6 +74,11 @@ _REPLACEMENT_COMPONENTS = frozenset({
     "organised replacement texture", "organised replacement textures",
     "replacement organised", "replacements organised",
 })
+
+
+def normalize_folder_component(value: str) -> str:
+    """Normalize one directory label for exact folder-rule matching."""
+    return " ".join(re.split(r"[\s_-]+", value.strip().casefold()))
 
 
 def _format_serial(match: re.Match[str]) -> str:
@@ -216,17 +222,70 @@ def serial_for_title(name: str) -> str | None:
     return matches[0] if len(matches) == 1 else None
 
 
-def classify_folder(path: str | os.PathLike[str]) -> str | None:
+def classify_folder(
+    path: str | os.PathLike[str],
+    rules: tuple[dict[str, str], ...] | list[dict[str, str]] = (),
+) -> str | None:
     """Classify a directory path as 'dump', 'replacement', or None.
 
     Only complete, explicitly recognized directory names count. The deepest
     recognized component wins when layouts nest one category inside another.
     Pass a file's parent directory rather than the file itself.
     """
+    custom = {
+        normalize_folder_component(rule["name"]): rule["source_kind"]
+        for rule in rules
+        if isinstance(rule, dict)
+        and isinstance(rule.get("name"), str)
+        and rule.get("source_kind") in ("dump", "replacement")
+    }
     for component in reversed(re.split(r"[/\\]", os.fspath(path))):
-        name = " ".join(re.split(r"[\s_-]+", component.strip().casefold()))
+        name = normalize_folder_component(component)
+        if name in custom:
+            return custom[name]
         if name in _DUMP_COMPONENTS:
             return "dump"
         if name in _REPLACEMENT_COMPONENTS:
             return "replacement"
     return None
+
+
+def suggest_folder_classifications(
+    paths: list[str],
+    rules: tuple[dict[str, str], ...] | list[dict[str, str]] = (),
+) -> list[dict[str, str | int]]:
+    """Suggest exact-name source rules from unrecognized nested folder labels."""
+    custom = {
+        normalize_folder_component(rule["name"])
+        for rule in rules
+        if isinstance(rule, dict) and isinstance(rule.get("name"), str)
+    }
+    counts: Counter[tuple[str, str]] = Counter()
+    labels: dict[str, str] = {}
+    for path in paths:
+        components = re.split(r"[/\\]", path)
+        for component in components:
+            normalized = normalize_folder_component(component)
+            if (
+                not normalized or normalized in custom
+                or normalized in _DUMP_COMPONENTS
+                or normalized in _REPLACEMENT_COMPONENTS
+            ):
+                continue
+            tokens = set(normalized.split())
+            dump_signal = bool(tokens & {"dump", "dumps", "dumped"})
+            replacement_signal = bool(tokens & {"replacement", "replacements"})
+            if dump_signal == replacement_signal:
+                continue
+            source_kind = "dump" if dump_signal else "replacement"
+            counts[(normalized, source_kind)] += 1
+            labels.setdefault(normalized, component.strip())
+    suggestions = [
+        {
+            "name": labels[name],
+            "source_kind": source_kind,
+            "count": count,
+        }
+        for (name, source_kind), count in counts.most_common(100)
+    ]
+    return suggestions
