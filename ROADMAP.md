@@ -377,9 +377,11 @@ separately.
   **Download missing covers** and **Download selected covers** remain fully
   readable at 1280×720. Game-overview actions keep **Download cover**
   accessible. Direct entry into the game library now also synchronizes its
-  breadcrumb and active Games navigation state. Encyclopedia collection
-  context, role, pagination and actions use a more compact toolbar. Entity
-  conflict review compares field values
+  breadcrumb and active Games navigation state. The duplicate **Explore game**
+  action was removed; **Open selected** retains game-result navigation while
+  each card's **Open game** still opens the distinct overview. Encyclopedia
+  collection context, role, pagination and actions use a more compact toolbar.
+  Entity conflict review compares field values
   side by side, filters review states, reports resolved/unresolved totals,
   supports guarded bulk Keep Existing/Skip, and hides internal IDs behind an
   advanced-details disclosure. A final prompt summarizes merge choices before
@@ -394,10 +396,10 @@ separately.
   each PNG's pixel dimensions were checked and the screens were visually
   reviewed. They use a synthetic catalog and Linux/Xvfb, not native Windows
   scaling or a production catalog:
-  - Game library: [1280×720 light](https://github.com/user-attachments/assets/f9da0d18-b4e7-4e64-8f20-d4712c24e630),
-    [1280×720 dark](https://github.com/user-attachments/assets/60e8a260-8178-4414-bdda-b3391ac47f7b),
-    [1920×1080 light](https://github.com/user-attachments/assets/932ddd74-acdb-4fa4-8cc1-30c44a8794b2),
-    [1920×1080 dark](https://github.com/user-attachments/assets/e07a54ef-addb-46fb-9583-15f59af95344).
+  - Game library: [1280×720 light](https://github.com/user-attachments/assets/84d99ed5-5625-4962-bd22-e8f99c59cf31),
+    [1280×720 dark](https://github.com/user-attachments/assets/ef9ac9fb-12bd-4cc9-975f-f2846669c37d),
+    [1920×1080 light](https://github.com/user-attachments/assets/fdc99e41-8884-40fb-954c-6aa9aa125066),
+    [1920×1080 dark](https://github.com/user-attachments/assets/9cb72d61-47ab-40ff-be18-47a445ad4c6a).
   - Game overview: [1280×720 light](https://github.com/user-attachments/assets/44d089e3-9bca-4716-a740-866da9413353),
     [1280×720 dark](https://github.com/user-attachments/assets/028c57ea-afdf-4899-83a6-b0d893fb62bc),
     [1920×1080 light](https://github.com/user-attachments/assets/19a63b18-ba8b-4175-83b8-b7449adef7cd),
@@ -422,17 +424,18 @@ separately.
   both passed that regression, confirming this was a fixture spelling issue,
   not a file-version tracking defect; confirmed documentation remains covered
   across move, delete, and restore.
-- The latest local Linux/Xvfb full run passed **641 tests in 70.955 seconds**.
+- The latest local Linux/Xvfb full run passed **641 tests in 71.313 seconds**.
   Native Windows run [51800713810](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51800713810)
   ran 641 tests (one filesystem-timestamp skip) and passed the populated GUI
   and move-path regressions, but failed the separate atlas GUI test
   `test_atlas_gui_draw_resize_move_visibility_search_and_layout_review` while
-  waiting for its preview image worker. The same timeout occurred in run
-  51799541853. Windows application build and packaged smoke succeeded despite
-  that test failure; the [executable artifact](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51800713810/artifacts/17853844288)
-  was built before the latest cover-button label change and must be regenerated.
-  Linux packaged launch and catalog persistence passed; macOS native packaged
-  validation remains deferred until release preparation.
+  waiting for its preview image worker. The same timeout occurred in runs
+  51799541853, 51800713810, and 51802059961. Windows application builds and
+  packaged smoke succeeded despite those test failures; the
+  [latest executable artifact](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51802059961/artifacts/17854866915)
+  predates the final removal of the duplicate game-opening action and will be
+  regenerated. Linux packaged launch and catalog persistence passed; macOS
+  native packaged validation remains deferred until release preparation.
 
 ## Not started
 

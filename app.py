@@ -4748,9 +4748,6 @@ class TextureDatabaseApp:
             "<Double-1>", lambda _event: self.open_universal_result()
         )
         self._universal_results.bind(
-            "<<TreeviewSelect>>", lambda _event: self._update_universal_result_actions()
-        )
-        self._universal_results.bind(
             "<Control-c>", self._copy_selected_universal_result
         )
         self._bind_copy_menu(self._universal_results)
@@ -4771,10 +4768,6 @@ class TextureDatabaseApp:
         ttk.Button(
             result_actions, text="Open selected", command=self.open_universal_result,
         ).pack(side="right")
-        self._universal_explore_button = ttk.Button(
-            result_actions, text="Explore game", command=self.explore_universal_game,
-        )
-        self._universal_explore_button.pack(side="right", padx=(0, 5))
         self._universal_next = ttk.Button(
             result_actions, text="Next →", command=lambda: self._page_universal_search(1)
         )
@@ -6456,7 +6449,6 @@ class TextureDatabaseApp:
             state="normal" if self._universal_page else "disabled"
         )
         self._universal_next.configure(state="normal" if can_advance else "disabled")
-        self._update_universal_result_actions()
 
     def _render_game_library_cards(self, games: list[dict[str, Any]]) -> None:
         self._game_library_rows = games
@@ -7238,12 +7230,6 @@ class TextureDatabaseApp:
         selected = self._universal_results.selection()
         return self._universal_result_rows.get(selected[0]) if selected else None
 
-    def _update_universal_result_actions(self) -> None:
-        selected = self._selected_universal_result()
-        self._universal_explore_button.configure(
-            state="normal" if selected and selected["type"] == "Games" else "disabled"
-        )
-
     def _copy_selected_universal_result(self, _event: Any = None) -> str:
         selected = self._universal_result_rows.get(
             next(iter(self._universal_results.selection()), "")
@@ -7285,11 +7271,6 @@ class TextureDatabaseApp:
                 )
         else:
             self.open_collection(record["folder"], record["label"])
-
-    def explore_universal_game(self) -> None:
-        selected = self._selected_universal_result()
-        if selected and selected["type"] == "Games":
-            self.open_game_encyclopedia(selected["record"]["id"])
 
     def open_game_library(self) -> None:
         self._collection_game_id = None
@@ -7668,7 +7649,6 @@ class TextureDatabaseApp:
         self._universal_next.configure(
             state="normal" if end < total else "disabled"
         )
-        self._update_universal_result_actions()
 
     def open_collection(self, folder: str, label: str | None = None) -> None:
         scoped_release_id = self._collection_game_id

@@ -3992,6 +3992,13 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.window.open_game_library()
         self._pump_until(lambda: len(self.window._game_library_rows) == 1)
         self.assertEqual(self.window.workspace_title.get(), "Game library")
+        result_action_buttons = [
+            child.cget("text")
+            for child in self.window._universal_previous.master.winfo_children()
+            if isinstance(child, app.ttk.Button)
+        ]
+        self.assertIn("Open selected", result_action_buttons)
+        self.assertNotIn("Explore game", result_action_buttons)
         self.root.update_idletasks()
         for button, label in (
             (self.window._download_missing_game_covers_button, "Download missing covers…"),
