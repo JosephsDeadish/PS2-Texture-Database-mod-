@@ -11,7 +11,7 @@ from PIL import Image, ImageDraw
 from database import SQLiteCatalog
 from image_fingerprints import (
     alpha_fingerprint_is_informative, file_content_signature, fingerprint_bytes,
-    fingerprint_file, hamming_distance,
+    fingerprint_file, hamming_distance, suggest_image_content,
 )
 
 
@@ -114,6 +114,102 @@ class ImageFingerprintTests(unittest.TestCase):
         right_hash = next(item["digest"] for item in right["fingerprints"]
                           if item["algorithm"] == "phash64")
         self.assertLessEqual(hamming_distance(left_hash, right_hash), 14)
+
+    def test_content_suggestions_combine_explainable_folder_and_image_evidence(self):
+        image = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((8, 8, 30, 48), fill=(220, 30, 50, 255))
+        draw.ellipse((25, 16, 54, 45), fill=(30, 160, 220, 120))
+        result = suggest_image_content(
+            fingerprint_bytes(image_bytes(image)), folder_components=["interface"],
+        )
+        self.assertEqual(result[0]["category_id"], "builtin:interface")
+        self.assertGreater(len(result[0]["evidence"]), 1)
+        self.assertIn("builtin:effects", [item["category_id"] for item in result])
+        self.assertTrue(all(item["status"] == "suggested" and item["confidence"] < 1
+                            for item in result))
+
+    def test_content_examples_require_confirmed_same_release_and_real_visual_evidence(self):
+        image = Image.new("RGB", (48, 48), "black")
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((8, 8, 23, 39), fill="red")
+        draw.ellipse((26, 10, 42, 26), fill="blue")
+        original = fingerprint_bytes(image_bytes(image))
+        resized = fingerprint_bytes(image_bytes(
+            image.resize((96, 96), Image.Resampling.NEAREST)))
+        example = {"release_id": "release-1", "classification_status": "confirmed",
+                   "category_id": "characters", "fingerprint": original}
+        same = suggest_image_content(original, confirmed_examples=[example],
+                                     release_id="release-1")
+        self.assertEqual(same[0]["category_id"], "characters")
+        self.assertIn("Exact decoded pixels", same[0]["evidence"][0])
+        similar = suggest_image_content(resized, confirmed_examples=[example],
+                                        release_id="release-1")
+        self.assertIn("characters", [item["category_id"] for item in similar])
+        for altered in (
+            dict(example, release_id="release-2"),
+            dict(example, classification_status="suggested"),
+            dict(example, fingerprint={"version": 1}),
+        ):
+            result = suggest_image_content(original, confirmed_examples=[altered],
+                                           release_id="release-1")
+            self.assertNotIn("characters", [item["category_id"] for item in result])
+        self.assertEqual(suggest_image_content(original, confirmed_examples=[example],
+                                               release_id=""), [])
+        blank = fingerprint_bytes(image_bytes(Image.new("RGBA", (48, 48), (0, 0, 0, 0))))
+        self.assertEqual(suggest_image_content(blank, confirmed_examples=[example],
+                                               release_id="release-1"), [])
+        flat = fingerprint_bytes(image_bytes(Image.new("RGB", (48, 48), "red")))
+        flat_example = dict(example, fingerprint=flat)
+        self.assertEqual(suggest_image_content(flat, confirmed_examples=[flat_example],
+                                               release_id="release-1"), [])
+
+    def test_content_details_come_only_from_folder_labels(self):
+        image = Image.new("RGB", (48, 48), "black")
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((8, 8, 23, 39), fill="red")
+        draw.ellipse((26, 10, 42, 26), fill="blue")
+        fingerprint = fingerprint_bytes(image_bytes(image))
+        example = {
+            "release_id": "release-1", "classification_status": "confirmed",
+            "category_id": "builtin:characters", "fingerprint": fingerprint,
+            "entity_name": "Different character", "role": "Hair",
+            "usage_context": "cutscene",
+        }
+        visual_only = suggest_image_content(fingerprint, confirmed_examples=[example],
+                                            release_id="release-1")[0]
+        for key in ("entity_name", "entity_type", "role", "usage_context", "detail_source"):
+            self.assertNotIn(key, visual_only)
+        combined = suggest_image_content(
+            fingerprint, folder_components=["characters", "Auron", "faces"],
+            confirmed_examples=[example], release_id="release-1",
+        )[0]
+        self.assertEqual(combined["entity_name"], "Auron")
+        self.assertEqual(combined["entity_type"], "Character")
+        self.assertEqual(combined["role"], "Face")
+        self.assertEqual(combined["usage_context"], "face")
+        self.assertEqual(combined["detail_source"], "folder")
+        self.assertEqual(combined["status"], "suggested")
+
+        placeholder = suggest_image_content(
+            fingerprint, folder_components=["characters", "unknown", "faces"],
+        )[0]
+        self.assertNotIn("entity_name", placeholder)
+        self.assertNotIn("usage_context", placeholder)
+        self.assertEqual(placeholder["role"], "Face")
+
+    def test_content_suggestions_are_bounded_and_do_not_expose_paths(self):
+        image = fingerprint_bytes(image_bytes(Image.new("RGB", (16, 16), "red")))
+        example = {"release_id": "release-1", "classification_status": "confirmed",
+                   "category_id": "objects", "fingerprint": image}
+        suggestions = suggest_image_content(
+            image, folder_components=["/private/interface", "objects"],
+            confirmed_examples=[None] * 200 + [example], release_id="release-1",
+        )
+        self.assertEqual([item["category_id"] for item in suggestions], ["builtin:objects"])
+        self.assertTrue(all("private" not in text for item in suggestions
+                            for text in item["evidence"]))
+        self.assertEqual(len(suggestions[0]["evidence"]), 1)
 
     def test_corrupt_and_oversized_images_are_rejected(self):
         with self.assertRaisesRegex(ValueError, "corrupt|Unsupported"):

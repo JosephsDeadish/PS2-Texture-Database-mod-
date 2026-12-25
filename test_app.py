@@ -1596,18 +1596,39 @@ class BackgroundScanTests(unittest.TestCase):
         self.window.cancel_scan_button.configure.assert_called_once_with(state="normal")
         self.window.scan_progress.start.assert_called_once_with(12)
 
+    def test_scan_folder_uses_existing_configured_pcsx2_textures_directory(self):
+        self.window._scan_active = False
+        with tempfile.TemporaryDirectory() as temporary:
+            self.window._pcsx2_texture_directory = Path(temporary)
+            dialogs = SimpleNamespace(askdirectory=Mock(return_value="/textures"))
+            prompts = SimpleNamespace(askstring=Mock(return_value="Example Game"))
+            with (
+                patch.object(app, "filedialog", dialogs),
+                patch.object(app, "simpledialog", prompts),
+                patch("app.threading.Thread") as thread_type,
+            ):
+                self.window.scan_folder()
+            self.assertEqual(
+                dialogs.askdirectory.call_args.kwargs["initialdir"], temporary,
+            )
+            thread_type.return_value.start.assert_called_once_with()
+
 
 class ReviewCenterCountTests(unittest.TestCase):
     def test_review_counts_use_existing_bounded_sqlite_queries(self):
         catalog = Mock()
         catalog.query_page.side_effect = [([], 18), ([], 3)]
         catalog.catalog_correction_page.return_value = ([], 5)
+        catalog.query_image_content_suggestions.return_value = {"count": 7}
         window = TextureDatabaseApp.__new__(TextureDatabaseApp)
         window._folder_classification_rules = [{"name": "Dump", "source_kind": "dump"}]
 
         self.assertEqual(
             window._review_center_fetch_counts(catalog),
-            {"documentation": 18, "unconfirmed": 3, "corrections": 5},
+            {
+                "documentation": 18, "unconfirmed": 3, "corrections": 5,
+                "image_content": 7,
+            },
         )
 
         self.assertEqual(
@@ -1624,12 +1645,17 @@ class ReviewCenterCountTests(unittest.TestCase):
             query="", correction_filter="all",
             folder_rules=window._folder_classification_rules, limit=1, offset=0,
         )
+        catalog.query_image_content_suggestions.assert_called_once_with(
+            status="suggested", limit=1,
+        )
 
     def test_review_counts_are_unavailable_without_sqlite_catalog(self):
         window = TextureDatabaseApp.__new__(TextureDatabaseApp)
         window._active_sqlite_catalog = Mock(return_value=None)
         window._review_center_count_vars = {
-            key: Mock() for key in ("documentation", "unconfirmed", "corrections")
+            key: Mock() for key in (
+                "documentation", "unconfirmed", "corrections", "image_content",
+            )
         }
         window.status = Mock()
 

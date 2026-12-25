@@ -35,32 +35,53 @@ DEFAULT_3D_SOURCE = (
 
 @dataclass(frozen=True)
 class Pcsx2Installation:
-    """A discovered PCSX2 data/configuration root and its effective covers path."""
+    """A discovered PCSX2 data root and effective local asset directories."""
 
     name: str
     config_path: Path
     data_root: Path
     covers_directory: Path
+    textures_directory: Path | None = None
+    config_error: str = ""
 
 
 def _resolved(path: str | os.PathLike[str]) -> Path:
     return Path(path).expanduser().resolve()
 
 
-def covers_directory_for_config(config_path: str | os.PathLike[str]) -> Path:
-    """Read PCSX2's [Folders] Covers setting, honoring absolute/relative overrides."""
-    config = _resolved(config_path)
-    data_root = config.parent.parent
+def _data_root_for_config(config: Path) -> Path:
+    return config.parent.parent if config.parent.name.casefold() == "inis" else config.parent
+
+
+def _directories_for_config(config: Path) -> tuple[Path, Path, str]:
+    data_root = _data_root_for_config(config)
     parser = configparser.ConfigParser(interpolation=None)
     try:
-        parser.read(config, encoding="utf-8")
-        configured = parser.get("Folders", "Covers", fallback="").strip()
-    except (OSError, configparser.Error, UnicodeError):
-        configured = ""
-    if not configured:
-        return data_root / "covers"
-    cover_path = Path(os.path.expandvars(os.path.expanduser(configured)))
-    return (cover_path if cover_path.is_absolute() else data_root / cover_path).resolve()
+        with config.open(encoding="utf-8-sig") as stream:
+            parser.read_file(stream)
+        error = ""
+    except (OSError, configparser.Error, UnicodeError) as exc:
+        parser = configparser.ConfigParser(interpolation=None)
+        error = f"Could not read PCSX2 configuration: {exc}"
+
+    def directory(key: str, default: str) -> Path:
+        configured = parser.get("Folders", key, fallback="").strip()
+        if not configured:
+            return data_root / default
+        path = Path(os.path.expandvars(os.path.expanduser(configured)))
+        return (path if path.is_absolute() else data_root / path).resolve()
+
+    return directory("Covers", "covers"), directory("Textures", "textures"), error
+
+
+def covers_directory_for_config(config_path: str | os.PathLike[str]) -> Path:
+    """Read PCSX2's [Folders] Covers setting, honoring absolute/relative overrides."""
+    return _directories_for_config(_resolved(config_path))[0]
+
+
+def textures_directory_for_config(config_path: str | os.PathLike[str]) -> Path:
+    """Read PCSX2's [Folders] Textures setting, without creating any folders."""
+    return _directories_for_config(_resolved(config_path))[1]
 
 
 def _windows_documents_registry_paths() -> tuple[str, ...]:
@@ -184,13 +205,16 @@ def discover_installations(
             resolved_config = _resolved(config)
             if not resolved_config.is_file():
                 continue
-            data_root = resolved_config.parent.parent
+            data_root = _data_root_for_config(resolved_config)
+            covers, textures, error = _directories_for_config(resolved_config)
             key = os.path.normcase(str(resolved_config))
             found.setdefault(key, Pcsx2Installation(
                 name=f"PCSX2 · {data_root}",
                 config_path=resolved_config,
                 data_root=data_root,
-                covers_directory=covers_directory_for_config(resolved_config),
+                covers_directory=covers,
+                textures_directory=textures,
+                config_error=error,
             ))
         except (OSError, ValueError):
             continue

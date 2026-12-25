@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import itertools
 import math
 import os
 import struct
@@ -11,6 +12,8 @@ from pathlib import Path
 from typing import Any
 
 from PIL import Image, ImageOps
+
+from game_identity import normalize_folder_component, suggest_semantic_folder_categories
 
 
 FINGERPRINT_VERSION = 1
@@ -303,3 +306,182 @@ def fingerprint_bands(value: str, band_count: int = 8) -> tuple[str, ...]:
         raise ValueError("Fingerprint band count must evenly divide the digest.")
     width = len(value) // band_count
     return tuple(value[index:index + width] for index in range(0, len(value), width))
+
+
+def _content_features(fingerprint: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract bounded evidence from current or previously stored fingerprints."""
+    if (not isinstance(fingerprint, dict)
+            or type(fingerprint.get("version")) is not int
+            or fingerprint["version"] != FINGERPRINT_VERSION):
+        return None
+    width, height = fingerprint.get("width"), fingerprint.get("height")
+    if any(not isinstance(value, int) or isinstance(value, bool) or value <= 0
+           for value in (width, height)):
+        return None
+    if width * height > MAX_FINGERPRINT_PIXELS:
+        return None
+    characteristics = fingerprint.get("characteristics")
+    if not isinstance(characteristics, dict):
+        return None
+    samples = characteristics.get("normalized_rgb_16")
+    if not isinstance(samples, str) or len(samples) != 1536:
+        return None
+    try:
+        pixels = bytes.fromhex(samples)
+    except ValueError:
+        return None
+    if len(pixels) != 768:
+        return None
+    alpha_counts = [characteristics.get(key) for key in
+                    ("transparent_pixels", "partial_alpha_pixels", "opaque_pixels")]
+    if any(not isinstance(value, int) or isinstance(value, bool) or value < 0
+           for value in alpha_counts) or sum(alpha_counts) != width * height:
+        return None
+    visible = 1 - alpha_counts[0] / (width * height)
+    if visible < 0.02:
+        return None
+    colors = {
+        tuple(pixels[index + channel] // 32 for channel in range(3))
+        for index in range(0, len(pixels), 3)
+    }
+    edges = 0
+    for y in range(16):
+        for x in range(16):
+            index = (y * 16 + x) * 3
+            for other in ((index + 3,) if x < 15 else ()) + (
+                (index + 48,) if y < 15 else ()
+            ):
+                if sum(abs(pixels[index + c] - pixels[other + c])
+                       for c in range(3)) >= 120:
+                    edges += 1
+    fingerprints = {}
+    items = fingerprint.get("fingerprints")
+    if not isinstance(items, (list, tuple)):
+        return None
+    for item in itertools.islice(items, 16):
+        if (not isinstance(item, dict) or type(item.get("version")) is not int
+                or item["version"] != FINGERPRINT_VERSION):
+            continue
+        algorithm, digest = item.get("algorithm"), item.get("digest")
+        if not isinstance(algorithm, str):
+            continue
+        expected = {"rgba_sha256": 64, "phash64": 16}.get(algorithm)
+        if expected and isinstance(digest, str) and len(digest) == expected:
+            if all(char in "0123456789abcdefABCDEF" for char in digest):
+                fingerprints[algorithm] = digest.lower()
+    return {
+        "width": width, "height": height, "pixels": pixels,
+        "transparent": alpha_counts[0] / (width * height),
+        "partial": alpha_counts[1] / (width * height),
+        "colors": len(colors), "edge_fraction": edges / 480,
+        "fingerprints": fingerprints,
+    }
+
+
+def suggest_image_content(
+    fingerprint: dict[str, Any], *, folder_components=(), confirmed_examples=(),
+    release_id: str = "",
+) -> list[dict[str, Any]]:
+    """Rank review-only hints; confidence applies to the category, not folder details.
+
+    Examples must be confirmed and scoped to the same explicit release. Callers
+    should retrieve a bounded set of relevant examples rather than a whole catalog.
+    Optional entity, role and usage hints come only from folder labels and require
+    separate review. No visual entity or replacement-target identity is inferred.
+    """
+    features = _content_features(fingerprint)
+    scores: dict[str, list[tuple[float, str]]] = {}
+    folder_details: dict[str, dict[str, str]] = {}
+
+    def add(category: str, score: float, reason: str) -> None:
+        scores.setdefault(category, []).append((score, reason))
+
+    if not isinstance(folder_components, (list, tuple)):
+        folder_components = ()
+    if not isinstance(confirmed_examples, (list, tuple)):
+        confirmed_examples = ()
+    components = [
+        part for part in itertools.islice(folder_components, 32)
+        if isinstance(part, str) and 0 < len(part) <= 120
+        and not any(char in part for char in "/\\\x00")
+    ]
+    for suggestion in suggest_semantic_folder_categories(components):
+        category = suggestion["category_id"]
+        add(category, 0.32, suggestion["evidence"])
+        details = {
+            key: suggestion[key] for key in ("entity_name", "entity_type", "role", "usage_context")
+            if suggestion.get(key)
+        }
+        if normalize_folder_component(details.get("entity_name", "")) in {
+            "tbd", "to be determined", "unknown", "unclassified", "unsorted",
+        }:
+            for key in ("entity_name", "entity_type", "usage_context"):
+                details.pop(key, None)
+        if details:
+            folder_details[category] = {**details, "detail_source": "folder"}
+
+    if features:
+        transparent = features["transparent"]
+        partial = features["partial"]
+        edges = features["edge_fraction"]
+        colors = features["colors"]
+        if transparent >= 0.1 and colors >= 3 and edges >= 0.02:
+            add("builtin:interface", 0.22, "Transparent, structured image may be a UI sprite.")
+            if partial >= 0.05:
+                add("builtin:effects", 0.24, "Partial transparency and image structure may indicate an effect.")
+        if (transparent < 0.02 and partial < 0.02 and colors >= 8
+                and edges >= 0.08 and min(features["width"], features["height"]) >= 64):
+            add("builtin:environment", 0.18, "Opaque, varied surface-like image may be environmental.")
+
+        if isinstance(release_id, str) and release_id:
+            best: dict[str, tuple[float, str]] = {}
+            for example in itertools.islice(confirmed_examples, 200):
+                if (not isinstance(example, dict)
+                        or example.get("classification_status") != "confirmed"
+                        or example.get("release_id") != release_id):
+                    continue
+                category = example.get("category_id")
+                if (not isinstance(category, str) or not category.strip()
+                        or len(category) > 120 or any(ord(char) < 32 for char in category)):
+                    continue
+                other = _content_features(example.get("fingerprint"))
+                if not other:
+                    continue
+                if (features["colors"] < 3 or other["colors"] < 3
+                        or features["edge_fraction"] < 0.02
+                        or other["edge_fraction"] < 0.02):
+                    continue
+                if abs(math.log((features["width"] / features["height"]) /
+                                (other["width"] / other["height"]))) > 0.3:
+                    continue
+                left, right = features["fingerprints"], other["fingerprints"]
+                if left.get("rgba_sha256") and left["rgba_sha256"] == right.get("rgba_sha256"):
+                    score, reason = 0.72, "Exact decoded pixels match a confirmed example in this release."
+                elif left.get("phash64") and right.get("phash64"):
+                    distance = hamming_distance(left["phash64"], right["phash64"])
+                    color_difference = sum(abs(a - b) for a, b in zip(
+                        features["pixels"], other["pixels"])) / (768 * 255)
+                    alpha_difference = (abs(transparent - other["transparent"])
+                                        + abs(partial - other["partial"]))
+                    if distance > 12 or color_difference > 0.16 or alpha_difference > 0.2:
+                        continue
+                    score = 0.55 - distance * 0.01 - color_difference * 0.3
+                    reason = ("Similar structure, color and alpha to a confirmed example "
+                              f"in this release (perceptual distance {distance}/64).")
+                else:
+                    continue
+                if category not in best or score > best[category][0]:
+                    best[category] = (score, reason)
+            for category, (score, reason) in best.items():
+                add(category, score, reason)
+    result = []
+    for category, evidence in scores.items():
+        # Evidence from different sources supports a suggestion, but cannot confirm it.
+        score = min(0.85, max(score for score, _ in evidence)
+                    + 0.08 * (len(evidence) - 1))
+        result.append({
+            "category_id": category, "confidence": round(score, 3),
+            "evidence": [reason for _, reason in evidence[:3]], "status": "suggested",
+            **folder_details.get(category, {}),
+        })
+    return sorted(result, key=lambda item: (-item["confidence"], item["category_id"]))[:20]

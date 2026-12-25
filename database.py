@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 import heapq
 import hashlib
 import json
-from itertools import groupby
+from itertools import groupby, islice
 from functools import wraps
 import posixpath
 import re
@@ -148,7 +148,7 @@ def _reviewable_folder_suggestions(
     return suggestions
 
 
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 19
 MANIFEST_VERSION = 1
 FINGERPRINT_SEARCH_CACHE_MAX_BYTES = 512 * 1024 * 1024
 HASH_FIELDS = (
@@ -1328,6 +1328,12 @@ class SQLiteCatalog:
         if version == 16:
             self._migrate_v16_to_v17()
             version = 17
+        if version == 17:
+            self._migrate_v17_to_v18()
+            version = 18
+        if version == 18:
+            self._migrate_v18_to_v19()
+            version = 19
         if version == SCHEMA_VERSION:
             self._validate_schema()
             self.fts5_available = self._enable_fts and self._has_fts()
@@ -1460,6 +1466,8 @@ class SQLiteCatalog:
         self._migrate_v14_to_v15()
         self._migrate_v15_to_v16()
         self._migrate_v16_to_v17()
+        self._migrate_v17_to_v18()
+        self._migrate_v18_to_v19()
         self.fts5_available = self._create_fts() if self._enable_fts else False
 
     def _migrate_v1_to_v2(self) -> None:
@@ -2052,6 +2060,52 @@ class SQLiteCatalog:
                 "Could not migrate SQLite catalog schema version 16 to 17."
             ) from error
 
+    def _migrate_v17_to_v18(self) -> None:
+        try:
+            self._validate_schema(schema_version=17)
+            with self.transaction() as connection:
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS texture_image_content_suggestions(
+                           texture_id TEXT NOT NULL REFERENCES textures(id) ON DELETE CASCADE,
+                           category_id TEXT NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
+                           confidence REAL NOT NULL CHECK(confidence >= 0 AND confidence <= 1),
+                           evidence_json TEXT NOT NULL,
+                           status TEXT NOT NULL CHECK(status IN ('suggested','rejected','confirmed')),
+                           PRIMARY KEY(texture_id,category_id)
+                       )"""
+                )
+                connection.execute(
+                    """CREATE INDEX IF NOT EXISTS texture_image_content_suggestions_review_idx
+                       ON texture_image_content_suggestions(
+                           status,confidence DESC,texture_id,category_id
+                       )"""
+                )
+                connection.execute("PRAGMA user_version=18")
+        except sqlite3.Error as error:
+            raise ValueError(
+                "Could not migrate SQLite catalog schema version 17 to 18."
+            ) from error
+
+    def _migrate_v18_to_v19(self) -> None:
+        try:
+            self._validate_schema(schema_version=18)
+            with self.transaction() as connection:
+                columns = {
+                    row["name"] for row in connection.execute(
+                        "PRAGMA table_info(texture_image_content_suggestions)"
+                    )
+                }
+                if "details_json" not in columns:
+                    connection.execute(
+                        """ALTER TABLE texture_image_content_suggestions
+                           ADD COLUMN details_json TEXT NOT NULL DEFAULT '{}'"""
+                    )
+                connection.execute("PRAGMA user_version=19")
+        except sqlite3.Error as error:
+            raise ValueError(
+                "Could not migrate SQLite catalog schema version 18 to 19."
+            ) from error
+
     def _set_catalog_identity(self, identity: str) -> None:
         if not isinstance(identity, str) or not re.fullmatch(
             r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-"
@@ -2350,6 +2404,17 @@ class SQLiteCatalog:
             expected["scan_undo_version_evidence"] = {
                 "action_id", "texture_id", "version_id", "before_json", "after_json",
             }
+        if schema_version >= 18:
+            expected["texture_image_content_suggestions"] = {
+                "texture_id", "category_id", "confidence", "evidence_json", "status",
+            }
+            if not self.connection.execute(
+                """SELECT 1 FROM sqlite_master WHERE type='index'
+                   AND name='texture_image_content_suggestions_review_idx'"""
+            ).fetchone():
+                raise ValueError("SQLite catalog schema is missing the image-content review index.")
+        if schema_version >= 19:
+            expected["texture_image_content_suggestions"].add("details_json")
         if schema_version == 1:
             expected["textures"].discard("local_path_key")
         if schema_version < 4:
@@ -7246,6 +7311,325 @@ class SQLiteCatalog:
                 (texture_id, category_id, confirmation_status, contributor_id),
             )
             return cursor.rowcount > 0
+
+    def _image_content_fingerprint(
+        self, texture_id: str, row: Any = None,
+    ) -> dict[str, Any] | None:
+        if row is None:
+            row = self.connection.execute(
+                """SELECT f.* FROM image_fingerprints f
+                   JOIN textures t ON t.id=f.texture_id
+                   LEFT JOIN texture_file_versions v ON v.id=f.file_version_id
+                   WHERE f.texture_id=? AND f.algorithm='phash64' AND f.algorithm_version=1
+                   ORDER BY CASE WHEN v.local_path_key=t.local_path_key THEN 1 ELSE 0 END DESC,
+                            CASE f.image_role WHEN 'original' THEN 0
+                              WHEN 'unknown' THEN 1 ELSE 2 END, f.id LIMIT 1""",
+                (texture_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "version": row["algorithm_version"],
+            "width": row["width"], "height": row["height"],
+            "characteristics": json.loads(row["characteristics_json"]),
+            "fingerprints": [
+                {"algorithm": item["algorithm"], "version": item["algorithm_version"],
+                 "digest": item["digest"]}
+                for item in self.connection.execute(
+                    """SELECT algorithm,algorithm_version,digest FROM image_fingerprints
+                       WHERE texture_id=? AND file_version_id IS ? AND image_role=?
+                         AND source_file_sha256=? AND algorithm_version=1
+                       ORDER BY algorithm LIMIT 16""",
+                    (texture_id, row["file_version_id"], row["image_role"],
+                     row["source_file_sha256"]),
+                )
+            ],
+        }
+
+    def get_confirmed_image_content_examples(
+        self, release_id: str, *, limit: int = 64,
+    ) -> list[dict[str, Any]]:
+        """Return bounded, path-free examples from one exact catalog release."""
+        if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 200:
+            raise ValueError("Image-content examples must be limited to 1–200 records.")
+        if not release_id:
+            return []
+        rows = self.connection.execute(
+            """SELECT f.*,c.category_id FROM textures t
+               JOIN texture_categories c ON c.texture_id=t.id
+               JOIN image_fingerprints f ON f.texture_id=t.id
+               WHERE t.game_id=? AND c.confirmation_status='confirmed'
+                 AND f.algorithm='phash64' AND f.algorithm_version=1
+                 AND f.id=(SELECT f2.id FROM image_fingerprints f2
+                   JOIN textures t2 ON t2.id=f2.texture_id
+                   LEFT JOIN texture_file_versions v2 ON v2.id=f2.file_version_id
+                   WHERE f2.texture_id=t.id AND f2.algorithm='phash64'
+                     AND f2.algorithm_version=1
+                   ORDER BY CASE WHEN v2.local_path_key=t2.local_path_key THEN 1 ELSE 0 END DESC,
+                            CASE f2.image_role WHEN 'original' THEN 0
+                              WHEN 'unknown' THEN 1 ELSE 2 END, f2.id LIMIT 1)
+               ORDER BY t.id,c.category_id LIMIT ?""",
+            (release_id, limit),
+        ).fetchall()
+        return [
+            {"release_id": release_id, "classification_status": "confirmed",
+             "category_id": row["category_id"],
+             "fingerprint": self._image_content_fingerprint(row["texture_id"], row)}
+            for row in rows
+        ]
+
+    def suggest_texture_image_content(
+        self, texture_id: str, *, folder_components: Sequence[str] | None = None,
+        _confirmed_examples: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Persist reviewable evidence only; scanning and manual metadata stay untouched."""
+        from image_fingerprints import suggest_image_content
+
+        row = self.connection.execute(
+            "SELECT game_id,folder FROM textures WHERE id=?", (texture_id,)
+        ).fetchone()
+        if row is None:
+            raise ValueError("The selected texture no longer exists.")
+        fingerprint = self._image_content_fingerprint(texture_id)
+        if fingerprint is None:
+            return self.image_content_suggestions(texture_id)
+        if folder_components is None:
+            try:
+                folder = _clean_folder(row["folder"])
+            except ValueError:
+                folder = ""
+            folder_components = tuple(
+                component.strip() for component in re.split(r"[/\\]", folder)
+                if 0 < len(component.strip()) <= 120
+                and not any(ord(char) < 32 for char in component)
+            )[:32]
+        suggestions = suggest_image_content(
+            fingerprint, folder_components=folder_components,
+            confirmed_examples=(
+                self.get_confirmed_image_content_examples(row["game_id"])
+                if _confirmed_examples is None else _confirmed_examples
+            ),
+            release_id=row["game_id"],
+        )
+        with self.transaction() as connection:
+            for suggestion in suggestions[:20]:
+                category_id = suggestion.get("category_id")
+                if not connection.execute(
+                    "SELECT 1 FROM categories WHERE id=?", (category_id,)
+                ).fetchone():
+                    continue
+                if connection.execute(
+                    """SELECT 1 FROM texture_categories WHERE texture_id=? AND category_id=?
+                       AND confirmation_status='confirmed'""",
+                    (texture_id, category_id),
+                ).fetchone():
+                    continue
+                confidence = suggestion.get("confidence")
+                evidence = suggestion.get("evidence")
+                if (
+                    not isinstance(confidence, (int, float)) or isinstance(confidence, bool)
+                    or not math.isfinite(confidence) or not 0 <= confidence <= 1
+                    or not isinstance(evidence, list) or not 1 <= len(evidence) <= 3
+                    or any(not isinstance(item, str) or len(item) > 512
+                           or "/" in re.sub(r"\d+/\d+", "", item)
+                           or "\\" in item or "\x00" in item
+                           for item in evidence)
+                    or suggestion.get("status") != "suggested"
+                ):
+                    raise ValueError("Invalid or non-portable image-content evidence.")
+                details = {}
+                if suggestion.get("detail_source") == "folder":
+                    for key in ("role", "usage_context", "entity_name", "entity_type"):
+                        value = suggestion.get(key)
+                        if value is None:
+                            continue
+                        if (
+                            not isinstance(value, str) or len(value) > 512
+                            or "/" in value or "\\" in value
+                            or any(ord(char) < 32 for char in value)
+                        ):
+                            raise ValueError("Invalid or non-portable folder suggestion details.")
+                        if value.strip():
+                            details[key] = value.strip()
+                    if details:
+                        details["detail_source"] = "folder"
+                connection.execute(
+                    """INSERT INTO texture_image_content_suggestions(
+                           texture_id,category_id,confidence,evidence_json,status,details_json
+                       ) VALUES(?,?,?,?,'suggested',?)
+                       ON CONFLICT(texture_id,category_id) DO UPDATE SET
+                         confidence=excluded.confidence,evidence_json=excluded.evidence_json,
+                         details_json=excluded.details_json
+                       WHERE texture_image_content_suggestions.status='suggested'""",
+                    (texture_id, category_id, confidence, json.dumps(evidence), json.dumps(details)),
+                )
+        return self.image_content_suggestions(texture_id)
+
+    def image_content_suggestions(self, texture_id: str) -> list[dict[str, Any]]:
+        return [
+            {"category_id": row["category_id"], "confidence": row["confidence"],
+             "evidence": json.loads(row["evidence_json"]), "status": row["status"],
+             **json.loads(row["details_json"])}
+            for row in self.connection.execute(
+                """SELECT category_id,confidence,evidence_json,status,details_json
+                   FROM texture_image_content_suggestions WHERE texture_id=?
+                   ORDER BY confidence DESC,category_id""",
+                (texture_id,),
+            )
+        ]
+
+    def generate_image_content_suggestions(
+        self, texture_ids: Iterable[str] | None = None, *,
+        release_id: str = "", offset: int = 0, limit: int = 50,
+        progress: Any = None, cancel_check: Any = None,
+    ) -> dict[str, Any]:
+        """Explicitly generate one bounded page, checking cancellation between textures."""
+        if (
+            type(offset) is not int or offset < 0
+            or type(limit) is not int or not 1 <= limit <= 200
+        ):
+            raise ValueError("Choose a nonnegative offset and a page size of 1–200.")
+        clauses = ["game_id=?"] if release_id else []
+        parameters: tuple[Any, ...] = (release_id,) if release_id else ()
+        if texture_ids is not None:
+            if isinstance(texture_ids, (str, bytes)):
+                raise ValueError("Choose a bounded collection of texture IDs.")
+            selected = tuple(islice(texture_ids, 201))
+            if len(selected) > 200 or any(
+                not isinstance(item, str) or not item for item in selected
+            ):
+                raise ValueError("Choose at most 200 nonempty texture IDs per page.")
+            selected = tuple(dict.fromkeys(selected))
+            clauses.append("id IN (" + ",".join("?" for _ in selected) + ")"
+                           if selected else "0")
+            parameters += selected
+        where = "WHERE " + " AND ".join(clauses) if clauses else ""
+        total = self.connection.execute(
+            f"SELECT COUNT(*) FROM textures {where}", parameters,
+        ).fetchone()[0]
+        rows = self.connection.execute(
+            f"SELECT id,game_id FROM textures {where} ORDER BY id LIMIT ? OFFSET ?",
+            (*parameters, limit, offset),
+        ).fetchall()
+        processed = 0
+        cancelled = False
+        examples_by_release: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            if cancel_check is not None and cancel_check():
+                cancelled = True
+                break
+            release = row["game_id"]
+            if release not in examples_by_release:
+                if len(examples_by_release) >= 8:
+                    del examples_by_release[next(iter(examples_by_release))]
+                examples_by_release[release] = self.get_confirmed_image_content_examples(release)
+            self.suggest_texture_image_content(
+                row["id"], _confirmed_examples=examples_by_release[release],
+            )
+            processed += 1
+            if progress is not None:
+                progress(processed, len(rows))
+        next_offset = offset + processed
+        return {
+            "processed": processed, "next_offset": next_offset if next_offset < total else None,
+            "total": total, "cancelled": cancelled,
+        }
+
+    def query_image_content_suggestions(
+        self, *, status: str = "suggested", release_id: str = "",
+        query: str = "", offset: int = 0, limit: int = 50,
+    ) -> dict[str, Any]:
+        """Read a persisted review page without running image classification."""
+        if status not in ("suggested", "rejected", "confirmed", ""):
+            raise ValueError("Invalid image-content suggestion status.")
+        if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 200:
+            raise ValueError("Choose a nonnegative offset and a page size of 1–200.")
+        clauses = []
+        parameters: list[Any] = []
+        if status:
+            clauses.append("s.status=?")
+            parameters.append(status)
+        if release_id:
+            clauses.append("t.game_id=?")
+            parameters.append(release_id)
+        if query:
+            if not isinstance(query, str) or len(query) > 1000:
+                raise ValueError("Image-content search must contain at most 1,000 characters.")
+            escaped = query.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            fields = (
+                "g.title", "g.disc_serial", "t.pcsx2_filename", "t.folder",
+                "c.name", "s.evidence_json", "s.details_json",
+            )
+            clauses.append("(" + " OR ".join(
+                f"{field} LIKE ? ESCAPE '\\' COLLATE NOCASE" for field in fields
+            ) + ")")
+            parameters.extend([f"%{escaped}%"] * len(fields))
+        where = "WHERE " + " AND ".join(clauses) if clauses else ""
+        source = (
+            "FROM texture_image_content_suggestions s "
+            "JOIN textures t ON t.id=s.texture_id JOIN games g ON g.id=t.game_id "
+            "JOIN categories c ON c.id=s.category_id"
+        )
+        count = self.connection.execute(
+            f"SELECT COUNT(*) {source} {where}", parameters,
+        ).fetchone()[0]
+        rows = [
+            {"texture_id": row["texture_id"], "id": row["texture_id"],
+             "category_id": row["category_id"],
+             "confidence": row["confidence"], "evidence": json.loads(row["evidence_json"]),
+             "status": row["status"], **json.loads(row["details_json"]),
+             "game_id": row["game_id"], "release_id": row["game_id"],
+             "game": row["game"], "game_serial": row["game_serial"],
+             "folder": row["folder"], "file_name": row["file_name"],
+             "pcsx2_filename": row["file_name"], "path": row["path"],
+             "local_path": row["path"]}
+            for row in self.connection.execute(
+                f"""SELECT s.*,t.game_id,g.title AS game,g.disc_serial AS game_serial,
+                           t.folder,t.pcsx2_filename AS file_name,t.local_path AS path
+                    {source} {where}
+                    ORDER BY s.confidence DESC,s.texture_id,s.category_id LIMIT ? OFFSET ?""",
+                (*parameters, limit, offset),
+            )
+        ]
+        return {"rows": rows, "count": count, "offset": offset, "limit": limit}
+
+    def review_image_content_suggestion(
+        self, texture_id: str, category_id: str, *, status: str,
+    ) -> bool:
+        """Review the category only; folder entity/role details remain uncommitted evidence."""
+        if status not in ("confirmed", "rejected"):
+            raise ValueError("Image-content review must explicitly confirm or reject.")
+        with self.transaction() as connection:
+            row = connection.execute(
+                """SELECT status FROM texture_image_content_suggestions
+                   WHERE texture_id=? AND category_id=?""",
+                (texture_id, category_id),
+            ).fetchone()
+            if row is None:
+                raise ValueError("The selected image-content suggestion no longer exists.")
+            confirmed = connection.execute(
+                """SELECT 1 FROM texture_categories WHERE texture_id=? AND category_id=?
+                   AND confirmation_status='confirmed'""",
+                (texture_id, category_id),
+            ).fetchone()
+            if status == row["status"] and (status != "confirmed" or confirmed):
+                return False
+            if status == "rejected" and row["status"] == "confirmed" and confirmed:
+                raise ValueError("Remove a confirmed category explicitly before rejecting it.")
+            if status == "confirmed":
+                if connection.execute(
+                    """SELECT 1 FROM texture_categories WHERE texture_id=?
+                       AND confirmation_status='confirmed' AND category_id!=? LIMIT 1""",
+                    (texture_id, category_id),
+                ).fetchone():
+                    raise ValueError("Review existing confirmed categories before confirming.")
+                self.set_texture_category(texture_id, category_id)
+            connection.execute(
+                """UPDATE texture_image_content_suggestions SET status=?
+                   WHERE texture_id=? AND category_id=?""",
+                (status, texture_id, category_id),
+            )
+            return True
 
     def assign_entity_category(self, entity_id: str, category_id: str) -> bool:
         with self.transaction() as connection:

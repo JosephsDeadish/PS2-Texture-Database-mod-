@@ -1796,10 +1796,17 @@ class TextureDatabaseApp:
         self._favorite_games = set(saved_favorites if isinstance(saved_favorites, list) else [])
         self._pcsx2_installations = discover_installations()
         configured_cover_dir = self._workspace_preferences.get("pcsx2_cover_directory")
+        configured_texture_dir = self._workspace_preferences.get("pcsx2_texture_directory")
         self._pcsx2_cover_directory = (
             Path(configured_cover_dir).expanduser()
             if isinstance(configured_cover_dir, str) and configured_cover_dir else
             self._pcsx2_installations[0].covers_directory
+            if self._pcsx2_installations else None
+        )
+        self._pcsx2_texture_directory = (
+            Path(configured_texture_dir).expanduser()
+            if isinstance(configured_texture_dir, str) and configured_texture_dir else
+            self._pcsx2_installations[0].textures_directory
             if self._pcsx2_installations else None
         )
         self._cover_download_cancel = threading.Event()
@@ -5392,6 +5399,8 @@ class TextureDatabaseApp:
              "Recognition or classification still needs confirmation"),
             ("corrections", "Catalog correction candidates",
              "Generated descriptions and source-folder suggestions"),
+            ("image_content", "Image-content suggestions",
+             "Offline visual evidence; review before accepting"),
         ):
             card = ttk.Frame(review_counts, style="Card.TFrame", padding=(14, 10))
             card.pack(side="left", fill="x", expand=True, padx=(0, 8))
@@ -5426,7 +5435,7 @@ class TextureDatabaseApp:
             values=(
                 "All indexed queues", "Documentation gaps",
                 "Unconfirmed classifications", "Catalog corrections",
-                "Folder category suggestions",
+                "Folder category suggestions", "Image-content suggestions",
             ),
             state="readonly", width=27,
         )
@@ -6003,6 +6012,10 @@ class TextureDatabaseApp:
                 "pcsx2_cover_directory": (
                     str(self._pcsx2_cover_directory)
                     if getattr(self, "_pcsx2_cover_directory", None) else ""
+                ),
+                "pcsx2_texture_directory": (
+                    str(self._pcsx2_texture_directory)
+                    if getattr(self, "_pcsx2_texture_directory", None) else ""
                 ),
                 "game_cover_size": getattr(self, "_cover_size", 144),
                 "game_library_table_mode": getattr(
@@ -7257,7 +7270,8 @@ class TextureDatabaseApp:
                 self._review_center_count_vars[key].set(f"{value:,}")
             self.status.set(
                 f"Review Center · {result['documentation']:,} documentation candidates · "
-                f"{result['corrections']:,} catalog correction candidates"
+                f"{result['corrections']:,} catalog correction candidates · "
+                f"{result['image_content']:,} image-content suggestions"
             )
 
         self._review_center_run_reader(
@@ -7285,6 +7299,9 @@ class TextureDatabaseApp:
             "documentation": documentation_count,
             "unconfirmed": unconfirmed_count,
             "corrections": correction_count,
+            "image_content": reader.query_image_content_suggestions(
+                status="suggested", limit=1,
+            )["count"],
         }
 
     @staticmethod
@@ -7420,12 +7437,23 @@ class TextureDatabaseApp:
             "Unconfirmed classifications": "unconfirmed",
             "Catalog corrections": "corrections",
             "Folder category suggestions": "semantic",
+            "Image-content suggestions": "image_content",
         }.get(label, "all")
 
     def _review_center_fetch_source(
         self, database: SQLiteCatalog, source: str, query: str,
         limit: int, offset: int,
     ) -> tuple[list[dict[str, Any]], int]:
+        if source == "image_content":
+            result = database.query_image_content_suggestions(
+                status="suggested", query=query, offset=offset, limit=limit,
+            )
+            rows = result["rows"]
+            return [
+                dict(row, id=row["texture_id"], review_kind="Image-content suggestion",
+                     review_source="image_content")
+                for row in rows
+            ], result["count"]
         if source == "corrections":
             return database.catalog_correction_page(
                 query=query, correction_filter="all",
@@ -7450,6 +7478,7 @@ class TextureDatabaseApp:
             ("documentation", "Documentation gap"),
             ("unconfirmed", "Unconfirmed classification"),
             ("corrections", "Catalog correction"),
+            ("image_content", "Image-content suggestion"),
         )
         if source != "all":
             rows, total = self._review_center_fetch_source(
@@ -7670,6 +7699,18 @@ class TextureDatabaseApp:
                 else "disabled"
             ),
         )
+        elif row["review_source"] == "image_content":
+        detail += (
+            f"\nSuggested category: {row.get('category_name') or row.get('category_id')}"
+            f"\nHeuristic confidence: {row.get('confidence', 0):.3f}"
+            f"\nEvidence: {'; '.join(row.get('evidence', ())) or '—'}"
+        )
+        for label, key in (
+            ("Entity", "entity_name"), ("Role", "role"),
+            ("Usage", "usage_context"),
+        ):
+            if row.get(key):
+                detail += f"\nFolder hint for {label.lower()}: {row[key]}"
         self._review_center_refresh_history_buttons()
 
     def _review_center_refresh_history_buttons(self) -> None:
@@ -7777,7 +7818,8 @@ class TextureDatabaseApp:
         row = self._review_center_selected_row()
         semantic_batch = (
             bool(selected_rows)
-            and all(item["review_source"] == "semantic" for item in selected_rows)
+            and len({item["review_source"] for item in selected_rows}) == 1
+            and selected_rows[0]["review_source"] in ("semantic", "image_content")
         )
         self._review_center_confirm_button.configure(
             state="normal" if semantic_batch else "disabled",
@@ -7862,28 +7904,42 @@ class TextureDatabaseApp:
         if decision not in ("confirm", "reject"):
             return
         suggestions = self._review_center_selected_rows()
+        source = suggestions[0].get("review_source") if suggestions else None
         database = self._active_sqlite_catalog()
         if (
             database is None or database is not self._review_center_database
             or not suggestions
-            or any(item["review_source"] != "semantic" for item in suggestions)
+            or source not in ("semantic", "image_content")
+            or any(item["review_source"] != source for item in suggestions)
         ):
             return
         verb = "confirm" if decision == "confirm" else "reject"
         if not messagebox.askyesno(
             f"{verb.title()} folder suggestions",
-            f"{verb.title()} {len(suggestions):,} selected folder suggestion(s)? "
+            f"{verb.title()} {len(suggestions):,} selected {source.replace('_', ' ')} "
+            "suggestion(s)? "
             "This decision is saved in the catalog and can be undone.",
             parent=self.root,
         ):
             return
         token = database.create_catalog_undo_capture()
         try:
-            changed = (
-                database.accept_semantic_folder_suggestions(suggestions)
-                if decision == "confirm"
-                else database.reject_semantic_folder_suggestions(suggestions)
-            )
+            if source == "semantic":
+                changed = (
+                    database.accept_semantic_folder_suggestions(suggestions)
+                    if decision == "confirm"
+                    else database.reject_semantic_folder_suggestions(suggestions)
+                )
+            else:
+                review_status = "confirmed" if decision == "confirm" else "rejected"
+                with database.transaction():
+                    changed = sum(
+                        bool(database.review_image_content_suggestion(
+                            item["texture_id"], item["category_id"],
+                            status=review_status,
+                        ))
+                        for item in suggestions
+                    )
         except (ValueError, sqlite3.DatabaseError) as error:
             database.discard_catalog_undo_capture(token)
             messagebox.showerror(
@@ -7906,13 +7962,19 @@ class TextureDatabaseApp:
         self._review_center_load_page()
         if decision == "confirm":
             status = (
-                f"Confirmed {len(suggestions):,} selected folder suggestion(s), "
-                "including supported categories and exact-release entity/role/context "
-                "associations. Association metadata and unrelated links were preserved."
+                (
+                    f"Confirmed {len(suggestions):,} selected folder suggestion(s), "
+                    "including supported categories and exact-release entity/role/context "
+                    "associations. Association metadata and unrelated links were preserved."
+                    if source == "semantic" else
+                    f"Confirmed {len(suggestions):,} selected image-content suggestion(s). "
+                    "Only the reviewed category and supported folder details were applied."
+                )
             )
         else:
             status = (
-                f"Rejected {len(suggestions):,} selected folder suggestion(s); "
+                f"Rejected {len(suggestions):,} selected {source.replace('_', ' ')} "
+                "suggestion(s); "
                 "the evidence-specific decisions are saved."
             )
         self._review_center_queue_status.set(
@@ -9345,27 +9407,34 @@ class TextureDatabaseApp:
 
     def _configure_pcsx2_covers(self) -> None:
         dialog = tk.Toplevel(self.root)
-        dialog.title("PCSX2 cover artwork directory")
+        dialog.title("PCSX2 local directories")
         dialog.transient(self.root)
+        dialog.minsize(620, 340)
         dialog.grab_set()
         body = ttk.Frame(dialog, padding=14)
         body.pack(fill="both", expand=True)
         ttk.Label(
             body,
-            text="Choose a detected PCSX2 configuration or select its covers folder. "
-                 "Artwork stays in that folder and is never copied into the catalog.",
-            wraplength=560,
+            text="Read PCSX2 configuration files to find effective cover and texture "
+                 "directories. Discovery is read-only. Manual overrides are saved only "
+                 "in this app's local preferences; no images are copied into the catalog.",
+            wraplength=590,
         ).pack(anchor="w", pady=(0, 10))
-        installations = self._pcsx2_installations
-        installation_names = [
-            f"{item.name} — {item.covers_directory}" for item in installations
-        ]
+        installations = list(self._pcsx2_installations)
+        def installation_label(item: Any) -> str:
+            return f"{item.name} — {item.covers_directory}"
+
+        installation_names = [installation_label(item) for item in installations]
         selected_installation = tk.StringVar()
         picker = ttk.Combobox(
             body, textvariable=selected_installation,
             values=installation_names, state="readonly", width=75,
         )
         picker.pack(fill="x", pady=(0, 8))
+        discovery_status = tk.StringVar(value="")
+        ttk.Label(
+            body, textvariable=discovery_status, wraplength=590,
+        ).pack(anchor="w", pady=(0, 8))
         directory = tk.StringVar(
             value=str(self._pcsx2_cover_directory or ""),
         )
@@ -9386,32 +9455,135 @@ class TextureDatabaseApp:
 
         ttk.Button(row, text="Browse…", command=browse).pack(side="left", padx=(6, 0))
 
+        texture_directory = tk.StringVar(
+            value=str(self._pcsx2_texture_directory or ""),
+        )
+        ttk.Label(body, text="Active texture replacements directory").pack(anchor="w")
+        texture_row = ttk.Frame(body)
+        texture_row.pack(fill="x", pady=(2, 8))
+        ttk.Entry(texture_row, textvariable=texture_directory).pack(
+            side="left", fill="x", expand=True,
+        )
+
+        def browse_textures() -> None:
+            selected = filedialog.askdirectory(
+                parent=dialog, title="Select PCSX2 texture replacements folder",
+                initialdir=texture_directory.get() or str(Path.home()),
+                mustexist=False,
+            )
+            if selected:
+                texture_directory.set(selected)
+                selected_installation.set("")
+
+        ttk.Button(texture_row, text="Browse…", command=browse_textures).pack(
+            side="left", padx=(6, 0),
+        )
+
         def select_detected(_event: Any = None) -> None:
             chosen = selected_installation.get()
             for installation in installations:
-                if chosen.startswith(installation.name + " —"):
+                if chosen == installation_label(installation):
                     directory.set(str(installation.covers_directory))
+                    if installation.textures_directory is not None:
+                        texture_directory.set(str(installation.textures_directory))
+                    config_note = (
+                        f"Configuration could not be read: {installation.config_error}"
+                        if installation.config_error else
+                        f"Read-only configuration: {installation.config_path}"
+                    )
+                    discovery_status.set(config_note)
                     break
 
         picker.bind("<<ComboboxSelected>>", select_detected)
         if installations:
-            for option in installation_names:
-                if str(self._pcsx2_cover_directory or "") in option:
+            for installation, option in zip(installations, installation_names):
+                if (
+                    str(self._pcsx2_cover_directory or "")
+                    == str(installation.covers_directory)
+                ):
                     selected_installation.set(option)
+                    select_detected()
                     break
         buttons = ttk.Frame(body)
-        buttons.pack(fill="x", pady=(6, 0))
+        buttons.pack(fill="x", pady=(8, 0))
+
+        def add_selected_config(selected: str) -> None:
+            if not selected:
+                return
+            detected = discover_installations([selected])
+            selected_path = Path(selected).expanduser().resolve()
+            expected_configs = (
+                {selected_path}
+                if selected_path.is_file()
+                else {
+                    selected_path / "inis" / "PCSX2.ini",
+                    selected_path / "PCSX2.ini",
+                }
+            )
+            installation = next(
+                (item for item in detected
+                 if item.config_path.resolve() in expected_configs),
+                None,
+            )
+            if installation is None:
+                messagebox.showerror(
+                    "PCSX2 configuration not found",
+                    "The selected path does not contain a readable PCSX2.ini "
+                    "or a supported PCSX2 configuration root.",
+                    parent=dialog,
+                )
+                return
+            installations[:] = [
+                current for current in installations
+                if current.config_path != installation.config_path
+            ]
+            installations.insert(0, installation)
+            installation_names[:] = [
+                installation_label(current) for current in installations
+            ]
+            picker.configure(values=installation_names)
+            selected_installation.set(installation_names[0])
+            select_detected()
+
+        def choose_config_file() -> None:
+            selected = filedialog.askopenfilename(
+                parent=dialog, title="Select PCSX2.ini",
+                filetypes=(("PCSX2 configuration", "PCSX2.ini"), ("INI files", "*.ini"),
+                           ("All files", "*")),
+            )
+            add_selected_config(selected)
+
+        def choose_config_root() -> None:
+            selected = filedialog.askdirectory(
+                parent=dialog, title="Select PCSX2 data or installation folder",
+                initialdir=str(Path.home()), mustexist=True,
+            )
+            add_selected_config(selected)
+
+        ttk.Button(
+            buttons, text="Add PCSX2.ini…", command=choose_config_file,
+        ).pack(side="left")
+        ttk.Button(
+            buttons, text="Add config folder…", command=choose_config_root,
+        ).pack(side="left", padx=(6, 0))
 
         def refresh_detected() -> None:
-            self._pcsx2_installations = discover_installations()
+            installations[:] = discover_installations()
+            self._pcsx2_installations = installations.copy()
+            installation_names[:] = [
+                installation_label(item) for item in installations
+            ]
+            picker.configure(values=installation_names)
             messagebox.showinfo(
                 "PCSX2 configurations",
-                f"Detected {len(self._pcsx2_installations)} configuration(s). "
-                "Reopen this dialog to review them.",
+                f"Detected {len(installations)} configuration(s). "
+                "Choose one above to inspect its effective directories.",
                 parent=dialog,
             )
 
-        ttk.Button(buttons, text="Re-detect", command=refresh_detected).pack(side="left")
+        ttk.Button(
+            buttons, text="Re-detect", command=refresh_detected,
+        ).pack(side="left", padx=(6, 0))
 
         def save() -> None:
             chosen = directory.get().strip()
@@ -9422,6 +9594,11 @@ class TextureDatabaseApp:
                 )
                 return
             self._pcsx2_cover_directory = Path(chosen).expanduser()
+            chosen_textures = texture_directory.get().strip()
+            self._pcsx2_texture_directory = (
+                Path(chosen_textures).expanduser() if chosen_textures else None
+            )
+            self._pcsx2_installations = installations.copy()
             self._game_library_dir_signature = None
             self._save_workspace_preferences()
             dialog.destroy()
@@ -21618,7 +21795,15 @@ class TextureDatabaseApp:
             return
         if not self._confirm_detail_draft():
             return
-        folder = filedialog.askdirectory(title="Choose a texture folder to scan")
+        configured_textures = getattr(self, "_pcsx2_texture_directory", None)
+        initialdir = (
+            str(configured_textures)
+            if configured_textures is not None and configured_textures.is_dir()
+            else None
+        )
+        folder = filedialog.askdirectory(
+            title="Choose a texture folder to scan", initialdir=initialdir,
+        )
         if not folder:
             return
         catalog_titles = self._title_suggestions()

@@ -16,6 +16,7 @@ from pcsx2_covers import (
     download_cover,
     find_cover,
     render_download_url,
+    textures_directory_for_config,
     validate_cover_bytes,
 )
 
@@ -72,6 +73,51 @@ class Pcsx2CoverTests(unittest.TestCase):
                 {Path(item.config_path).resolve() for item in installations},
                 {(root / "inis" / "PCSX2.ini").resolve() for root in roots},
             )
+
+    def test_detects_effective_texture_and_cover_paths_without_writing(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "portable"
+            config = root / "inis" / "PCSX2.ini"
+            config.parent.mkdir(parents=True)
+            absolute = Path(temporary) / "custom covers"
+            contents = f"[Folders]\nTextures = ../custom textures\nCovers = {absolute}\n"
+            config.write_text(contents, encoding="utf-8-sig")
+            with patch("pcsx2_covers._config_candidates", return_value=[]):
+                installations = discover_installations([root, config])
+            self.assertEqual(len(installations), 1)
+            item = installations[0]
+            self.assertEqual(item.data_root, root.resolve())
+            self.assertEqual(item.textures_directory, (root / "../custom textures").resolve())
+            self.assertEqual(item.covers_directory, absolute.resolve())
+            self.assertEqual(item.config_error, "")
+            self.assertEqual(textures_directory_for_config(config), item.textures_directory)
+            self.assertEqual(config.read_text(encoding="utf-8-sig"), contents)
+            self.assertFalse(item.textures_directory.exists())
+            self.assertFalse(item.covers_directory.exists())
+
+    def test_direct_config_and_defaults_use_its_parent_as_data_root(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "portable"
+            root.mkdir()
+            config = root / "PCSX2.ini"
+            config.write_text("[Folders]\nTextures = \n", encoding="utf-8")
+            with patch("pcsx2_covers._config_candidates", return_value=[]):
+                item, = discover_installations([config])
+            self.assertEqual(item.data_root, root.resolve())
+            self.assertEqual(item.textures_directory, root / "textures")
+            self.assertEqual(item.covers_directory, root / "covers")
+
+    def test_unreadable_config_exposes_fallback_warning(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            config = root / "inis" / "PCSX2.ini"
+            config.parent.mkdir()
+            config.write_text("[Folders\nTextures = custom\n", encoding="utf-8")
+            with patch("pcsx2_covers._config_candidates", return_value=[]):
+                item, = discover_installations([root])
+            self.assertTrue(item.config_error)
+            self.assertEqual(item.textures_directory, root / "textures")
+            self.assertEqual(item.covers_directory, root / "covers")
 
     def test_detects_redirected_documents_onedrive_and_custom_windows_profiles(self):
         with tempfile.TemporaryDirectory() as temporary:
