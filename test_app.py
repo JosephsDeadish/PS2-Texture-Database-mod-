@@ -86,6 +86,27 @@ def write_test_dds(path: Path, *, width: int, height: int, pixel_format: str) ->
     )
 
 
+class AutomaticFingerprintPreferenceTests(unittest.TestCase):
+    def test_post_scan_fingerprinting_requires_opt_in_and_is_deferred(self):
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        window.root = object()
+        window._workspace_preferences = {"fingerprint_auto_after_scan": False}
+        with patch.object(window, "_active_sqlite_catalog", return_value=object()), \
+                patch("app._schedule_owned_callback") as schedule:
+            window._maybe_start_automatic_fingerprinting()
+        schedule.assert_not_called()
+
+        window._workspace_preferences["fingerprint_auto_after_scan"] = True
+        with patch.object(window, "_active_sqlite_catalog", return_value=object()), \
+                patch("app._schedule_owned_callback") as schedule, \
+                patch.object(window, "generate_missing_fingerprints") as generate:
+            window._maybe_start_automatic_fingerprinting()
+            schedule.assert_called_once()
+            self.assertEqual(schedule.call_args.args[:2], (window.root, 1200))
+            schedule.call_args.args[2]()
+            generate.assert_called_once_with(automatic=True)
+
+
 class ReadableReportTests(unittest.TestCase):
     def test_support_creator_opens_patron_link_only_when_action_is_invoked(self):
         with patch("app.webbrowser.open") as open_browser:

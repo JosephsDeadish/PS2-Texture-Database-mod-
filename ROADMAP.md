@@ -34,10 +34,22 @@ separately.
 - Exact normalized dump-folder recognition now includes “dumps not organized,”
   its British spelling, “unorganized dumps,” and “sorted dumps.” PCSX2 cover
   lookup now tests CRC suffixes against every supported serial spelling.
-- Focused Linux validation passed: **160 catalog/folder/scan/cover tests**
-  (4 skipped) and **185 application/scan-recognition tests** (83 skipped
-  because this Python runtime lacks Tk). A full Xvfb invocation attempted 630
-  tests but could not import/use Tk and is not a full-suite pass. See
+- A new paginated **Review catalog corrections** tool searches SQLite for
+  legacy descriptions that exactly match the existing folder/filename
+  suggestion format and for built-in or saved-rule source-kind mismatches.
+  Users explicitly mark generated text as a suggestion or apply/reject source
+  recommendations; authored descriptions are never replaced. Source changes
+  are stale-checked and transactional, update only the current local file
+  version, and use catalog undo. Encyclopedia navigation is now directly
+  available in the sidebar and settings are grouped by purpose.
+- Fingerprint generation can now be opted into after successful scans from
+  both the Review & identification settings menu and the generation dialog.
+  It reuses the existing background bounded-batch worker, progress reporting,
+  and cooperative cancellation.
+- Focused Linux validation passed **388 tests with 92 Tk-dependent skips**.
+  The modified dialog and native appearance could not be exercised here
+  because this Python runtime lacks `tkinter`; a full Xvfb run is therefore not
+  a suite pass. See
   [`docs/REAL-WORLD-TESTING.md`](docs/REAL-WORLD-TESTING.md) for all 15
   requirements, evidence boundaries, and unresolved acceptance work.
 - The user's reported catalog has not been independently retested. Native

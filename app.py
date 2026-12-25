@@ -3665,6 +3665,7 @@ class TextureDatabaseApp:
         for label, command in (
             ("Home", self._open_workspace_overview),
             ("Games", self.open_game_library),
+            ("Encyclopedia", self.open_encyclopedia),
             ("Textures", self._navigate_textures),
             ("Collections", self.open_collections),
             ("Review Queue", self.open_unclassified),
@@ -3682,6 +3683,7 @@ class TextureDatabaseApp:
         ).pack(anchor="w", pady=(10, 4))
         for label, command in (
             ("Identify Texture", self.open_reverse_image_search),
+            ("Review catalog corrections…", self.open_catalog_corrections),
             ("Review LOD families", self.open_lod_review),
             ("Organize Files", self.open_organization_workspace),
             ("Live Monitoring", self.open_monitoring_workspace),
@@ -3695,16 +3697,47 @@ class TextureDatabaseApp:
             self._sidebar_contents, text="ADDITIONAL", style="SidebarHeading.TLabel"
         ).pack(anchor="w", pady=(8, 4))
         settings_menu = tk.Menu(self.root, tearoff=False)
+        review_menu = tk.Menu(settings_menu, tearoff=False)
         for label, command in (
             ("Replacement coverage…", self.open_texture_coverage),
             ("Generate missing fingerprints…", self.generate_missing_fingerprints),
-            ("Automatic backups…", self.open_automatic_backup_settings),
-            ("Restore backup…", self.restore_backup),
-            ("Check catalog integrity…", self.check_database_integrity),
-            ("Switch theme", self.toggle_theme),
-            ("Reset workspace layout", self.reset_workspace_layout),
+            ("Review catalog corrections…", self.open_catalog_corrections),
         ):
-            settings_menu.add_command(label=label, command=command)
+            review_menu.add_command(label=label, command=command)
+        self._fingerprint_auto_after_scan = tk.BooleanVar(
+            master=self.root,
+            value=bool(self._workspace_preferences.get(
+                "fingerprint_auto_after_scan", False,
+            )),
+        )
+
+        def save_fingerprint_preference() -> None:
+            self._workspace_preferences["fingerprint_auto_after_scan"] = (
+                self._fingerprint_auto_after_scan.get()
+            )
+            self._save_workspace_preferences()
+
+        review_menu.add_checkbutton(
+            label="Auto-fingerprint after successful scans",
+            variable=self._fingerprint_auto_after_scan,
+            command=save_fingerprint_preference,
+        )
+        settings_menu.add_cascade(label="Review & identification", menu=review_menu)
+        appearance_menu = tk.Menu(settings_menu, tearoff=False)
+        appearance_menu.add_command(label="Switch theme", command=self.toggle_theme)
+        appearance_menu.add_command(
+            label="Reset workspace layout", command=self.reset_workspace_layout,
+        )
+        settings_menu.add_cascade(label="Appearance & layout", menu=appearance_menu)
+        safety_menu = tk.Menu(settings_menu, tearoff=False)
+        safety_menu.add_command(
+            label="Automatic backups…", command=self.open_automatic_backup_settings,
+        )
+        safety_menu.add_command(label="Restore backup…", command=self.restore_backup)
+        safety_menu.add_command(
+            label="Check catalog integrity…", command=self.check_database_integrity,
+        )
+        settings_menu.add_cascade(label="Data safety", menu=safety_menu)
         ttk.Menubutton(
             self._sidebar_contents, text="Settings", menu=settings_menu,
         ).pack(fill="x", pady=1)
@@ -7753,6 +7786,285 @@ class TextureDatabaseApp:
             self.release_filter.set(release_label)
             self.refresh()
 
+    def open_catalog_corrections(self) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            messagebox.showerror(
+                "Catalog review unavailable",
+                "Open or create a SQLite working catalog to review existing metadata.",
+                parent=self.root,
+            )
+            return
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Review existing catalog metadata")
+        dialog.transient(self.root)
+        dialog.geometry("1050x620")
+        dialog.minsize(720, 420)
+        dialog.columnconfigure(0, weight=1)
+        dialog.rowconfigure(1, weight=1)
+        body = ttk.Frame(dialog, padding=12)
+        body.grid(row=0, column=0, rowspan=3, sticky="nsew")
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(2, weight=1)
+        ttk.Label(
+            body,
+            text=(
+                "Review exact folder/filename matches and folder-based source suggestions. "
+                "No description or source classification changes until you choose an action."
+            ),
+            wraplength=680, justify="left",
+        ).grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        filters = ttk.Frame(body)
+        filters.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        filters.columnconfigure(0, weight=1)
+        query = tk.StringVar()
+        query_entry = ttk.Entry(filters, textvariable=query)
+        query_entry.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        filter_kind = tk.StringVar(value="all")
+        ttk.Label(filters, text="Review:").grid(row=0, column=1, padx=(0, 4))
+        filter_picker = ttk.Combobox(
+            filters, textvariable=filter_kind, state="readonly",
+            values=("all", "description", "source"), width=18,
+        )
+        filter_picker.grid(row=0, column=2, padx=(0, 8))
+        tree_frame = ttk.Frame(body)
+        tree_frame.grid(row=2, column=0, sticky="nsew")
+        tree_frame.rowconfigure(0, weight=1)
+        tree_frame.columnconfigure(0, weight=1)
+        columns = (
+            "game", "file", "description", "source", "suggestion", "folder",
+        )
+        table = ttk.Treeview(
+            tree_frame, columns=columns, show="headings", selectmode="extended",
+            height=14,
+        )
+        headings = {
+            "game": ("Game / serial", 170),
+            "file": ("Filename", 190),
+            "description": ("Current description", 260),
+            "source": ("Current source", 105),
+            "suggestion": ("Folder suggestion", 130),
+            "folder": ("Catalog folder", 210),
+        }
+        for name, (heading, width) in headings.items():
+            table.heading(name, text=heading)
+            table.column(name, width=width, minwidth=80, stretch=name in ("description", "folder"))
+        vertical = ttk.Scrollbar(tree_frame, orient="vertical", command=table.yview)
+        horizontal = ttk.Scrollbar(tree_frame, orient="horizontal", command=table.xview)
+        table.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        table.grid(row=0, column=0, sticky="nsew")
+        vertical.grid(row=0, column=1, sticky="ns")
+        horizontal.grid(row=1, column=0, sticky="ew")
+        status = tk.StringVar(value="Loading review candidates…")
+        ttk.Label(body, textvariable=status, anchor="w", wraplength=680).grid(
+            row=3, column=0, sticky="ew", pady=(6, 4),
+        )
+        actions = ttk.Frame(body)
+        actions.grid(row=4, column=0, sticky="ew")
+        correction_actions = ttk.Frame(body)
+        correction_actions.grid(row=5, column=0, sticky="ew", pady=(5, 0))
+        current_rows: dict[str, dict[str, Any]] = {}
+        page = {"offset": 0, "total": 0}
+        page_size = 100
+
+        def load_page(*_args: Any) -> None:
+            current_rows.clear()
+            table.delete(*table.get_children())
+            try:
+                rows, total = database.catalog_correction_page(
+                    query=query.get(),
+                    correction_filter=filter_kind.get(),
+                    folder_rules=getattr(self, "_folder_classification_rules", ()),
+                    limit=page_size, offset=page["offset"],
+                )
+            except (sqlite3.DatabaseError, ValueError) as error:
+                status.set(f"Could not load review candidates: {error}")
+                return
+            page["total"] = total
+            if page["offset"] >= total and page["offset"] > 0:
+                page["offset"] = (
+                    ((total - 1) // page_size) * page_size if total else 0
+                )
+                return load_page()
+            for row in rows:
+                texture_id = str(row["id"])
+                current_rows[texture_id] = row
+                table.insert(
+                    "", "end", iid=texture_id,
+                    values=(
+                        f"{row['game']} · {row['game_serial']}",
+                        row["pcsx2_filename"],
+                        row["description"],
+                        row["source_kind"] or "Unknown",
+                        row["suggested_source_kind"].title()
+                        if row["suggested_source_kind"] else "—",
+                        row["folder"] or "(root)",
+                    ),
+                )
+            start = page["offset"] + 1 if total else 0
+            end = min(page["offset"] + len(rows), total)
+            status.set(
+                f"{total:,} candidates · showing {start:,}–{end:,}. "
+                "Generated-description matches are exact; source types are proposals."
+            )
+            previous.configure(state="normal" if page["offset"] else "disabled")
+            next_button.configure(
+                state="normal" if page["offset"] + len(rows) < total else "disabled"
+            )
+
+        def apply(decisions: list[dict[str, Any]], label: str) -> None:
+            if not decisions:
+                messagebox.showinfo(
+                    "Nothing to change", "Select applicable review rows first.",
+                    parent=dialog,
+                )
+                return
+            if not messagebox.askyesno(
+                "Confirm catalog correction",
+                f"Apply {label} to {len(decisions):,} selected record(s)? "
+                "Existing descriptions and image data will be preserved.",
+                parent=dialog,
+            ):
+                return
+            token = database.create_catalog_undo_capture()
+            try:
+                changed = database.apply_catalog_corrections(decisions)
+            except (ValueError, sqlite3.DatabaseError) as error:
+                database.discard_catalog_undo_capture(token)
+                messagebox.showerror("Correction not applied", str(error), parent=dialog)
+                load_page()
+                return
+            self._push_sqlite_catalog_capture(label, token)
+            self.refresh()
+            load_page()
+            status.set(f"Applied {label} to {changed:,} field(s). Use Edit → Undo to revert.")
+
+        def selected_rows() -> list[dict[str, Any]]:
+            return [
+                current_rows[item] for item in table.selection()
+                if item in current_rows
+            ]
+
+        def mark_generated() -> None:
+            rows = [row for row in selected_rows() if row["generated_description_match"]]
+            apply([
+                {
+                    "texture_id": row["id"],
+                    "mark_generated_description": True,
+                }
+                for row in rows
+            ], "mark generated descriptions as suggestions")
+
+        def apply_folder_suggestions() -> None:
+            rows = [
+                row for row in selected_rows()
+                if row["suggested_source_kind"]
+                and row["suggested_source_kind"] != row["source_kind"]
+            ]
+            apply([
+                {
+                    "texture_id": row["id"],
+                    "source_kind": row["suggested_source_kind"],
+                    "expected_source_kind": row["source_kind"] or "",
+                }
+                for row in rows
+            ], "apply folder-based source suggestions")
+
+        def set_source_kind() -> None:
+            rows = selected_rows()
+            if not rows:
+                messagebox.showinfo(
+                    "Select textures", "Select one or more rows first.", parent=dialog,
+                )
+                return
+            selected = simpledialog.askstring(
+                "Set source type",
+                "Enter dump, replacement, or unknown for the selected records:",
+                parent=dialog,
+            )
+            if selected is None:
+                return
+            normalized = selected.strip().casefold()
+            source_kind = {"unknown": ""}.get(normalized, normalized)
+            if source_kind not in ("", "dump", "replacement"):
+                messagebox.showerror(
+                    "Invalid source type",
+                    "Choose dump, replacement, or unknown.",
+                    parent=dialog,
+                )
+                return
+            apply([
+                {
+                    "texture_id": row["id"],
+                    "source_kind": source_kind,
+                    "expected_source_kind": row["source_kind"] or "",
+                }
+                for row in rows
+            ], f"set source type to {normalized or 'unknown'}")
+
+        def copy_review_row(event: Any) -> str:
+            item = table.identify_row(event.y)
+            column = table.identify_column(event.x)
+            if not item:
+                return "break"
+            table.selection_set(item)
+            values = table.item(item, "values")
+            menu = self.copy_menu
+            menu.delete(0, "end")
+            if column != "#0":
+                index = int(column[1:]) - 1
+                menu.add_command(
+                    label="Copy cell",
+                    command=lambda value=values[index]: self._copy_to_clipboard(value),
+                )
+            menu.add_command(
+                label="Copy row",
+                command=lambda row_values=values: self._copy_to_clipboard(
+                    "\t".join(str(value) for value in row_values)
+                ),
+            )
+            menu.tk_popup(event.x_root, event.y_root)
+            return "break"
+
+        previous = ttk.Button(
+            actions, text="← Previous", command=lambda: (
+                page.update(offset=max(0, page["offset"] - page_size)), load_page()
+            ),
+        )
+        previous.pack(side="left")
+        next_button = ttk.Button(
+            actions, text="Next →", command=lambda: (
+                page.update(offset=page["offset"] + page_size), load_page()
+            ),
+        )
+        next_button.pack(side="left", padx=(5, 10))
+        ttk.Button(actions, text="Close", command=dialog.destroy).pack(side="right")
+        ttk.Button(
+            correction_actions, text="Mark generated text as suggestion",
+            command=mark_generated,
+        ).pack(side="left", padx=(0, 4))
+        ttk.Button(
+            correction_actions, text="Use folder source",
+            command=apply_folder_suggestions,
+        ).pack(side="left", padx=4)
+        ttk.Button(
+            correction_actions, text="Set source…", command=set_source_kind,
+        ).pack(side="left", padx=4)
+        def reset_page_and_load(_event: Any = None) -> None:
+            page["offset"] = 0
+            load_page()
+
+        query_entry.bind("<Return>", reset_page_and_load)
+        filter_picker.bind("<<ComboboxSelected>>", reset_page_and_load)
+        table.bind("<Button-3>", copy_review_row)
+        table.bind("<Control-Button-1>", copy_review_row)
+        load_page()
+        query_entry.focus_set()
+        try:
+            dialog.grab_set()
+        except tk.TclError:
+            pass
+
     def open_unclassified(self, *, game_id: str | None = None) -> None:
         if self._active_sqlite_catalog() is None:
             return
@@ -11087,7 +11399,7 @@ class TextureDatabaseApp:
             profile.set("General-purpose export")
         load_page()
 
-    def generate_missing_fingerprints(self) -> None:
+    def generate_missing_fingerprints(self, *, automatic: bool = False) -> None:
         database = self._active_sqlite_catalog()
         if database is None:
             messagebox.showerror(
@@ -11105,17 +11417,29 @@ class TextureDatabaseApp:
             next(iter(selected_ids), next(iter(visible_ids), ""))
         ) if selected_ids or visible_ids else None
         dialog = tk.Toplevel(self.root)
-        dialog.title("Generate image fingerprints")
+        dialog.title(
+            "Background fingerprinting" if automatic else "Generate image fingerprints"
+        )
         dialog.transient(self.root)
-        dialog.resizable(False, False)
+        dialog.resizable(True, False)
+        dialog.minsize(560, 360)
         dialog.columnconfigure(0, weight=1)
         ttk.Label(
             dialog,
-            text="Generate versioned fingerprints from available local images.",
+            text=(
+                "A successful scan found new local image versions. Generate their "
+                "fingerprints in the background; canceling keeps completed work."
+                if automatic else
+                "Generate versioned fingerprints from available local images."
+            ),
             padding=(12, 12, 12, 6),
+            wraplength=520, justify="left",
         ).grid(row=0, column=0, sticky="w")
         scope = tk.StringVar(
-            value="selected" if selected_ids else "page" if visible_ids else "all"
+            value=(
+                "all" if automatic else
+                "selected" if selected_ids else "page" if visible_ids else "all"
+            )
         )
         choices = (
             ("selected", f"Selected textures ({len(selected_ids)})", bool(selected_ids)),
@@ -11127,7 +11451,7 @@ class TextureDatabaseApp:
         for index, (value, label, enabled) in enumerate(choices, start=1):
             control = ttk.Radiobutton(dialog, text=label, variable=scope, value=value)
             control.grid(row=index, column=0, sticky="w", padx=12, pady=2)
-            if not enabled:
+            if not enabled or automatic:
                 control.configure(state="disabled")
         game_serial = tk.StringVar(
             value=(selected_record or {}).get("game_serial", "")
@@ -11145,8 +11469,21 @@ class TextureDatabaseApp:
         folder_entry.grid(row=9, column=0, sticky="ew", padx=12)
         status = ttk.Label(dialog, text="Unchanged image fingerprints are skipped.")
         status.grid(row=10, column=0, sticky="w", padx=12, pady=(8, 4))
+        automatic_after_scan = self._fingerprint_auto_after_scan
+
+        def save_automatic_preference() -> None:
+            self._workspace_preferences["fingerprint_auto_after_scan"] = (
+                automatic_after_scan.get()
+            )
+            self._save_workspace_preferences()
+
+        ttk.Checkbutton(
+            dialog,
+            text="Automatically check and fingerprint images after successful scans",
+            variable=automatic_after_scan, command=save_automatic_preference,
+        ).grid(row=11, column=0, sticky="w", padx=12, pady=(0, 4))
         buttons = ttk.Frame(dialog, padding=12)
-        buttons.grid(row=11, column=0, sticky="e")
+        buttons.grid(row=12, column=0, sticky="e")
         progress_queue: queue.Queue[tuple[Any, ...]] = queue.Queue(maxsize=1)
         cancel_event = threading.Event()
         active = {"running": False}
@@ -11264,7 +11601,14 @@ class TextureDatabaseApp:
             side="left", padx=(8, 0)
         )
         dialog.bind("<Escape>", lambda _event: finish_dialog())
+        self._fingerprint_generation_dialog = dialog
+        dialog.bind("<Destroy>", lambda event: (
+            setattr(self, "_fingerprint_generation_dialog", None)
+            if event.widget is dialog else None
+        ), add="+")
         dialog.grab_set()
+        if automatic:
+            _schedule_owned_callback(dialog, 0, start_generation)
 
     def open_lod_review(self, texture_id: str | None = None) -> None:
         database = self._active_sqlite_catalog()
@@ -18871,6 +19215,23 @@ class TextureDatabaseApp:
         if hasattr(self, "scan_button"):
             self.scan_button.configure(state="normal")
 
+    def _maybe_start_automatic_fingerprinting(self) -> None:
+        if not getattr(self, "_workspace_preferences", {}).get(
+            "fingerprint_auto_after_scan", False,
+        ) or self._active_sqlite_catalog() is None:
+            return
+        current = getattr(self, "_fingerprint_generation_dialog", None)
+        if current is not None:
+            try:
+                if current.winfo_exists():
+                    return
+            except tk.TclError:
+                pass
+        _schedule_owned_callback(
+            self.root, 1200,
+            lambda: self.generate_missing_fingerprints(automatic=True),
+        )
+
     def _complete_scan_integration(
         self, result: Any, skipped: int, review_filename: str | None, *, quiet: bool = False,
     ) -> None:
@@ -18917,6 +19278,7 @@ class TextureDatabaseApp:
             _schedule_owned_callback(
                 self.root, 500, self._review_folder_classification_suggestions
             )
+            self._maybe_start_automatic_fingerprinting()
         if quiet and self._monitor_import_batch:
             self._monitor_counts["recognized"] += result.recognized
             self._monitor_counts["undocumented"] += result.imported
@@ -19103,6 +19465,7 @@ class TextureDatabaseApp:
                 parent=self.root,
             )
             self._review_folder_classification_suggestions()
+            self._maybe_start_automatic_fingerprinting()
             return
         before = self._catalog_snapshot()
         added = 0
@@ -19122,6 +19485,7 @@ class TextureDatabaseApp:
             parent=self.root,
         )
         self._review_folder_classification_suggestions()
+        self._maybe_start_automatic_fingerprinting()
 
     def _review_folder_classification_suggestions(self) -> None:
         suggestions = getattr(self, "_scan_folder_suggestions", ())

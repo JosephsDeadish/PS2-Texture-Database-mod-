@@ -23,7 +23,9 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-from game_identity import normalize_folder_component, suggest_semantic_folder_categories
+from game_identity import (
+    classify_folder, normalize_folder_component, suggest_semantic_folder_categories,
+)
 
 
 def _cancellable_fingerprint_search(function: Any) -> Any:
@@ -59,6 +61,25 @@ def _cancellable_fingerprint_search(function: Any) -> Any:
             ):
                 self.connection.execute(f"DROP TABLE IF EXISTS temp.{table}")
     return search
+
+
+def _generated_folder_description(folder: str, filename: str) -> str:
+    parts = [
+        part.replace("_", " ").replace("-", " ")
+        for part in re.split(r"[/\\]", str(folder))
+    ]
+    parts.append(Path(str(filename)).stem.replace("_", " ").replace("-", " "))
+    return " / ".join(part for part in parts if part and part != ".")
+
+
+def _suggest_catalog_source_kind(folder: str, rules_json: str = "[]") -> str:
+    try:
+        rules = json.loads(rules_json)
+    except (TypeError, ValueError):
+        rules = []
+    if not isinstance(rules, list):
+        rules = []
+    return classify_folder(str(folder), rules) or ""
 
 
 SCHEMA_VERSION = 15
@@ -575,6 +596,14 @@ class SQLiteCatalog:
         self.connection.row_factory = sqlite3.Row
         self.connection.create_function("catalog_path_key", 1, _path_key, deterministic=True)
         self.connection.create_function("catalog_file_available", 1, self._file_available)
+        self.connection.create_function(
+            "catalog_generated_description", 2, _generated_folder_description,
+            deterministic=True,
+        )
+        self.connection.create_function(
+            "catalog_suggest_source_kind", 2, _suggest_catalog_source_kind,
+            deterministic=True,
+        )
         self.connection.execute("PRAGMA foreign_keys = ON")
         self.connection.execute("PRAGMA busy_timeout = 5000")
         if self.filename != ":memory:":
@@ -603,6 +632,14 @@ class SQLiteCatalog:
         )
         instance.connection.create_function(
             "catalog_file_available", 1, cls._file_available,
+        )
+        instance.connection.create_function(
+            "catalog_generated_description", 2, _generated_folder_description,
+            deterministic=True,
+        )
+        instance.connection.create_function(
+            "catalog_suggest_source_kind", 2, _suggest_catalog_source_kind,
+            deterministic=True,
         )
         instance.connection.execute("PRAGMA busy_timeout = 5000")
         instance._enable_fts = True
@@ -7730,6 +7767,163 @@ class SQLiteCatalog:
                 (region_id,),
             )
         ]
+
+    def catalog_correction_page(
+        self,
+        *,
+        query: str = "",
+        correction_filter: str = "all",
+        folder_rules: Iterable[dict[str, str]] = (),
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Page legacy metadata/source corrections using exact local evidence."""
+        if not 1 <= limit <= 500 or offset < 0:
+            raise ValueError("Correction pages must be 1–500 rows with a non-negative offset.")
+        if correction_filter not in ("all", "description", "source"):
+            raise ValueError("Unknown catalog correction filter.")
+        rules = [
+            {"name": str(rule.get("name", "")), "source_kind": rule.get("source_kind")}
+            for rule in folder_rules
+            if isinstance(rule, dict) and rule.get("source_kind") in ("dump", "replacement")
+        ]
+        rules_json = _json(rules)
+        conditions = []
+        parameters: list[Any] = []
+        if correction_filter in ("all", "description"):
+            conditions.append(
+                """(COALESCE(json_extract(t.metadata_json,'$.description_origin'),'')
+                         !='folder_filename_suggestion'
+                   AND TRIM(t.description)!=''
+                   AND t.description=catalog_generated_description(
+                       t.folder,t.pcsx2_filename))"""
+            )
+        if correction_filter in ("all", "source"):
+            conditions.append(
+                """catalog_suggest_source_kind(t.folder,?)!=''
+                   AND t.source_kind!=catalog_suggest_source_kind(t.folder,?)"""
+            )
+            parameters.extend((rules_json, rules_json))
+        where = (
+            " WHERE (" + " OR ".join(f"({condition})" for condition in conditions) + ")"
+            if conditions else ""
+        )
+        search = str(query).strip()
+        if search:
+            where += (" AND " if where else " WHERE ") + (
+                "(g.title LIKE ? ESCAPE '\\' COLLATE NOCASE "
+                "OR g.disc_serial LIKE ? ESCAPE '\\' COLLATE NOCASE "
+                "OR t.pcsx2_filename LIKE ? ESCAPE '\\' COLLATE NOCASE "
+                "OR t.description LIKE ? ESCAPE '\\' COLLATE NOCASE "
+                "OR t.folder LIKE ? ESCAPE '\\' COLLATE NOCASE)"
+            )
+            escaped = (
+                search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            )
+            parameters.extend([f"%{escaped}%"] * 5)
+        from_sql = "FROM textures t JOIN games g ON g.id=t.game_id" + where
+        total = self.connection.execute(
+            f"SELECT COUNT(*) {from_sql}", parameters,
+        ).fetchone()[0]
+        rows = self.connection.execute(
+            f"""SELECT t.id,t.description,t.metadata_json,t.source_kind,t.folder,
+                       t.pcsx2_filename,g.title AS game,g.disc_serial AS game_serial,
+                       catalog_generated_description(
+                           t.folder,t.pcsx2_filename)=t.description
+                           AS generated_description_match,
+                       catalog_suggest_source_kind(t.folder,?) AS suggested_source_kind
+                {from_sql}
+                ORDER BY g.title COLLATE NOCASE,t.folder COLLATE NOCASE,
+                         t.pcsx2_filename COLLATE NOCASE,t.id
+                LIMIT ? OFFSET ?""",
+            [rules_json, *parameters, limit, offset],
+        ).fetchall()
+        result = []
+        for raw in rows:
+            row = dict(raw)
+            row["metadata"] = json.loads(row.pop("metadata_json") or "{}")
+            row["generated_description_match"] = bool(
+                row["generated_description_match"]
+            )
+            result.append(row)
+        return result, total
+
+    def apply_catalog_corrections(
+        self, decisions: Iterable[dict[str, Any]],
+    ) -> int:
+        """Apply only explicitly reviewed, stale-checked source/provenance choices."""
+        selected = list(decisions)
+        if len(selected) > 5000:
+            raise ValueError("Review at most 5,000 catalog corrections at a time.")
+        if any(not isinstance(item, dict) for item in selected):
+            raise ValueError("Each catalog correction must be an object.")
+        if len({str(item.get("texture_id", "")) for item in selected}) != len(selected):
+            raise ValueError("A texture may appear only once in a correction batch.")
+        changed = 0
+        with self.transaction() as connection:
+            for item in selected:
+                texture_id = str(item.get("texture_id") or "")
+                row = connection.execute(
+                    """SELECT id,description,metadata_json,source_kind,folder,
+                              pcsx2_filename,local_path_key
+                       FROM textures WHERE id=?""",
+                    (texture_id,),
+                ).fetchone()
+                if row is None:
+                    raise ValueError("A reviewed texture no longer exists; refresh the review.")
+                mark_suggestion = item.get("mark_generated_description", False)
+                if type(mark_suggestion) is not bool:
+                    raise ValueError("Generated-description review must be explicit.")
+                source_kind = item.get("source_kind")
+                if source_kind not in (None, "", "dump", "replacement"):
+                    raise ValueError("Source type must be dump, replacement, unknown, or unchanged.")
+                metadata = json.loads(row["metadata_json"] or "{}")
+                if mark_suggestion:
+                    if (
+                        row["description"] != _generated_folder_description(
+                            row["folder"], row["pcsx2_filename"],
+                        )
+                        or metadata.get("description_origin")
+                        not in (None, "", "folder_filename_suggestion")
+                    ):
+                        raise ValueError(
+                            "The description is not an unmarked generated suggestion; refresh review."
+                        )
+                    if metadata.get("description_origin") != "folder_filename_suggestion":
+                        metadata["description_origin"] = "folder_filename_suggestion"
+                        connection.execute(
+                            "UPDATE textures SET metadata_json=? WHERE id=?",
+                            (_json(metadata), texture_id),
+                        )
+                        changed += 1
+                if source_kind is not None:
+                    expected = item.get("expected_source_kind")
+                    current = row["source_kind"] or ""
+                    if expected not in ("", "dump", "replacement") or current != expected:
+                        raise ValueError(
+                            "The source type changed since review; refresh before applying."
+                        )
+                    if current != source_kind:
+                        classification = {
+                            "dump": "original",
+                            "replacement": "replacement",
+                            "": "unknown",
+                        }[source_kind]
+                        connection.execute(
+                            "UPDATE textures SET source_kind=? WHERE id=?",
+                            (source_kind, texture_id),
+                        )
+                        connection.execute(
+                            """UPDATE texture_file_versions
+                               SET source_kind=?,classification=?
+                               WHERE texture_id=? AND local_path_key=?""",
+                            (
+                                source_kind, classification, texture_id,
+                                row["local_path_key"],
+                            ),
+                        )
+                        changed += 1
+        return changed
 
     @staticmethod
     def _insert_atlas_region_fingerprint(
