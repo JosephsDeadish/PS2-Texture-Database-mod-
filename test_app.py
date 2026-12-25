@@ -3982,6 +3982,17 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.window.open_game_library()
         self._pump_until(lambda: len(self.window._game_library_rows) == 1)
         self.assertEqual(self.window.workspace_title.get(), "Game library")
+        self.root.update_idletasks()
+        for button, label in (
+            (self.window._download_missing_game_covers_button, "Download missing covers…"),
+            (self.window._download_selected_game_covers_button, "Download selected covers…"),
+        ):
+            self.assertEqual(button.cget("text"), label)
+            self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth())
+            self.assertLessEqual(
+                button.winfo_rootx() + button.winfo_width(),
+                self.root.winfo_rootx() + self.root.winfo_width(),
+            )
         self.assertEqual(
             self.window._workspace_nav_buttons["Games"].cget("style"),
             "NavActive.TButton",

@@ -4616,14 +4616,16 @@ class TextureDatabaseApp:
             game_library_actions, text="Refresh covers",
             command=self._refresh_game_library_artwork,
         ).pack(side="right", padx=(4, 0))
-        ttk.Button(
-            game_library_actions, text="Download missing…",
+        self._download_missing_game_covers_button = ttk.Button(
+            game_library_actions, text="Download missing covers…",
             command=self._download_missing_game_covers,
-        ).pack(side="right", padx=(4, 0))
-        ttk.Button(
-            game_library_actions, text="Download selected…",
+        )
+        self._download_missing_game_covers_button.pack(side="right", padx=(4, 0))
+        self._download_selected_game_covers_button = ttk.Button(
+            game_library_actions, text="Download selected covers…",
             command=self._download_selected_library_covers,
-        ).pack(side="right", padx=(4, 0))
+        )
+        self._download_selected_game_covers_button.pack(side="right", padx=(4, 0))
         self._game_library_canvas = tk.Canvas(
             self._game_library_frame, highlightthickness=0, borderwidth=0,
         )
