@@ -2308,6 +2308,8 @@ class SQLiteCatalog:
         title = record["game"].strip()
         if not title or title.casefold() == "unassigned":
             return False
+        if title.casefold() == str(game["title"] or "").strip().casefold():
+            return False
         if re.sub(r"[\s_.-]", "", title).upper() == re.sub(
             r"[\s_.-]", "", game["disc_serial"]
         ).upper():

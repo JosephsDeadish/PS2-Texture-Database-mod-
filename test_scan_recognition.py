@@ -2,6 +2,7 @@ import unittest
 from pathlib import Path
 import tempfile
 import threading
+from unittest.mock import patch
 
 from database import ScanCancelled, SQLiteCatalog
 
@@ -35,6 +36,22 @@ class SQLiteScanRecognitionTests(unittest.TestCase):
         }
         record.update(overrides)
         return record
+
+    def test_existing_game_title_does_not_load_serial_database_for_conflict_check(self):
+        game = {
+            "id": "game-id",
+            "title": "Example Game",
+            "disc_serial": "SLUS-12345",
+        }
+        with patch(
+            "game_identity.known_title",
+            side_effect=AssertionError("matching catalog title needs no serial lookup"),
+        ):
+            self.assertFalse(
+                self.catalog._scan_game_title_conflicts(
+                    self.record(game=" Example Game "), game
+                )
+            )
 
     def test_exact_identity_repairs_only_missing_path_and_is_undoable(self):
         existing = self.record(
