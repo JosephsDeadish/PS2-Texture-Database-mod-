@@ -16438,7 +16438,7 @@ class TextureDatabaseApp:
             window.update_idletasks()
             screen_width = max(1, int(window.winfo_screenwidth()))
             screen_height = max(1, int(window.winfo_screenheight()))
-            frame_safety = 16
+            frame_safety = 32
             width = min(
                 max(1, screen_width - frame_safety),
                 max(int(window.winfo_width()), int(window.winfo_reqwidth())),

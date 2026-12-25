@@ -873,7 +873,7 @@ class SemanticFolderReviewTests(unittest.TestCase):
         self.assertGreater(sum(bool(items) for items in compact_positions), 2)
 
         root.geometry("900x300")
-        root.update_idletasks()
+        root.update()
         positions = [
             child.grid_info()
             for child in toolbar.winfo_children()
@@ -881,7 +881,6 @@ class SemanticFolderReviewTests(unittest.TestCase):
         self.assertEqual({position["row"] for position in positions}, {0})
         self.assertEqual(len(positions), 5)
         self.assertEqual({position["column"] for position in positions}, set(range(5)))
-        root.update()
         self.assertEqual(len(toolbar.winfo_children()), 5)
 
     @unittest.skipIf(tk is None, "Tk is unavailable")

@@ -83,9 +83,13 @@ separately.
   head and hair remain distinct. Semantic decisions, including rejection, use
   catalog undo/redo. These are confirmed only after explicit review; real-tree
   naming accuracy remains unvalidated.
-- Workflow 51847730273's path-flavor, toolbar reflow, and oversized-dialog
-  failures have targeted fixes. Native Windows verification remains pending;
-  no new Windows build was requested.
+- Workflow 51847730273 reported three Windows failures: POSIX paths were
+  interpreted with Windows separators, the toolbar test checked before native
+  resize events were processed, and a dialog exceeded screen bounds by 8 px.
+  The path helper now selects pure path flavors, the toolbar regression pumps
+  the event loop without weakening its assertions, and dialog placement
+  reserves additional space for Windows frame borders. Focused Linux/Xvfb and
+  path regressions pass; a native Windows rerun is required to verify them.
 - Similarity review filters near-uniform alpha patterns and fingerprint reads
   reject files changed during the read. Legacy fingerprints without pixel
   counts and new fingerprints now classify uniform alpha evidence consistently;
@@ -571,7 +575,11 @@ separately.
   batch-edit persistence, and screenshots at 1280×720 and 1920×1080 in light
   and dark themes. The populated journey also passes on native Windows;
   Windows screenshot review and 100%, 125%, and 150% display scaling remain
-  unvalidated.
+  unvalidated. Encyclopedia search can now switch to a lazy, expandable entity
+  hierarchy: SQLite child counts and bounded pages follow only relationships
+  marked hierarchical, while preserving search and game/release/category scope.
+  The hierarchy starts from the current entity-search results; a complete
+  game/release/category tree and in-place evidence/review panels remain open.
 - UI layout, light/dark themes, and saved preferences are implemented.
   Populated screens were reviewed at 1280×720 and 1920×1080 using Linux/Xvfb.
   Navigation, selection, bulk-edit, and inspector-gesture guidance was added.
