@@ -522,6 +522,8 @@ class EncyclopediaMergeDialogTests(unittest.TestCase):
                         "incoming": ("type-place", "Second field review", "Incoming", "suggested", "{}"),
                     },
                 ],
+                "different_count": 2,
+                "ambiguous_count": 2,
                 "ambiguous": [
                     {
                         "incoming_id": "incoming-keep",
@@ -567,9 +569,32 @@ class EncyclopediaMergeDialogTests(unittest.TestCase):
                     widget.cget("text"): widget
                     for widget in descendants(dialog) if isinstance(widget, ttk.Button)
                 }
+                comparison_tables = [
+                    widget for widget in descendants(dialog)
+                    if isinstance(widget, ttk.Treeview)
+                    and widget is not tree
+                ]
+                self.assertEqual(len(comparison_tables), 1)
+                field_table = comparison_tables[0]
+                advanced_toggle = next(
+                    widget for widget in descendants(dialog)
+                    if isinstance(widget, ttk.Checkbutton)
+                    and widget.cget("text") == "Show internal identifiers"
+                )
+                self.assertFalse(advanced_toggle.instate(["selected"]))
+                review_status = next(
+                    widget for widget in descendants(dialog)
+                    if isinstance(widget, ttk.Label)
+                    and widget.cget("textvariable")
+                    and "conflicts ·" in root.getvar(widget.cget("textvariable"))
+                )
+                review_text = root.getvar(review_status.cget("textvariable"))
+                self.assertIn("4 conflicts", review_text)
+                self.assertIn("2 field differences", review_text)
+                self.assertIn("2 ambiguous", review_text)
 
                 for item_id, expected in (
-                    ("entity-2", ("existing-keep", None)),
+                    ("entity-2", ("Keep existing:", None)),
                     ("entity-3", (None, "Keep both: add incoming separately")),
                 ):
                     tree.selection_set(item_id)
@@ -580,8 +605,7 @@ class EncyclopediaMergeDialogTests(unittest.TestCase):
                             value for value in choices
                             if (
                                 expected[0] is not None
-                                and "Keep existing" in value
-                                and expected[0] in value
+                                and value.startswith(expected[0])
                             ) or (
                                 expected[1] is not None
                                 and value.startswith(expected[1])
@@ -595,8 +619,29 @@ class EncyclopediaMergeDialogTests(unittest.TestCase):
                         )
                     chooser.set(expected_choice)
                     buttons["Apply choice to selected entity"].invoke()
+                advanced_toggle.invoke()
+                root.update()
+                advanced_frame = next(
+                    widget for widget in descendants(dialog)
+                    if isinstance(widget, ttk.LabelFrame)
+                    and widget.cget("text") == "Advanced identifiers"
+                )
+                advanced_details = next(
+                    widget for widget in descendants(advanced_frame)
+                    if isinstance(widget, ttk.Label)
+                )
+                advanced_text = root.getvar(advanced_details.cget("textvariable"))
+                self.assertIn("incoming-add", advanced_text)
+                advanced_toggle.invoke()
                 tree.selection_set("entity-0", "entity-1")
                 root.update()
+                compared_fields = [
+                    field_table.item(item_id, "values")
+                    for item_id in field_table.get_children()
+                ]
+                self.assertTrue(
+                    any(values and values[0] == "Description" for values in compared_fields)
+                )
                 fields = [
                     widget for widget in descendants(dialog)
                     if isinstance(widget, ttk.Combobox)
@@ -869,7 +914,7 @@ class EncyclopediaMergeGuiEndToEndTests(unittest.TestCase):
         root.after(10, drive_merge_dialogs)
         with (
             patch.object(app.filedialog, "askopenfilename", return_value=str(self.source_path)),
-            patch.object(app.messagebox, "askyesno", return_value=True),
+            patch.object(app.messagebox, "askyesno", return_value=True) as confirm_merge,
             patch.object(app.messagebox, "showinfo") as showinfo,
             patch.object(app.messagebox, "showerror") as showerror,
             patch.object(app.messagebox, "showwarning") as showwarning,
@@ -878,6 +923,14 @@ class EncyclopediaMergeGuiEndToEndTests(unittest.TestCase):
             window._merge_sqlite_database()
 
         self.assertEqual(callback_errors, [])
+        confirmation_messages = [
+            call.args[1] for call in confirm_merge.call_args_list
+            if call.args and call.args[0] == "Confirm reviewed merge"
+        ]
+        self.assertEqual(len(confirmation_messages), 1)
+        self.assertIn("Texture conflicts:", confirmation_messages[0])
+        self.assertIn("Entity conflicts:", confirmation_messages[0])
+        self.assertEqual(confirmation_messages[0].count("unresolved"), 2)
         showerror.assert_not_called()
         showwarning.assert_not_called()
         self.assertEqual(dialog_steps, ["comparison", "resolution"])

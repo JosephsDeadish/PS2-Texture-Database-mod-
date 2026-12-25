@@ -17153,6 +17153,55 @@ class TextureDatabaseApp:
                     if not encyclopedia.get("has_more_conflicts"):
                         break
                     detail_offset += 50
+                texture_action_counts = {
+                    action: sum(
+                        choice.get("action") == action
+                        for choice in choices.values()
+                    )
+                    for action in ("update", "skip")
+                }
+                entity_action_counts = {
+                    action: sum(
+                        choice.get("action") == action
+                        for choice in entity_choices.values()
+                    )
+                    for action in ("keep", "update", "add", "skip")
+                }
+                encyclopedia_counts = comparison.get("encyclopedia") or {}
+                texture_conflict_total = (
+                    comparison.get("different_count", 0)
+                    + comparison.get("ambiguous_count", 0)
+                )
+                entity_conflict_total = (
+                    encyclopedia_counts.get("different_count", 0)
+                    + encyclopedia_counts.get("ambiguous_count", 0)
+                )
+                unresolved_texture_conflicts = max(
+                    0, texture_conflict_total - len(choices),
+                )
+                unresolved_entity_conflicts = max(
+                    0, entity_conflict_total - len(entity_choices),
+                )
+                if not messagebox.askyesno(
+                    "Confirm reviewed merge",
+                    f"Incoming additions: {comparison.get('new_count', 0)} textures · "
+                    f"{encyclopedia_counts.get('new_count', 0)} entities\n"
+                    f"Texture conflicts: {len(choices)} resolved · "
+                    f"{unresolved_texture_conflicts} unresolved "
+                    f"({texture_action_counts['update']} update · "
+                    f"{texture_action_counts['skip']} skip)\n"
+                    f"Entity conflicts: {len(entity_choices)} resolved · "
+                    f"{unresolved_entity_conflicts} unresolved "
+                    f"({entity_action_counts['keep']} keep existing · "
+                    f"{entity_action_counts['update']} update fields · "
+                    f"{entity_action_counts['add']} keep both · "
+                    f"{entity_action_counts['skip']} skip)\n"
+                    "\n"
+                    "Apply these choices? The source stays unchanged and a recoverable "
+                    "catalog backup is created before applying the merge.",
+                    parent=self.root,
+                ):
+                    return
                 merge_counts, backup = self._merge_sqlite_import(
                     imported, choices, entity_choices
                 )
@@ -17343,10 +17392,10 @@ class TextureDatabaseApp:
 
         def candidate_label(candidate_id: str) -> str:
             if database is None:
-                return f"Existing entity (id: {candidate_id})"
+                return "Existing entity unavailable"
             entity = database.get_entity(candidate_id, include_relationships=False)
             if entity is None:
-                return f"Existing entity (id: {candidate_id})"
+                return "Existing entity unavailable"
             name = entity.get("name") or "Unnamed entity"
             entity_type = entity.get("entity_type") or "Other"
             games = entity.get("games") or []
@@ -17358,7 +17407,7 @@ class TextureDatabaseApp:
                     f"{title} [{serial}]" if title and serial else title or serial
                 )
             context = f" · {', '.join(game_labels)}" if game_labels else ""
-            return f"{name} · {entity_type}{context} (id: {candidate_id})"
+            return f"{name} · {entity_type}{context}"
 
         yield "Encyclopedia entities:"
         yield (
@@ -17459,6 +17508,21 @@ class TextureDatabaseApp:
             justify="left",
         ).pack(fill="x", pady=(0, 8))
 
+        status_var = tk.StringVar(value="")
+        review_controls = ttk.Frame(frame)
+        review_controls.pack(fill="x", pady=(0, 5))
+        ttk.Label(review_controls, textvariable=status_var).pack(side="left")
+        filter_var = tk.StringVar(value="All conflicts")
+        filter_picker = ttk.Combobox(
+            review_controls, textvariable=filter_var, state="readonly",
+            values=(
+                "All conflicts", "Needs decision", "Resolved",
+                "Field differences", "Ambiguous matches",
+            ),
+            width=20,
+        )
+        filter_picker.pack(side="right")
+        ttk.Label(review_controls, text="Show").pack(side="right", padx=(0, 5))
         columns = ("entity", "match", "decision")
         tree = ttk.Treeview(frame, columns=columns, show="headings", selectmode="extended")
         for column, heading, width in (
@@ -17472,14 +17536,42 @@ class TextureDatabaseApp:
         tree_scroll = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
         tree.configure(yscrollcommand=tree_scroll.set)
         tree_scroll.place(in_=tree, relx=1.0, rely=0, relheight=1.0, anchor="ne")
-        details_frame = ttk.Frame(frame)
-        details_frame.pack(fill="x", pady=(8, 0))
-        details = tk.Text(details_frame, height=9, wrap="word", undo=False)
-        details_scroll = ttk.Scrollbar(details_frame, orient="vertical", command=details.yview)
-        details.configure(yscrollcommand=details_scroll.set)
-        details.pack(side="left", fill="both", expand=True)
-        details_scroll.pack(side="right", fill="y")
-        details.configure(state="disabled")
+        details_frame = ttk.LabelFrame(frame, text="Field comparison")
+        details_frame.pack(fill="x", pady=(6, 0))
+        field_comparison = ttk.Treeview(
+            details_frame, columns=("field", "existing", "incoming"),
+            show="headings", height=4,
+        )
+        for column, heading, width in (
+            ("field", "Field", 150), ("existing", "Existing", 380),
+            ("incoming", "Incoming", 380),
+        ):
+            field_comparison.heading(column, text=heading)
+            field_comparison.column(
+                column, width=width, stretch=column != "field",
+            )
+        field_comparison.pack(fill="x", expand=True)
+        detail_note = tk.StringVar(value="Select a conflict to compare its values.")
+        ttk.Label(
+            details_frame, textvariable=detail_note, wraplength=960,
+        ).pack(fill="x", anchor="w", padx=4, pady=(2, 4))
+        advanced_visible = tk.BooleanVar(value=False)
+        advanced = ttk.LabelFrame(frame, text="Advanced identifiers")
+        advanced_values = tk.StringVar(value="")
+
+        def toggle_advanced() -> None:
+            if advanced_visible.get():
+                advanced.pack(fill="x", pady=(4, 0))
+            else:
+                advanced.pack_forget()
+
+        ttk.Checkbutton(
+            frame, text="Show internal identifiers",
+            variable=advanced_visible, command=toggle_advanced,
+        ).pack(anchor="w", pady=(3, 0))
+        ttk.Label(
+            advanced, textvariable=advanced_values, wraplength=960,
+        ).pack(fill="x", padx=5, pady=4)
         field_frame = ttk.Frame(frame)
         field_frame.pack(fill="x", pady=(6, 0))
         field_name = tk.StringVar()
@@ -17552,9 +17644,7 @@ class TextureDatabaseApp:
                 if not candidate_id:
                     continue
                 existing_label = candidate_label(candidate_id)
-                options[
-                    f"Keep existing: {existing_label} (skip incoming fields)"
-                ] = {
+                options[f"Keep existing: {existing_label}"] = {
                     "action": "keep", "target_id": candidate_id,
                 }
             options["Skip incoming entity and its links"] = {"action": "skip"}
@@ -17591,46 +17681,63 @@ class TextureDatabaseApp:
         def render_details(item_id: str) -> None:
             entry, kind = by_row[item_id]
             incoming_fields = tuple(entry.get("incoming", ()) or ())
-            lines = [
-                f"Incoming entity: {entry.get('name') or (incoming_fields[1] if len(incoming_fields) > 1 else '(unnamed)')}",
-                f"Incoming entity id (for disambiguation): {entry.get('incoming_id', '')}",
-                f"Comparison: {kind}",
+            field_comparison.delete(*field_comparison.get_children())
+            advanced_lines = [
+                f"Incoming entity ID: {entry.get('incoming_id', '')}",
             ]
             if kind == "difference":
                 current = tuple(entry.get("current", ()) or ())
                 incoming = incoming_fields
                 fields = (
-                    "type_id", "name", "description", "confirmation_status",
-                    "metadata_json",
+                    ("entity_type_id", "Entity type"),
+                    ("name", "Name"),
+                    ("description", "Description"),
+                    ("confirmation_status", "Review status"),
+                    ("metadata_json", "Metadata"),
                 )
-                lines.append(f"Existing entity ID: {entry.get('current_id', '')}")
-                for position, field in enumerate(fields):
+                advanced_lines.append(
+                    f"Existing entity ID: {entry.get('current_id', '')}"
+                )
+                detail_note.set(
+                    "This is an identity match with differing fields. Choose each incoming "
+                    "field deliberately; adding a duplicate is not safe."
+                )
+                for position, (field, label) in enumerate(fields):
                     current_value = current[position] if len(current) > position else None
                     incoming_value = incoming[position] if len(incoming) > position else None
-                    lines.append(
-                        f"{field}: current={json.dumps(current_value, ensure_ascii=False)} "
-                        f"· incoming={json.dumps(incoming_value, ensure_ascii=False)}"
+                    if field == "entity_type_id":
+                        current_value = type_names.get(current_value, "Other")
+                        incoming_value = type_names.get(incoming_value, "Other")
+                    field_comparison.insert(
+                        "", "end", values=(
+                            label,
+                            json.dumps(current_value, ensure_ascii=False)[:500],
+                            json.dumps(incoming_value, ensure_ascii=False)[:500],
+                        ),
                     )
-                lines.append(
-                    "This match uses the same entity ID; add separately is unsafe."
-                )
             else:
                 candidates = entry.get("candidate_ids") or []
-                lines.append(
-                    "Existing candidates: " + (
+                advanced_lines.extend(
+                    f"Existing candidate {index + 1} ID: {candidate_id}"
+                    for index, candidate_id in enumerate(candidates)
+                )
+                incoming_name = entry.get("name") or "(unnamed entity)"
+                incoming_type = type_names.get(entry.get("entity_type_id"), "Other")
+                field_comparison.insert(
+                    "", "end", values=(
+                        "Incoming entity", "No exact match",
+                        f"{incoming_name} · {incoming_type}",
+                    ),
+                )
+                detail_note.set(
+                    "Possible existing matches: " + (
                         "; ".join(candidate_label(str(item)) for item in candidates)
                         if candidates else "none"
                     )
+                    + ". Keep existing maps incoming links to a candidate; Keep both adds a "
+                    "separate entity only when its source identifier is free."
                 )
-                lines.append(
-                    "Keep existing to skip incoming field changes and map incoming links to "
-                    "one candidate. Keep both preserves incoming fields as a separate entity "
-                    "when the source ID is free."
-                )
-            details.configure(state="normal")
-            details.delete("1.0", "end")
-            details.insert("1.0", "\n".join(lines))
-            details.configure(state="disabled")
+            advanced_values.set("\n".join(advanced_lines))
             fields = (
                 ("entity_type_id", "name", "description", "confirmation_status",
                  "metadata_json")
@@ -17688,6 +17795,7 @@ class TextureDatabaseApp:
                 incoming_id = str(entry.get("incoming_id") or "")
                 field_resolutions.setdefault(incoming_id, {})[name] = resolution
                 decision_by_id.pop(incoming_id, None)
+            update_review_counts()
 
         ttk.Button(
             field_frame, text="Set field resolution", command=remember_field_resolution,
@@ -17708,10 +17816,48 @@ class TextureDatabaseApp:
         next_page = ttk.Button(navigation, text="Next →")
         next_page.pack(side="left")
 
+        def filtered_rows() -> list[tuple[str, tuple[dict[str, Any], str]]]:
+            selected_filter = filter_var.get()
+            rows = list(by_row.items())
+            if selected_filter == "Needs decision":
+                return [
+                    item for item in rows
+                    if str(item[1][0].get("incoming_id") or "")
+                    not in decision_by_id
+                ]
+            if selected_filter == "Resolved":
+                return [
+                    item for item in rows
+                    if str(item[1][0].get("incoming_id") or "")
+                    in decision_by_id
+                ]
+            if selected_filter == "Field differences":
+                return [item for item in rows if item[1][1] == "difference"]
+            if selected_filter == "Ambiguous matches":
+                return [item for item in rows if item[1][1] == "ambiguous"]
+            return rows
+
+        def update_review_counts() -> None:
+            resolved = sum(
+                str(entry.get("incoming_id") or "") in decision_by_id
+                for entry, _kind in conflicts
+            )
+            unresolved = len(conflicts) - resolved
+            status_var.set(
+                f"{len(conflicts)} conflicts · {resolved} resolved · "
+                f"{unresolved} unresolved · {len(differences)} field differences · "
+                f"{len(ambiguous)} ambiguous"
+            )
+
         def populate_page() -> None:
+            nonlocal current_page
             tree.delete(*tree.get_children())
+            rows = filtered_rows()
+            current_page = min(
+                current_page, max(0, (len(rows) - 1) // page_size),
+            )
             start = current_page * page_size
-            visible_rows = list(by_row.items())[start:start + page_size]
+            visible_rows = rows[start:start + page_size]
             for item_id, (_entry, _kind) in visible_rows:
                 label, existing = row_values[item_id]
                 incoming_id = str(_entry.get("incoming_id") or "")
@@ -17728,17 +17874,24 @@ class TextureDatabaseApp:
                     values=(label, existing, display_decision),
                 )
             end = min(start + len(visible_rows), len(by_row))
-            page_status.set(f"Entities {start + 1}–{end} of {len(by_row)}")
+            page_status.set(
+                f"Conflicts {start + 1}–{min(start + len(visible_rows), len(rows))} "
+                f"of {len(rows)} shown ({len(by_row)} total)"
+            )
+            update_review_counts()
             previous_page.configure(
                 command=show_previous_page, state="normal" if current_page else "disabled"
             )
             next_page.configure(
                 command=show_next_page,
-                state="normal" if end < len(by_row) else "disabled",
+                state="normal" if end < len(rows) else "disabled",
             )
             if visible_rows:
                 tree.selection_set(visible_rows[0][0])
                 render_details(visible_rows[0][0])
+            else:
+                field_comparison.delete(*field_comparison.get_children())
+                detail_note.set("No conflicts match this filter.")
 
         def show_previous_page() -> None:
             nonlocal current_page
@@ -17748,9 +17901,16 @@ class TextureDatabaseApp:
 
         def show_next_page() -> None:
             nonlocal current_page
-            if (current_page + 1) * page_size < len(by_row):
+            if (current_page + 1) * page_size < len(filtered_rows()):
                 current_page += 1
                 populate_page()
+
+        def filter_changed(_event: Any = None) -> None:
+            nonlocal current_page
+            current_page = 0
+            populate_page()
+
+        filter_picker.bind("<<ComboboxSelected>>", filter_changed)
 
         def apply_decision() -> None:
             selected = tree.selection()
@@ -17777,10 +17937,59 @@ class TextureDatabaseApp:
             values = list(tree.item(item_id, "values"))
             values[2] = visible_choice
             tree.item(item_id, values=values)
+            update_review_counts()
 
         ttk.Button(frame, text="Apply choice to selected entity", command=apply_decision).pack(
             anchor="w", pady=(0, 8)
         )
+        bulk_row = ttk.Frame(frame)
+        bulk_row.pack(fill="x", pady=(0, 5))
+
+        def apply_bulk_entity_decision(action: str) -> None:
+            selected = tree.selection()
+            if not selected:
+                return
+            if action == "keep" and any(
+                len(entry.get("candidate_ids") or (
+                    [entry["current_id"]] if entry.get("current_id") else []
+                )) != 1
+                for entry, _kind in (by_row[item_id] for item_id in selected)
+            ):
+                messagebox.showinfo(
+                    "Cannot bulk keep existing",
+                    "Bulk Keep Existing requires exactly one existing candidate per "
+                    "selected entity. Resolve ambiguous candidates individually.",
+                    parent=window,
+                )
+                return
+            for item_id in selected:
+                entry, _kind = by_row[item_id]
+                incoming_id = str(entry.get("incoming_id") or "")
+                candidates = entry.get("candidate_ids") or (
+                    [entry["current_id"]] if entry.get("current_id") else []
+                )
+                if action == "keep":
+                    decision_by_id[incoming_id] = {
+                        "action": "keep", "target_id": candidates[0],
+                    }
+                    display = "Keep existing"
+                else:
+                    decision_by_id[incoming_id] = {"action": "skip"}
+                    display = "Skip incoming entity and its links"
+                values = list(tree.item(item_id, "values"))
+                values[2] = display
+                tree.item(item_id, values=values)
+            update_review_counts()
+
+        ttk.Label(bulk_row, text="Selected entities:").pack(side="left")
+        ttk.Button(
+            bulk_row, text="Keep existing",
+            command=lambda: apply_bulk_entity_decision("keep"),
+        ).pack(side="left", padx=(5, 0))
+        ttk.Button(
+            bulk_row, text="Skip incoming",
+            command=lambda: apply_bulk_entity_decision("skip"),
+        ).pack(side="left", padx=(5, 0))
         populate_page()
 
         result_value: list[dict[str, dict[str, Any]] | None] = [None]
