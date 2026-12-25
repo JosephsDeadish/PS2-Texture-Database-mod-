@@ -124,6 +124,10 @@ def fingerprint_bytes(data: bytes) -> dict[str, Any]:
             black = Image.new("RGBA", rgba.size, (0, 0, 0, 255))
             composited = Image.alpha_composite(black, rgba).convert("L")
             perceptual = _dct_hash(composited)
+            normalized_rgb = Image.alpha_composite(black, rgba).convert("RGB")
+            normalized_samples = normalized_rgb.resize(
+                (16, 16), Image.Resampling.LANCZOS,
+            ).tobytes().hex()
             alpha_perceptual = _hash_alpha_image(alpha)
             characteristics = {
                 "alpha_min": int(alpha_min),
@@ -133,8 +137,12 @@ def fingerprint_bytes(data: bytes) -> dict[str, Any]:
                 "opaque_pixels": opaque,
                 "alpha_phash64": alpha_perceptual,
                 "color_histogram_16": color_histogram,
+                "normalized_rgb_16": normalized_samples,
                 "normalization": "exif-transpose;frame-0;RGBA;ignore-ICC",
             }
+            normalized_rgb.close()
+            composited.close()
+            black.close()
     except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as error:
         if isinstance(error, ValueError) and str(error).startswith(
             ("The image exceeds", "The oriented image exceeds")

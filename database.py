@@ -13,6 +13,7 @@ import posixpath
 import re
 import sqlite3
 import shutil
+import math
 import os
 import tempfile
 import time
@@ -3892,7 +3893,10 @@ class SQLiteCatalog:
                     f"""SELECT fv.id,fv.texture_id,fv.local_path,fv.file_sha256,
                                fv.source_kind,fv.classification,fv.width,fv.height,
                                fv.file_size,fv.file_mtime_ns,fv.file_ctime_ns,fv.file_inode,
-                               (SELECT COUNT(DISTINCT f.algorithm)
+                               (SELECT COUNT(DISTINCT CASE
+                                   WHEN f.algorithm!='phash64'
+                                     OR instr(f.characteristics_json,'\"normalized_rgb_16\"')>0
+                                   THEN f.algorithm END)
                                 FROM image_fingerprints f
                                 WHERE f.file_version_id=fv.id AND f.algorithm_version=1
                                   AND f.source_file_sha256=fv.file_sha256)
@@ -3972,7 +3976,16 @@ class SQLiteCatalog:
                             item["source_file_sha256"] = fingerprints["source_file_sha256"]
                             item["width"] = fingerprints["width"]
                             item["height"] = fingerprints["height"]
-                            item["characteristics"] = fingerprints["characteristics"]
+                            item["characteristics"] = (
+                                fingerprints["characteristics"]
+                                if item["algorithm"] == "phash64"
+                                else {
+                                    key: value for key, value in fingerprints["characteristics"].items()
+                                    if key not in (
+                                        "color_histogram_16", "normalized_rgb_16",
+                                    )
+                                }
+                            )
                         file_values = {
                             "file_sha256": fingerprints["source_file_sha256"],
                             "decoded_pixel_hash": next(
@@ -4256,6 +4269,7 @@ class SQLiteCatalog:
         *,
         max_hamming: int = 14,
         game_serial: str = "",
+        game_id: str = "",
         region: str = "",
         revision: str = "",
         image_role: str = "any",
@@ -4292,7 +4306,7 @@ class SQLiteCatalog:
             query_by_algorithm.setdefault(item["algorithm"], []).append(item)
         cache_key = self._fingerprint_cache_key("textures", query_items, {
             "max_hamming": max_hamming, "game_serial": game_serial,
-            "region": region, "revision": revision, "image_role": image_role,
+            "game_id": game_id, "region": region, "revision": revision, "image_role": image_role,
             "exclude_texture_id": exclude_texture_id,
         })
         _cache_connection, cached = self._open_fingerprint_result_cache(
@@ -4351,6 +4365,9 @@ class SQLiteCatalog:
             raise ValueError("The reference image has no searchable fingerprint types.")
         filter_clauses = []
         filter_parameters: list[Any] = []
+        if game_id:
+            filter_clauses.append("g.id=?")
+            filter_parameters.append(game_id)
         if game_serial:
             filter_clauses.append("g.disc_serial=? COLLATE NOCASE")
             serial = re.sub(r"[\s-]", "", game_serial).upper()
@@ -4553,6 +4570,7 @@ class SQLiteCatalog:
 
     def suggest_lod_candidates(
         self, texture_id: str, *, limit: int = 100, max_hamming: int = 18,
+        cancel_event: Any = None,
     ) -> list[dict[str, Any]]:
         """Rank review-only LOD possibilities using indexed image evidence."""
         if not 1 <= limit <= 100:
@@ -4584,9 +4602,9 @@ class SQLiteCatalog:
             raise ValueError("The selected texture has no indexed image dimensions.")
         reference_aspect = reference_width / reference_height
         results = self.search_similar_textures(
-            query, max_hamming=max_hamming, game_serial=reference["game_serial"],
-            region=reference["region"], revision=reference["revision"],
+            query, max_hamming=max_hamming, game_id=reference["game_id"],
             limit=min(max(limit * 4, limit), 100), exclude_texture_id=texture_id,
+            cancel_event=cancel_event,
         )
         rejected = {
             row["texture_id"] for row in self.connection.execute(
@@ -4656,10 +4674,39 @@ class SQLiteCatalog:
                 and isinstance(candidate_histogram, list)
                 and len(reference_histogram) == len(candidate_histogram) == 48
             ):
-                color_delta = sum(
-                    abs(float(left) - float(right))
-                    for left, right in zip(reference_histogram, candidate_histogram)
-                ) / 2
+                try:
+                    histogram_values = [
+                        float(value)
+                        for value in (*reference_histogram, *candidate_histogram)
+                    ]
+                    if all(math.isfinite(value) and 0 <= value <= 1
+                           for value in histogram_values):
+                        color_delta = sum(
+                            abs(left - right)
+                            for left, right in zip(
+                                histogram_values[:48], histogram_values[48:],
+                            )
+                        ) / 2
+                except (TypeError, ValueError):
+                    pass
+            reference_samples = reference_info.get("characteristics", {}).get(
+                "normalized_rgb_16", ""
+            )
+            candidate_samples = characteristics.get("normalized_rgb_16", "")
+            normalized_pixel_delta = None
+            if (
+                isinstance(reference_samples, str)
+                and isinstance(candidate_samples, str)
+                and len(reference_samples) == len(candidate_samples) == 1536
+                and re.fullmatch(r"[a-fA-F0-9]{1536}", reference_samples)
+                and re.fullmatch(r"[a-fA-F0-9]{1536}", candidate_samples)
+            ):
+                normalized_pixel_delta = sum(
+                    abs(left - right)
+                    for left, right in zip(
+                        bytes.fromhex(reference_samples), bytes.fromhex(candidate_samples),
+                    )
+                ) / (768 * 255)
             same_folder = bool(
                 reference.get("folder")
                 and reference["folder"].casefold() == record.get("folder", "").casefold()
@@ -4675,7 +4722,8 @@ class SQLiteCatalog:
             warnings = []
             if (
                 perceptual_distance <= 1 and alpha_distance is not None
-                and alpha_distance <= 1 and (color_delta is None or color_delta <= 0.02)
+                and alpha_distance <= 1 and normalized_pixel_delta is not None
+                and normalized_pixel_delta <= 0.015
             ):
                 score -= 25
                 warnings.append("near-identical normalized pixels suggest a resized replacement")
@@ -4701,6 +4749,10 @@ class SQLiteCatalog:
                 explanations.append(f"transparency-shape distance {alpha_distance}/64")
             if color_delta is not None:
                 explanations.append(f"color histogram distance {color_delta:.3f}")
+            if normalized_pixel_delta is not None:
+                explanations.append(
+                    f"normalized RGB comparison differs by {normalized_pixel_delta:.3f}"
+                )
             explanations.extend(warnings)
             candidates.append({
                 **item, "confidence": confidence, "confidence_score": max(0, min(100, round(score))),
@@ -4731,6 +4783,9 @@ class SQLiteCatalog:
         family = self.get_entity(family_id)
         if family is None or family["entity_type"].casefold() != "lod family":
             raise ValueError("The selected LOD family no longer exists.")
+        release_id = family["metadata"].get("lod_release_game_id")
+        if not isinstance(release_id, str):
+            release_id = None
         return [
             dict(row) for row in self.connection.execute(
                 """SELECT t.id,t.pcsx2_identifier,t.pcsx2_filename AS file_name,
@@ -4740,8 +4795,10 @@ class SQLiteCatalog:
                    FROM texture_entity_associations a
                    JOIN textures t ON t.id=a.texture_id
                    JOIN games g ON g.id=t.game_id
-                   WHERE a.entity_id=? ORDER BY t.width*t.height DESC,t.id""",
-                (family_id,),
+                   WHERE a.entity_id=?
+                     AND (? IS NULL OR t.game_id=?)
+                   ORDER BY t.width*t.height DESC,t.id""",
+                (family_id, release_id, release_id),
             )
         ]
 
@@ -4765,14 +4822,22 @@ class SQLiteCatalog:
                 family_id = self.create_entity(
                     clean_name, "LOD family", description=description,
                     game_identity=(
-                        records[0]["game_serial"], records[0]["executable_crc"],
+                        ("serial", records[0]["game_serial"])
+                        if records[0]["game_serial"]
+                        else ("name", records[0]["game"])
                     ),
                     confirmation_status="confirmed",
+                    metadata={"lod_release_game_id": records[0]["game_id"]},
                 )
             else:
                 family = self.get_entity(family_id)
                 if family is None or family["entity_type"].casefold() != "lod family":
                     raise ValueError("The selected LOD family no longer exists.")
+                release_id = family["metadata"].get("lod_release_game_id")
+                if release_id is not None and not isinstance(release_id, str):
+                    raise ValueError("LOD family release metadata is malformed.")
+                if release_id and any(record["game_id"] != release_id for record in records):
+                    raise ValueError("LOD family members must match its recorded game release.")
                 self.update_entity(
                     family_id, name=clean_name, description=description,
                     confirmation_status="confirmed",
@@ -10624,6 +10689,21 @@ class SQLiteCatalog:
                 _json(_portable(item["characteristics"])),
             ),
         )
+        if item["algorithm"] == "phash64" and item["version"] == 1:
+            existing = connection.execute(
+                "SELECT characteristics_json FROM image_fingerprints WHERE id=?",
+                (fingerprint_id,),
+            ).fetchone()
+            if existing is not None:
+                previous = json.loads(existing["characteristics_json"])
+                if (
+                    "normalized_rgb_16" not in previous
+                    and "normalized_rgb_16" in item["characteristics"]
+                ):
+                    connection.execute(
+                        "UPDATE image_fingerprints SET characteristics_json=? WHERE id=?",
+                        (_json(_portable(item["characteristics"])), fingerprint_id),
+                    )
         if item["algorithm"] in ("phash64", "alpha_phash64") and item["version"] == 1:
             for index in range(8):
                 connection.execute(

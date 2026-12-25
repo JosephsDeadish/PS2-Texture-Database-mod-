@@ -3031,6 +3031,11 @@ class TextureDatabaseApp:
             state="normal" if entry.get("sha256") else "disabled",
             command=lambda: self._copy_to_clipboard(entry.get("sha256") or ""),
         )
+        menu.add_separator()
+        menu.add_command(
+            label="Review LOD family",
+            command=lambda: self.open_lod_review(texture_id),
+        )
         menu.tk_popup(event.x_root, event.y_root)
         return "break"
 
@@ -3425,6 +3430,7 @@ class TextureDatabaseApp:
         ).pack(anchor="w", pady=(10, 4))
         for label, command in (
             ("Identify Texture", self.open_reverse_image_search),
+            ("Review LOD families", self.open_lod_review),
             ("Organize Files", self.open_organization_workspace),
             ("Live Monitoring", self.open_monitoring_workspace),
             ("Import & Share", self.open_community_databases),
@@ -10176,6 +10182,486 @@ class TextureDatabaseApp:
         )
         dialog.bind("<Escape>", lambda _event: finish_dialog())
         dialog.grab_set()
+
+    def open_lod_review(self, texture_id: str | None = None) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            messagebox.showerror(
+                "LOD review unavailable", "LOD review requires the SQLite working catalog.",
+                parent=self.root,
+            )
+            return
+        if texture_id is None:
+            selected = list(dict.fromkeys(
+                list(getattr(self, "_selected_texture_ids", set()))
+                + list(getattr(self, "_gallery_selection", set()))
+            ))
+            texture_id = selected[0] if selected else getattr(self, "_detail_id", None)
+        reference = database.get_texture(texture_id) if texture_id else None
+        if reference is None:
+            messagebox.showinfo(
+                "Select a texture", "Select a texture before reviewing possible LODs.",
+                parent=self.root,
+            )
+            return
+        reference_path = reference.get("path", "")
+        if not reference_path or not Path(reference_path).is_file():
+            reference_path = next(
+                (
+                    version["local_path"] for version in database.file_versions(texture_id)
+                    if version["available"] and Path(version["local_path"]).is_file()
+                ),
+                "",
+            )
+
+        dialog = tk.Toplevel(self.root)
+        dialog.title(f"LOD family review · {reference['file_name']}")
+        dialog.geometry("1120x820")
+        dialog.minsize(850, 640)
+        dialog.transient(self.root)
+        dialog.columnconfigure(0, weight=1)
+        dialog.rowconfigure(2, weight=2)
+        dialog.rowconfigure(4, weight=1)
+        alive = threading.Event()
+        alive.set()
+        cancel_event = threading.Event()
+        dialog.bind(
+            "<Destroy>",
+            lambda event: (alive.clear(), cancel_event.set())
+            if event.widget is dialog else None,
+            add="+",
+        )
+
+        heading = ttk.Frame(dialog, padding=10)
+        heading.grid(row=0, column=0, sticky="ew")
+        heading.columnconfigure(0, weight=1)
+        ttk.Label(
+            heading,
+            text=(
+                f"{reference['game']} · {reference['game_serial']} · "
+                f"{reference['region'] or 'region unspecified'} · "
+                f"{reference['revision'] or 'revision unspecified'}\n"
+                f"{reference['pcsx2_identifier']} · {reference['file_name']}"
+            ),
+            justify="left",
+        ).grid(row=0, column=0, sticky="w")
+        status_var = tk.StringVar(value="Suggestions are computed from indexed local fingerprints.")
+        ttk.Label(heading, textvariable=status_var).grid(row=1, column=0, sticky="w", pady=(5, 0))
+        ttk.Button(heading, text="Refresh suggestions", command=lambda: load_candidates()).grid(
+            row=0, column=1, rowspan=2, padx=(8, 0)
+        )
+
+        candidate_frame = ttk.Frame(dialog, padding=(10, 0, 10, 6))
+        candidate_frame.grid(row=2, column=0, sticky="nsew")
+        candidate_frame.columnconfigure(0, weight=1)
+        candidate_frame.rowconfigure(0, weight=1)
+        columns = ("confidence", "resolution", "scale", "target", "explanation")
+        candidate_table = ttk.Treeview(
+            candidate_frame, columns=columns, show="headings", selectmode="extended",
+        )
+        for column, title, width in (
+            ("confidence", "Confidence", 90), ("resolution", "Resolution", 100),
+            ("scale", "Scale", 65), ("target", "Replacement target / file", 250),
+            ("explanation", "Evidence and cautions", 480),
+        ):
+            candidate_table.heading(column, text=title)
+            candidate_table.column(column, width=width, minwidth=65, stretch=column in (
+                "target", "explanation",
+            ))
+        candidate_table.grid(row=0, column=0, sticky="nsew")
+        candidate_scroll = ttk.Scrollbar(
+            candidate_frame, orient="vertical", command=candidate_table.yview,
+        )
+        candidate_scroll.grid(row=0, column=1, sticky="ns")
+        candidate_table.configure(yscrollcommand=candidate_scroll.set)
+        results_by_id: dict[str, dict[str, Any]] = {}
+
+        comparison = ttk.Frame(dialog, padding=(10, 2, 10, 8))
+        comparison.grid(row=3, column=0, sticky="ew")
+        comparison.columnconfigure(0, weight=1)
+        comparison.columnconfigure(1, weight=1)
+        ttk.Label(comparison, text="Reference texture").grid(row=0, column=0)
+        ttk.Label(comparison, text="Selected candidate").grid(row=0, column=1)
+        reference_preview = ttk.Label(
+            comparison, text="No local reference image", anchor="center", relief="groove",
+        )
+        reference_preview.grid(row=1, column=0, sticky="ew", padx=(0, 5))
+        candidate_preview = ttk.Label(
+            comparison, text="Select a suggestion to compare", anchor="center",
+            relief="groove",
+        )
+        candidate_preview.grid(row=1, column=1, sticky="ew", padx=(5, 0))
+        reference_info = tk.StringVar(value="")
+        candidate_info = tk.StringVar(value="")
+        ttk.Label(comparison, textvariable=reference_info).grid(row=2, column=0)
+        ttk.Label(comparison, textvariable=candidate_info).grid(row=2, column=1)
+        ttk.Label(comparison, text="Transparency background").grid(row=3, column=0, sticky="e")
+        background_var = tk.StringVar(value="checkerboard")
+        ttk.Combobox(
+            comparison, textvariable=background_var, values=("checkerboard", "black", "white"),
+            state="readonly", width=16,
+        ).grid(row=3, column=1, sticky="w")
+        ttk.Label(comparison, text="Preview zoom").grid(row=4, column=0, sticky="e")
+        zoom_var = tk.IntVar(value=1)
+        ttk.Spinbox(
+            comparison, from_=1, to=4, increment=1, textvariable=zoom_var, width=5,
+        ).grid(row=4, column=1, sticky="w")
+        evidence_var = tk.StringVar(value="Similar appearance is evidence only, not proof of an LOD.")
+        ttk.Label(dialog, textvariable=evidence_var, padding=(10, 0, 10, 6),
+                  wraplength=1060).grid(row=4, column=0, sticky="ew")
+
+        family_panel = ttk.LabelFrame(dialog, text="Confirmed family · shared documentation", padding=8)
+        family_panel.grid(row=5, column=0, sticky="ew", padx=10, pady=(0, 8))
+        family_panel.columnconfigure(1, weight=1)
+        family_label_to_id: dict[str, str | None] = {"Create new family": None}
+        family_var = tk.StringVar(value="Create new family")
+        family_picker = ttk.Combobox(
+            family_panel, textvariable=family_var, state="readonly", width=36,
+            values=("Create new family",),
+        )
+        family_picker.grid(row=0, column=0, sticky="w", padx=(0, 8))
+        name_var = tk.StringVar(value=f"{Path(reference['file_name']).stem} LOD family")
+        description_var = tk.StringVar(value="")
+        ttk.Label(family_panel, text="Family name").grid(row=0, column=1, sticky="w")
+        ttk.Entry(family_panel, textvariable=name_var).grid(
+            row=0, column=2, sticky="ew", padx=(5, 0),
+        )
+        ttk.Label(family_panel, text="Shared description").grid(row=1, column=1, sticky="w")
+        ttk.Entry(family_panel, textvariable=description_var).grid(
+            row=1, column=2, sticky="ew", padx=(5, 0),
+        )
+        ttk.Label(family_panel, text="Members").grid(row=2, column=0, sticky="nw", pady=(6, 0))
+        member_list = tk.Listbox(family_panel, height=3, exportselection=False)
+        member_list.grid(row=2, column=1, columnspan=2, sticky="ew", pady=(6, 0))
+        family_members: list[str] = [texture_id]
+
+        def display_members() -> None:
+            member_list.delete(0, "end")
+            for member_id in family_members:
+                record = database.get_texture(member_id)
+                if record:
+                    member_list.insert(
+                        "end", f"{record['file_name']} · {record['pcsx2_identifier']}"
+                    )
+
+        def load_family_members(_event: Any = None) -> None:
+            family_id = family_label_to_id.get(family_var.get())
+            family_members.clear()
+            if family_id is None:
+                family_members.append(texture_id)
+                name_var.set(f"{Path(reference['file_name']).stem} LOD family")
+                description_var.set("")
+            else:
+                family = database.get_entity(family_id)
+                if family:
+                    family_members.extend(
+                        item["id"] for item in database.lod_family_members(family_id)
+                    )
+                    name_var.set(family["name"])
+                    description_var.set(family["description"])
+            display_members()
+
+        def refresh_families(select_id: str | None = None) -> None:
+            family_label_to_id.clear()
+            family_label_to_id["Create new family"] = None
+            labels = ["Create new family"]
+            for family in database.lod_families_for_texture(texture_id):
+                label = f"{family['name']} · {family['id'][:8]}"
+                family_label_to_id[label] = family["id"]
+                labels.append(label)
+                if family["id"] == select_id:
+                    family_var.set(label)
+            if not select_id:
+                family_var.set(labels[0])
+            family_picker.configure(values=labels)
+            load_family_members()
+
+        def add_selected_members() -> None:
+            for candidate_id in candidate_table.selection():
+                if candidate_id not in family_members:
+                    family_members.append(candidate_id)
+            display_members()
+
+        def remove_selected_members() -> None:
+            indexes = set(member_list.curselection())
+            family_members[:] = [
+                member for index, member in enumerate(family_members) if index not in indexes
+            ]
+            display_members()
+
+        def save_family() -> None:
+            family_id = family_label_to_id.get(family_var.get())
+            token = database.create_catalog_undo_capture()
+            try:
+                saved_id = database.save_lod_family(
+                    family_members, name_var.get(), description_var.get(),
+                    family_id=family_id,
+                )
+                if not self._push_sqlite_catalog_capture("LOD family edit", token):
+                    status_var.set("No family changes to save.")
+                    return
+            except (ValueError, sqlite3.Error) as error:
+                database.discard_catalog_undo_capture(token)
+                messagebox.showerror("Could not save LOD family", str(error), parent=dialog)
+                return
+            self.clear_details()
+            self.refresh()
+            search_marker["value"] = (
+                database.connection.total_changes,
+                database.connection.execute("PRAGMA data_version").fetchone()[0],
+            )
+            status_var.set("Confirmed family saved. Individual texture documentation was preserved.")
+            refresh_families(saved_id)
+
+        def reject_selected() -> None:
+            selected_candidates = list(candidate_table.selection())
+            if not selected_candidates:
+                return
+            token = database.create_catalog_undo_capture()
+            try:
+                for candidate_id in selected_candidates:
+                    database.reject_lod_candidate(texture_id, candidate_id)
+                self._push_sqlite_catalog_capture("Reject LOD suggestions", token)
+            except (ValueError, sqlite3.Error) as error:
+                database.discard_catalog_undo_capture(token)
+                messagebox.showerror("Could not reject suggestions", str(error), parent=dialog)
+                return
+            self.clear_details()
+            self.refresh()
+            search_marker["value"] = (
+                database.connection.total_changes,
+                database.connection.execute("PRAGMA data_version").fetchone()[0],
+            )
+            load_candidates()
+            status_var.set(f"Saved {len(selected_candidates)} persistent rejection(s).")
+
+        ttk.Button(
+            family_panel, text="Add selected suggestions", command=add_selected_members,
+        ).grid(row=3, column=1, sticky="w", pady=(6, 0))
+        ttk.Button(
+            family_panel, text="Remove selected member", command=remove_selected_members,
+        ).grid(row=3, column=1, sticky="e", pady=(6, 0))
+        ttk.Button(family_panel, text="Save family", command=save_family).grid(
+            row=3, column=2, sticky="e", pady=(6, 0),
+        )
+        ttk.Button(
+            family_panel, text="Reject selected suggestion(s)", command=reject_selected,
+        ).grid(row=3, column=0, sticky="w", pady=(6, 0))
+
+        candidate_table.bind("<<TreeviewSelect>>", lambda _event: show_candidate())
+        family_picker.bind("<<ComboboxSelected>>", load_family_members)
+        background_var.trace_add("write", lambda *_args: show_candidate())
+        zoom_var.trace_add("write", lambda *_args: show_candidate())
+
+        search_queue: queue.Queue[tuple[Any, ...]] = queue.Queue(maxsize=1)
+        preview_queue: queue.Queue[tuple[Any, ...]] = queue.Queue(maxsize=4)
+        preview_generation = {"value": 0}
+        photos: dict[str, Any] = {"reference": None, "candidate": None}
+        search_state = {"busy": False, "started": False}
+        search_marker = {"value": (
+            database.connection.total_changes,
+            database.connection.execute("PRAGMA data_version").fetchone()[0],
+        )}
+
+        def candidate_details(candidate: dict[str, Any]) -> str:
+            lines = [
+                f"{candidate['confidence'].title()} confidence ({candidate['confidence_score']}%)",
+                *candidate["lod_explanation"],
+                "Review carefully: mipmaps, resized replacements, animation frames and "
+                "regional variants can resemble LODs.",
+            ]
+            return " · ".join(lines)
+
+        def show_candidate(_event: Any = None) -> None:
+            selection = candidate_table.selection()
+            if not selection:
+                return
+            candidate = results_by_id.get(selection[0])
+            if candidate is None:
+                return
+            candidate_info.set(
+                f"Resolution: {candidate['image_info'].get('width')} × "
+                f"{candidate['image_info'].get('height')} · "
+                f"{candidate['record']['image_format'] or 'unknown format'} · "
+                f"Transparency: {'present' if candidate['image_info'].get('characteristics', {}).get('alpha_min', 255) < 255 else 'none'}"
+            )
+            evidence_var.set(candidate_details(candidate))
+            preview_generation["value"] += 1
+            generation = preview_generation["value"]
+            try:
+                zoom = max(1, min(4, int(zoom_var.get())))
+            except (ValueError, tk.TclError):
+                zoom = 1
+            size = 160 * zoom
+            background = background_var.get()
+
+            def preview_worker() -> None:
+                from PIL import ImageDraw
+
+                def render(path: str) -> bytes | None:
+                    if not path:
+                        return None
+                    try:
+                        image_path = Path(path)
+                        if image_path.stat().st_size > MAX_THUMBNAIL_BYTES:
+                            return None
+                        with image_path.open("rb") as stream:
+                            data = stream.read(MAX_THUMBNAIL_BYTES + 1)
+                        if len(data) > MAX_THUMBNAIL_BYTES:
+                            return None
+                        image, _metadata = decode_image_bytes(data, image_name=image_path.name)
+                        try:
+                            if background == "checkerboard":
+                                base = Image.new("RGBA", image.size, (255, 255, 255, 255))
+                                draw = ImageDraw.Draw(base)
+                                tile = 12
+                                for y in range(0, image.height, tile):
+                                    for x in range(0, image.width, tile):
+                                        if (x // tile + y // tile) % 2:
+                                            draw.rectangle(
+                                                (x, y, x + tile - 1, y + tile - 1),
+                                                fill=(205, 205, 205, 255),
+                                            )
+                            else:
+                                color = 0 if background == "black" else 255
+                                base = Image.new("RGBA", image.size, (color, color, color, 255))
+                            composed = Image.alpha_composite(base, image)
+                            base.close()
+                            composed.thumbnail((size, size))
+                            output = io.BytesIO()
+                            composed.save(output, format="PNG")
+                            composed.close()
+                            return base64.b64encode(output.getvalue())
+                        finally:
+                            image.close()
+                    except (OSError, ValueError, EOFError, SyntaxError, NotImplementedError):
+                        return None
+
+                left, right = render(reference_path), render(candidate.get("local_path", ""))
+                try:
+                    preview_queue.put_nowait((generation, left, right))
+                except queue.Full:
+                    pass
+
+            threading.Thread(
+                target=preview_worker, name="lod-comparison-preview", daemon=True,
+            ).start()
+
+        def load_candidates() -> None:
+            if search_state["busy"] or not dialog.winfo_exists():
+                return
+            search_state["busy"] = True
+            search_state["started"] = True
+            status_var.set("Searching indexed fingerprints in the same game release…")
+            for row in candidate_table.get_children():
+                candidate_table.delete(row)
+            results_by_id.clear()
+            filename = database.filename
+
+            def search_worker() -> None:
+                try:
+                    with SQLiteCatalog.open_reader(filename) as reader:
+                        rows = reader.suggest_lod_candidates(
+                            texture_id, cancel_event=cancel_event,
+                        )
+                    search_queue.put_nowait(("done", rows))
+                except Exception as error:
+                    try:
+                        search_queue.put_nowait(("error", error))
+                    except queue.Full:
+                        pass
+
+            threading.Thread(
+                target=search_worker, name="lod-candidate-review", daemon=True,
+            ).start()
+
+        def set_preview(label: Any, encoded: bytes | None, empty: str, key: str) -> None:
+            photos[key] = None
+            if encoded is None:
+                label.configure(image="", text=empty)
+                return
+            try:
+                photo = tk.PhotoImage(data=encoded)
+            except (OSError, tk.TclError):
+                label.configure(image="", text="Preview unavailable")
+                return
+            photos[key] = photo
+            label.configure(image=photo, text="")
+
+        def poll() -> None:
+            if not dialog.winfo_exists():
+                return
+            try:
+                kind, payload = search_queue.get_nowait()
+                search_state["busy"] = False
+                current = self._active_sqlite_catalog()
+                if current is not database or (
+                    database.connection.total_changes,
+                    database.connection.execute("PRAGMA data_version").fetchone()[0],
+                ) != search_marker["value"]:
+                    status_var.set("Catalog changed; refresh LOD suggestions.")
+                elif kind == "error":
+                    status_var.set(str(payload))
+                else:
+                    for index, candidate in enumerate(payload):
+                        record = candidate["record"]
+                        width = candidate["image_info"].get("width", "?")
+                        height = candidate["image_info"].get("height", "?")
+                        candidate_table.insert(
+                            "", "end", iid=candidate["texture_id"],
+                            values=(
+                                f"{candidate['confidence']} · {candidate['confidence_score']}%",
+                                f"{width} × {height}", f"{candidate['resolution_scale']}×",
+                                f"{record['pcsx2_identifier']} · {record['file_name']}",
+                                "; ".join(candidate["lod_explanation"]),
+                            ),
+                        )
+                        results_by_id[candidate["texture_id"]] = candidate
+                    status_var.set(
+                        f"{len(payload)} reviewable candidate(s). No relationship is confirmed automatically."
+                    )
+                    if payload:
+                        candidate_table.selection_set(payload[0]["texture_id"])
+                        show_candidate()
+                    else:
+                        evidence_var.set(
+                            "No candidates met the visual, aspect-ratio and resolution filters. "
+                            "Generate fingerprints or inspect other textures manually."
+                        )
+            except queue.Empty:
+                pass
+            try:
+                generation, left, right = preview_queue.get_nowait()
+                if generation == preview_generation["value"]:
+                    reference_info.set(
+                        f"Resolution: {reference.get('width') or '?'} × "
+                        f"{reference.get('height') or '?'}"
+                    )
+                    set_preview(reference_preview, left, "No local reference image", "reference")
+                    selected = candidate_table.selection()
+                    candidate = results_by_id.get(selected[0]) if selected else None
+                    set_preview(
+                        candidate_preview, right,
+                        "No local candidate image", "candidate",
+                    )
+                    if candidate:
+                        candidate_info.set(
+                            f"Resolution: {candidate['image_info'].get('width')} × "
+                            f"{candidate['image_info'].get('height')} · "
+                            f"{candidate['record']['image_format'] or 'unknown format'}"
+                        )
+            except queue.Empty:
+                pass
+            if alive.is_set():
+                _schedule_owned_callback(dialog, 80, poll)
+
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+        refresh_families()
+        display_members()
+        dialog.grab_set()
+        load_candidates()
+        _schedule_owned_callback(dialog, 80, poll)
 
     def open_reverse_image_search(self) -> None:
         database = self._active_sqlite_catalog()

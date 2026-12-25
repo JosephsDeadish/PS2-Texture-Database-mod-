@@ -5,13 +5,98 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 import app
 
 
 @unittest.skipIf(app.tk is None, "Tkinter is unavailable")
 class ReverseImageSearchGuiTests(unittest.TestCase):
+    def test_lod_review_confirms_shared_family_and_supports_undo_redo(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root_path = Path(temporary)
+            high_path, low_path = root_path / "surface-hi.png", root_path / "surface-low.png"
+            high = Image.new("RGBA", (64, 64), (30, 50, 90, 255))
+            draw = ImageDraw.Draw(high)
+            draw.rectangle((8, 8, 55, 55), fill=(190, 130, 45, 255))
+            draw.ellipse((18, 18, 47, 47), fill=(30, 150, 120, 255))
+            high.save(high_path)
+            high.resize((32, 32), Image.Resampling.LANCZOS).save(low_path)
+            try:
+                root = app.tk.Tk()
+            except app.tk.TclError as error:
+                self.skipTest(f"Tk display is unavailable: {error}")
+            root.withdraw()
+            window = app.TextureDatabaseApp(root)
+            self.addCleanup(root.destroy)
+            self.addCleanup(window._stop_thumbnail_workers)
+            self.addCleanup(window._sqlite_working_directory.cleanup)
+            self.addCleanup(window.sqlite_catalog.close)
+            window.sqlite_catalog.import_records([
+                {
+                    "id": "surface-hi", "game": "Example", "game_serial": "SLUS-12345",
+                    "file_name": "surface-hi.png", "pcsx2_identifier": "surface-hi-target",
+                    "pcsx2_identifier_explicit": True, "source_kind": "replacement",
+                    "folder": "organized/surfaces", "path": str(high_path),
+                    "description": "Individual high-resolution notes",
+                },
+                {
+                    "id": "surface-low", "game": "Example", "game_serial": "SLUS-12345",
+                    "file_name": "surface-low.png", "pcsx2_identifier": "surface-low-target",
+                    "pcsx2_identifier_explicit": True, "source_kind": "replacement",
+                    "folder": "organized/surfaces", "path": str(low_path),
+                    "description": "Individual low-resolution notes",
+                },
+            ])
+            window.sqlite_catalog.generate_missing_fingerprints()
+            window.open_lod_review("surface-hi")
+            dialog = next(
+                child for child in root.winfo_children()
+                if isinstance(child, app.tk.Toplevel) and child.title().startswith("LOD family review")
+            )
+
+            def widgets(parent):
+                for child in parent.winfo_children():
+                    yield child
+                    yield from widgets(child)
+
+            controls = list(widgets(dialog))
+            table = next(item for item in controls if isinstance(item, app.ttk.Treeview))
+            deadline = time.monotonic() + 8
+            while not table.get_children() and time.monotonic() < deadline:
+                root.update()
+                time.sleep(0.01)
+            self.assertIn("surface-low", table.get_children())
+            table.selection_set("surface-low")
+            next(
+                item for item in controls if isinstance(item, app.ttk.Button)
+                and item.cget("text") == "Add selected suggestions"
+            ).invoke()
+            entries = [item for item in controls if isinstance(item, app.ttk.Entry)]
+            entries[-2].delete(0, "end")
+            entries[-2].insert(0, "Stone arch family")
+            entries[-1].delete(0, "end")
+            entries[-1].insert(0, "Shared arch surface documentation")
+            next(
+                item for item in controls if isinstance(item, app.ttk.Button)
+                and item.cget("text") == "Save family"
+            ).invoke()
+            family = window.sqlite_catalog.lod_families_for_texture("surface-hi")
+            self.assertEqual(len(family), 1)
+            self.assertEqual(
+                window.sqlite_catalog.get_entity(family[0]["id"])["description"],
+                "Shared arch surface documentation",
+            )
+            self.assertEqual(
+                window.sqlite_catalog.get_texture("surface-hi")["description"],
+                "Individual high-resolution notes",
+            )
+
+            window.undo_catalog_change()
+            self.assertEqual(window.sqlite_catalog.lod_families_for_texture("surface-hi"), [])
+            window.redo_catalog_change()
+            self.assertEqual(len(window.sqlite_catalog.lod_families_for_texture("surface-hi")), 1)
+
     def test_selected_local_texture_searches_and_renders_match_in_background(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "same.png"

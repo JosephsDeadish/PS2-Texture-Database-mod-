@@ -58,6 +58,12 @@ class ImageFingerprintTests(unittest.TestCase):
         self.assertEqual(
             transparent_result["characteristics"]["transparent_pixels"], 256
         )
+        self.assertEqual(
+            len(opaque_result["characteristics"]["normalized_rgb_16"]), 16 * 16 * 3 * 2,
+        )
+        histogram = opaque_result["characteristics"]["color_histogram_16"]
+        self.assertEqual(len(histogram), 48)
+        self.assertAlmostEqual(sum(histogram[:16]), 1.0, places=3)
 
     def test_resized_visual_pattern_has_small_perceptual_distance(self):
         image = Image.new("RGB", (48, 48), "black")
@@ -90,7 +96,7 @@ class SQLiteImageFingerprintTests(unittest.TestCase):
         self.addCleanup(self.catalog.close)
 
     def add_texture(self, texture_id, path, *, serial="SLUS-12345", target=None,
-                    source_kind="replacement", game="Example Game"):
+                    source_kind="replacement", game="Example Game", region="", revision=""):
         self.catalog.import_records([{
             "id": texture_id,
             "game": game,
@@ -99,6 +105,8 @@ class SQLiteImageFingerprintTests(unittest.TestCase):
             "pcsx2_identifier": target or texture_id,
             "pcsx2_identifier_explicit": True,
             "source_kind": source_kind,
+            "region": region,
+            "revision": revision,
             "path": str(path),
             "folder": "organized/dumps",
             "description": "Manual documentation",
@@ -257,6 +265,24 @@ class SQLiteImageFingerprintTests(unittest.TestCase):
         self.assertEqual(first["fingerprinted"], 2)
         self.assertEqual(second["fingerprinted"], 0)
         self.assertEqual(second["unchanged"], 2)
+        phash = next(
+            item for item in self.catalog.image_fingerprints("reference")
+            if item["algorithm"] == "phash64"
+        )
+        self.assertIn("normalized_rgb_16", phash["characteristics"])
+        self.catalog.connection.execute(
+            """UPDATE image_fingerprints SET characteristics_json='{}'
+               WHERE texture_id='reference' AND algorithm='phash64'"""
+        )
+        refreshed = self.catalog.generate_missing_fingerprints(texture_ids=("reference",))
+        self.assertEqual(refreshed["fingerprinted"], 1)
+        self.assertIn(
+            "normalized_rgb_16",
+            next(
+                item for item in self.catalog.image_fingerprints("reference")
+                if item["algorithm"] == "phash64"
+            )["characteristics"],
+        )
         self.assertEqual(self.catalog.table_count("textures"), 2)
         self.assertEqual(len(self.catalog.image_fingerprints("reference")), 6)
         self.assertEqual(
@@ -269,6 +295,127 @@ class SQLiteImageFingerprintTests(unittest.TestCase):
         self.assertEqual([item["texture_id"] for item in matches], ["other-game-target"])
         self.assertEqual(matches[0]["image_role"], "replacement")
         self.assertIn("Exact file SHA-256", matches[0]["evidence"])
+
+    def test_lod_suggestions_rejection_family_sharing_portability_and_undo(self):
+        detailed = Image.new("RGBA", (128, 128), (40, 60, 90, 255))
+        draw = ImageDraw.Draw(detailed)
+        draw.rectangle((15, 18, 110, 110), fill=(160, 110, 45, 255))
+        draw.ellipse((35, 34, 92, 95), fill=(30, 140, 130, 255))
+        draw.rectangle((50, 85, 80, 110), fill=(235, 210, 120, 255))
+        for y in range(24, 105, 6):
+            for x in range(22, 105, 6):
+                if (x + y) % 3:
+                    draw.point((x, y), fill=(220, 180, 90, 255))
+        detailed_path = self.root / "surface-hi.png"
+        reduced_path = self.root / "surface-low.png"
+        resized_path = self.root / "surface-resized.png"
+        mipmap_path = self.root / "surface-mipmap.png"
+        regional_path = self.root / "surface-regional.png"
+        detailed.save(detailed_path)
+        detailed.resize((32, 32), Image.Resampling.LANCZOS).save(reduced_path)
+        detailed.resize((64, 64), Image.Resampling.LANCZOS).save(resized_path)
+        detailed.resize((64, 64), Image.Resampling.LANCZOS).save(mipmap_path)
+        detailed.resize((32, 32), Image.Resampling.LANCZOS).save(regional_path)
+        unrelated_path = self.root / "unrelated.png"
+        unrelated = Image.new("RGBA", (32, 32), (20, 20, 230, 255))
+        ImageDraw.Draw(unrelated).rectangle((4, 4, 27, 27), fill=(230, 20, 20, 255))
+        unrelated.save(unrelated_path)
+        self.add_texture("surface-hi", detailed_path, target="surface-hi")
+        self.add_texture("surface-low", reduced_path, target="surface-low")
+        self.add_texture("surface-resized", resized_path, target="surface-resized")
+        self.add_texture("surface-mipmap", mipmap_path, target="surface-mipmap")
+        self.catalog.update_texture_fields("surface-mipmap", {"mipmap_count": 4})
+        self.add_texture(
+            "surface-regional", regional_path, target="surface-regional", region="EU",
+        )
+        self.add_texture("unrelated", unrelated_path, target="unrelated")
+        self.catalog.generate_missing_fingerprints()
+
+        candidates = self.catalog.suggest_lod_candidates("surface-hi")
+        self.assertIn("surface-low", [item["texture_id"] for item in candidates])
+        suggested = next(item for item in candidates if item["texture_id"] == "surface-low")
+        self.assertIn(suggested["confidence"], ("medium", "high"))
+        self.assertTrue(any("normalized perceptual distance" in text
+                            for text in suggested["lod_explanation"]))
+        self.assertEqual(suggested["record"]["pcsx2_identifier"], "surface-low")
+        self.assertNotIn("unrelated", [item["texture_id"] for item in candidates])
+        self.assertNotIn("surface-regional", [item["texture_id"] for item in candidates])
+        resized = next(item for item in candidates if item["texture_id"] == "surface-resized")
+        self.assertTrue(resized["review_warning"])
+        self.assertIn("resized replacement", " ".join(resized["lod_explanation"]))
+        mipmap = next(item for item in candidates if item["texture_id"] == "surface-mipmap")
+        self.assertIn("mipmap metadata", " ".join(mipmap["lod_explanation"]))
+
+        rejection_token = self.catalog.create_catalog_undo_capture()
+        self.catalog.reject_lod_candidate("surface-hi", "surface-low")
+        self.assertGreater(self.catalog.finalize_catalog_undo_capture(rejection_token), 0)
+        self.assertNotIn(
+            "surface-low",
+            [item["texture_id"] for item in self.catalog.suggest_lod_candidates("surface-hi")],
+        )
+        self.catalog.apply_catalog_undo_capture(rejection_token, undo=True)
+        self.assertIn(
+            "surface-low",
+            [item["texture_id"] for item in self.catalog.suggest_lod_candidates("surface-hi")],
+        )
+        self.catalog.apply_catalog_undo_capture(rejection_token, undo=False)
+        self.assertNotIn(
+            "surface-hi",
+            [item["texture_id"] for item in self.catalog.suggest_lod_candidates("surface-low")],
+        )
+        rejection_manifest = self.root / "lod-rejection.ps2tdb.json"
+        self.catalog.export_manifest(rejection_manifest)
+        with SQLiteCatalog(self.root / "rejection-recipient.ps2tdb") as recipient:
+            recipient.import_manifest(rejection_manifest)
+            self.assertNotIn(
+                "surface-low",
+                [item["texture_id"] for item in recipient.suggest_lod_candidates("surface-hi")],
+            )
+
+        token = self.catalog.create_catalog_undo_capture()
+        family_id = self.catalog.save_lod_family(
+            ("surface-hi", "surface-low"), "Stone arch LODs",
+            "Shared notes about the arch surface.",
+        )
+        self.assertGreater(self.catalog.finalize_catalog_undo_capture(token), 0)
+        family = self.catalog.get_entity(family_id)
+        self.assertEqual(family["description"], "Shared notes about the arch surface.")
+        self.assertEqual(
+            {item["id"] for item in self.catalog.lod_family_members(family_id)},
+            {"surface-hi", "surface-low"},
+        )
+        self.assertEqual(
+            {item["id"] for item in self.catalog.lod_families_for_texture("surface-hi")},
+            {family_id},
+        )
+        self.catalog.apply_catalog_undo_capture(token, undo=True)
+        self.assertIsNone(self.catalog.get_entity(family_id))
+        self.catalog.apply_catalog_undo_capture(token, undo=False)
+        self.assertEqual(len(self.catalog.lod_family_members(family_id)), 2)
+
+        manifest_path = self.root / "lod-family.ps2tdb.json"
+        self.catalog.export_manifest(manifest_path)
+        recipient_path = self.root / "lod-recipient.ps2tdb"
+        with SQLiteCatalog(recipient_path) as recipient:
+            recipient.import_manifest(manifest_path)
+            self.assertEqual(
+                {item["id"] for item in recipient.lod_family_members(family_id)},
+                {"surface-hi", "surface-low"},
+            )
+            self.assertNotIn(
+                "surface-low",
+                [item["texture_id"] for item in recipient.suggest_lod_candidates("surface-hi")],
+            )
+            self.assertEqual(
+                recipient.get_entity(family_id)["description"],
+                "Shared notes about the arch surface.",
+            )
+        with SQLiteCatalog(self.root / "lod-merged.ps2tdb") as merged:
+            merged.merge_from(self.catalog)
+            self.assertEqual(
+                {item["id"] for item in merged.lod_family_members(family_id)},
+                {"surface-hi", "surface-low"},
+            )
 
     def test_search_filters_by_game_release_role_and_paginates(self):
         paths = []
