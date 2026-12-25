@@ -1676,6 +1676,35 @@ class ReviewCenterCountTests(unittest.TestCase):
 
 
 class ReviewCenterQueueTests(unittest.TestCase):
+    def test_standard_treeview_copy_bindings_route_menu_and_selection_once(self):
+        class Treeview:
+            def __init__(self):
+                self.bindings = {}
+
+            def bind(self, sequence, callback, *, add):
+                self.bindings.setdefault(sequence, []).append(callback)
+
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        window._treeview_context_menu = Mock(return_value="break")
+        window._copy_treeview_selection = Mock(return_value="break")
+        tree = Treeview()
+        window._review_center_table = tree
+        event = SimpleNamespace(widget=tree)
+
+        with patch("app.ttk", SimpleNamespace(Treeview=Treeview)):
+            window._bind_copy_menu(window._review_center_table)
+
+        self.assertEqual(set(tree.bindings), {
+            "<Button-3>", "<Button-2>", "<Control-1>",
+            "<Control-c>", "<Command-c>",
+        })
+        for sequence, callbacks in tree.bindings.items():
+            self.assertEqual(len(callbacks), 1)
+            self.assertEqual(callbacks[0](event), "break")
+        self.assertEqual(window._treeview_context_menu.call_count, 3)
+        self.assertEqual(window._copy_treeview_selection.call_count, 2)
+        window._copy_treeview_selection.assert_called_with(tree)
+
     def test_lod_review_uses_selected_semantic_texture_before_gallery_selection(self):
         window = TextureDatabaseApp.__new__(TextureDatabaseApp)
         database = Mock()
@@ -2247,6 +2276,17 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         with patch.object(self.window, "open_unclassified") as open_queue:
             self.window._review_center_unconfirmed_button.invoke()
         open_queue.assert_called_once_with(review_missing=("confirmation",))
+
+    @unittest.skipIf(app.tk is None, "Tkinter is unavailable")
+    def test_review_center_table_has_one_standard_copy_binding_per_event(self):
+        table = self.window._review_center_table
+        for sequence in (
+            "<Button-3>", "<Button-2>", "<Control-1>", "<Control-c>", "<Command-c>",
+        ):
+            with self.subTest(sequence=sequence):
+                script = table.bind(sequence)
+                self.assertTrue(script)
+                self.assertEqual(script.count('if {"['), 1)
 
     def test_duplicate_target_queue_pages_candidates_and_opens_selected_record_read_only(self):
         catalog = self.window._active_sqlite_catalog()

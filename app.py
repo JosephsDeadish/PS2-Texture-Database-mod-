@@ -5480,6 +5480,7 @@ class TextureDatabaseApp:
         self._review_center_table.configure(yscrollcommand=queue_scroll.set)
         self._review_center_table.grid(row=0, column=0, sticky="nsew")
         queue_scroll.grid(row=0, column=1, sticky="ns")
+        self._bind_copy_menu(self._review_center_table)
 
         queue_details = ttk.Frame(queue_body)
         queue_details.grid(row=0, column=1, sticky="nsew")

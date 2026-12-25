@@ -106,10 +106,12 @@ separately.
   catalog latency, and native Windows acceptance remain open. The focused
   Linux command `python -m unittest -v test_texture_coverage
   test_image_fingerprints` passed 37 tests. The Review Center agent separately
-  reports `python -m unittest -v test_app.ReviewCenterQueueTests
-  test_app.ReviewCenterCountTests test_app.DuplicateTargetMergeActionTests`
-  passed 19 tests with no skips using headless controllers; no rendered Tk
-  window or native Windows validation was performed. Older scan-undo actions
+  reports 20 passed and 1 Tk-dependent skip from
+  `python -m unittest -v test_app.ReviewCenterQueueTests
+  test_app.ReviewCenterCountTests test_app.DuplicateTargetMergeActionTests
+  test_app.SQLiteWorkingGuiIntegrationTests.test_review_center_table_has_one_standard_copy_binding_per_event`
+  using Linux, Python 3.12.3, and headless controllers; no rendered Tk window
+  or native Windows validation was performed. Older scan-undo actions
   conservatively refuse undo when confirmed version reviews exist.
 - The user-reported Spyro scan exposed that folder/filename suggestions were
   stored in the description field and counted as completed documentation.
