@@ -89,6 +89,13 @@ class ReverseImageSearchGuiTests(unittest.TestCase):
                     if isinstance(item, app.ttk.Label) and item.cget("textvariable")
                 )
 
+            self.assertIn("Resolution: 18 × 18 · Transparency: none", search_status())
+            self.assertIn("mipmaps or resized replacements", search_status())
+            self.assertEqual(
+                window.sqlite_catalog.get_texture("candidate")["pcsx2_identifier"],
+                "candidate-target",
+            )
+
             for change, expected in (
                 ("metadata", "Catalog changed"),
                 ("reference", "Search inputs changed"),

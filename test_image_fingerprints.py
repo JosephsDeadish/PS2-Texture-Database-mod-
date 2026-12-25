@@ -324,6 +324,12 @@ class SQLiteImageFingerprintTests(unittest.TestCase):
         self.assertEqual([item["texture_id"] for item in visual_matches], ["visual-resized"])
         self.assertTrue(any("Perceptual image pattern distance" in evidence
                             for evidence in visual_matches[0]["evidence"]))
+        self.assertEqual(visual_matches[0]["image_info"]["width"], 96)
+        self.assertEqual(visual_matches[0]["image_info"]["height"], 96)
+        self.assertEqual(
+            visual_matches[0]["image_info"]["characteristics"]["alpha_min"], 255,
+        )
+        self.assertEqual(self.catalog.table_count("textures"), 2)
 
         alpha_a = Image.new("RGBA", (16, 16), (230, 20, 20, 255))
         alpha_b = Image.new("RGBA", (16, 16), (20, 20, 230, 255))
@@ -342,6 +348,11 @@ class SQLiteImageFingerprintTests(unittest.TestCase):
             max_hamming=0,
         )["results"]
         self.assertTrue(any(item["texture_id"] == "alpha-match" for item in alpha_matches))
+        alpha_info = next(
+            item["image_info"] for item in alpha_matches
+            if item["texture_id"] == "alpha-match"
+        )
+        self.assertEqual(alpha_info["characteristics"]["alpha_min"], 0)
         self.assertTrue(any("Transparency pattern distance 0/64" in evidence
                             for item in alpha_matches if item["texture_id"] == "alpha-match"
                             for evidence in item["evidence"]))
@@ -430,5 +441,8 @@ class SQLiteImageFingerprintTests(unittest.TestCase):
                 fingerprint_file(path),
             )["results"][0]
             self.assertFalse(match["local_image_available"])
+            self.assertEqual(match["image_info"]["width"], 12)
+            self.assertEqual(match["image_info"]["height"], 12)
+            self.assertEqual(match["image_info"]["characteristics"]["alpha_min"], 200)
         exported = manifest_path.read_text(encoding="utf-8")
         self.assertNotIn(str(path), exported)

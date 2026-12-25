@@ -104,6 +104,18 @@ separately.
 
 ## Partially implemented
 
+- Reverse image search now displays reference and matching-version dimensions
+  and transparency when fingerprint metadata is available, including imported
+  metadata without local images. It warns that different sizes may be LODs,
+  mipmaps, or resized replacements; this is review evidence, not LOD detection
+  or a confirmed relationship. Existing background search and side-by-side
+  previews are reused. Focused fingerprint and GUI search tests passed:
+  `xvfb-run -a python -m unittest -v test_image_fingerprints test_reverse_image_search_gui`
+  (18 tests). Windows has not been revalidated for this increment.
+- User-defined exact-folder scan rules persist and apply to future scans, but
+  broader nested semantic classification suggestions and their review remain
+  incomplete. Existing cross-extension target matching and visual search
+  provide pieces of conflict review, not a complete conflict-review workflow.
 - Cover downloads have cancellable background work and image validation. The
   bulk workflow still needs populated-catalog responsiveness, cancellation,
   and no-overwrite checks on supported platforms; downloads remain optional
@@ -199,8 +211,10 @@ separately.
 - Cross-extension target recognition requires an explicit replacement
   identifier plus matching filename stem, game serial, and compatible release
   evidence. It intentionally does not merge records by hash or filename alone.
-- LOD family proposals, visual comparison, confidence and manual decisions,
-  and documentation sharing across confirmed families remain future work.
+- LOD-specific proposals, confidence, family editing and shared documentation,
+  persistent rejection, undo/redo, and portable family relationships remain
+  future work. The existing generic visual search cannot distinguish LODs
+  from animations, regional variants, mipmaps, or resized/upscaled images.
 - Continue the visual encyclopedia and documentation workflow without replacing
   the SQLite-backed, offline architecture.
 - Complete documented user journeys, folder organization, game-library

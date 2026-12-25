@@ -171,6 +171,9 @@ the selected texture's available local version. Search filters include game
 serial, region, release revision, original/replacement role, and a perceptual
 distance threshold. Results are paginated, show exact or perceptual match
 evidence, and show side-by-side previews only when local images are available.
+The comparison also shows indexed image dimensions and whether transparency is
+present when this information is available. Different resolutions alone do
+not distinguish LODs from mipmaps or resized replacements.
 Imported fingerprints remain searchable without their source image files.
 Similarity is evidence for manual review only: it never changes replacement
 identity, transfers classifications, or merges records.
