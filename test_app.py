@@ -1877,6 +1877,10 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(self.window._game_overview_title.get(), game["title"])
         self.assertIn("1 known catalog textures", self.window._game_overview_summary.get())
+        self.assertGreaterEqual(
+            self.window._overview_download_cover_button.winfo_width(),
+            self.window._overview_download_cover_button.winfo_reqwidth(),
+        )
         self.window._overview_open_textures()
         self._pump_until(lambda: self.window.table.exists("overview-release-texture"))
         self.assertEqual(
@@ -4095,11 +4099,21 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.assertIn("Open selected", result_action_buttons)
         self.assertNotIn("Explore game", result_action_buttons)
         self.root.update_idletasks()
-        for button, label in (
-            (self.window._download_missing_game_covers_button, "Download missing covers…"),
-            (self.window._download_selected_game_covers_button, "Download selected covers…"),
+        compact_actions = self.window._game_library_action_labels_compact
+        for button, full_label, compact_label in (
+            (
+                self.window._download_missing_game_covers_button,
+                "Download missing covers…", "Missing…",
+            ),
+            (
+                self.window._download_selected_game_covers_button,
+                "Download selected covers…", "Selected…",
+            ),
         ):
-            self.assertEqual(button.cget("text"), label)
+            self.assertEqual(
+                button.cget("text"),
+                compact_label if compact_actions else full_label,
+            )
             self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth())
             self.assertLessEqual(
                 button.winfo_rootx() + button.winfo_width(),

@@ -3677,16 +3677,25 @@ class TextureDatabaseApp:
         ).pack(anchor="w", pady=(10, 4))
         for label, command in (
             ("Identify Texture", self.open_reverse_image_search),
-            ("Review catalog corrections…", self.open_catalog_corrections),
-            ("Review LOD families", self.open_lod_review),
+            ("Catalog corrections…", self.open_catalog_corrections),
+            ("LOD families", self.open_lod_review),
             ("Organize Files", self.open_organization_workspace),
             ("Live Monitoring", self.open_monitoring_workspace),
             ("Import & Share", self.open_community_databases),
         ):
-            ttk.Button(
+            button = ttk.Button(
                 self._sidebar_contents, text=label, style="Nav.TButton",
                 command=command,
-            ).pack(fill="x", pady=1)
+            )
+            button.pack(fill="x", pady=1)
+            if label == "Catalog corrections…":
+                self._attach_tooltip(
+                    button, "Review generated descriptions and source-folder classifications safely.",
+                )
+            elif label == "LOD families":
+                self._attach_tooltip(
+                    button, "Review related texture variants, levels of detail, and conflicts.",
+                )
         ttk.Label(
             self._sidebar_contents, text="ADDITIONAL", style="SidebarHeading.TLabel"
         ).pack(anchor="w", pady=(8, 4))
@@ -4683,14 +4692,16 @@ class TextureDatabaseApp:
             command=self._toggle_game_library_table,
         )
         self._game_library_table_toggle.pack(side="right", padx=(4, 0))
-        ttk.Button(
+        self._game_library_cover_folder_button = ttk.Button(
             game_library_actions, text="Cover folder…",
             command=self._configure_pcsx2_covers,
-        ).pack(side="right", padx=(4, 0))
-        ttk.Button(
+        )
+        self._game_library_cover_folder_button.pack(side="right", padx=(4, 0))
+        self._game_library_refresh_covers_button = ttk.Button(
             game_library_actions, text="Refresh covers",
             command=self._refresh_game_library_artwork,
-        ).pack(side="right", padx=(4, 0))
+        )
+        self._game_library_refresh_covers_button.pack(side="right", padx=(4, 0))
         self._download_missing_game_covers_button = ttk.Button(
             game_library_actions, text="Download missing covers…",
             command=self._download_missing_game_covers,
@@ -4701,6 +4712,18 @@ class TextureDatabaseApp:
             command=self._download_selected_library_covers,
         )
         self._download_selected_game_covers_button.pack(side="right", padx=(4, 0))
+        self._game_library_action_labels_compact = None
+        game_library_actions.bind(
+            "<Configure>", self._resize_game_library_action_labels, add="+",
+        )
+        for button, text in (
+            (self._game_library_table_toggle, "Switch between the gallery and table views."),
+            (self._game_library_cover_folder_button, "Choose the PCSX2 cover-art folder."),
+            (self._game_library_refresh_covers_button, "Check the selected cover folder for updated artwork."),
+            (self._download_missing_game_covers_button, "Download cover artwork for catalog releases without a local cover."),
+            (self._download_selected_game_covers_button, "Download cover artwork for the selected releases."),
+        ):
+            self._attach_tooltip(button, text)
         self._game_library_canvas = tk.Canvas(
             self._game_library_frame, highlightthickness=0, borderwidth=0,
         )
@@ -4805,10 +4828,15 @@ class TextureDatabaseApp:
             overview_secondary_actions, text="Import / share…",
             command=self.open_community_databases,
         ).pack(side="left", padx=5)
-        ttk.Button(
-            overview_primary_actions, text="Download cover…",
+        self._overview_download_cover_button = ttk.Button(
+            overview_secondary_actions, text="Download cover…",
             command=self._download_selected_game_cover,
-        ).pack(side="right")
+        )
+        self._overview_download_cover_button.pack(side="left", padx=5)
+        self._attach_tooltip(
+            self._overview_download_cover_button,
+            "Download optional cover artwork to the selected PCSX2 cover folder.",
+        )
         overview_navigation = ttk.Frame(self._game_overview_frame)
         overview_navigation.pack(fill="x", pady=(0, 12))
         ttk.Button(
@@ -6197,6 +6225,11 @@ class TextureDatabaseApp:
         ):
             if int(label.cget("wraplength") or 0) != wraplength:
                 label.configure(wraplength=wraplength)
+        cover_label = (
+            "Cover…" if event.width < 500 else "Download cover…"
+        )
+        if self._overview_download_cover_button.cget("text") != cover_label:
+            self._overview_download_cover_button.configure(text=cover_label)
 
     def _resize_encyclopedia_search_filters(self, event: Any) -> None:
         if event.width < 760:
@@ -6941,11 +6974,38 @@ class TextureDatabaseApp:
 
     def _toggle_game_library_table(self) -> None:
         self._game_library_table_mode = not self._game_library_table_mode
-        self._game_library_table_toggle.configure(
-            text="Gallery view" if self._game_library_table_mode else "Table view",
-        )
+        self._update_game_library_action_labels()
         self._save_workspace_preferences()
         self._render_game_library_cards(self._game_library_rows)
+
+    def _resize_game_library_action_labels(self, event: Any) -> None:
+        compact = event.width < 820
+        if compact == self._game_library_action_labels_compact:
+            return
+        self._game_library_action_labels_compact = compact
+        self._update_game_library_action_labels()
+
+    def _update_game_library_action_labels(self) -> None:
+        compact = bool(self._game_library_action_labels_compact)
+        self._game_library_table_toggle.configure(
+            text=(
+                ("Gallery" if self._game_library_table_mode else "Table")
+                if compact else
+                ("Gallery view" if self._game_library_table_mode else "Table view")
+            ),
+        )
+        self._game_library_cover_folder_button.configure(
+            text="Folder…" if compact else "Cover folder…",
+        )
+        self._game_library_refresh_covers_button.configure(
+            text="Refresh" if compact else "Refresh covers",
+        )
+        self._download_missing_game_covers_button.configure(
+            text="Missing…" if compact else "Download missing covers…",
+        )
+        self._download_selected_game_covers_button.configure(
+            text="Selected…" if compact else "Download selected covers…",
+        )
 
     def _toggle_game_library_missing_covers(self) -> None:
         self._game_library_missing_covers = self._game_library_missing_var.get()
