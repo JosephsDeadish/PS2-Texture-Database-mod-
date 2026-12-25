@@ -46,10 +46,24 @@ separately.
   both the Review & identification settings menu and the generation dialog.
   It reuses the existing background bounded-batch worker, progress reporting,
   and cooperative cancellation.
-- Focused Linux validation passed **388 tests with 92 Tk-dependent skips**.
-  The modified dialog and native appearance could not be exercised here
-  because this Python runtime lacks `tkinter`; a full Xvfb run is therefore not
-  a suite pass. See
+- Responsive-layout follow-up addressed wrapped gallery metadata, inspector
+  action labels, game-library/overview controls, encyclopedia filters, and the
+  nested linked-collection toolbar. The latter stacks its toggle and narrows
+  usage/role pickers below 540 pixels, then restores full labels and widths at
+  wider sizes; a GUI regression covers both states. `test_app` passed all 160
+  tests at default, 900×650, and 1280×720 Xvfb geometries. The complete
+  `xvfb-run -a python -m unittest` suite passed **653 tests**. Populated
+  screens were also reviewed at 1280×720 and 1920×1080 and synthetic Tk
+  scaling 1.0, 1.25, and 1.5. These Linux checks do not replace native Windows
+  DPI validation.
+- The two earlier `test_app` failures were stale fixture/expectation issues:
+  the documentation fixture inherited an `original` tag, and the navigation
+  assertion omitted Encyclopedia. Correcting those assumptions preserved
+  production behavior. The historical Tk teardown crash did not recur in the
+  full suite; its original cause remains unknown.
+- Earlier focused Linux validation passed **388 tests with 92 Tk-dependent
+  skips** when this Python runtime lacked `tkinter`; current Xvfb results are
+  reported above. See
   [`docs/REAL-WORLD-TESTING.md`](docs/REAL-WORLD-TESTING.md) for all 15
   requirements, evidence boundaries, and unresolved acceptance work.
 - The user's reported catalog has not been independently retested. Native
