@@ -39,6 +39,10 @@ separately.
   [Windows artifact](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51659723237/artifacts/17798458168),
   [macOS artifact](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51659723237/artifacts/17798486037),
   [Linux artifact](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51659723237/artifacts/17797991926).
+- Native Windows run [51681939533](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51681939533)
+  ran 554 tests with one failure in the gallery splitter timing test. That
+  test was subsequently adjusted, but the adjustment has not yet been
+  verified by a completed Windows run.
 - A screenshot of the reopened, populated Linux packaged catalog is available:
   [Linux packaged catalog](https://github.com/user-attachments/assets/f76a90a1-d27d-4260-9f58-4225bfc5352f).
 - Populated Linux screenshots have been captured and uploaded for the game
@@ -99,8 +103,6 @@ separately.
 
 - Complete user-journey acceptance tests for all six specified scenarios,
   including replacement-directory rescans that preserve confirmed metadata.
-- A release-grade Windows packaged-app smoke test that creates, opens, browses,
-  edits, saves, and reopens a SQLite catalog.
 - Visual verification of all specified display dimensions, scaling factors,
   and both themes.
 
@@ -133,7 +135,13 @@ separately.
   pinned to Ubuntu 22.04 and the README records the glibc 2.35 baseline; the
   Ubuntu 22.04 artifact now passes the Linux packaged catalog smoke test.
 - Windows packaged create/open/browse/edit/save/reopen validation remains
-  required; no release-readiness claim is supported.
+  required; no release-readiness claim is supported. A packaged acceptance
+  test now exists and is being run in
+  [Windows workflow 51705038155](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51705038155)
+  at commit `913e950`. Its network-blocking check covers scanning, not
+  application startup. The run also builds and uploads the Windows executable.
+- The latest local compilation passed. A local Linux test attempt could not
+  validate the suite because the environment lacked Pillow and Tkinter.
 
 ## Future enhancements
 
