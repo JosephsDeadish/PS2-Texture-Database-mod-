@@ -38,6 +38,23 @@ separately.
 - The full 553-test suite was rerun on the current checkout under Xvfb after
   restoring the local Tk/Pillow environment; all tests passed, including the
   GUI tests, with no resource warnings or Tk callback errors.
+- Windows workflow run
+  [51751732812](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51751732812)
+  built the executable, passed packaged startup/shutdown smoke testing, and
+  uploaded both artifacts. Its native test job reported 616 tests with 7
+  failures and 3 errors, all in semantic-folder review: scanned roots were
+  canonicalized while suggestion queries used only absolute paths, excluding
+  files reached through a symlinked root. Suggestion queries now resolve roots
+  consistently. The two table-paging tests that had failed under Linux/Xvfb
+  passed on Windows; their Linux failures were test setup issues (the catalog
+  setter reset the view to gallery and selection events were not dispatched),
+  now corrected in the GUI tests. The earlier Windows executable artifact
+  ([17835711624](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51751732812/artifacts/17835711624))
+  predates these fixes; a new Windows build is pending.
+- Scan recognition now skips the bundled serial-title lookup when the scanned
+  title already matches the catalog title. This avoids unnecessary bundled
+  database loading in the background worker while preserving title-conflict
+  checks; a focused regression covers the short-circuit.
 - Game-library searches, documentation coverage filters, favorites, and page
   selection now use SQLite aggregation and pagination rather than loading the
   full game catalog into Python. Missing-cover filtering walks matching
@@ -136,20 +153,20 @@ separately.
   previews are reused. Focused fingerprint and GUI search tests passed:
   `xvfb-run -a python -m unittest -v test_image_fingerprints test_reverse_image_search_gui`
   (18 tests). Windows has not been revalidated for this increment.
-- User-defined exact-folder scan rules persist and apply to future scans, but
-  broader nested semantic classification suggestions and their review remain
-  incomplete. Folder-category review suggests multiple categories using nested
-  labels and reusable exact-name rules, with local previews and bulk review.
-  Rejections persist for individual file versions and folder evidence; accepted
+- User-defined exact-folder scan rules persist and apply to future scans.
+  Semantic folder review suggests multiple categories using nested labels and
+  reusable exact-name rules, with local previews and bulk review. Rejections
+  persist for individual file versions and folder evidence; accepted
   categories do not overwrite existing classifications. Users can create or
-  associate suggested entities within an exact release. Semantic rules are
-  local workspace preferences; accepted classifications are shareable without
-  local paths. Broader context-aware entity inference and a complete rules
-  management interface remain future work. The semantic review regression run
-  passed all 16 tests under Xvfb, including the actual local image preview,
-  entity creation and encyclopedia association, reusable-rule management,
-  rejection/undo, bulk review, and preservation of an existing confirmed
-  category.
+  associate suggested entities within an exact release. A separate semantic
+  rules manager supports persistent add/remove, category selection, and
+  duplicate checks; these rules remain local workspace preferences, while
+  accepted classifications are shareable without local paths. Focused GUI
+  coverage includes local previews, entity creation and encyclopedia
+  association, rule reuse and management, rejection/undo, bulk review, and
+  preservation of confirmed categories. The 18 semantic-review tests pass under
+  Xvfb. Broader context-aware entity inference and richer rule conditions remain
+  future work.
 - Local version review compares selected linked files, including two competing
   replacements, using existing bounded side-by-side/overlay inspection.
   It shows target and release identity, source paths, dimensions, formats,
@@ -171,12 +188,11 @@ separately.
   another query for the same catalog. Catalog shutdown interrupts conflict
   workers without joining them on the Tk thread and defers working-directory
   cleanup to a helper thread. The focused conflict suite passed all 25 tests
-  under Xvfb. The full Xvfb suite ran 616 tests: 614 passed, with two failures
-  in the unrelated table-paging GUI tests
-  `test_button_clears_all_filters_in_one_refresh_and_resets_page` and
-  `test_selection_and_unsaved_details_survive_when_still_on_first_page`.
-  Native Windows interaction and the next Windows executable build remain
-  pending. No source files are automatically renamed, deleted, or overwritten.
+  under Xvfb. After fixing the table-paging test setup and the semantic-root
+  path mismatch, the complete Xvfb suite passes all 619 tests. Native Windows
+  tests and packaged smoke testing passed for the preceding build; a new
+  Windows executable containing the latest changes is still pending. No source
+  files are automatically renamed, deleted, or overwritten.
 - Cover downloads have cancellable background work and image validation. The
   bulk workflow still needs populated-catalog responsiveness, cancellation,
   and no-overwrite checks on supported platforms; downloads remain optional
