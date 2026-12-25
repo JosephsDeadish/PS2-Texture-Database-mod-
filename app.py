@@ -2986,14 +2986,7 @@ class TextureDatabaseApp:
                 row=index // columns, column=index % columns,
                 padx=4, pady=4, sticky="n",
             )
-            frame.grid_propagate(False)
-            frame.configure(
-                width=card_width,
-                height=size + (
-                    194 if self.show_gallery_metadata else
-                    120 if context == "entity" else 96
-                ),
-            )
+            frame.configure(width=card_width)
             canvas_width, canvas_height = size + 24, size + 24
             image_canvas = tk.Canvas(
                 frame, width=canvas_width, height=canvas_height,
@@ -3745,8 +3738,21 @@ class TextureDatabaseApp:
         ttk.Button(
             self._sidebar_contents, text="Help", style="Nav.TButton",
             command=lambda: messagebox.showinfo(
-                "Help", "Browse games and textures from the Library. "
-                "Use the File menu to open, save, import and export catalogs.",
+                "Workspace help",
+                "Games — browse distinct releases, open a game overview, and "
+                "jump to that release's textures or encyclopedia.\n\n"
+                "Textures — use the gallery or table, select a texture to open "
+                "its inspector, and save documentation without renaming its file.\n\n"
+                "Collections — browse folders and semantic collections; opening "
+                "a collection keeps its game/release scope where available.\n\n"
+                "Encyclopedia — search entities, filter by game or category, and "
+                "open linked textures from an entity's collection.\n\n"
+                "Review Queue — inspect suggested classifications and catalog "
+                "corrections before applying them.\n\n"
+                "Copy — right-click a table cell or row; Ctrl+C (Cmd+C on macOS) "
+                "copies selected rows.\n\n"
+                "Your catalog and texture files stay local. Cover downloads are "
+                "optional and start only when you request them.",
                 parent=self.root,
             ),
         ).pack(fill="x", pady=1)
@@ -3951,6 +3957,16 @@ class TextureDatabaseApp:
         self._detail_action_buttons = (
             self.save_detail_button, self.save_detail_next_button,
             self.discard_detail_button, self.more_documentation_button,
+        )
+        self._detail_action_labels = (
+            ("Save documentation", "Save"),
+            ("Save and next →", "Next →"),
+            ("Discard changes", "Discard"),
+            ("Batch / presets…", "Batch…"),
+        )
+        self._detail_action_compact = None
+        self._detail_action_bar.bind(
+            "<Configure>", self._resize_detail_action_labels, add="+",
         )
         for button in self._detail_action_buttons:
             button.state(["disabled"])
@@ -4508,6 +4524,18 @@ class TextureDatabaseApp:
         self._attach_tooltip(
             self.save_detail_button, "Save documentation for the selected texture."
         )
+        self._attach_tooltip(
+            self.save_detail_next_button,
+            "Save documentation, then move to the next texture in the current result set.",
+        )
+        self._attach_tooltip(
+            self.discard_detail_button,
+            "Discard unsaved inspector edits for the selected texture.",
+        )
+        self._attach_tooltip(
+            self.more_documentation_button,
+            "Apply documentation to multiple textures or reuse saved presets.",
+        )
         self.remove_texture_button = ttk.Button(
             self.detail_advanced_tab, text="Remove texture from database…",
             command=self.remove_texture,
@@ -4730,20 +4758,25 @@ class TextureDatabaseApp:
         overview_details.pack(side="left", fill="both", expand=True)
         self._game_overview_title = tk.StringVar()
         self._game_overview_release = tk.StringVar()
-        ttk.Label(
+        self._game_overview_title_label = ttk.Label(
             overview_details, textvariable=self._game_overview_title,
             font=("TkDefaultFont", 23, "bold"), style="Card.TLabel",
-            wraplength=900,
-        ).pack(anchor="w", pady=(5, 6))
-        ttk.Label(
+        )
+        self._game_overview_title_label.pack(anchor="w", pady=(5, 6))
+        self._game_overview_release_label = ttk.Label(
             overview_details, textvariable=self._game_overview_release,
             style="CardHint.TLabel",
-        ).pack(anchor="w")
+        )
+        self._game_overview_release_label.pack(anchor="w")
         self._game_overview_summary = tk.StringVar()
-        ttk.Label(
+        self._game_overview_summary_label = ttk.Label(
             overview_details, textvariable=self._game_overview_summary,
             style="CardHint.TLabel",
-        ).pack(anchor="w", pady=(12, 0))
+        )
+        self._game_overview_summary_label.pack(anchor="w", pady=(12, 0))
+        overview_details.bind(
+            "<Configure>", self._resize_game_overview_text, add="+",
+        )
         overview_actions = ttk.Frame(overview_details, style="Card.TFrame")
         overview_actions.pack(fill="x", pady=(14, 0))
         overview_primary_actions = ttk.Frame(overview_actions, style="Card.TFrame")
@@ -6144,6 +6177,54 @@ class TextureDatabaseApp:
             and len(self._workspace_pane.panes()) >= 2
         ):
             self._restore_workspace_split()
+
+    def _resize_detail_action_labels(self, event: Any) -> None:
+        compact = event.width < 380
+        if compact == self._detail_action_compact:
+            return
+        self._detail_action_compact = compact
+        for button, (full_text, compact_text) in zip(
+            self._detail_action_buttons, self._detail_action_labels,
+        ):
+            button.configure(text=compact_text if compact else full_text)
+
+    def _resize_game_overview_text(self, event: Any) -> None:
+        wraplength = max(100, event.width - 24)
+        for label in (
+            self._game_overview_title_label,
+            self._game_overview_release_label,
+            self._game_overview_summary_label,
+        ):
+            if int(label.cget("wraplength") or 0) != wraplength:
+                label.configure(wraplength=wraplength)
+
+    def _resize_encyclopedia_search_filters(self, event: Any) -> None:
+        if event.width < 760:
+            type_width, category_width = 11, 12
+        elif event.width < 980:
+            type_width, category_width = 14, 15
+        else:
+            type_width = category_width = 19
+        for picker, width in (
+            (self._encyclopedia_type_filter, type_width),
+            (self._encyclopedia_category_filter_picker, category_width),
+        ):
+            if int(picker.cget("width")) != width:
+                picker.configure(width=width)
+
+    def _resize_encyclopedia_game_filters(self, event: Any) -> None:
+        if event.width < 760:
+            game_width, release_width = 14, 18
+        elif event.width < 980:
+            game_width, release_width = 20, 28
+        else:
+            game_width, release_width = 28, 45
+        for picker, width in (
+            (self._encyclopedia_game_filter_picker, game_width),
+            (self._encyclopedia_release_filter_picker, release_width),
+        ):
+            if int(picker.cget("width")) != width:
+                picker.configure(width=width)
 
     def _refresh_workspace_overview(self) -> None:
         database = self._active_sqlite_catalog()
@@ -8267,6 +8348,7 @@ class TextureDatabaseApp:
             "<<ComboboxSelected>>", lambda _event: self._encyclopedia_search(reset=True)
         )
         self._attach_tooltip(type_filter, "Limit the entity search to one entity type.")
+        self._encyclopedia_type_filter = type_filter
         self._encyclopedia_category_filter = tk.StringVar(value="All categories")
         self._encyclopedia_category_filter_ids = {
             f"{item['name']}  [{item['id']}]": item["id"]
@@ -8283,8 +8365,13 @@ class TextureDatabaseApp:
         self._attach_tooltip(
             category_filter, "Find entities in a category or any of its subcategories."
         )
+        self._encyclopedia_category_filter_picker = category_filter
+        searchbar.bind(
+            "<Configure>", self._resize_encyclopedia_search_filters, add="+",
+        )
         entity_game_filters = ttk.Frame(window, padding=(8, 0, 8, 6))
         entity_game_filters.pack(fill="x")
+        self._encyclopedia_game_filters_frame = entity_game_filters
         ttk.Label(entity_game_filters, text="Game").pack(side="left")
         self._encyclopedia_game_filter = tk.StringVar(value="All games")
         self._encyclopedia_game_filter_ids = {
@@ -8315,6 +8402,9 @@ class TextureDatabaseApp:
         )
         self._attach_tooltip(
             self._encyclopedia_release_filter_picker, "Filter entities by release."
+        )
+        entity_game_filters.bind(
+            "<Configure>", self._resize_encyclopedia_game_filters, add="+",
         )
         self._refresh_encyclopedia_release_choices()
 
@@ -13553,7 +13643,7 @@ class TextureDatabaseApp:
         self.style.configure("TNotebook", background=background, borderwidth=0)
         self.style.configure(
             "TNotebook.Tab", background=background, foreground=muted,
-            padding=(12, 7), borderwidth=0,
+            padding=(7, 5), borderwidth=0,
         )
         self.style.map(
             "TNotebook.Tab", background=[("selected", surface), ("active", selected)],

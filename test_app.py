@@ -1740,6 +1740,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
                 game=f"Library Game {index:02}",
                 game_serial=f"SLUS-{30000 + index}",
                 description="Documented" if index == 29 else "",
+                tags=[],
                 related=[],
             )
             for index in range(30)
@@ -1757,7 +1758,11 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
 
         self.window._game_documentation_var.set("Fully documented")
         self.window._change_game_documentation_filter()
-        self.root.update()
+        self._pump_until(
+            lambda: [
+                game["title"] for game in self.window._game_library_page_rows
+            ] == ["Library Game 29"],
+        )
         self.assertEqual(
             [game["title"] for game in self.window._game_library_page_rows],
             ["Library Game 29"],
@@ -1778,7 +1783,11 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             ),
         ):
             self.window._toggle_game_library_missing_covers()
-        self.root.update()
+        self._pump_until(
+            lambda: [
+                game["title"] for game in self.window._game_library_page_rows
+            ] == ["Library Game 29"],
+        )
         self.assertEqual(
             [game["title"] for game in self.window._game_library_page_rows],
             ["Library Game 29"],
@@ -1875,6 +1884,64 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             game["id"],
         )
 
+    def test_gallery_cards_grow_to_show_long_metadata_without_clipping(self):
+        gallery_window = app.tk.Toplevel(self.root)
+        gallery_window.geometry("500x600")
+        parent = app.ttk.Frame(gallery_window)
+        parent.pack(fill="both", expand=True)
+        gallery_window.update()
+        row = {
+            "id": "long-gallery-card",
+            "file_name": "a-very-long-texture-file-name-that-needs-wrapping.png",
+            "path": str(Path(self.temporary.name) / "missing-texture.png"),
+            "width": 256, "height": 128, "alpha": True,
+            "source_kind": "replacement", "variant_of": "",
+            "texture_roles": "A detailed semantic role and use " * 18,
+            "usage_contexts": "A lengthy scene description " * 12,
+            "display_name": "A very long gallery title " * 10,
+            "tags": [], "description": "", "metadata": {},
+        }
+
+        self.window._render_gallery("entity", parent, [row])
+        gallery_window.update()
+
+        card = self.window._gallery_cards[("entity", row["id"])]
+        content_bottom = max(
+            child.winfo_y() + child.winfo_height()
+            for child in card["frame"].winfo_children()
+        )
+        self.assertGreater(card["frame"].winfo_height(), self.window.thumbnail_size + 194)
+        self.assertGreaterEqual(card["frame"].winfo_height(), content_bottom)
+
+    def test_inspector_actions_and_encyclopedia_filters_adapt_to_narrow_width(self):
+        self.window.open_encyclopedia()
+        self.window._resize_detail_action_labels(SimpleNamespace(width=320))
+        self.assertEqual(
+            [button.cget("text") for button in self.window._detail_action_buttons],
+            ["Save", "Next →", "Discard", "Batch…"],
+        )
+        self.window._resize_detail_action_labels(SimpleNamespace(width=480))
+        self.assertEqual(
+            self.window.save_detail_button.cget("text"), "Save documentation",
+        )
+
+        self.window._resize_encyclopedia_search_filters(SimpleNamespace(width=700))
+        self.assertEqual(
+            (
+                int(self.window._encyclopedia_type_filter.cget("width")),
+                int(self.window._encyclopedia_category_filter_picker.cget("width")),
+            ),
+            (11, 12),
+        )
+        self.window._resize_encyclopedia_game_filters(SimpleNamespace(width=700))
+        self.assertEqual(
+            (
+                int(self.window._encyclopedia_game_filter_picker.cget("width")),
+                int(self.window._encyclopedia_release_filter_picker.cget("width")),
+            ),
+            (14, 18),
+        )
+
     def test_library_navigation_and_game_browse_keep_releases_distinct(self):
         if os.environ.get("PS2TDB_ACCEPTANCE_GEOMETRY"):
             self.root.geometry(os.environ["PS2TDB_ACCEPTANCE_GEOMETRY"] + "+0+0")
@@ -1909,7 +1976,10 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
 
         self.assertEqual(
             set(self.window._workspace_nav_buttons),
-            {"Home", "Games", "Textures", "Collections", "Review Queue"},
+            {
+                "Home", "Games", "Textures", "Collections",
+                "Encyclopedia", "Review Queue",
+            },
         )
         self.assertEqual(self.window.detail_entity_type.get(), "")
         cover_directory = Path(self.temporary.name) / "pcsx2-covers"
@@ -1933,6 +2003,10 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.root.update()
         self._acceptance_screenshot("game-page")
         self.assertTrue(self.window._game_overview_frame.winfo_ismapped())
+        self.assertEqual(
+            int(self.window._game_overview_title_label.cget("wraplength")),
+            max(100, self.window._game_overview_title_label.master.winfo_width() - 24),
+        )
         self.window._overview_open_encyclopedia()
         self.root.update()
         self.assertEqual(self.window._game_browse_title.get(), game["title"])
