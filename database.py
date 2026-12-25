@@ -9835,7 +9835,7 @@ class SQLiteCatalog:
     def texture_variant_page(
         self, texture_id: str, *, limit: int = 50, offset: int = 0,
     ) -> tuple[list[dict[str, Any]], int]:
-        """Page explicitly linked base and sibling variants without hash matching."""
+        """Page the explicit connected variant family without hash matching."""
         if not 1 <= limit <= 200 or offset < 0:
             raise ValueError("Variant pages must contain 1–200 records and use a non-negative offset.")
         family = """WITH RECURSIVE family(id) AS (
