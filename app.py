@@ -4608,7 +4608,6 @@ class TextureDatabaseApp:
         self._universal_results.configure(yscrollcommand=results_scroll.set)
         results_scroll.pack(side="right", fill="y")
         self._universal_results.pack(fill="both", expand=True)
-        self._bind_copy_menu(self._universal_results)
         self._game_library_frame = ttk.Frame(self._universal_search_frame)
         game_library_toolbar = ttk.Frame(self._game_library_frame)
         self._game_library_toolbar = game_library_toolbar
@@ -4795,13 +4794,10 @@ class TextureDatabaseApp:
         self._universal_results.bind(
             "<Double-1>", lambda _event: self.open_universal_result()
         )
-        self._universal_results.bind(
-            "<Control-c>", self._copy_selected_universal_result
-        )
         self._bind_copy_menu(self._universal_results)
         self._attach_tooltip(
             self._universal_results,
-            "Double-click a game, entity, or texture to open it. Right-click or Ctrl+C to copy.",
+            "Double-click to open a result. Right-click to copy cells or rows; Ctrl+C copies selected rows.",
         )
         result_actions = ttk.Frame(self._universal_search_frame)
         result_actions.pack(fill="x", pady=(6, 0))
@@ -7287,23 +7283,6 @@ class TextureDatabaseApp:
     def _selected_universal_result(self) -> dict[str, Any] | None:
         selected = self._universal_results.selection()
         return self._universal_result_rows.get(selected[0]) if selected else None
-
-    def _copy_selected_universal_result(self, _event: Any = None) -> str:
-        selected = self._universal_result_rows.get(
-            next(iter(self._universal_results.selection()), "")
-        )
-        if selected is None:
-            return "break"
-        record, kind = selected["record"], selected["type"]
-        if kind == "Collections":
-            self._copy_to_clipboard(str(record["collection"]["label"]))
-            return "break"
-        value = (
-            record.get("disc_serial") or record.get("name") or record.get("file_name")
-            if kind == "Games" else record.get("name") or record.get("file_name")
-        )
-        self._copy_to_clipboard(str(value or ""))
-        return "break"
 
     def open_universal_result(self) -> None:
         selected = self._selected_universal_result()
