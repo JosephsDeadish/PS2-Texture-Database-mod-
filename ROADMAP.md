@@ -40,17 +40,30 @@ separately.
   considers redirected Documents, OneDrive and user-profile locations, and
   additional serial/CRC spellings. Neither change establishes real-catalog or
   native-Windows acceptance.
-- The main gallery has larger preview options and viewport-limited thumbnails.
-  Its 24-item page cap remains because a 250-card Tk stress attempt aborted
-  under Xvfb with `BadValue (X_CreatePixmap, 0x0)` while the gallery canvas was
-  unmapped; the cause is not established. Scan completion separates excluded,
-  unreadable, invalid and duplicate counts, while SQLite integration skips
-  remain grouped. Full 250/500-card rendering and native Windows remain
-  unverified.
+- The main gallery now queries the chosen 250/500 page size and virtualizes
+  card widgets through a bounded sliding canvas window; selection and scroll
+  navigation are preserved, and previews remain viewport-lazy. Synthetic
+  250/500-row GUI regressions pass. An earlier unmapped-canvas Xvfb stress
+  attempt failed before virtualization; that setup failure is not evidence
+  against the new implementation. Native Windows/DPI acceptance remains open.
+- Scan completion separates replacement-excluded, Dumps-only, unreadable,
+  invalid, duplicate, and SQLite integration skips. Cancellation errors are
+  reported as rolled back only when integration returned the known
+  pre-commit `InterruptedError`; a late cancel accompanying another failure
+  reports the failure instead of claiming rollback.
+- Game overview now supports manually assigning a validated local cover to
+  the selected release's normalized serial/CRC filename in the chosen PCSX2
+  covers directory. It refuses replacement and keeps artwork outside SQLite.
+  Synthetic UI/core checks pass; actual Windows PCSX2 installation discovery
+  and artwork refresh remain to be tested on the reported installation.
+- Linux/Xvfb `xvfb-run -a python -m unittest` passed **707 tests** after these
+  connected changes. A Tk teardown `invalid command name ... update` message
+  appeared during the run, but no test failed; native Windows validation and
+  the downloadable build are still pending.
 - [ ] Recheck the Sly 3 scan's skipped-file reasons, folder and documentation
   counts, and recognition suggestions against a copy of the real catalog.
 - [ ] Complete unified review, existing-target reconciliation, image-content
-  and LOD suggestions, and native Windows cover and layout acceptance.
+  classification, and native Windows cover and layout acceptance.
 - Integrated recognition work now records per-local-version role and workflow
   state, with explicit confirmation in version review and conservative folder
   suggestions. Reverse search ignores uniform-alpha evidence and uses the

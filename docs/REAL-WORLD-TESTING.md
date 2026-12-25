@@ -41,10 +41,11 @@ results.
       original/replacement/backup versions without merging unrelated targets.
 - [ ] Verify unified review, bulk decisions, rejection, and transactional
       undo/redo on a copy of the real catalog.
-- [ ] Diagnose missing artwork with the actual PCSX2 covers path, including
-      redirected Documents/OneDrive, serial/CRC variants, and manual assignment.
-- [ ] Verify page size 250, readable previews and inspector layout on native
-      Windows at representative window sizes and DPI settings.
+- [ ] Verify discovery against the actual PCSX2 covers path and redirected
+      Documents/OneDrive. Synthetic tests cover serial/CRC matching and manual
+      assignment, but real installation and artwork refresh remain pending.
+- [ ] Verify virtualized 250/500 gallery pages, readable previews and inspector
+      layout on native Windows at representative window sizes and DPI settings.
 
 The confirmed false-positive mechanism is that scans populate `description`
 from folder labels and the filename stem, while documentation counts treated
@@ -69,11 +70,11 @@ user-authored documentation.
 | 5. Texture identity | Group local file versions by release-scoped PCSX2 target; retain original/replacement/backup versions and surface conflicts without hash-only merging. | **Partial.** Existing scan integration tracks versions and protects release/target identity. Local-version review can persist an explicitly reviewed role and workflow state; scan review distinguishes explicit and filename-derived identifiers. Duplicate reconciliation across existing records and real-catalog identity validation remain open. |
 | 6. Visual recognition | Generate decoded-pixel/RGB/alpha/perceptual fingerprints; provide offline, evidence-based suggestions with confidence, confirmation, and rejection. | **Partial.** An opt-in preference schedules the existing bounded, cancellable fingerprint worker after successful scans. Reverse search excludes non-informative uniform alpha evidence and uses a linked local version's current role. Practical image-content semantic classification, integrated confirmation/rejection, and real-catalog performance remain open. Default high-distance perceptual searches can still scan all perceptual fingerprints. |
 | 7. LOD and variants | Show visual/dimension/detail comparisons in ordinary browsing; distinguish LODs, mipmaps, alternatives, and unrelated matches; permit correction. | **Partial.** LOD/variant relationships and navigation exist with synthetic tests. Real-target evidence and reliable distinction from mipmaps/resizes remain open. |
-| 8. Encyclopedia and gallery | Browse game → release → category → entity/location → texture with nested locations, meaningful thumbnails/names, version badges, and original/replacement comparison. | **Partial.** Existing entity/gallery workflows and populated synthetic screenshots cover selected paths. The requested Spyro and Tor hierarchy, realistic images, and complete version/source comparisons remain unverified. |
+| 8. Encyclopedia and gallery | Browse game → release → category → entity/location → texture with nested locations, meaningful thumbnails/names, version badges, and original/replacement comparison. | **Partial.** Main gallery now queries 250/500 rows in SQLite and virtualizes card widgets to a bounded sliding viewport, preserving selection and scroll navigation; synthetic large-page tests pass. Existing entity/gallery flows cover selected paths, but the requested Spyro hierarchy, realistic images, and full native Windows comparison remain unverified. |
 | 9. Documentation accuracy | Separate undocumented, suggested, partial, and confirmed states; do not count generated names/folder descriptions as documentation; distinguish targets, versions, backups, missing files, and conflicts. | **In progress.** New generated text is marked as a suggestion and excluded from documented counts. The new existing-catalog repair center finds legacy generated descriptions only by exact folder/filename match; users explicitly mark them as suggestions without changing their text. Source corrections are reviewed separately, stale-checked, applied transactionally, and undoable; they update only the active local version. Richer partial/confirmed states and consistent status labels in every workspace remain open. |
-| 10. Cover artwork | Match serial+CRC and serial-only covers; discover redirected/custom PCSX2 roots; provide assignment, refresh/counts/errors, and explicit optional GameTDB/xlenore downloads. | **Partial.** Existing offline PCSX2 discovery and user-initiated downloads are tested. CRC-suffixed filenames now match all supported serial spellings. The reported Windows directory, OneDrive/custom-root discovery, manual assignment, and full count/error workflow remain unverified. |
-| 11. Scanning and performance | Keep progress/cancel accessible in every workspace; expose meaningful stages and counts; preserve staged/committed safety and responsiveness on 217,000+ files. | **Partial.** Background scanning, cancellation, transactional review, and incremental cache mechanisms exist. A real 217,000-file Windows run, cross-workspace progress access, and measured responsiveness remain open. |
-| 12. Review workflows | Consolidate serial/source/documentation/semantic/LOD/conflict/missing-file work into a paginated, previewable queue with bulk decisions and undo/redo. | **Partial.** A Review Center provides a common navigation point to the existing specialized scan, documentation, correction, semantic, LOD and conflict workflows; their own pagination and actions remain in place. Counts are optional and can block the interface while calculated on large catalogs. It is not a unified queue and does not provide global bulk decisions or undo. End-to-end real-catalog usability remains unverified. |
+| 10. Cover artwork | Match serial+CRC and serial-only covers; discover redirected/custom PCSX2 roots; provide assignment, refresh/counts/errors, and explicit optional GameTDB/xlenore downloads. | **Partial.** Offline discovery and user-initiated downloads are tested; serial/CRC variants and redirected Documents/OneDrive path candidates have synthetic coverage. Game overview now permits validated local cover assignment to the selected release's serial/CRC filename, refusing overwrite and keeping images outside SQLite. Actual Windows PCSX2 roots, refresh/counts/errors, and real artwork remain unverified. |
+| 11. Scanning and performance | Keep progress/cancel accessible in every workspace; expose meaningful stages and counts; preserve staged/committed safety and responsiveness on 217,000+ files. | **Partial.** Skip summaries distinguish filter exclusions, unreadable/invalid files, duplicates, and database integration skips. A late cancel no longer makes a subsequent integration error claim rollback; regression coverage exercises this path. A real 217,000-file Windows run, cross-workspace progress access, and measured responsiveness remain open. |
+| 12. Review workflows | Consolidate serial/source/documentation/semantic/LOD/conflict/missing-file work into a paginated, previewable queue with bulk decisions and undo/redo. | **Partial.** Review Center still links specialized workflows rather than offering one global queue. LOD review supports multi-select family additions and persistent rejection with the existing catalog undo history, but global bulk decisions and undo are still absent. Real-catalog use and large-catalog count latency remain unverified. |
 | 13. Existing tools | Make reverse search, monitoring, inspector, atlas, and file organization understandable, copyable, previewable, and safe. | **Partial.** Existing tools have focused tests. The scan-recognition review and local-version inspector now present identifier provenance and folder-derived location evidence with an explicit caveat that hints are not confirmed state. End-to-end usability, missing-fingerprint explanations, guided organization previews, and diagnostic copying remain open. |
 | 14. Database and sharing | Keep SQLite authoritative; explain backup/report/legacy export/portable contributions; preserve versions and metadata without switching active DB or leaking private paths/images. | **Partial.** SQLite catalog and metadata-only portable manifest contract are documented and tested. Real large-catalog legacy export/import memory, format fidelity, active-database behavior, and complete interoperability acceptance remain open. |
 | 15. Integrated validation | Exercise realistic populated multi-game/release catalogs, nested/duplicate/backup files, LODs, missing images, long names, and serial+CRC covers; capture native Windows layouts/themes/DPI. | **Open.** Existing synthetic GUI/database tests and screenshots cover subsets. They do not replace the reported real-catalog workflows. Native Windows DPI at 100%, 125%, and 150% remains unverified. |
@@ -89,7 +90,7 @@ complete acceptance for the broader requirements above.
 
 - Linux/Xvfb: `TMPDIR="$PWD/.test-work" xvfb-run -a python -m unittest -v test_semantic_folder_review test_scan_recognition test_game_identity` — **81 tests passed**. Synthetic Sly-style folder evidence, release/target separation, review decisions, and persistent rejection were exercised; no real catalog was used.
 - Linux/Xvfb: `xvfb-run -a python -m unittest test_pcsx2_covers -v` — **11 tests passed**, including simulated redirected Documents/OneDrive paths and serial/CRC variants. Native Windows discovery remains unverified.
-- Linux/Xvfb: before the large-gallery page-size change was reverted, the following focused gallery, inspector and scanning command ran **17 tests successfully**:
+- Historical Linux/Xvfb run, before gallery virtualization: the following focused command ran **17 tests successfully**:
   ```sh
   TMPDIR="$PWD/.test-tmp" xvfb-run -a python -m unittest -v \
     test_app.SQLiteWorkingGuiIntegrationTests.test_gallery_switch_is_sqlite_paged_and_selection_survives_view_changes \
@@ -100,8 +101,11 @@ complete acceptance for the broader requirements above.
     test_texture_inspector_gui.TextureInspectorGuiTests.test_unsupported_reload_releases_previous_image_and_reports_error \
     test_scan_streaming.StreamingScanTests
   ```
-- A 250-card gallery stress attempt under Linux/Xvfb aborted with `BadValue (X_CreatePixmap, 0x0)` while the main gallery canvas was unmapped. The cause is not established. The main gallery's 24-item cap was restored pending safe large-page rendering; the earlier query/viewport tests do not establish successful 250/500-card rendering or native Windows behavior.
-- After restoring the cap, Linux/Xvfb: the following focused command ran **19 tests successfully**:
+- The initial 250-card stress attempt under Linux/Xvfb aborted with
+  `BadValue (X_CreatePixmap, 0x0)` while the canvas was unmapped. The cause
+  was not established. The gallery has since been virtualized and synthetic
+  250/500-row tests now pass; native Windows behavior is pending.
+- Historical Linux/Xvfb: the following bounded-gallery regression command ran **19 tests successfully** before virtualization:
   ```sh
   TMPDIR="$PWD/.test-tmp" xvfb-run -a python -m unittest -v \
     test_app.TextureCatalogTests.test_page_size_change_resets_to_first_page_and_refreshes \
@@ -114,6 +118,12 @@ complete acceptance for the broader requirements above.
     test_texture_inspector_gui.TextureInspectorGuiTests.test_unsupported_reload_releases_previous_image_and_reports_error \
     test_scan_streaming.StreamingScanTests
   ```
+- Linux/Xvfb: the combined focused run covering cover discovery/assignment,
+  scanning, paging, gallery virtualization, cancellation reporting, and
+  inspector regressions passed **64 tests**.
+- Linux/Xvfb: `xvfb-run -a python -m unittest` — **707 tests passed**. The
+  run printed a Tk teardown `invalid command name ... update` message but
+  reported no test failures; native Windows/DPI validation remains outstanding.
 - `python -m unittest test_app test_texture_coverage test_game_identity test_scan_streaming test_pcsx2_covers test_database test_semantic_folder_review test_image_fingerprints test_workspace_preferences test_ui_features` — **388 tests passed, 92 skipped**. Tk-dependent tests were skipped because this Python runtime has no `tkinter`.
 - `python -m unittest -v test_ui_features` — **25 tests passed**.
 - `python -m unittest -v test_app test_ui_features test_semantic_folder_review test_workspace_preferences test_table_paging` — **222 tests run, 95 Tk-dependent skips** because this Python runtime has no `tkinter`; no failures.

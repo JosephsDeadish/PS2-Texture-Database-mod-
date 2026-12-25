@@ -65,6 +65,7 @@ from pcsx2_covers import (
     DEFAULT_2D_SOURCE,
     DEFAULT_3D_SOURCE,
     MAX_COVER_BYTES,
+    assign_cover,
     discover_installations,
     download_cover,
     find_cover,
@@ -2659,7 +2660,7 @@ class TextureDatabaseApp:
                 continue
             self._thumbnail_pending[context].discard(texture_id)
             if (
-                context in self._gallery_thumbnail_visible
+                context in getattr(self, "_gallery_thumbnail_visible", {})
                 and texture_id not in self._gallery_thumbnail_visible[context]
             ):
                 card = self._gallery_cards.get((context, texture_id))
@@ -5156,9 +5157,18 @@ class TextureDatabaseApp:
             command=self._download_selected_game_cover,
         )
         self._overview_download_cover_button.pack(side="left", padx=5)
+        self._overview_assign_cover_button = ttk.Button(
+            overview_secondary_actions, text="Assign cover…",
+            command=self._assign_selected_game_cover,
+        )
+        self._overview_assign_cover_button.pack(side="left", padx=5)
         self._attach_tooltip(
             self._overview_download_cover_button,
             "Download optional cover artwork to the selected PCSX2 cover folder.",
+        )
+        self._attach_tooltip(
+            self._overview_assign_cover_button,
+            "Choose a local image for this release; it is validated and copied to the PCSX2 covers folder.",
         )
         overview_navigation = ttk.Frame(self._game_overview_frame)
         overview_navigation.pack(fill="x", pady=(0, 12))
@@ -7817,6 +7827,81 @@ class TextureDatabaseApp:
         ).fetchone()
         if game is not None:
             self._start_cover_downloads([dict(game)])
+
+    def _assign_selected_game_cover(self) -> None:
+        release_id = self._game_overview_release_id
+        if not release_id:
+            return
+        database = self._active_sqlite_catalog()
+        if database is None:
+            return
+        game = database.connection.execute(
+            """SELECT id,title,disc_serial,executable_crc,region,revision
+               FROM games WHERE id=?""",
+            (release_id,),
+        ).fetchone()
+        if game is None:
+            return
+        if not str(game["disc_serial"] or "").strip():
+            messagebox.showerror(
+                "Cannot assign cover",
+                "This release has no valid disc serial for PCSX2 cover matching.",
+                parent=self.root,
+            )
+            return
+        if self._pcsx2_cover_directory is None:
+            if messagebox.askyesno(
+                "Choose PCSX2 cover folder",
+                "No PCSX2 cover folder is configured. Choose one now?",
+                parent=self.root,
+            ):
+                self._configure_pcsx2_covers()
+            return
+        source = filedialog.askopenfilename(
+            parent=self.root,
+            title=f"Choose cover artwork for {game['title']}",
+            filetypes=(
+                ("Supported cover images", "*.jpg *.jpeg *.png *.webp"),
+                ("JPEG images", "*.jpg *.jpeg"),
+                ("PNG images", "*.png"),
+                ("WebP images", "*.webp"),
+            ),
+        )
+        if not source:
+            return
+        try:
+            destination = assign_cover(
+                self._pcsx2_cover_directory, game["disc_serial"], source,
+                crc=game["executable_crc"] or "",
+            )
+        except FileExistsError:
+            messagebox.showerror(
+                "Cover already exists",
+                "A cover with this release serial and CRC already exists. "
+                "The existing PCSX2 artwork was not replaced.",
+                parent=self.root,
+            )
+            return
+        except (OSError, ValueError) as error:
+            messagebox.showerror(
+                "Could not assign cover", str(error), parent=self.root,
+            )
+            return
+
+        self._game_library_dir_signature = None
+        self._cover_thumbnail_generation += 1
+        self._cover_card_labels = {release_id: self._game_overview_cover}
+        self._cover_card_images.clear()
+        self._cover_card_signatures.clear()
+        self._queue_game_cover_preview(
+            dict(game), self._cover_thumbnail_generation,
+        )
+        self._refresh_game_library_artwork()
+        messagebox.showinfo(
+            "Cover assigned",
+            f"Validated cover artwork was copied to:\n{destination}",
+            parent=self.root,
+        )
 
     def _download_missing_game_covers(self) -> None:
         database = self._active_sqlite_catalog()

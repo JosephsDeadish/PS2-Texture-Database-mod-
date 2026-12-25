@@ -1445,6 +1445,67 @@ class BackgroundScanTests(unittest.TestCase):
         )
         showerror.assert_called_once()
 
+    def test_manual_cover_assignment_uses_selected_release_and_refreshes_artwork(self):
+        release = {
+            "id": "release-id", "title": "Example Game",
+            "disc_serial": "SLUS-21306", "executable_crc": "AB12CD34",
+            "region": "US", "revision": "1.00",
+        }
+        database = Mock()
+        database.connection.execute.return_value.fetchone.return_value = release
+        self.window._game_overview_release_id = "release-id"
+        self.window._pcsx2_cover_directory = Path("/pcsx2/covers")
+        self.window._game_overview_cover = Mock()
+        self.window._cover_thumbnail_generation = 4
+        self.window._cover_card_labels = {}
+        self.window._cover_card_images = {}
+        self.window._cover_card_signatures = {}
+        self.window._game_library_dir_signature = ("old",)
+        assigned = Path("/pcsx2/covers/SLUS-21306_AB12CD34.png")
+        with (
+            patch.object(self.window, "_active_sqlite_catalog", return_value=database),
+            patch.object(
+                app.filedialog, "askopenfilename", return_value="/tmp/selected-cover.png",
+            ),
+            patch.object(app, "assign_cover", return_value=assigned) as assign,
+            patch.object(self.window, "_queue_game_cover_preview") as preview,
+            patch.object(self.window, "_refresh_game_library_artwork") as refresh,
+            patch.object(app.messagebox, "showinfo") as showinfo,
+        ):
+            self.window._assign_selected_game_cover()
+
+        assign.assert_called_once_with(
+            Path("/pcsx2/covers"), "SLUS-21306", "/tmp/selected-cover.png",
+            crc="AB12CD34",
+        )
+        self.assertEqual(self.window._cover_thumbnail_generation, 5)
+        self.assertEqual(self.window._cover_card_labels, {"release-id": self.window._game_overview_cover})
+        self.assertIsNone(self.window._game_library_dir_signature)
+        preview.assert_called_once_with(release, 5)
+        refresh.assert_called_once_with()
+        showinfo.assert_called_once()
+
+    def test_manual_cover_assignment_never_replaces_an_existing_cover(self):
+        release = {
+            "id": "release-id", "title": "Example Game",
+            "disc_serial": "SLUS-21306", "executable_crc": "",
+        }
+        database = Mock()
+        database.connection.execute.return_value.fetchone.return_value = release
+        self.window._game_overview_release_id = "release-id"
+        self.window._pcsx2_cover_directory = Path("/pcsx2/covers")
+        with (
+            patch.object(self.window, "_active_sqlite_catalog", return_value=database),
+            patch.object(app.filedialog, "askopenfilename", return_value="/tmp/cover.jpg"),
+            patch.object(app, "assign_cover", side_effect=FileExistsError("exists")),
+            patch.object(self.window, "_refresh_game_library_artwork") as refresh,
+            patch.object(app.messagebox, "showerror") as showerror,
+        ):
+            self.window._assign_selected_game_cover()
+
+        refresh.assert_not_called()
+        self.assertEqual(showerror.call_args.args[0], "Cover already exists")
+
     def test_cancelled_scan_discards_partial_results(self):
         scanned = TextureCatalog([{
             "game": "Game", "path": "/new/partial.png", "sha256": "partial",
