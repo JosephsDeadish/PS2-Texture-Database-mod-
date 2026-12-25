@@ -1428,6 +1428,23 @@ class BackgroundScanTests(unittest.TestCase):
         self.window.status.set.assert_called_once_with("Could not scan folder: folder unavailable")
         dialog.showerror.assert_called_once()
 
+    def test_integration_error_after_commit_is_not_reported_as_rollback(self):
+        self.window._scan_phase = "integrating"
+        self.window._scan_integration_progress = app.queue.Queue()
+        self.window._scan_integration_results = app.queue.Queue()
+        self.window._scan_progress_dialog = None
+        self.window._monitor_import_batch = None
+        self.window._scan_cancel_event.set()
+        self.window._scan_integration_results.put(
+            (None, 0, OSError("post-commit cleanup failed"), None)
+        )
+        with patch.object(app.messagebox, "showerror") as showerror:
+            self.window._poll_scan_result()
+        self.window.status.set.assert_called_once_with(
+            "Could not add scan results: post-commit cleanup failed"
+        )
+        showerror.assert_called_once()
+
     def test_cancelled_scan_discards_partial_results(self):
         scanned = TextureCatalog([{
             "game": "Game", "path": "/new/partial.png", "sha256": "partial",
@@ -5013,6 +5030,16 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.window.refresh()
         return [f"gallery-{index:04d}" for index in range(count)]
 
+    def _scroll_gallery_to_id(self, texture_id):
+        self._pump_until(lambda: texture_id in self.window._gallery_visible_ids)
+        layout = self.window._main_gallery_layout
+        index = self.window._gallery_visible_ids.index(texture_id)
+        row = index // layout["columns"]
+        self.window.main_gallery_canvas.yview_moveto(
+            layout["offsets"][row] / (layout["offsets"][-1] + 8)
+        )
+        self._pump_until(lambda: ("main", texture_id) in self.window._gallery_cards)
+
     def test_gallery_switch_is_sqlite_paged_and_selection_survives_view_changes(self):
         texture_ids = self._import_gallery_records(30, png_ids={0, 1})
         started = time.perf_counter()
@@ -5029,12 +5056,12 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
                 lambda: self.window._sqlite_query_task is None
                 and self.window._sqlite_query_pending is None
             )
-        self.assertEqual(query_calls[-1]["limit"], MAX_GALLERY_ITEMS)
+        self.assertEqual(query_calls[-1]["limit"], self.window.page_size)
         display_seconds = time.perf_counter() - started
         self.assertGreaterEqual(display_seconds, 0)
         self.assertEqual(self.window.view_mode, "gallery")
-        self.assertEqual(len(self.window._gallery_visible_ids), MAX_GALLERY_ITEMS)
-        self.assertIn("Gallery limit: 24 cards/page", self.window.page_status.get())
+        self.assertEqual(len(self.window._gallery_visible_ids), len(texture_ids))
+        self.assertNotIn("Gallery limit", self.window.page_status.get())
         self.assertLessEqual(
             len(self.window.main_gallery_contents.winfo_children()), MAX_GALLERY_ITEMS
         )
@@ -5085,7 +5112,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self._pump_until(
             lambda: bool(self.window._gallery_thumbnail_visible["main"])
         )
-        self.assertEqual(len(self.window._gallery_visible_ids), MAX_GALLERY_ITEMS)
+        self.assertEqual(len(self.window._gallery_visible_ids), len(texture_ids))
         visible = self.window._gallery_thumbnail_visible["main"]
         self.assertLess(len(visible), len(texture_ids))
         self.assertLessEqual(len(visible), MAX_VISIBLE_GALLERY_THUMBNAILS)
@@ -5103,13 +5130,12 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.window.main_gallery_canvas.yview_moveto(1)
         self.root.update()
         self._pump_until(
-            lambda: self.window._gallery_cards[
-                ("main", texture_ids[MAX_GALLERY_ITEMS - 1])
-            ]["image"] is not None
+            lambda: (
+                ("main", texture_ids[-1]) in self.window._gallery_cards
+                and self.window._gallery_cards[("main", texture_ids[-1])]["image"] is not None
+            )
         )
-        self.assertIsNone(
-            self.window._gallery_cards[("main", texture_ids[0])]["image"]
-        )
+        self.assertNotIn(("main", texture_ids[0]), self.window._gallery_cards)
         self.assertLessEqual(len(self.window._thumbnail_cache), MAX_THUMBNAIL_CACHE)
         self.assertLessEqual(
             sum(
@@ -5143,6 +5169,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self._import_gallery_records(4, png_ids={0}, corrupt_ids={1}, unsupported_ids={3})
         self.window._toggle_gallery_view()
         cards = self.window._gallery_cards
+        self._scroll_gallery_to_id("gallery-0002")
         self.assertIn(
             "Missing", cards[("main", "gallery-0002")]["status"].cget("text")
         )
@@ -5155,15 +5182,9 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
                 if canvas.type(item) == "text"
             )
 
-        deadline = time.monotonic() + 2
-        while time.monotonic() < deadline:
-            self.root.update()
-            corrupt_status = preview_text("gallery-0001")
-            if "Preview unavailable" in corrupt_status:
-                break
-            time.sleep(0.01)
-        self.assertIn("Preview unavailable", preview_text("gallery-0001"))
-        self.assertIn("Preview unavailable", preview_text("gallery-0003"))
+        for texture_id in ("gallery-0001", "gallery-0003"):
+            self._scroll_gallery_to_id(texture_id)
+            self._pump_until(lambda: "Preview unavailable" in preview_text(texture_id))
 
     def test_entity_collection_gallery_keeps_shared_uses_and_context_filters(self):
         records = self._import_gallery_records(2, png_ids={0, 1})
@@ -5287,18 +5308,16 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.window.sqlite_catalog.import_records(records)
         self.window.refresh()
         self.window._toggle_gallery_view()
-        deadline = time.monotonic() + 8
-        while time.monotonic() < deadline:
-            self.root.update()
-            if not self.window._thumbnail_pending["main"]:
-                break
-            time.sleep(0.01)
         for index in range(len(formats)):
+            self._scroll_gallery_to_id(f"preview-{index}")
+            self._pump_until(
+                lambda: self.window._gallery_cards[("main", f"preview-{index}")]["image"] is not None
+            )
             card = self.window._gallery_cards[("main", f"preview-{index}")]
             self.assertIsNotNone(card["image"], (formats[index], card["status"].cget("text")))
             self.assertEqual((card["image"].width(), card["image"].height()), (16, 8))
-        for index in (7, 8):
-            self.assertTrue(self.window._gallery_cards[("main", f"preview-{index}")]["image"].transparency_get(0, 0))
+            if index in (7, 8):
+                self.assertTrue(card["image"].transparency_get(0, 0))
         self.assertEqual(original_bytes, {path: path.read_bytes() for path in original_bytes})
 
     def test_gallery_decodes_in_worker_and_rejects_excessive_dimensions(self):
@@ -5332,24 +5351,23 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
 
         with patch("app.Image.open", side_effect=capture_thread):
             self.window._toggle_gallery_view()
-            deadline = time.monotonic() + 5
-            while time.monotonic() < deadline and self.window._thumbnail_pending["main"]:
-                self.root.update()
-                time.sleep(0.01)
-        self.assertTrue(calls)
-        self.assertTrue(all(name.startswith("texture-thumbnail-") for name in calls))
-        self.assertIsNotNone(self.window._gallery_cards[("main", "valid")]["image"])
-        for texture_id, expected in (
-            ("oversized", "dimensions"),
-            ("unsupported", "Preview unavailable"),
-        ):
-            canvas = self.window._gallery_cards[("main", texture_id)]["canvas"]
-            text = " ".join(
-                canvas.itemcget(item, "text")
-                for item in canvas.find_withtag("preview-content")
-                if canvas.type(item) == "text"
-            )
-            self.assertIn(expected, text)
+            self._scroll_gallery_to_id("valid")
+            self._pump_until(lambda: self.window._gallery_cards[("main", "valid")]["image"] is not None)
+            for texture_id, expected in (
+                ("oversized", "dimensions"),
+                ("unsupported", "Preview unavailable"),
+            ):
+                self._scroll_gallery_to_id(texture_id)
+                def preview_text():
+                    canvas = self.window._gallery_cards[("main", texture_id)]["canvas"]
+                    return " ".join(
+                        canvas.itemcget(item, "text")
+                        for item in canvas.find_withtag("preview-content")
+                        if canvas.type(item) == "text"
+                    )
+                self._pump_until(lambda: expected in preview_text())
+            self.assertTrue(calls)
+            self.assertTrue(all(name.startswith("texture-thumbnail-") for name in calls))
         self.assertTrue(all(thread.is_alive() for thread in self.window._thumbnail_threads))
 
     def test_gallery_filter_changes_cancel_obsolete_thumbnail_requests(self):
@@ -5396,12 +5414,95 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
                 lambda: self.window._sqlite_query_task is None
                 and self.window._sqlite_query_pending is None
             )
-        self.assertEqual(query_calls[-1]["limit"], MAX_GALLERY_ITEMS)
-        self.assertEqual(len(self.window._gallery_visible_ids), MAX_GALLERY_ITEMS)
-        self.assertEqual(len(self.window._gallery_entries["main"]), MAX_GALLERY_ITEMS)
-        self.assertEqual(
-            len(self.window.main_gallery_contents.winfo_children()), MAX_GALLERY_ITEMS
-        )
+        self.assertEqual(query_calls[-1]["limit"], self.window.page_size)
+        self.assertEqual(len(self.window._gallery_visible_ids), self.window.page_size)
+        self.assertEqual(len(self.window._gallery_entries["main"]), self.window.page_size)
+        self.assertLess(len(self.window.main_gallery_contents.winfo_children()), 50)
+
+    def test_large_gallery_virtualizes_and_preserves_selection(self):
+        self._import_gallery_records(1050, png_ids={0, 249, 499})
+        self.window._toggle_gallery_view()
+        for page_size in (250, 500):
+            with self.subTest(page_size=page_size):
+                self.window.page_size_picker.set(str(page_size))
+                self.window.change_page_size()
+                self._pump_until(
+                    lambda: self.window._sqlite_query_task is None
+                    and self.window._sqlite_query_pending is None
+                    and len(self.window._gallery_visible_ids) == page_size
+                )
+                ids = self.window._gallery_visible_ids
+                first, last = ids[0], ids[-1]
+                self.window._gallery_card_click("main", first, SimpleNamespace(state=0))
+                self.window.main_gallery_canvas.yview_moveto(1)
+                self._pump_until(lambda: ("main", last) in self.window._gallery_cards)
+                self.assertNotIn(("main", first), self.window._gallery_cards)
+                self.assertLess(len(self.window._gallery_cards), 50)
+                self.assertLess(len(self.window.main_gallery_contents.winfo_children()), 50)
+                self.assertLess(
+                    sum(1 + len(card["frame"].winfo_children())
+                        for (context, _), card in self.window._gallery_cards.items()
+                        if context == "main"),
+                    350,
+                )
+                self.window._gallery_card_click("main", last, SimpleNamespace(state=4))
+                self.assertEqual(self.window._gallery_selection, {first, last})
+                self.window._gallery_card_click("main", first, SimpleNamespace(state=1))
+                self.assertEqual(self.window._gallery_selection, set(ids))
+                self.window._gallery_card_click("main", last, SimpleNamespace(state=0))
+                self.window._gallery_card_click("main", first, SimpleNamespace(state=4))
+                self.window.main_gallery_canvas.yview_moveto(0)
+                self._pump_until(lambda: ("main", first) in self.window._gallery_cards)
+                self.assertEqual(self.window._gallery_selection, {first, last})
+                self.assertEqual(
+                    int(self.window._gallery_cards[("main", first)]["frame"].cget("highlightthickness")),
+                    2,
+                )
+                self.window._gallery_last_selected_id = last
+                self.window._gallery_move_selection(SimpleNamespace(keysym="Left"))
+                self._pump_until(lambda: ("main", ids[-2]) in self.window._gallery_cards)
+                self.assertEqual(self.window._gallery_selection, {ids[-2]})
+                self.window.next_page()
+                self._pump_until(
+                    lambda: self.window.current_page == 2
+                    and self.window._sqlite_query_task is None
+                    and self.window._sqlite_query_pending is None
+                )
+                self.assertLess(self.window.main_gallery_canvas.yview()[0], 0.01)
+                self.window.previous_page()
+                self._pump_until(
+                    lambda: self.window.current_page == 1
+                    and self.window._sqlite_query_task is None
+                    and self.window._sqlite_query_pending is None
+                )
+                self.assertIn(ids[-2], self.window._gallery_selection)
+                self.root.geometry("1100x700")
+                self.root.update()
+                self.assertLess(len(self.window.main_gallery_contents.winfo_children()), 50)
+
+    def test_scan_post_commit_failure_with_late_cancel_reports_error(self):
+        database = self.window.sqlite_catalog
+        spool = tempfile.TemporaryFile(mode="w+t", encoding="utf-8")
+        spool.write(json.dumps(self.record(id="committed-scan", related=[])) + "\n")
+        spool.seek(0)
+        review = str(Path(self.temporary.name) / "scan-review.sqlite")
+        integrate = app.SQLiteCatalog.integrate_scanned_records
+
+        def fail_after_commit(catalog, *args, **kwargs):
+            integrate(catalog, *args, **kwargs)
+            self.window._scan_cancel_event.set()
+            raise OSError("post-commit cleanup failed")
+
+        self.window._scan_phase = "integrating"
+        self.window._scan_active = True
+        with patch.object(app.SQLiteCatalog, "integrate_scanned_records", fail_after_commit):
+            self.window._scan_integration_worker(spool, 0, database.filename, review)
+        with patch.object(app.messagebox, "showerror") as showerror:
+            self.window._poll_scan_result()
+        self.assertIsNotNone(database.get_texture("committed-scan"))
+        self.assertIn("post-commit cleanup failed", self.window.status.get())
+        self.assertNotIn("rolled back", self.window.status.get())
+        showerror.assert_called_once()
 
     def test_universal_search_navigates_to_exact_game_release_and_entity(self):
         database = self.window.sqlite_catalog

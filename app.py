@@ -2212,10 +2212,7 @@ class TextureDatabaseApp:
             "sort_column": self.sort_column,
             "descending": self.sort_descending,
             "page": self.current_page,
-            "page_size": (
-                MAX_GALLERY_ITEMS if getattr(self, "view_mode", "table") == "gallery"
-                else self.page_size
-            ),
+            "page_size": self.page_size,
             "debounce_ms": debounce_ms,
         }
         task = self._sqlite_query_task
@@ -3033,6 +3030,8 @@ class TextureDatabaseApp:
 
         def update() -> None:
             self._gallery_visibility_after.pop(context, None)
+            if context == "main":
+                self._layout_main_gallery()
             self._update_gallery_thumbnail_visibility(context, parent, canvas)
 
         try:
@@ -3048,6 +3047,10 @@ class TextureDatabaseApp:
                 return
             top = canvas.canvasy(0)
             bottom = canvas.canvasy(max(1, canvas.winfo_height()))
+            if context == "main":
+                base = (getattr(self, "_main_gallery_layout", None) or {}).get("base", 0)
+                top -= base
+                bottom -= base
         except tk.TclError:
             return
         entries = self._gallery_entries.get(context, {})
@@ -3124,6 +3127,7 @@ class TextureDatabaseApp:
         self, context: str, parent: Any, rows: list[dict[str, Any]],
         selected_ids: set[str] | None = None,
     ) -> None:
+        previous_ids = self._gallery_visible_ids if context == "main" else None
         self._cancel_thumbnail_requests(context)
         for key in [key for key in self._gallery_cards if key[0] == context]:
             self._gallery_cards.pop(key, None)
@@ -3133,29 +3137,49 @@ class TextureDatabaseApp:
         self._gallery_entries[context] = entries
         if context == "main":
             self._gallery_visible_ids = [row["id"] for row in rows]
+            self._main_gallery_layout = None
+            if previous_ids != self._gallery_visible_ids:
+                self.main_gallery_canvas.yview_moveto(0)
         if not rows:
+            if context == "main":
+                parent.configure(height=1)
             ttk.Label(
                 parent, text="No textures on this page. Adjust filters or browse another page.",
                 anchor="center", padding=20,
             ).grid(row=0, column=0, sticky="nsew")
             return
+        if context == "main":
+            database = self._active_sqlite_catalog()
+            self._main_gallery_layout = {
+                "rows": rows,
+                "summaries": database.texture_usage_summaries(entries) if database else {},
+                "columns": 0,
+                "heights": [],
+                "offsets": [],
+            }
+            self._layout_main_gallery()
+            self._schedule_gallery_thumbnail_visibility(context)
+            return
+        self._populate_gallery_cards(
+            context, parent, list(enumerate(rows)), selected_ids or set(), {},
+        )
+
+    def _populate_gallery_cards(
+        self, context: str, parent: Any, indexed_rows: list[tuple[int, dict[str, Any]]],
+        chosen: set[str], usage_summaries: dict[str, Any],
+    ) -> None:
         size = self.thumbnail_size
         card_width = size + 42
         available_width = max(parent.winfo_width(), card_width + 16)
         columns = max(1, min(6, available_width // card_width))
-        chosen = selected_ids or set()
-        database = self._active_sqlite_catalog()
-        usage_summaries = (
-            database.texture_usage_summaries(entries)
-            if context == "main" and database is not None else {}
-        )
-        for index, row in enumerate(rows):
+        for index, row in indexed_rows:
             texture_id = row["id"]
             frame = tk.Frame(parent, borderwidth=2, relief="flat", padx=4, pady=4)
-            frame.grid(
-                row=index // columns, column=index % columns,
-                padx=4, pady=4, sticky="n",
-            )
+            if context != "main":
+                frame.grid(
+                    row=index // columns, column=index % columns,
+                    padx=4, pady=4, sticky="n",
+                )
             frame.configure(width=card_width)
             canvas_width, canvas_height = size + 24, size + 24
             image_canvas = tk.Canvas(
@@ -3251,9 +3275,24 @@ class TextureDatabaseApp:
             card["role"] = role_label
             self._gallery_cards[(context, texture_id)] = card
             self._style_gallery_card(card, texture_id in chosen)
+            if context == "main":
+                frame.bind(
+                    "<Configure>",
+                    lambda _event: self._schedule_gallery_thumbnail_visibility("main"),
+                )
             for widget in (
                 frame, image_canvas, name_label, file_label, info, role_label, status,
             ):
+                if context == "main":
+                    widget.bind("<MouseWheel>", self._gallery_mousewheel)
+                    widget.bind(
+                        "<Button-4>",
+                        lambda _event: self.main_gallery_canvas.yview_scroll(-1, "units"),
+                    )
+                    widget.bind(
+                        "<Button-5>",
+                        lambda _event: self.main_gallery_canvas.yview_scroll(1, "units"),
+                    )
                 widget.bind(
                     "<Button-1>",
                     lambda event, item=texture_id, view=context: self._gallery_card_click(
@@ -3279,16 +3318,86 @@ class TextureDatabaseApp:
                         lambda _event, item=texture_id: self._encyclopedia_select_main_texture_id(item),
                     )
         if context == "coverage":
-            for row in rows:
+            for _index, row in indexed_rows:
                 self._queue_gallery_thumbnail(context, row["id"], row)
-        else:
+        elif context != "main":
             self._schedule_gallery_thumbnail_visibility(context)
-        for column in range(columns):
-            parent.columnconfigure(column, weight=1)
+        if context != "main":
+            for column in range(columns):
+                parent.columnconfigure(column, weight=1)
+
+    def _layout_main_gallery(self) -> None:
+        layout = getattr(self, "_main_gallery_layout", None)
+        if not layout:
+            return
+        parent, canvas = self.main_gallery_contents, self.main_gallery_canvas
+        if not parent.winfo_exists() or not canvas.winfo_exists():
+            return
+        rows = layout["rows"]
+        width = max(parent.winfo_width(), self.thumbnail_size + 58)
+        columns = max(1, min(6, width // (self.thumbnail_size + 42)))
+        if columns != layout["columns"]:
+            layout["columns"] = columns
+            layout["heights"] = [self.thumbnail_size + 120] * (
+                (len(rows) + columns - 1) // columns
+            )
+        heights = layout["heights"]
+        for (context, _texture_id), card in list(self._gallery_cards.items()):
+            if context == "main":
+                row = card["index"] // columns
+                heights[row] = max(heights[row], card["frame"].winfo_reqheight() + 8)
+        offsets = [8]
+        for height in heights:
+            offsets.append(offsets[-1] + height)
+        layout["offsets"] = offsets
+        total_height = offsets[-1] + 8
+        top = canvas.canvasy(0)
+        viewport_height = max(1, canvas.winfo_height())
+        base = max(0, int(top) - 1000)
+        layout["base"] = base
+        window_height = min(30000, viewport_height + 2000)
+        if int(parent.cget("height")) != window_height:
+            parent.configure(height=window_height)
+        if layout.get("window_base") != base:
+            layout["window_base"] = base
+            canvas.coords(self._main_gallery_window, 0, base)
+        region = (0, 0, width, total_height)
+        if layout.get("region") != region:
+            layout["region"] = region
+            canvas.configure(scrollregion=region)
+        bottom = top + viewport_height
+        # Keep one complete row on either side of the viewport.
+        first = max(0, next((i for i in range(len(heights))
+                             if offsets[i + 1] >= top), len(heights) - 1) - 1)
+        last = min(len(heights), next((i for i in range(first, len(heights))
+                                      if offsets[i] > bottom), len(heights)) + 1)
+        wanted = {row["id"] for row in rows[first * columns:last * columns]}
+        for key in [key for key in self._gallery_cards
+                    if key[0] == "main" and key[1] not in wanted]:
+            self._gallery_cards.pop(key)["frame"].destroy()
+        missing = [
+            (index, rows[index])
+            for index in range(first * columns, min(len(rows), last * columns))
+            if ("main", rows[index]["id"]) not in self._gallery_cards
+        ]
+        if missing:
+            self._populate_gallery_cards(
+                "main", parent, missing, self._gallery_selection, layout["summaries"],
+            )
+        for index in range(first * columns, min(len(rows), last * columns)):
+            card = self._gallery_cards[("main", rows[index]["id"])]
+            position = ((index % columns) * width // columns + 4,
+                        offsets[index // columns] + 4 - base)
+            if card.get("position") != position:
+                card["position"] = position
+                card["frame"].place(x=position[0], y=position[1])
 
     def _gallery_parent_configured(
         self, _event: Any, context: str, parent: Any, canvas: Any
     ) -> None:
+        if context == "main":
+            self._schedule_gallery_thumbnail_visibility(context)
+            return
         canvas.configure(scrollregion=canvas.bbox("all"))
         entries = self._gallery_entries.get(context, {})
         columns = max(1, min(6, max(parent.winfo_width(), 1) //
@@ -3467,13 +3576,30 @@ class TextureDatabaseApp:
     def _gallery_move_selection(self, event: Any) -> str:
         if not self._gallery_visible_ids:
             return "break"
-        selected = next(iter(self._gallery_selection), self._gallery_visible_ids[0])
+        selected = self._gallery_last_selected_id
+        if selected not in self._gallery_selection or selected not in self._gallery_visible_ids:
+            selected = next(
+                (item for item in self._gallery_visible_ids if item in self._gallery_selection),
+                self._gallery_visible_ids[0],
+            )
         index = self._gallery_visible_ids.index(selected)
         columns = max(1, min(6, max(self.main_gallery_contents.winfo_width(), 1) //
                              (self.thumbnail_size + 42)))
         delta = {"Left": -1, "Right": 1, "Up": -columns, "Down": columns}.get(event.keysym, 0)
         next_index = max(0, min(len(self._gallery_visible_ids) - 1, index + delta))
         self._gallery_card_click("main", self._gallery_visible_ids[next_index], SimpleNamespace(state=0))
+        layout = getattr(self, "_main_gallery_layout", None)
+        if layout and layout["offsets"]:
+            row = next_index // layout["columns"]
+            top, bottom = layout["offsets"][row:row + 2]
+            canvas = self.main_gallery_canvas
+            viewport_top = canvas.canvasy(0)
+            viewport_height = max(1, canvas.winfo_height())
+            total = layout["offsets"][-1] + 8
+            if top < viewport_top:
+                canvas.yview_moveto(top / total)
+            elif bottom > viewport_top + viewport_height:
+                canvas.yview_moveto(max(0, bottom - viewport_height) / total)
         return "break"
 
     def _gallery_mousewheel(self, event: Any, canvas: Any = None) -> str:
@@ -8273,7 +8399,7 @@ class TextureDatabaseApp:
         )
         self.release_filter.set(release_label)
         offset = database.texture_file_order_offset(texture_id, entry.get("game_id"))
-        page_size = MAX_GALLERY_ITEMS if self.view_mode == "gallery" else self.page_size
+        page_size = self.page_size
         self.current_page = (offset // page_size + 1) if offset is not None else 1
         self.refresh()
         if self.table.exists(texture_id):
@@ -14343,10 +14469,7 @@ class TextureDatabaseApp:
                 ),
                 self.sort_column, self.sort_descending,
             )
-            legacy_page_size = (
-                MAX_GALLERY_ITEMS if getattr(self, "view_mode", "table") == "gallery"
-                else self.page_size
-            )
+            legacy_page_size = self.page_size
             page_rows, _ = paginate_textures(results_before_render, self.current_page, legacy_page_size)
             if self._detail_id not in {entry["id"] for entry in page_rows}:
                 if not self._confirm_detail_draft():
@@ -14381,10 +14504,7 @@ class TextureDatabaseApp:
             self.sort_column,
             self.sort_descending,
         )
-        legacy_page_size = (
-            MAX_GALLERY_ITEMS if getattr(self, "view_mode", "table") == "gallery"
-            else self.page_size
-        )
+        legacy_page_size = self.page_size
         total_pages = max(1, (len(results) + legacy_page_size - 1) // legacy_page_size)
         self.current_page = min(self.current_page, total_pages)
         page_results, _ = paginate_textures(results, self.current_page, legacy_page_size)
@@ -14414,6 +14534,7 @@ class TextureDatabaseApp:
             )
         elif hasattr(self, "main_gallery_frame"):
             self.main_gallery_frame.grid_remove()
+            self._main_gallery_layout = None
             self.table.grid()
             self.table_scrollbar.grid()
             self.table_horizontal_scrollbar.grid()
@@ -14438,12 +14559,6 @@ class TextureDatabaseApp:
         self.page_status.set(
             f"Page {self.current_page} of {total_pages} · Showing "
             f"{len(page_results)} of {len(results)}"
-            + (
-                f" · Gallery limit: {MAX_GALLERY_ITEMS} cards/page "
-                "(Rows setting only affects Table view)"
-                if getattr(self, "view_mode", "table") == "gallery"
-                and self.page_size != MAX_GALLERY_ITEMS else ""
-            )
         )
         self.previous_page_button.configure(state="normal" if self.current_page > 1 else "disabled")
         self.next_page_button.configure(state="normal" if self.current_page < total_pages else "disabled")
@@ -14546,6 +14661,7 @@ class TextureDatabaseApp:
             )
         elif hasattr(self, "main_gallery_frame"):
             self.main_gallery_frame.grid_remove()
+            self._main_gallery_layout = None
             self.table.grid()
             self.table_scrollbar.grid()
             self.table_horizontal_scrollbar.grid()
@@ -14574,12 +14690,6 @@ class TextureDatabaseApp:
         self.page_status.set(
             f'Page {self.current_page} of {total_pages} · Showing '
             f'{len(page_results)} of {result_count}'
-            + (
-                f" · Gallery limit: {MAX_GALLERY_ITEMS} cards/page "
-                "(Rows setting only affects Table view)"
-                if getattr(self, "view_mode", "table") == "gallery"
-                and self.page_size != MAX_GALLERY_ITEMS else ""
-            )
         )
         self.previous_page_button.configure(
             state="normal" if self.current_page > 1 else "disabled",
@@ -20292,7 +20402,7 @@ class TextureDatabaseApp:
                 return
             self._finish_scan_controls()
             if error is not None:
-                if isinstance(error, InterruptedError) or self._scan_cancel_event.is_set():
+                if isinstance(error, InterruptedError):
                     self.status.set("Scan canceled. SQLite changes were rolled back.")
                     if self._monitor_import_batch:
                         self._monitor_activity.append((

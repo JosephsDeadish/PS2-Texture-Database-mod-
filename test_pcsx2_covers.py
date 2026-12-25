@@ -10,6 +10,7 @@ from PIL import Image
 from pcsx2_covers import (
     DEFAULT_2D_SOURCE,
     DEFAULT_3D_SOURCE,
+    assign_cover,
     covers_directory_for_config,
     discover_installations,
     download_cover,
@@ -157,6 +158,83 @@ class Pcsx2CoverTests(unittest.TestCase):
             valid = covers / "Example.jpg"
             valid.write_bytes(png_bytes())
             self.assertEqual(find_cover(covers, "Example", "SLUS-21306"), valid)
+
+    def test_assign_cover_preserves_normalized_extension_and_optional_crc(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source.PNG"
+            source.write_bytes(png_bytes())
+            covers = root / "covers"
+            assigned = assign_cover(covers, "SLUS_213.06", source, crc="0xab12cd34")
+            self.assertEqual(assigned.name, "SLUS-21306_AB12CD34.png")
+            self.assertEqual(assigned.read_bytes(), source.read_bytes())
+            self.assertEqual(find_cover(covers, "", "SLUS-21306", "AB12CD34"), assigned)
+            self.assertIsNone(find_cover(covers, "", "SLUS-21306", "AB12CD35"))
+            self.assertIsNone(find_cover(covers, "", "SLES-21306", "AB12CD34"))
+            with self.assertRaises(FileExistsError):
+                assign_cover(covers, "SLUS-21306", source, crc="AB12CD34")
+            self.assertEqual(assigned.read_bytes(), png_bytes())
+
+    def test_assign_cover_supported_source_extensions(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for index, (extension, image_format) in enumerate((
+                (".JPG", "JPEG"), (".jpeg", "JPEG"), (".png", "PNG"),
+                (".webp", "WEBP"),
+            )):
+                with self.subTest(extension=extension):
+                    source = root / ("source" + extension)
+                    Image.new("RGB", (4, 4), "navy").save(source, format=image_format)
+                    assigned = assign_cover(root / str(index), "SLUS-21306", source)
+                    self.assertEqual(assigned.name, "SLUS-21306" + extension.lower())
+                    self.assertEqual(assigned.read_bytes(), source.read_bytes())
+
+    def test_assign_cover_rejects_invalid_serial_extension_and_mismatched_content(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source.png"
+            source.write_bytes(png_bytes())
+            with self.assertRaises(ValueError):
+                assign_cover(root / "covers", "not-a-serial", source)
+            with self.assertRaises(ValueError):
+                assign_cover(root / "covers", "SLUS-21306", root / "missing.png")
+            wrong_extension = root / "source.jpg"
+            wrong_extension.write_bytes(png_bytes())
+            with self.assertRaises(ValueError):
+                assign_cover(root / "covers", "SLUS-21306", wrong_extension)
+            with self.assertRaises(ValueError):
+                assign_cover(root / "covers", "SLUS-21306", source, crc="bad")
+            unsupported = root / "source.gif"
+            unsupported.write_bytes(png_bytes())
+            with self.assertRaises(ValueError):
+                assign_cover(root / "covers", "SLUS-21306", unsupported)
+            source.write_bytes(b"not an image")
+            with self.assertRaises(ValueError):
+                assign_cover(root / "covers", "SLUS-21306", source)
+            source.write_bytes(b"x" * (8 * 1024 * 1024 + 1))
+            with self.assertRaises(ValueError):
+                assign_cover(root / "covers", "SLUS-21306", source)
+            Image.new("RGB", (2001, 2000)).save(source)
+            with self.assertRaises(ValueError):
+                assign_cover(root / "covers", "SLUS-21306", source)
+            self.assertFalse((root / "covers").exists())
+
+    def test_assign_cover_conflict_at_publication_preserves_existing_file(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source.png"
+            source.write_bytes(png_bytes())
+            destination = root / "covers" / "SLUS-21306.png"
+
+            def race(_temporary, target):
+                Path(target).write_bytes(b"existing")
+                raise FileExistsError(target)
+
+            with patch("pcsx2_covers.os.link", side_effect=race):
+                with self.assertRaises(FileExistsError):
+                    assign_cover(root / "covers", "SLUS-21306", source)
+            self.assertEqual(destination.read_bytes(), b"existing")
+            self.assertEqual(list(destination.parent.iterdir()), [destination])
 
     def test_default_provider_urls_use_normalized_serial_and_known_collections(self):
         self.assertEqual(

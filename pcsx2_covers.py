@@ -307,6 +307,70 @@ def validate_cover_file(path: str | os.PathLike[str]) -> bool:
     return True
 
 
+def assign_cover(
+    covers_directory: str | os.PathLike[str],
+    serial: str,
+    source_path: str | os.PathLike[str],
+    *,
+    crc: str = "",
+) -> Path:
+    """Copy a validated local image into PCSX2's cover directory without replacement."""
+    normalized = normalize_serial(serial)
+    if normalized is None:
+        raise ValueError("A valid game serial is required to assign a cover.")
+    crc_value = str(crc or "").strip()
+    if crc_value:
+        match = re.fullmatch(r"(?:0[xX])?([0-9A-Fa-f]{8})", crc_value)
+        if match is None:
+            raise ValueError("CRC must contain exactly eight hexadecimal digits.")
+        crc_value = match.group(1).upper()
+    try:
+        source = Path(source_path).expanduser()
+        extension = source.suffix.lower()
+    except (TypeError, ValueError, OSError) as error:
+        raise ValueError("A valid source image path is required.") from error
+    if extension not in COVER_EXTENSIONS:
+        raise ValueError("Unsupported PCSX2 cover extension.")
+    try:
+        with source.open("rb") as stream:
+            data = stream.read(MAX_COVER_BYTES + 1)
+        actual_format = validate_cover_bytes(data, filename=source.name)
+    except ValueError:
+        raise
+    except (OSError, TypeError) as error:
+        raise ValueError("The source cover is unavailable or unreadable.") from error
+    expected_format = {".jpg": "JPEG", ".jpeg": "JPEG", ".png": "PNG", ".webp": "WEBP"}[extension]
+    if actual_format != expected_format:
+        raise ValueError("Cover content does not match its file extension.")
+
+    directory = Path(covers_directory).expanduser()
+    stem = normalized + (f"_{crc_value}" if crc_value else "")
+    destination = directory / f"{stem}{extension}"
+    directory.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        raise FileExistsError(destination)
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=directory, prefix=".pcsx2-cover-", suffix=".tmp", delete=False,
+        ) as temporary:
+            temporary_path = Path(temporary.name)
+            temporary.write(data)
+            temporary.flush()
+            os.fsync(temporary.fileno())
+        try:
+            os.link(temporary_path, destination)
+        except FileExistsError:
+            raise FileExistsError(destination) from None
+        return destination
+    except OSError as error:
+        if isinstance(error, FileExistsError):
+            raise
+        raise ValueError("The source cover could not be copied.") from error
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+
 def render_download_url(template: str, serial: str) -> str:
     normalized = normalize_serial(serial)
     if normalized is None:
