@@ -1,0 +1,74 @@
+Periodic all-thread tracebacks while packaged smoke is running.
+Timeout (0:00:00.050000)!
+Thread 0x00007f1c616f2080 (most recent call first):
+  File "/home/runner/work/PS2-Texture-Database-mod-/PS2-Texture-Database-mod-/test_packaged_windows_smoke.py", line 95 in block_then_fail
+  File "/usr/lib/python3.12/unittest/mock.py", line 1199 in _execute_mock_call
+  File "/usr/lib/python3.12/unittest/mock.py", line 1138 in _mock_call
+  File "/usr/lib/python3.12/unittest/mock.py", line 1134 in __call__
+  File "/home/runner/work/PS2-Texture-Database-mod-/PS2-Texture-Database-mod-/packaged_windows_smoke.py", line 123 in run_packaged_smoke
+  File "/home/runner/work/PS2-Texture-Database-mod-/PS2-Texture-Database-mod-/test_packaged_windows_smoke.py", line 111 in test_diagnostics_capture_a_blocked_stage_and_failure_log
+  File "/usr/lib/python3.12/unittest/case.py", line 589 in _callTestMethod
+  File "/usr/lib/python3.12/unittest/case.py", line 634 in run
+  File "/usr/lib/python3.12/unittest/case.py", line 690 in __call__
+  File "/usr/lib/python3.12/unittest/suite.py", line 122 in run
+  File "/usr/lib/python3.12/unittest/suite.py", line 84 in __call__
+  File "/usr/lib/python3.12/unittest/suite.py", line 122 in run
+  File "/usr/lib/python3.12/unittest/suite.py", line 84 in __call__
+  File "/usr/lib/python3.12/unittest/suite.py", line 122 in run
+  File "/usr/lib/python3.12/unittest/suite.py", line 84 in __call__
+  File "/usr/lib/python3.12/unittest/runner.py", line 240 in run
+  File "/usr/lib/python3.12/unittest/main.py", line 281 in runTests
+  File "/usr/lib/python3.12/unittest/main.py", line 105 in __init__
+  File "/usr/lib/python3.12/unittest/__main__.py", line 18 in <module>
+  File "<frozen runpy>", line 88 in _run_code
+  File "<frozen runpy>", line 198 in _run_module_as_main
+Timeout (0:00:00.050000)!
+Thread 0x00007f1c616f2080 (most recent call first):
+  File "/home/runner/work/PS2-Texture-Database-mod-/PS2-Texture-Database-mod-/test_packaged_windows_smoke.py", line 95 in block_then_fail
+  File "/usr/lib/python3.12/unittest/mock.py", line 1199 in _execute_mock_call
+  File "/usr/lib/python3.12/unittest/mock.py", line 1138 in _mock_call
+  File "/usr/lib/python3.12/unittest/mock.py", line 1134 in __call__
+  File "/home/runner/work/PS2-Texture-Database-mod-/PS2-Texture-Database-mod-/packaged_windows_smoke.py", line 123 in run_packaged_smoke
+  File "/home/runner/work/PS2-Texture-Database-mod-/PS2-Texture-Database-mod-/test_packaged_windows_smoke.py", line 111 in test_diagnostics_capture_a_blocked_stage_and_failure_log
+  File "/usr/lib/python3.12/unittest/case.py", line 589 in _callTestMethod
+  File "/usr/lib/python3.12/unittest/case.py", line 634 in run
+  File "/usr/lib/python3.12/unittest/case.py", line 690 in __call__
+  File "/usr/lib/python3.12/unittest/suite.py", line 122 in run
+  File "/usr/lib/python3.12/unittest/suite.py", line 84 in __call__
+  File "/usr/lib/python3.12/unittest/suite.py", line 122 in run
+  File "/usr/lib/python3.12/unittest/suite.py", line 84 in __call__
+  File "/usr/lib/python3.12/unittest/suite.py", line 122 in run
+  File "/usr/lib/python3.12/unittest/suite.py", line 84 in __call__
+  File "/usr/lib/python3.12/unittest/runner.py", line 240 in run
+  File "/usr/lib/python3.12/unittest/main.py", line 281 in runTests
+  File "/usr/lib/python3.12/unittest/main.py", line 105 in __init__
+  File "/usr/lib/python3.12/unittest/__main__.py", line 18 in <module>
+  File "<frozen runpy>", line 88 in _run_code
+  File "<frozen runpy>", line 198 in _run_module_as_main
+Timeout (0:00:00.050000)!
+Thread 0x00007f1c616f2080 (most recent call first):
+  File "/home/runner/work/PS2-Texture-Database-mod-/PS2-Texture-Database-mod-/test_packaged_windows_smoke.py", line 95 in block_then_fail
+  File "/usr/lib/python3.12/unittest/mock.py", line 1199 in _execute_mock_call
+  File "/usr/lib/python3.12/unittest/mock.py", line 1138 in _mock_call
+  File "/usr/lib/python3.12/unittest/mock.py", line 1134 in __call__
+  File "/home/runner/work/PS2-Texture-Database-mod-/PS2-Texture-Database-mod-/packaged_windows_smoke.py", line 123 in run_packaged_smoke
+  File "/home/runner/work/PS2-Texture-Database-mod-/PS2-Texture-Database-mod-/test_packaged_windows_smoke.py", line 111 in test_diagnostics_capture_a_blocked_stage_and_failure_log
+  File "/usr/lib/python3.12/unittest/case.py", line 589 in _callTestMethod
+  File "/usr/lib/python3.12/unittest/case.py", line 634 in run
+  File "/usr/lib/python3.12/unittest/case.py", line 690 in __call__
+  File "/usr/lib/python3.12/unittest/suite.py", line 122 in run
+  File "/usr/lib/python3.12/unittest/suite.py", line 84 in __call__
+  File "/usr/lib/python3.12/unittest/suite.py", line 122 in run
+  File "/usr/lib/python3.12/unittest/suite.py", line 84 in __call__
+  File "/usr/lib/python3.12/unittest/suite.py", line 122 in run
+  File "/usr/lib/python3.12/unittest/suite.py", line 84 in __call__
+  File "/usr/lib/python3.12/unittest/runner.py", line 240 in run
+  File "/usr/lib/python3.12/unittest/main.py", line 281 in runTests
+  File "/usr/lib/python3.12/unittest/main.py", line 105 in __init__
+  File "/usr/lib/python3.12/unittest/__main__.py", line 18 in <module>
+  File "<frozen runpy>", line 88 in _run_code
+  File "<frozen runpy>", line 198 in _run_module_as_main
+Timeout (0:00:00.050000)!
+Thread 0x00007f1c616f2080 (most recent call first):
+  File "<frozen codecs>", line 312 in __init__
+  File 
