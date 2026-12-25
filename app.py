@@ -5593,31 +5593,36 @@ class TextureDatabaseApp:
             if not database_is_current():
                 return
             selected = [rows[iid] for iid in table.selection() if iid in rows]
+            entity_suggestions = [
+                item for item in selected if str(item.get("entity_name", "")).strip()
+            ]
             entity_names = {
                 str(item.get("entity_name", "")).strip()
-                for item in selected if item.get("entity_name")
+                for item in entity_suggestions
             }
             entity_types = {
                 str(item.get("entity_type", "")).strip()
-                for item in selected if item.get("entity_name")
+                for item in entity_suggestions
             }
             usage_contexts = {
                 str(item.get("usage_context", "")).strip()
-                for item in selected if item.get("entity_name")
+                for item in entity_suggestions
             }
             roles = {
                 str(item.get("role", "")).strip()
-                for item in selected if item.get("entity_name")
+                for item in entity_suggestions
             }
-            game_ids = {str(item["game_id"]) for item in selected}
-            texture_ids = list(dict.fromkeys(str(item["texture_id"]) for item in selected))
+            game_ids = {str(item["game_id"]) for item in entity_suggestions}
+            texture_ids = list(dict.fromkeys(
+                str(item["texture_id"]) for item in entity_suggestions
+            ))
             if (
-                not selected or len(entity_names) != 1 or len(entity_types) != 1
+                not entity_suggestions or len(entity_names) != 1 or len(entity_types) != 1
                 or len(usage_contexts) > 1 or len(roles) > 1 or len(game_ids) != 1
             ):
                 messagebox.showinfo(
                     "Select entity suggestions",
-                    "Select rows for one entity suggestion and exact game release; "
+                    "Select rows with one entity suggestion and exact game release; "
                     "role and usage-context suggestions must also agree.",
                     parent=dialog,
                 )
@@ -5666,23 +5671,28 @@ class TextureDatabaseApp:
             if not database_is_current():
                 return
             selected = [rows[iid] for iid in table.selection() if iid in rows]
-            game_ids = {str(item["game_id"]) for item in selected}
-            texture_ids = list(dict.fromkeys(str(item["texture_id"]) for item in selected))
+            entity_suggestions = [
+                item for item in selected if str(item.get("entity_name", "")).strip()
+            ]
+            game_ids = {str(item["game_id"]) for item in entity_suggestions}
+            texture_ids = list(dict.fromkeys(
+                str(item["texture_id"]) for item in entity_suggestions
+            ))
             roles = {
                 str(item.get("role", "")).strip()
-                for item in selected if item.get("entity_name")
+                for item in entity_suggestions
             }
             usage_contexts = {
                 str(item.get("usage_context", "")).strip()
-                for item in selected if item.get("entity_name")
+                for item in entity_suggestions
             }
             if (
-                not selected or len(game_ids) != 1
+                not entity_suggestions or len(game_ids) != 1
                 or len(roles) > 1 or len(usage_contexts) > 1
             ):
                 messagebox.showinfo(
                     "Select compatible suggestions",
-                    "Select suggestions from one exact release with matching role and "
+                    "Select entity suggestions from one exact release with matching role and "
                     "usage-context evidence.",
                     parent=dialog,
                 )

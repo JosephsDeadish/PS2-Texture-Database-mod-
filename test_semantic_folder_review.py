@@ -579,6 +579,9 @@ class SemanticFolderReviewTests(unittest.TestCase):
     @unittest.skipIf(tk is None, "Tk is unavailable")
     def test_review_dialog_bulk_edit_reject_and_accept(self):
         texture_id = self.scan("characters/npc/Ada/Head/a.png", "red")
+        category_only_texture_id = self.scan(
+            "characters/textures/plain.png", "blue",
+        )
         self.catalog.set_texture_category(
             texture_id, "builtin:objects", confirmation_status="confirmed",
         )
@@ -629,7 +632,7 @@ class SemanticFolderReviewTests(unittest.TestCase):
             if isinstance(child, ttk.Button) and child.cget("text") == "Refresh from start"
         )
         children = tree.get_children()
-        self.assertEqual(len(children), 2)
+        self.assertEqual(len(children), 3)
         self.assertEqual(
             tree.item(children[0], "values")[1], "characters/npc/Ada/Head",
         )
@@ -637,8 +640,13 @@ class SemanticFolderReviewTests(unittest.TestCase):
             iid for iid in children
             if tree.item(iid, "values")[4].startswith("Ada · Character")
         )
+        category_only_suggestion = next(
+            iid for iid in children
+            if not tree.item(iid, "values")[4]
+            and tree.item(iid, "values")[1] == "characters/textures"
+        )
         self.assertEqual(tree.item(entity_suggestion, "values")[5], "Head")
-        tree.selection_set(entity_suggestion)
+        tree.selection_set(entity_suggestion, category_only_suggestion)
         window._ensure_thumbnail_workers()
         self.addCleanup(window._stop_thumbnail_workers)
         preview = next(iter(window._semantic_review_preview_targets.values()))["label"]
@@ -666,6 +674,10 @@ class SemanticFolderReviewTests(unittest.TestCase):
         ).fetchone()
         self.assertEqual(association["confirmation_status"], "suggested")
         self.assertEqual(association["role"], "Head")
+        self.assertEqual(self.catalog.connection.execute(
+            "SELECT COUNT(*) FROM texture_entity_associations WHERE texture_id=?",
+            (category_only_texture_id,),
+        ).fetchone()[0], 0)
 
         tree.selection_set(tree.get_children()[0])
         with patch.object(window, "_save_workspace_preferences"):
@@ -678,10 +690,10 @@ class SemanticFolderReviewTests(unittest.TestCase):
         children = tree.get_children()
         tree.selection_set(children[0])
         buttons["Reject selected"].invoke()
-        self.assertEqual(len(tree.get_children()), 1)
+        self.assertEqual(len(tree.get_children()), 2)
         self.catalog.apply_catalog_undo_capture(catalog_capture_tokens[-1], undo=True)
         refresh_button.invoke()
-        self.assertEqual(len(tree.get_children()), 2)
+        self.assertEqual(len(tree.get_children()), 3)
         tree.selection_set(tree.get_children())
         combo = next(child for child in controls.winfo_children() if isinstance(child, ttk.Combobox))
         combo.set(next(value for value in combo["values"] if "builtin:effects" in value))
