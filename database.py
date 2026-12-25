@@ -7489,7 +7489,12 @@ class SQLiteCatalog:
             or type(limit) is not int or not 1 <= limit <= 200
         ):
             raise ValueError("Choose a nonnegative offset and a page size of 1–200.")
-        clauses = ["game_id=?"] if release_id else []
+        clauses = [
+            "EXISTS(SELECT 1 FROM image_fingerprints f WHERE f.texture_id=textures.id "
+            "AND f.algorithm='phash64' AND f.algorithm_version=1)"
+        ]
+        if release_id:
+            clauses.append("game_id=?")
         parameters: tuple[Any, ...] = (release_id,) if release_id else ()
         if texture_ids is not None:
             if isinstance(texture_ids, (str, bytes)):
@@ -7576,6 +7581,7 @@ class SQLiteCatalog:
         rows = [
             {"texture_id": row["texture_id"], "id": row["texture_id"],
              "category_id": row["category_id"],
+             "category_name": row["category_name"],
              "confidence": row["confidence"], "evidence": json.loads(row["evidence_json"]),
              "status": row["status"], **json.loads(row["details_json"]),
              "game_id": row["game_id"], "release_id": row["game_id"],
@@ -7584,7 +7590,8 @@ class SQLiteCatalog:
              "pcsx2_filename": row["file_name"], "path": row["path"],
              "local_path": row["path"]}
             for row in self.connection.execute(
-                f"""SELECT s.*,t.game_id,g.title AS game,g.disc_serial AS game_serial,
+                f"""SELECT s.*,c.name AS category_name,
+                           t.game_id,g.title AS game,g.disc_serial AS game_serial,
                            t.folder,t.pcsx2_filename AS file_name,t.local_path AS path
                     {source} {where}
                     ORDER BY s.confidence DESC,s.texture_id,s.category_id LIMIT ? OFFSET ?""",

@@ -4080,6 +4080,7 @@ class TextureDatabaseApp:
         for label, command in (
             ("Replacement coverage…", self.open_texture_coverage),
             ("Generate missing fingerprints…", self.generate_missing_fingerprints),
+            ("Generate image-content suggestions…", self._review_center_generate_image_suggestions),
             ("Review catalog corrections…", self.open_catalog_corrections),
         ):
             review_menu.add_command(label=label, command=command)
@@ -4100,6 +4101,24 @@ class TextureDatabaseApp:
             label="Auto-fingerprint after successful scans",
             variable=self._fingerprint_auto_after_scan,
             command=save_fingerprint_preference,
+        )
+        self._image_content_auto_after_scan = tk.BooleanVar(
+            master=self.root,
+            value=bool(self._workspace_preferences.get(
+                "image_content_auto_after_scan", False,
+            )),
+        )
+
+        def save_image_content_preference() -> None:
+            self._workspace_preferences["image_content_auto_after_scan"] = (
+                self._image_content_auto_after_scan.get()
+            )
+            self._save_workspace_preferences()
+
+        review_menu.add_checkbutton(
+            label="Suggest categories after scan fingerprinting",
+            variable=self._image_content_auto_after_scan,
+            command=save_image_content_preference,
         )
         settings_menu.add_cascade(label="Review & identification", menu=review_menu)
         appearance_menu = tk.Menu(settings_menu, tearoff=False)
@@ -5458,6 +5477,10 @@ class TextureDatabaseApp:
         ttk.Button(
             queue_filters, text="Refresh queue", command=self._review_center_reset_page,
         ).pack(side="left")
+        ttk.Button(
+            queue_filters, text="Generate image suggestions…",
+            command=self._review_center_generate_image_suggestions,
+        ).pack(side="left", padx=(7, 0))
 
         queue_body = ttk.Frame(review_queue)
         queue_body.pack(fill="both", expand=True)
@@ -7304,6 +7327,170 @@ class TextureDatabaseApp:
             )["count"],
         }
 
+    def _review_center_generate_image_suggestions(self) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            messagebox.showinfo(
+                "Image suggestions unavailable",
+                "Open a SQLite catalog before generating image-content suggestions.",
+                parent=self.root,
+            )
+            return
+        filename = str(database.filename)
+        if filename == ":memory:":
+            messagebox.showinfo(
+                "Image suggestions unavailable",
+                "Background generation requires a file-backed SQLite catalog.",
+                parent=self.root,
+            )
+            return
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Generate image-content suggestions")
+        dialog.transient(self.root)
+        dialog.resizable(True, False)
+        dialog.minsize(470, 190)
+        frame = ttk.Frame(dialog, padding=14)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(
+            frame,
+            text=(
+                "Analyze textures with existing local fingerprints. Suggestions are "
+                "review-only, release-scoped and saved as metadata; no image files are "
+                "copied into the catalog."
+            ),
+            wraplength=420, justify="left",
+        ).pack(anchor="w")
+        status = ttk.Label(frame, text="Generation has not started.", style="Hint.TLabel")
+        status.pack(anchor="w", pady=(12, 8))
+        buttons = ttk.Frame(frame)
+        buttons.pack(anchor="e", fill="x")
+        progress_queue: queue.Queue[tuple[Any, ...]] = queue.Queue(maxsize=1)
+        cancel_event = threading.Event()
+        active = {"running": False}
+
+        def publish(update: tuple[Any, ...]) -> None:
+            try:
+                progress_queue.put_nowait(update)
+            except queue.Full:
+                try:
+                    progress_queue.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    progress_queue.put_nowait(update)
+                except queue.Full:
+                    pass
+
+        def close_or_cancel() -> None:
+            if active["running"]:
+                cancel_event.set()
+                status.configure(text="Canceling after the current image…")
+            else:
+                dialog.destroy()
+
+        def start() -> None:
+            if active["running"]:
+                return
+            active["running"] = True
+            cancel_event.clear()
+            dialog.protocol("WM_DELETE_WINDOW", close_or_cancel)
+            status.configure(text="Starting bounded background generation…")
+
+            def worker() -> None:
+                try:
+                    processed = 0
+                    total = 0
+                    cancelled = False
+                    with SQLiteCatalog(filename) as worker_catalog:
+                        offset = 0
+                        while not cancel_event.is_set():
+                            def report_page(
+                                page_processed: int, page_total: int,
+                                *, base: int = processed,
+                                known_total: int = total,
+                            ) -> None:
+                                publish((
+                                    "progress", base + page_processed,
+                                    known_total or page_total,
+                                ))
+
+                            result = worker_catalog.generate_image_content_suggestions(
+                                offset=offset, limit=50, progress=report_page,
+                                cancel_check=cancel_event.is_set,
+                            )
+                            total = result["total"]
+                            processed += result["processed"]
+                            cancelled = result["cancelled"]
+                            if cancelled or result["next_offset"] is None:
+                                break
+                            offset = result["next_offset"]
+                    publish((
+                        "done", {"processed": processed, "total": total,
+                                 "cancelled": cancelled},
+                    ))
+                except Exception as error:
+                    publish(("error", error))
+
+            threading.Thread(
+                target=worker, name="image-content-suggestion-generation", daemon=True,
+            ).start()
+
+            def poll() -> None:
+                if not dialog.winfo_exists():
+                    if active["running"]:
+                        cancel_event.set()
+                    return
+                if self._active_sqlite_catalog() is not database:
+                    cancel_event.set()
+                    status.configure(text="Catalog changed; canceling generation safely…")
+                try:
+                    update = progress_queue.get_nowait()
+                except queue.Empty:
+                    _schedule_owned_callback(dialog, 100, poll)
+                    return
+                if update[0] == "progress":
+                    status.configure(
+                        text=f"Analyzing fingerprinted textures… "
+                             f"{update[1]:,} of {update[2]:,}"
+                    )
+                    _schedule_owned_callback(dialog, 100, poll)
+                    return
+                active["running"] = False
+                buttons.children["start"].configure(state="disabled")
+                buttons.children["close"].configure(text="Close")
+                if update[0] == "error":
+                    status.configure(text=f"Generation failed: {update[1]}")
+                    return
+                result = update[1]
+                if not result["total"]:
+                    status.configure(
+                        text="No fingerprinted textures were found. Generate fingerprints "
+                             "first, then run this review-only analysis."
+                    )
+                else:
+                    status.configure(
+                        text=f"Examined {result['processed']:,} of {result['total']:,} "
+                             "fingerprinted textures"
+                             + (
+                                 " · canceled; completed suggestions were kept."
+                                 if result["cancelled"] else
+                                 " · suggestions are ready in the Review Center."
+                             )
+                    )
+                    if self._active_sqlite_catalog() is database:
+                        self._review_center_reset_page()
+                        self._refresh_review_center_counts()
+
+            _schedule_owned_callback(dialog, 100, poll)
+
+        ttk.Button(buttons, text="Generate", name="start", command=start).pack(side="left")
+        ttk.Button(
+            buttons, text="Cancel / close", name="close", command=close_or_cancel,
+        ).pack(side="left", padx=(8, 0))
+        self._bind_responsive_toolbar(buttons, minimum_cell_width=150)
+        dialog.bind("<Escape>", lambda _event: close_or_cancel())
+        dialog.grab_set()
+
     @staticmethod
     def _review_center_catalog_marker(database: SQLiteCatalog) -> tuple[int, int]:
         return (
@@ -7674,6 +7861,11 @@ class TextureDatabaseApp:
                 hint = hint or "Review correction"
             elif row["review_source"] == "unconfirmed":
                 hint = "Confirm suggested classification"
+            elif row["review_source"] == "image_content":
+                hint = (
+                    f"Suggest: {row.get('category_name') or row.get('category_id')}"
+                    f" · {row.get('confidence', 0):.0%} heuristic"
+                )
             else:
                 hint = "One or more documentation fields are missing"
             self._review_center_table.insert(
@@ -7859,6 +8051,13 @@ class TextureDatabaseApp:
             ):
                 if row.get(key):
                     detail += f"\nSuggested {label.lower()}: {row[key]}"
+        elif row["review_source"] == "image_content":
+            detail += (
+                f"\nSuggested category: "
+                f"{row.get('category_name') or row.get('category_id')}"
+                f"\nHeuristic confidence: {row.get('confidence', 0):.3f}"
+                f"\nEvidence: {'; '.join(row.get('evidence', ())) or '—'}"
+            )
         elif row["review_source"] == "corrections":
             detail += (
                 f"\nSuggested source: {row.get('suggested_source_kind') or '—'}"
@@ -7915,9 +8114,9 @@ class TextureDatabaseApp:
             return
         verb = "confirm" if decision == "confirm" else "reject"
         if not messagebox.askyesno(
-            f"{verb.title()} folder suggestions",
-            f"{verb.title()} {len(suggestions):,} selected {source.replace('_', ' ')} "
-            "suggestion(s)? "
+            f"{verb.title()} {source.replace('_', ' ')} suggestions",
+            f"{verb.title()} {len(suggestions):,} selected "
+            f"{source.replace('_', ' ')} suggestion(s)? "
             "This decision is saved in the catalog and can be undone.",
             parent=self.root,
         ):
@@ -7943,18 +8142,23 @@ class TextureDatabaseApp:
         except (ValueError, sqlite3.DatabaseError) as error:
             database.discard_catalog_undo_capture(token)
             messagebox.showerror(
-                "Folder review decision failed", str(error), parent=self.root,
+                "Review decision failed", str(error), parent=self.root,
             )
             self._review_center_load_page()
             return
         if not changed:
             database.discard_catalog_undo_capture(token)
             self._review_center_queue_status.set(
-                "No new decision was recorded; refresh the folder suggestions."
+                "No new decision was recorded; refresh the review suggestions."
             )
             return
         self._push_sqlite_catalog_capture(
-            f"{verb.title()} folder category suggestions", token,
+            (
+                f"{verb.title()} folder category suggestions"
+                if source == "semantic" else
+                f"{verb.title()} image-content suggestions"
+            ),
+            token,
         )
         self.refresh()
         self._review_center_semantic_cursor_stack = [None]
@@ -7962,14 +8166,13 @@ class TextureDatabaseApp:
         self._review_center_load_page()
         if decision == "confirm":
             status = (
-                (
-                    f"Confirmed {len(suggestions):,} selected folder suggestion(s), "
-                    "including supported categories and exact-release entity/role/context "
-                    "associations. Association metadata and unrelated links were preserved."
-                    if source == "semantic" else
-                    f"Confirmed {len(suggestions):,} selected image-content suggestion(s). "
-                    "Only the reviewed category and supported folder details were applied."
-                )
+                f"Confirmed {len(suggestions):,} selected folder suggestion(s), "
+                "including supported categories and exact-release entity/role/context "
+                "associations. Association metadata and unrelated links were preserved."
+                if source == "semantic" else
+                f"Confirmed {len(suggestions):,} selected image-content suggestion(s). "
+                "Only the reviewed category was applied; folder-derived entity, role, and "
+                "context hints remain uncommitted evidence."
             )
         else:
             status = (
@@ -14124,7 +14327,10 @@ class TextureDatabaseApp:
             profile.set("General-purpose export")
         load_page()
 
-    def generate_missing_fingerprints(self, *, automatic: bool = False) -> None:
+    def generate_missing_fingerprints(
+        self, *, automatic: bool = False,
+        texture_ids: Iterable[str] | None = None,
+    ) -> None:
         database = self._active_sqlite_catalog()
         if database is None:
             messagebox.showerror(
@@ -14133,11 +14339,21 @@ class TextureDatabaseApp:
                 parent=self.root,
             )
             return
+        automatic_ids = (
+            list(dict.fromkeys(
+                str(texture_id) for texture_id in texture_ids if str(texture_id)
+            ))
+            if automatic and texture_ids is not None else None
+        )
+        if automatic_ids == []:
+            return
         visible_ids = list(dict.fromkeys(self._current_main_visible_ids()))
         selected_ids = list(dict.fromkeys(
             list(getattr(self, "_selected_texture_ids", set()))
             + list(getattr(self, "_gallery_selection", set()))
         ))
+        if automatic_ids is not None:
+            selected_ids = automatic_ids
         selected_record = database.get_texture(
             next(iter(selected_ids), next(iter(visible_ids), ""))
         ) if selected_ids or visible_ids else None
@@ -14152,8 +14368,8 @@ class TextureDatabaseApp:
         ttk.Label(
             dialog,
             text=(
-                "A successful scan found new local image versions. Generate their "
-                "fingerprints in the background; canceling keeps completed work."
+                "A successful scan found local image versions. Generate fingerprints for "
+                "those scan results in the background; canceling keeps completed work."
                 if automatic else
                 "Generate versioned fingerprints from available local images."
             ),
@@ -14162,7 +14378,7 @@ class TextureDatabaseApp:
         ).grid(row=0, column=0, sticky="w")
         scope = tk.StringVar(
             value=(
-                "all" if automatic else
+                "selected" if automatic_ids is not None else "all" if automatic else
                 "selected" if selected_ids else "page" if visible_ids else "all"
             )
         )
@@ -14266,15 +14482,92 @@ class TextureDatabaseApp:
 
             def worker() -> None:
                 try:
+                    image_content_result = None
                     with SQLiteCatalog(database.filename) as worker_catalog:
-                        result = worker_catalog.generate_missing_fingerprints(
-                            ids,
-                            game_serial=serial,
-                            folder=folder,
-                            progress=progress,
-                            cancel_check=cancel_event,
+                        if ids is not None and len(ids) > 5000:
+                            result = {
+                                "processed": 0, "fingerprinted": 0, "skipped": 0,
+                                "unchanged": 0, "errors": [], "cancelled": False,
+                            }
+                            for start in range(0, len(ids), 5000):
+                                batch = ids[start:start + 5000]
+
+                                def report_batch(
+                                    processed: int, fingerprinted: int, skipped: int,
+                                    *, base: int = result["processed"],
+                                ) -> None:
+                                    progress(
+                                        base + processed,
+                                        result["fingerprinted"] + fingerprinted,
+                                        result["skipped"] + skipped,
+                                    )
+
+                                partial = worker_catalog.generate_missing_fingerprints(
+                                    batch, progress=report_batch,
+                                    cancel_check=cancel_event,
+                                )
+                                for key in ("processed", "fingerprinted", "skipped", "unchanged"):
+                                    result[key] += partial[key]
+                                result["errors"].extend(partial["errors"])
+                                result["cancelled"] = partial["cancelled"]
+                                if partial["cancelled"]:
+                                    break
+                        else:
+                            result = worker_catalog.generate_missing_fingerprints(
+                                ids,
+                                game_serial=serial,
+                                folder=folder,
+                                progress=progress,
+                                cancel_check=cancel_event,
+                            )
+                        should_suggest = (
+                            automatic and ids is not None
+                            and bool(self._workspace_preferences.get(
+                                "image_content_auto_after_scan", False,
+                            ))
+                            and not result["cancelled"]
                         )
-                    progress_queue.put(("done", result))
+                        if should_suggest:
+                            classified = 0
+                            image_content_result = {
+                                "processed": 0,
+                                "cancelled": False,
+                            }
+                            for start in range(0, len(ids), 200):
+                                batch = ids[start:start + 200]
+                                base = classified
+
+                                def report_classification(
+                                    processed: int, _batch_total: int,
+                                    *, base: int = base,
+                                ) -> None:
+                                    try:
+                                        progress_queue.put_nowait((
+                                            "classification", base + processed, len(ids),
+                                        ))
+                                    except queue.Full:
+                                        try:
+                                            progress_queue.get_nowait()
+                                        except queue.Empty:
+                                            pass
+                                        try:
+                                            progress_queue.put_nowait((
+                                                "classification", base + processed, len(ids),
+                                            ))
+                                        except queue.Full:
+                                            pass
+
+                                partial = worker_catalog.generate_image_content_suggestions(
+                                    texture_ids=batch, limit=200,
+                                    progress=report_classification,
+                                    cancel_check=cancel_event.is_set,
+                                )
+                                classified += partial["processed"]
+                                image_content_result["cancelled"] = partial["cancelled"]
+                                if partial["cancelled"]:
+                                    break
+                            image_content_result["processed"] = classified
+                    progress_queue.put(("done", result, image_content_result))
                 except Exception as error:
                     progress_queue.put(("error", error))
 
@@ -14298,6 +14591,13 @@ class TextureDatabaseApp:
                     )
                     _schedule_owned_callback(dialog, 100, poll)
                     return
+                if update[0] == "classification":
+                    status.configure(
+                        text=f"Generating review-only category suggestions… "
+                             f"{update[1]:,} of {update[2]:,} scanned textures examined"
+                    )
+                    _schedule_owned_callback(dialog, 100, poll)
+                    return
                 active["running"] = False
                 if update[0] == "error":
                     messagebox.showerror(
@@ -14306,10 +14606,22 @@ class TextureDatabaseApp:
                     status.configure(text="Generation failed.")
                     return
                 result = update[1]
+                image_content_result = update[2]
+                suggestion_summary = ""
+                if image_content_result is not None:
+                    suggestion_summary = (
+                        f" · category suggestions examined "
+                        f"{image_content_result['processed']:,} scanned images"
+                        + (
+                            " (canceled; completed suggestions were kept)"
+                            if image_content_result["cancelled"] else ""
+                        )
+                    )
                 status.configure(
                     text=f"Done · fingerprinted {result['fingerprinted']} · "
                          f"unchanged {result['unchanged']} · skipped {result['skipped']}"
                          + (" · canceled; completed work was kept." if result["cancelled"] else "")
+                         + suggestion_summary
                 )
                 self.status.set(
                     f"Image fingerprinting complete: {result['fingerprinted']} updated, "
@@ -14317,6 +14629,8 @@ class TextureDatabaseApp:
                 )
                 if hasattr(self, "refresh"):
                     self.refresh()
+                if image_content_result and image_content_result["processed"]:
+                    self._review_center_reset_page()
                 buttons.children["close"].configure(text="Close")
 
             _schedule_owned_callback(dialog, 100, poll)
@@ -22141,10 +22455,20 @@ class TextureDatabaseApp:
         if hasattr(self, "scan_button"):
             self.scan_button.configure(state="normal")
 
-    def _maybe_start_automatic_fingerprinting(self) -> None:
+    def _maybe_start_automatic_fingerprinting(
+        self, texture_ids: Iterable[str] | None = None,
+    ) -> None:
         if not getattr(self, "_workspace_preferences", {}).get(
             "fingerprint_auto_after_scan", False,
         ) or self._active_sqlite_catalog() is None:
+            return
+        scan_texture_ids = (
+            tuple(dict.fromkeys(
+                str(texture_id) for texture_id in texture_ids if str(texture_id)
+            ))
+            if texture_ids is not None else None
+        )
+        if scan_texture_ids == ():
             return
         current = getattr(self, "_fingerprint_generation_dialog", None)
         if current is not None:
@@ -22155,7 +22479,9 @@ class TextureDatabaseApp:
                 pass
         _schedule_owned_callback(
             self.root, 1200,
-            lambda: self.generate_missing_fingerprints(automatic=True),
+            lambda: self.generate_missing_fingerprints(
+                automatic=True, texture_ids=scan_texture_ids,
+            ),
         )
 
     def _complete_scan_integration(
@@ -22208,7 +22534,11 @@ class TextureDatabaseApp:
             _schedule_owned_callback(
                 self.root, 500, self._review_folder_classification_suggestions
             )
-            self._maybe_start_automatic_fingerprinting()
+            scanned_texture_ids = (
+                decision.texture_id for decision in getattr(result, "decisions", ())
+                if decision.action in ("recognized", "imported") and decision.texture_id
+            )
+            self._maybe_start_automatic_fingerprinting(scanned_texture_ids)
         if quiet and self._monitor_import_batch:
             self._monitor_counts["recognized"] += result.recognized
             self._monitor_counts["undocumented"] += result.imported
@@ -22398,7 +22728,9 @@ class TextureDatabaseApp:
                 parent=self.root,
             )
             self._review_folder_classification_suggestions()
-            self._maybe_start_automatic_fingerprinting()
+            self._maybe_start_automatic_fingerprinting(
+                entry["id"] for entry in new_records
+            )
             return
         before = self._catalog_snapshot()
         added = 0
@@ -22421,7 +22753,9 @@ class TextureDatabaseApp:
             parent=self.root,
         )
         self._review_folder_classification_suggestions()
-        self._maybe_start_automatic_fingerprinting()
+        self._maybe_start_automatic_fingerprinting(
+            entry["id"] for entry in scanned.textures
+        )
 
     def _review_folder_classification_suggestions(self) -> None:
         suggestions = getattr(self, "_scan_folder_suggestions", ())

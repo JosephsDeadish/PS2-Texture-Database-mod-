@@ -195,6 +195,7 @@ class ImageClassificationCatalogTests(unittest.TestCase):
     def test_generation_is_paginated_release_scoped_and_cancellable(self):
         release = self.add_texture("second")
         self.add_texture("third")
+        self.add_texture("no-fingerprint", fingerprints=[])
         self.add_texture("different", revision="2.0")
         first = self.catalog.generate_image_content_suggestions(release_id=release, limit=1)
         self.assertEqual(first, {"processed": 1, "next_offset": 1,
@@ -240,6 +241,7 @@ class ImageClassificationCatalogTests(unittest.TestCase):
             self.assertEqual(page["count"], 1)
             self.assertEqual(len(page["rows"]), 1)
             self.assertEqual(page["rows"][0]["texture_id"], "target")
+            self.assertEqual(page["rows"][0]["category_name"], "Environment")
             empty = self.catalog.query_image_content_suggestions(offset=1, limit=1)
             self.assertEqual(empty["rows"], [])
             self.assertEqual(empty["count"], 1)
@@ -249,6 +251,10 @@ class ImageClassificationCatalogTests(unittest.TestCase):
         self.assertEqual(self.catalog.query_image_content_suggestions(
             status="rejected")["count"], 1)
         self.assertEqual(self.catalog.generate_image_content_suggestions([])["total"], 0)
+        self.add_texture("no-fingerprint", fingerprints=[])
+        self.assertEqual(self.catalog.generate_image_content_suggestions(
+            ["no-fingerprint"], limit=1,
+        )["total"], 0)
         with self.assertRaises(ValueError):
             self.catalog.generate_image_content_suggestions(str(number) for number in range(201))
 

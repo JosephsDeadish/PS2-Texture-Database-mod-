@@ -94,7 +94,7 @@ class AutomaticFingerprintPreferenceTests(unittest.TestCase):
         window._workspace_preferences = {"fingerprint_auto_after_scan": False}
         with patch.object(window, "_active_sqlite_catalog", return_value=object()), \
                 patch("app._schedule_owned_callback") as schedule:
-            window._maybe_start_automatic_fingerprinting()
+            window._maybe_start_automatic_fingerprinting(("scan-texture",))
         schedule.assert_not_called()
 
         window._workspace_preferences["fingerprint_auto_after_scan"] = True
@@ -105,7 +105,9 @@ class AutomaticFingerprintPreferenceTests(unittest.TestCase):
             schedule.assert_called_once()
             self.assertEqual(schedule.call_args.args[:2], (window.root, 1200))
             schedule.call_args.args[2]()
-            generate.assert_called_once_with(automatic=True)
+            generate.assert_called_once_with(
+                automatic=True, texture_ids=("scan-texture",),
+            )
 
 
 class ReadableReportTests(unittest.TestCase):
@@ -1647,6 +1649,30 @@ class ReviewCenterCountTests(unittest.TestCase):
         )
         catalog.query_image_content_suggestions.assert_called_once_with(
             status="suggested", limit=1,
+        )
+
+    def test_image_content_review_page_keeps_category_display_and_evidence(self):
+        catalog = Mock()
+        item = {
+            "texture_id": "image-item", "category_id": "builtin:environment",
+            "category_name": "Environment", "confidence": 0.72,
+            "evidence": ["Alpha and color evidence"], "status": "suggested",
+        }
+        catalog.query_image_content_suggestions.return_value = {
+            "rows": [item], "count": 1,
+        }
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+
+        rows, count = window._review_center_fetch_source(
+            catalog, "image_content", "trees", 25, 0,
+        )
+
+        self.assertEqual(count, 1)
+        self.assertEqual(rows[0]["id"], "image-item")
+        self.assertEqual(rows[0]["category_name"], "Environment")
+        self.assertEqual(rows[0]["review_source"], "image_content")
+        catalog.query_image_content_suggestions.assert_called_once_with(
+            status="suggested", query="trees", offset=0, limit=25,
         )
 
     def test_review_counts_are_unavailable_without_sqlite_catalog(self):
