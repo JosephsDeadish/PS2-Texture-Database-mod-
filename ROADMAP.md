@@ -364,7 +364,9 @@ separately.
   Populated screens were reviewed at 1280×720 and 1920×1080 using Linux/Xvfb.
   Navigation, selection, bulk-edit, and inspector-gesture guidance was added.
   This is not native Windows scaling validation; the 100%, 125%, and 150%
-  Windows scaling checks remain open.
+  Windows scaling checks remain open. At 1280×720, the side-by-side inspector
+  can narrow the texture table enough to clip some column values; the Hide
+  inspector control is available, but adaptive panel sizing remains open.
 - Linux packaged launch and catalog persistence passed the populated-fixture
   smoke test above. Windows packaged acceptance also passed; macOS native
   packaged validation is deferred until release preparation.
