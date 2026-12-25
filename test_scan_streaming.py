@@ -150,7 +150,7 @@ class StreamingScanTests(unittest.TestCase):
 
     def test_real_rescans_preserve_documentation_across_move_delete_and_restore(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             dump = root / "dumps" / "0000000012345678.png"
             replacement_a = root / "replacements-a" / dump.name
             replacement_b = root / "replacements-b" / dump.name

@@ -140,6 +140,7 @@ DIMENSION_FILTERS = ("All dimensions", "Square", "Landscape", "Portrait", "Unkno
 MAX_GALLERY_ITEMS = 24
 MAX_THUMBNAIL_CACHE = 48
 MAX_THUMBNAIL_BYTES = 8 * 1024 * 1024
+COVER_PLACEHOLDER_TEXT = "Cover artwork\nnot found locally"
 MAX_THUMBNAIL_PIXELS = 4_000_000
 THUMBNAIL_WORKERS = 2
 THUMBNAIL_RESULT_QUEUE_SIZE = 4
@@ -4564,11 +4565,15 @@ class TextureDatabaseApp:
         self._game_library_frame = ttk.Frame(self._universal_search_frame)
         game_library_toolbar = ttk.Frame(self._game_library_frame)
         self._game_library_toolbar = game_library_toolbar
-        game_library_toolbar.pack(fill="x", padx=8, pady=(4, 8))
-        ttk.Label(game_library_toolbar, text="Cover size").pack(side="left")
+        game_library_toolbar.pack(fill="x", padx=8, pady=(4, 6))
+        game_library_filters = ttk.Frame(game_library_toolbar)
+        game_library_filters.pack(fill="x")
+        game_library_actions = ttk.Frame(game_library_toolbar)
+        game_library_actions.pack(fill="x", pady=(4, 0))
+        ttk.Label(game_library_filters, text="Cover size").pack(side="left")
         self._game_cover_size_var = tk.StringVar(value=str(self._cover_size))
         cover_size_picker = ttk.Combobox(
-            game_library_toolbar, textvariable=self._game_cover_size_var,
+            game_library_filters, textvariable=self._game_cover_size_var,
             values=("112", "144", "180", "216"), state="readonly", width=5,
         )
         cover_size_picker.pack(side="left", padx=(5, 12))
@@ -4578,7 +4583,7 @@ class TextureDatabaseApp:
         self._game_library_missing_var = tk.BooleanVar(value=False)
         self._game_library_missing_var.set(self._game_library_missing_covers)
         ttk.Checkbutton(
-            game_library_toolbar, text="Missing covers only",
+            game_library_filters, text="Missing covers only",
             variable=self._game_library_missing_var,
             command=self._toggle_game_library_missing_covers,
         ).pack(side="left")
@@ -4586,7 +4591,7 @@ class TextureDatabaseApp:
             value=self._game_documentation_filter,
         )
         documentation_picker = ttk.Combobox(
-            game_library_toolbar, textvariable=self._game_documentation_var,
+            game_library_filters, textvariable=self._game_documentation_var,
             values=(
                 "All games", "Needs documentation",
                 "No documentation", "Fully documented",
@@ -4598,25 +4603,25 @@ class TextureDatabaseApp:
             "<<ComboboxSelected>>", self._change_game_documentation_filter,
         )
         self._game_library_table_toggle = ttk.Button(
-            game_library_toolbar,
+            game_library_actions,
             text="Gallery view" if self._game_library_table_mode else "Table view",
             command=self._toggle_game_library_table,
         )
         self._game_library_table_toggle.pack(side="right", padx=(4, 0))
         ttk.Button(
-            game_library_toolbar, text="PCSX2 covers…",
+            game_library_actions, text="Cover folder…",
             command=self._configure_pcsx2_covers,
         ).pack(side="right", padx=(4, 0))
         ttk.Button(
-            game_library_toolbar, text="Refresh covers",
+            game_library_actions, text="Refresh covers",
             command=self._refresh_game_library_artwork,
         ).pack(side="right", padx=(4, 0))
         ttk.Button(
-            game_library_toolbar, text="Download missing…",
+            game_library_actions, text="Download missing…",
             command=self._download_missing_game_covers,
         ).pack(side="right", padx=(4, 0))
         ttk.Button(
-            game_library_toolbar, text="Download selected…",
+            game_library_actions, text="Download selected…",
             command=self._download_selected_library_covers,
         ).pack(side="right", padx=(4, 0))
         self._game_library_canvas = tk.Canvas(
@@ -4667,7 +4672,7 @@ class TextureDatabaseApp:
         )
         overview_banner.pack(fill="x", pady=(0, 14))
         self._game_overview_cover = ttk.Label(
-            overview_banner, text="No cover", width=18, anchor="center",
+            overview_banner, text=COVER_PLACEHOLDER_TEXT, width=22, anchor="center",
             style="CardHint.TLabel",
         )
         self._game_overview_cover.pack(side="left", padx=(0, 20))
@@ -6456,7 +6461,7 @@ class TextureDatabaseApp:
         self._cover_card_labels.clear()
         self._cover_thumbnail_pending.clear()
         width = max(1, self._game_library_canvas.winfo_width())
-        card_width = max(190, self._cover_size + 78)
+        card_width = max(180, self._cover_size + 62)
         columns = max(1, min(6, width // card_width))
         database = self._active_sqlite_catalog()
         if database is not None and any(
@@ -6521,43 +6526,53 @@ class TextureDatabaseApp:
             ).grid(row=0, column=0, sticky="w")
             return
         for index, game in enumerate(games):
-            card = ttk.Frame(self._game_library_cards, style="Card.TFrame", padding=16)
+            card = ttk.Frame(self._game_library_cards, style="Card.TFrame", padding=10)
             card.grid(
                 row=index // columns, column=index % columns,
                 sticky="nsew", padx=6, pady=6,
             )
-            card.configure(width=card_width, height=self._cover_size + 148)
+            card.configure(width=card_width, height=self._cover_size + 142)
             card.grid_propagate(False)
             art = ttk.Label(
-                card, text="No cover", width=max(12, self._cover_size // 8),
-                anchor="center", style="CardHint.TLabel",
+                card, text=COVER_PLACEHOLDER_TEXT,
+                width=max(18, self._cover_size // 7),
+                anchor="center", justify="center", style="CardHint.TLabel",
             )
             art.pack(anchor="center", pady=(0, 6))
             self._cover_card_labels[str(game["id"])] = art
             title_label = ttk.Label(
                 card, text=game["title"], font=("TkDefaultFont", 11, "bold"),
-                wraplength=card_width - 24, justify="center",
+                wraplength=card_width - 20, justify="left",
                 style="Card.TLabel",
             )
-            title_label.pack(anchor="center", fill="x", pady=(0, 4))
+            title_label.pack(anchor="w", fill="x", pady=(0, 3))
             release = " · ".join(value for value in (
                 game.get("disc_serial") or "", game.get("region") or "",
                 f"Rev {game['revision']}" if game.get("revision") else "",
             ) if value)
             release_label = ttk.Label(
                 card, text=release or "Release details unavailable",
-                style="CardHint.TLabel", wraplength=card_width - 24,
+                style="CardHint.TLabel", wraplength=card_width - 20,
             )
-            release_label.pack(anchor="center", fill="x")
+            release_label.pack(anchor="w", fill="x")
+            documented = int(game.get("documented_count", 0) or 0)
+            known = int(game["texture_count"] or 0)
+            coverage_percent = 100 * documented // known if known else 0
             details_label = ttk.Label(
                 card,
-                text=(f"{game['texture_count']:,} known catalog textures · "
-                      f"{game.get('documented_count', 0):,} documented · "
-                      f"{(100 * game.get('documented_count', 0) // game['texture_count']) if game['texture_count'] else 0}% · "
-                      f"{game.get('local_texture_count', 0):,} local"),
+                text=f"Documented {documented:,} / {known:,} · {game.get('local_texture_count', 0):,} local",
                 font=("TkDefaultFont", 9), style="CardHint.TLabel",
             )
-            details_label.pack(anchor="center", pady=(4, 2))
+            details_label.pack(anchor="w", pady=(4, 1))
+            coverage = ttk.Progressbar(
+                card, mode="determinate", maximum=100, value=coverage_percent,
+            )
+            coverage.pack(fill="x", pady=(0, 2))
+            self._attach_tooltip(
+                coverage,
+                f"{documented:,} of {known:,} known textures have documentation "
+                f"({coverage_percent}%). This is catalog coverage, not total game coverage.",
+            )
             ttk.Button(
                 card,
                 text="★" if str(game["id"]) in self._favorite_games else "☆",
@@ -6566,7 +6581,7 @@ class TextureDatabaseApp:
                     release_id
                 ),
             ).place(relx=1.0, x=-4, y=2, anchor="ne")
-            for widget in (card, art, title_label, release_label, details_label):
+            for widget in (card, art, title_label, release_label, details_label, coverage):
                 widget.bind(
                     "<Double-1>",
                     lambda _event, release_id=str(game["id"]): self.open_game_overview(
@@ -6576,7 +6591,7 @@ class TextureDatabaseApp:
             actions = ttk.Frame(card, style="Card.TFrame")
             actions.pack(anchor="w", fill="x", side="bottom")
             ttk.Button(
-                actions, text="Open",
+                actions, text="Open game",
                 command=lambda release_id=game["id"]: self.open_game_overview(
                     release_id
                 ),
@@ -6708,7 +6723,7 @@ class TextureDatabaseApp:
                 label.configure(image=image, text="")
                 self._cover_card_images[game_id] = image
             else:
-                label.configure(image="", text="No cover")
+                label.configure(image="", text=COVER_PLACEHOLDER_TEXT)
                 self._cover_card_images.pop(game_id, None)
         if self._browsing_game_library or self._cover_thumbnail_pending:
             self._cover_poll_scheduled = True
@@ -7351,7 +7366,9 @@ class TextureDatabaseApp:
         self._cover_card_labels = {release_id: self._game_overview_cover}
         self._cover_card_images.clear()
         self._cover_card_signatures.clear()
-        self._game_overview_cover.configure(image="", text="No cover")
+        self._game_overview_cover.configure(
+            image="", text=COVER_PLACEHOLDER_TEXT,
+        )
         self._queue_game_cover_preview(dict(release), self._cover_thumbnail_generation)
         self._schedule_game_library_artwork_refresh()
 
@@ -8173,7 +8190,7 @@ class TextureDatabaseApp:
         self._encyclopedia_navigation_frame = navigation
         navigation.pack(fill="x", pady=(5, 0))
         ttk.Button(
-            navigation, text="← Previous entity",
+            navigation, text="← Back",
             command=self._encyclopedia_go_back,
         ).pack(side="left")
         self._encyclopedia_related_list = ttk.Combobox(navigation, state="readonly")
@@ -8181,9 +8198,6 @@ class TextureDatabaseApp:
         self._encyclopedia_related_list.bind(
             "<<ComboboxSelected>>", lambda _event: self._encyclopedia_open_related()
         )
-        ttk.Button(
-            navigation, text="Open related", command=self._encyclopedia_open_related
-        ).pack(side="left")
         ttk.Button(
             navigation, text="◀", command=lambda: self._encyclopedia_related_page(-1)
         ).pack(side="left", padx=(4, 0))
@@ -8207,10 +8221,6 @@ class TextureDatabaseApp:
         collection_toolbar_filters.pack(fill="x")
         collection_toolbar_navigation = ttk.Frame(collection_toolbar)
         collection_toolbar_navigation.pack(fill="x", pady=(3, 0))
-        collection_toolbar_actions = ttk.Frame(collection_toolbar)
-        collection_toolbar_actions.pack(fill="x", pady=(3, 0))
-        collection_toolbar_classification = ttk.Frame(collection_toolbar)
-        collection_toolbar_classification.pack(fill="x", pady=(3, 0))
         self._encyclopedia_nested = tk.BooleanVar(value=False)
         nested_toggle = ttk.Checkbutton(
             collection_toolbar_filters, text="Include nested entities",
@@ -8244,33 +8254,32 @@ class TextureDatabaseApp:
             "Switch linked textures between the table and thumbnail gallery.",
         )
         self._encyclopedia_collection_status = tk.StringVar(value="No entity selected")
-        ttk.Label(
-            collection_toolbar_navigation, textvariable=self._encyclopedia_collection_status,
-        ).pack(
-            side="right", padx=(8, 0)
-        )
         ttk.Button(
-            collection_toolbar_actions, text="Previous",
+            collection_toolbar_navigation, text="←",
             command=lambda: self._encyclopedia_collection_page(-1),
-        ).pack(side="left")
+        ).pack(side="left", padx=(8, 0))
         ttk.Button(
-            collection_toolbar_actions, text="Next",
+            collection_toolbar_navigation, text="→",
             command=lambda: self._encyclopedia_collection_page(1),
-        ).pack(side="left", padx=(4, 0))
+        ).pack(side="left", padx=(3, 0))
         ttk.Button(
-            collection_toolbar_classification, text="Classify selected texture",
+            collection_toolbar_navigation, text="Classify selected",
             command=self._encyclopedia_classify_selected_texture,
-        ).pack(side="left")
-        collection_filters = ttk.Frame(collection_frame)
-        collection_filters.pack(fill="x", pady=(5, 0))
-        ttk.Label(collection_filters, text="Texture role").pack(side="left")
+        ).pack(side="left", padx=(8, 0))
+        ttk.Label(
+            collection_toolbar_navigation,
+            textvariable=self._encyclopedia_collection_status,
+        ).pack(side="right", padx=(8, 0))
+        ttk.Label(collection_toolbar_filters, text="Role").pack(
+            side="left", padx=(8, 0),
+        )
         self._encyclopedia_role_filter = tk.StringVar(value="All roles")
         self._encyclopedia_role_filter_picker = ttk.Combobox(
-            collection_filters, textvariable=self._encyclopedia_role_filter,
+            collection_toolbar_filters, textvariable=self._encyclopedia_role_filter,
             values=["All roles", *self._encyclopedia_roles], state="readonly",
-            width=22,
+            width=16,
         )
-        self._encyclopedia_role_filter_picker.pack(side="left", padx=(6, 0))
+        self._encyclopedia_role_filter_picker.pack(side="left", padx=(4, 0))
         self._encyclopedia_role_filter_picker.bind(
             "<<ComboboxSelected>>",
             lambda _event: self._encyclopedia_load_collection(reset=True),
