@@ -3982,6 +3982,11 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.window.open_game_library()
         self._pump_until(lambda: len(self.window._game_library_rows) == 1)
         self._acceptance_screenshot("games-page")
+        self.window.toggle_theme()
+        self.root.update()
+        self._acceptance_screenshot("games-page-dark")
+        self.window.toggle_theme()
+        self.root.update()
         game_id = self.window._game_library_rows[0]["id"]
         self.window.open_game_overview(game_id)
         self.root.update()
