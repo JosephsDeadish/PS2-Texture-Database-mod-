@@ -2370,6 +2370,23 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.assertTrue(self.window._sqlite_query_results.empty())
         self.window._cleanup_working_database()
 
+    def test_stopping_catalog_readers_never_joins_on_the_gui_thread(self):
+        class UnjoinableThread:
+            def is_alive(self):
+                return True
+
+            def join(self):
+                raise AssertionError("Catalog reader joins must not block Tk.")
+
+        task = {
+            "filename": str(self.window.sqlite_catalog.filename),
+            "thread": UnjoinableThread(),
+            "connection": None,
+        }
+        self.window._sqlite_background_tasks.append(task)
+        self.window._stop_sqlite_background_tasks(self.window.sqlite_catalog.filename)
+        self.assertTrue(task["closed"])
+
     def test_shutdown_joins_thumbnail_workers_and_prevents_restart(self):
         self.window._ensure_thumbnail_workers()
         self.window._ensure_game_cover_workers()
