@@ -3660,6 +3660,7 @@ class TextureDatabaseApp:
         self._workspace_nav_buttons: dict[str, ttk.Button] = {}
         for label, command in (
             ("Home", self._open_workspace_overview),
+            ("Review Center", self._open_review_center),
             ("Games", self.open_game_library),
             ("Encyclopedia", self.open_encyclopedia),
             ("Textures", self._navigate_textures),
@@ -4933,6 +4934,7 @@ class TextureDatabaseApp:
             ("Browse texture gallery", self._navigate_gallery, "Gallery"),
             ("Explore games", self.open_game_library, "Game library"),
             ("Open encyclopedia", self.open_encyclopedia, "Encyclopedia"),
+            ("Open Review Center", self._open_review_center, "Review Center"),
         ):
             ttk.Button(
                 quick_actions, text=label,
@@ -4975,6 +4977,149 @@ class TextureDatabaseApp:
             text="Everything stays on this device. Community sharing uses portable metadata files.",
             style="Hint.TLabel",
         ).pack(anchor="w", pady=(15, 0))
+
+        self._review_center_frame = ttk.Frame(self.root, padding=(28, 22))
+        ttk.Label(
+            self._review_center_frame, text="Review Center",
+            font=("TkDefaultFont", 23, "bold"),
+        ).pack(anchor="w", pady=(0, 4))
+        ttk.Label(
+            self._review_center_frame,
+            text=(
+                "Choose an existing review workflow. Lists stay paginated and actions remain "
+                "specific to each workflow; there is no global bulk approval or undo."
+            ),
+            style="Hint.TLabel", wraplength=900, justify="left",
+        ).pack(anchor="w", pady=(0, 14))
+
+        review_counts = ttk.Frame(self._review_center_frame)
+        review_counts.pack(fill="x", pady=(0, 14))
+        count_actions = ttk.Frame(review_counts)
+        count_actions.pack(fill="x", pady=(0, 6))
+        ttk.Label(
+            count_actions, text="Counts are optional and may take time on large catalogs.",
+            style="Hint.TLabel",
+        ).pack(side="left")
+        self._review_center_count_button = ttk.Button(
+            count_actions, text="Calculate counts",
+            command=self._refresh_review_center_counts,
+        )
+        self._review_center_count_button.pack(side="right")
+        self._review_center_count_vars: dict[str, tk.StringVar] = {}
+        for key, title, description in (
+            ("documentation", "Documentation candidates",
+             "Missing one or more default review fields"),
+            ("unconfirmed", "Unconfirmed classifications",
+             "Recognition or classification still needs confirmation"),
+            ("corrections", "Catalog correction candidates",
+             "Generated descriptions and source-folder suggestions"),
+        ):
+            card = ttk.Frame(review_counts, style="Card.TFrame", padding=(14, 10))
+            card.pack(side="left", fill="x", expand=True, padx=(0, 8))
+            value = tk.StringVar(value="—")
+            self._review_center_count_vars[key] = value
+            ttk.Label(
+                card, textvariable=value, font=("TkDefaultFont", 19, "bold"),
+                style="Card.TLabel",
+            ).pack(anchor="w")
+            ttk.Label(
+                card, text=title, font=("TkDefaultFont", 10, "bold"),
+                style="Card.TLabel",
+            ).pack(anchor="w", pady=(3, 0))
+            ttk.Label(
+                card, text=description, style="CardHint.TLabel",
+                wraplength=260, justify="left",
+            ).pack(anchor="w")
+
+        review_workflows = ttk.Frame(self._review_center_frame)
+        review_workflows.pack(fill="both", expand=True)
+        review_workflows.columnconfigure((0, 1, 2), weight=1, uniform="review-center")
+
+        recognition_card = ttk.Frame(
+            review_workflows, style="Card.TFrame", padding=16,
+        )
+        recognition_card.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        ttk.Label(
+            recognition_card, text="Recognition & documentation",
+            font=("TkDefaultFont", 13, "bold"), style="Card.TLabel",
+        ).pack(anchor="w", pady=(0, 6))
+        ttk.Label(
+            recognition_card,
+            text=(
+                "Scan review keeps uncertain identity decisions in the scan workflow. "
+                "Use the paginated documentation queue to continue classifying catalog records."
+            ),
+            style="CardHint.TLabel", wraplength=320, justify="left",
+        ).pack(anchor="w", pady=(0, 10))
+        self._review_center_scan_button = ttk.Button(
+            recognition_card, text="Scan a folder…", command=self.scan_folder,
+        )
+        self._review_center_scan_button.pack(fill="x", pady=2)
+        self._review_center_unconfirmed_button = ttk.Button(
+            recognition_card, text="Review unconfirmed classifications",
+            command=lambda: self.open_unclassified(review_missing=("confirmation",)),
+        )
+        self._review_center_unconfirmed_button.pack(fill="x", pady=2)
+        self._review_center_documentation_button = ttk.Button(
+            recognition_card, text="Review documentation gaps",
+            command=self.open_unclassified,
+        )
+        self._review_center_documentation_button.pack(fill="x", pady=2)
+
+        corrections_card = ttk.Frame(
+            review_workflows, style="Card.TFrame", padding=16,
+        )
+        corrections_card.grid(row=0, column=1, sticky="nsew", padx=4)
+        ttk.Label(
+            corrections_card, text="Descriptions, sources & folders",
+            font=("TkDefaultFont", 13, "bold"), style="Card.TLabel",
+        ).pack(anchor="w", pady=(0, 6))
+        ttk.Label(
+            corrections_card,
+            text=(
+                "Inspect generated-description matches and folder-based source proposals, "
+                "or review local folder category suggestions."
+            ),
+            style="CardHint.TLabel", wraplength=320, justify="left",
+        ).pack(anchor="w", pady=(0, 10))
+        self._review_center_corrections_button = ttk.Button(
+            corrections_card, text="Review catalog corrections…",
+            command=self.open_catalog_corrections,
+        )
+        self._review_center_corrections_button.pack(fill="x", pady=2)
+        self._review_center_folder_categories_button = ttk.Button(
+            corrections_card, text="Review folder categories…",
+            command=self._review_semantic_folder_categories,
+        )
+        self._review_center_folder_categories_button.pack(fill="x", pady=2)
+
+        advanced_card = ttk.Frame(
+            review_workflows, style="Card.TFrame", padding=16,
+        )
+        advanced_card.grid(row=0, column=2, sticky="nsew", padx=(8, 0))
+        ttk.Label(
+            advanced_card, text="LOD & file conflicts",
+            font=("TkDefaultFont", 13, "bold"), style="Card.TLabel",
+        ).pack(anchor="w", pady=(0, 6))
+        ttk.Label(
+            advanced_card,
+            text=(
+                "LOD comparison is opened for a selected texture. Local file conflicts "
+                "remain in their dedicated conflict review workspace."
+            ),
+            style="CardHint.TLabel", wraplength=320, justify="left",
+        ).pack(anchor="w", pady=(0, 10))
+        self._review_center_lod_button = ttk.Button(
+            advanced_card, text="Select texture for LOD review",
+            command=self._review_center_open_lod,
+        )
+        self._review_center_lod_button.pack(fill="x", pady=2)
+        self._review_center_conflict_button = ttk.Button(
+            advanced_card, text="Review local file conflicts…",
+            command=self._open_conflict_review_workspace,
+        )
+        self._review_center_conflict_button.pack(fill="x", pady=2)
+
         self._apply_theme()
         self.workspace_title.set("Gallery")
         self._workspace_current = (
@@ -5027,6 +5172,7 @@ class TextureDatabaseApp:
     def _update_workspace_nav_selection(self, title: str) -> None:
         route = {
             "Overview": "Home",
+            "Review Center": "Review Center",
             "Textures": "Textures",
             "Gallery": "Textures",
             "Game library": "Games",
@@ -6466,6 +6612,7 @@ class TextureDatabaseApp:
 
     def _open_workspace_overview(self) -> None:
         self._game_overview_frame.pack_forget()
+        self._review_center_frame.pack_forget()
         encyclopedia = getattr(self, "_encyclopedia_window", None)
         if encyclopedia is not None:
             encyclopedia.pack_forget()
@@ -6479,6 +6626,93 @@ class TextureDatabaseApp:
             fill="both", expand=True, before=self.status_label,
         )
         self._refresh_workspace_overview()
+
+    def _refresh_review_center_counts(self) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            for value in self._review_center_count_vars.values():
+                value.set("—")
+            self.status.set("Review Center · open a SQLite catalog to see available counts")
+            return
+        try:
+            fields = (
+                "name", "description", "category", "entity", "role",
+                "local_image", "confirmation",
+            )
+            _records, documentation_count = database.query_page(
+                review_missing=fields, limit=1,
+            )
+            _records, unconfirmed_count = database.query_page(
+                review_missing=("confirmation",), limit=1,
+            )
+            _records, correction_count = database.catalog_correction_page(
+                query="", correction_filter="all",
+                folder_rules=getattr(self, "_folder_classification_rules", ()),
+                limit=1, offset=0,
+            )
+        except (sqlite3.DatabaseError, ValueError) as error:
+            for value in self._review_center_count_vars.values():
+                value.set("Unavailable")
+            self.status.set(f"Review Center · counts unavailable: {error}")
+            return
+        if self._active_sqlite_catalog() is not database:
+            for value in self._review_center_count_vars.values():
+                value.set("Not calculated")
+            self.status.set(
+                "Review Center · catalog changed; calculate counts again for the active catalog"
+            )
+            return
+        self._review_center_count_vars["documentation"].set(
+            f"{documentation_count:,}"
+        )
+        self._review_center_count_vars["unconfirmed"].set(
+            f"{unconfirmed_count:,}"
+        )
+        self._review_center_count_vars["corrections"].set(
+            f"{correction_count:,}"
+        )
+        self.status.set(
+            f"Review Center · {documentation_count:,} documentation candidates · "
+            f"{correction_count:,} catalog correction candidates"
+        )
+
+    def _open_review_center(self) -> None:
+        self._workspace_overview.pack_forget()
+        self._game_overview_frame.pack_forget()
+        self._universal_search_frame.pack_forget()
+        self._texture_actions_frame.pack_forget()
+        for widget in self._texture_workspace_widgets:
+            widget.pack_forget()
+        self._texture_filters_frame.pack_forget()
+        encyclopedia = getattr(self, "_encyclopedia_window", None)
+        if encyclopedia is not None:
+            encyclopedia.pack_forget()
+        self._encyclopedia_inspector_active = False
+        if self._workspace_pane.winfo_manager():
+            self._workspace_pane.pack_forget()
+        self._review_center_frame.pack(
+            fill="both", expand=True, before=self.status_label,
+        )
+        self.workspace_title.set("Review Center")
+        self._update_workspace_nav_selection("Review Center")
+        for value in self._review_center_count_vars.values():
+            value.set("Not calculated")
+        self.status.set(
+            "Review Center · optional counts run only when you request them"
+        )
+
+    def _review_center_open_lod(self) -> None:
+        selected = list(dict.fromkeys(
+            list(getattr(self, "_selected_texture_ids", set()))
+            + list(getattr(self, "_gallery_selection", set()))
+        ))
+        if not selected:
+            self._show_texture_workspace()
+            self.status.set(
+                "Select a texture, then return to Review Center to compare its LOD candidates."
+            )
+            return
+        self.open_lod_review(selected[0])
 
     def _navigate_textures(self) -> None:
         self._show_texture_workspace()
@@ -7645,6 +7879,7 @@ class TextureDatabaseApp:
 
     def _show_game_overview_workspace(self) -> None:
         self._workspace_overview.pack_forget()
+        self._review_center_frame.pack_forget()
         self._universal_search_frame.pack_forget()
         self._texture_actions_frame.pack_forget()
         for widget in self._texture_workspace_widgets:
@@ -8301,7 +8536,10 @@ class TextureDatabaseApp:
         except tk.TclError:
             pass
 
-    def open_unclassified(self, *, game_id: str | None = None) -> None:
+    def open_unclassified(
+        self, *, game_id: str | None = None,
+        review_missing: tuple[str, ...] | None = None,
+    ) -> None:
         if self._active_sqlite_catalog() is None:
             return
         if not self._confirm_detail_draft():
@@ -8327,7 +8565,10 @@ class TextureDatabaseApp:
             "confirmation": "Confirmed classification",
         }
         selected = {
-            name: tk.BooleanVar(value=True) for name in options
+            name: tk.BooleanVar(
+                value=review_missing is None or name in review_missing,
+            )
+            for name in options
         }
         for key, label in options.items():
             ttk.Checkbutton(body, text=label, variable=selected[key]).pack(anchor="w")
@@ -8987,6 +9228,7 @@ class TextureDatabaseApp:
     def _show_encyclopedia_workspace(self) -> None:
         self._game_overview_frame.pack_forget()
         self._workspace_overview.pack_forget()
+        self._review_center_frame.pack_forget()
         self._universal_search_frame.pack_forget()
         self._texture_actions_frame.pack_forget()
         for widget in self._texture_workspace_widgets:
@@ -9008,6 +9250,7 @@ class TextureDatabaseApp:
     def _show_texture_workspace(self) -> None:
         self._game_overview_frame.pack_forget()
         self._workspace_overview.pack_forget()
+        self._review_center_frame.pack_forget()
         encyclopedia = getattr(self, "_encyclopedia_window", None)
         if encyclopedia is not None:
             encyclopedia.pack_forget()
@@ -9041,6 +9284,7 @@ class TextureDatabaseApp:
     def _show_universal_search_workspace(self) -> None:
         self._game_overview_frame.pack_forget()
         self._workspace_overview.pack_forget()
+        self._review_center_frame.pack_forget()
         encyclopedia = getattr(self, "_encyclopedia_window", None)
         if encyclopedia is not None:
             encyclopedia.pack_forget()

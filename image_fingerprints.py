@@ -83,6 +83,26 @@ def _hash_alpha_image(alpha: Image.Image) -> str:
     return _dct_hash(alpha)
 
 
+def alpha_fingerprint_is_informative(fingerprint: dict[str, Any]) -> bool:
+    """Return whether an alpha fingerprint contains a spatially useful signal."""
+    if fingerprint.get("algorithm") not in ("alpha_sha256", "alpha_phash64"):
+        return True
+    characteristics = fingerprint.get("characteristics")
+    if isinstance(characteristics, dict):
+        informative = characteristics.get("alpha_phash64_informative")
+        if isinstance(informative, bool):
+            return informative
+        alpha_min = characteristics.get("alpha_min")
+        alpha_max = characteristics.get("alpha_max")
+        if (
+            isinstance(alpha_min, int) and not isinstance(alpha_min, bool)
+            and isinstance(alpha_max, int) and not isinstance(alpha_max, bool)
+            and 0 <= alpha_min <= alpha_max <= 255
+        ):
+            return alpha_min < alpha_max
+    return False
+
+
 def fingerprint_bytes(data: bytes) -> dict[str, Any]:
     if not data:
         raise ValueError("The image file is empty.")
@@ -136,9 +156,15 @@ def fingerprint_bytes(data: bytes) -> dict[str, Any]:
                 "partial_alpha_pixels": partial,
                 "opaque_pixels": opaque,
                 "alpha_phash64": alpha_perceptual,
+                "alpha_phash64_informative": alpha_min < alpha_max,
                 "color_histogram_16": color_histogram,
                 "normalized_rgb_16": normalized_samples,
                 "normalization": "exif-transpose;frame-0;RGBA;ignore-ICC",
+            }
+            alpha_characteristics = {
+                "alpha_min": int(alpha_min),
+                "alpha_max": int(alpha_max),
+                "alpha_phash64_informative": alpha_min < alpha_max,
             }
             normalized_rgb.close()
             composited.close()
@@ -163,10 +189,11 @@ def fingerprint_bytes(data: bytes) -> dict[str, Any]:
             {"algorithm": "rgb_sha256", "version": FINGERPRINT_VERSION,
              "digest": _pixel_digest("rgb_sha256", width, height, rgb_bytes)},
             {"algorithm": "alpha_sha256", "version": FINGERPRINT_VERSION,
-             "digest": _pixel_digest("alpha_sha256", width, height, alpha_bytes)},
+             "digest": _pixel_digest("alpha_sha256", width, height, alpha_bytes),
+             "characteristics": alpha_characteristics},
             {"algorithm": "phash64", "version": FINGERPRINT_VERSION, "digest": perceptual},
             {"algorithm": "alpha_phash64", "version": FINGERPRINT_VERSION,
-             "digest": alpha_perceptual},
+             "digest": alpha_perceptual, "characteristics": alpha_characteristics},
         ],
     }
 

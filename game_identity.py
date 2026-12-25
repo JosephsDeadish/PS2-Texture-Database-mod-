@@ -148,6 +148,13 @@ _SEMANTIC_USAGE_CONTEXTS = {
     "specular": "specular", "emissive": "emissive", "collision": "collision",
 }
 
+_SEMANTIC_MATERIALS = {
+    "wood": "wood", "wooden": "wood", "stone": "stone",
+    "brick": "brick", "bricks": "brick", "metal": "metal",
+    "glass": "glass", "fabric": "fabric", "cloth": "fabric",
+    "leather": "leather", "water": "water",
+}
+
 _SEMANTIC_TEXTURE_ROLES = {
     "full body": "Full body atlas", "full body atlas": "Full body atlas",
     "head": "Head", "heads": "Head", "face": "Face", "faces": "Face",
@@ -155,8 +162,10 @@ _SEMANTIC_TEXTURE_ROLES = {
     "limbs": "Limbs", "wing": "Wings", "wings": "Wings", "tail": "Tail",
     "tails": "Tail", "clothing": "Clothing", "outfit": "Clothing",
     "object atlas": "Object atlas", "environment atlas": "Environment atlas",
-    "sprite atlas": "Sprite atlas", "roof": "Roof", "wall": "Wall",
-    "floor": "Floor", "ceiling": "Ceiling", "door": "Door", "window": "Window",
+    "sprite atlas": "Sprite atlas", "roof": "Roof", "roofs": "Roof",
+    "wall": "Wall", "walls": "Wall", "floor": "Floor", "floors": "Floor",
+    "ceiling": "Ceiling", "ceilings": "Ceiling", "door": "Door", "doors": "Door",
+    "window": "Window", "windows": "Window",
     "furniture": "Furniture", "ground": "Ground",
     "surface detail": "Surface detail", "alpha mask": "Alpha mask",
     "transparency mask": "Transparency mask", "lightmap": "Lightmap",
@@ -167,8 +176,8 @@ _SEMANTIC_TEXTURE_ROLES = {
 
 _NON_ENTITY_FOLDER_LABELS = {
     "texture", "textures", "image", "images", "files", "assets",
-    "dump", "dumps", "replacement", "replacements",
-} | set(_SEMANTIC_TEXTURE_ROLES)
+    "dump", "dumps", "replacement", "replacements", "material", "materials",
+} | set(_SEMANTIC_TEXTURE_ROLES) | set(_SEMANTIC_MATERIALS) | _DUMP_COMPONENTS | _REPLACEMENT_COMPONENTS
 
 
 def suggest_semantic_folder_categories(
@@ -335,17 +344,23 @@ def suggest_semantic_folder_categories(
                     ):
                         suggestion["entity_name"] = candidate
                         suggestion["entity_type"] = entity_type
-                        usage_context = next(
-                            (
-                                _SEMANTIC_USAGE_CONTEXTS[normalize_folder_component(part)]
-                                for part in components[candidate_index + 1:]
-                                if normalize_folder_component(part)
-                                in _SEMANTIC_USAGE_CONTEXTS
-                            ),
-                            None,
-                        )
-                        if usage_context:
-                            suggestion["usage_context"] = usage_context
+                        descendants = [
+                            normalize_folder_component(part)
+                            for part in components[candidate_index + 1:]
+                        ]
+                        usage = next((
+                            _SEMANTIC_USAGE_CONTEXTS[part] for part in descendants
+                            if part in _SEMANTIC_USAGE_CONTEXTS
+                        ), "")
+                        materials = list(dict.fromkeys(
+                            _SEMANTIC_MATERIALS[part] for part in descendants
+                            if part in _SEMANTIC_MATERIALS
+                        ))
+                        contexts = [usage] if usage else []
+                        if len(materials) == 1:
+                            contexts.append(f"material: {materials[0]}")
+                        if contexts:
+                            suggestion["usage_context"] = "; ".join(contexts)
                 suggestions.append(suggestion)
     return suggestions
 

@@ -23,6 +23,19 @@ separately.
 
 ## Real-world Windows retest follow-up
 
+- Integrated recognition work now records per-local-version role and workflow
+  state, with explicit confirmation in version review and conservative folder
+  suggestions. Reverse search ignores uniform-alpha evidence and uses the
+  linked local version's current role. Semantic folder review recognizes
+  additional structural roles and exact material context; a Review Center
+  links the existing specialized workflows. The center is not yet a unified
+  review queue, and bulk workflow-state review, semantic image classification,
+  duplicate reconciliation, and real-catalog acceptance remain outstanding.
+  Linux/Xvfb semantic-folder and identity regressions passed 49 tests; image
+  fingerprint regressions passed 21 tests. After additional scan-undo and
+  migration safeguards, 204 focused database tests and 17 GUI tests passed;
+  the full suite was not rerun after those final safeguards. Older scan-undo
+  actions conservatively refuse undo when confirmed version reviews exist.
 - The user-reported Spyro scan exposed that folder/filename suggestions were
   stored in the description field and counted as completed documentation.
   Newly scanned suggestions now carry `description_origin` provenance; the
@@ -70,15 +83,16 @@ separately.
   unavailable in this runtime. The non-GUI role inference regression passed,
   but the newly added toolbar and updated dialog-interaction regressions still
   need a Tk-enabled run.
-- Source/location review now derives display-only state from exact folder
+- The preceding source/location review derived display-only state from exact folder
   components: organized versus unorganized dumps, plus backup, WIP, active,
   and inactive replacement locations. Conflicting signals are reported as
   conflicting; no matching component remains unspecified. Scan-recognition
   review labels PCSX2 identifiers as explicit or filename-derived and shows
   source/location hints. Local-version review shows the same hints beside
   original/replacement role, availability, and preferred-preview status.
-  These path-derived states are evidence only: they do not change the stored
-  target identity, release, source kind, or authored documentation. Dump
+  Those path-derived states remain evidence rather than automatic confirmation;
+  the later local-version workflow above adds explicit persisted review. They
+  do not change target identity, release, or authored documentation. Dump
   organization hints are shown only for dump-classified files, and replacement
   location hints only for replacement-classified files. Windows-style paths
   are parsed consistently even in POSIX tests. The focused

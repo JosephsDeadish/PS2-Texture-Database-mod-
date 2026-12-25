@@ -24,7 +24,8 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 from game_identity import (
-    classify_folder, normalize_folder_component, suggest_semantic_folder_categories,
+    classify_folder, classify_folder_location, local_file_parent,
+    normalize_folder_component, suggest_semantic_folder_categories,
 )
 
 
@@ -82,7 +83,7 @@ def _suggest_catalog_source_kind(folder: str, rules_json: str = "[]") -> str:
     return classify_folder(str(folder), rules) or ""
 
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 17
 MANIFEST_VERSION = 1
 FINGERPRINT_SEARCH_CACHE_MAX_BYTES = 512 * 1024 * 1024
 HASH_FIELDS = (
@@ -91,6 +92,10 @@ HASH_FIELDS = (
     "rgb_hash",
     "alpha_hash",
     "perceptual_hash",
+)
+VERSION_EVIDENCE_FIELDS = (
+    "source_kind", "classification", "classification_status", "dump_organization",
+    "replacement_location", "workflow_status",
 )
 HASH_FINGERPRINT_ALGORITHMS = {
     "file_sha256": "file_sha256",
@@ -1246,6 +1251,12 @@ class SQLiteCatalog:
         if version == 14:
             self._migrate_v14_to_v15()
             version = 15
+        if version == 15:
+            self._migrate_v15_to_v16()
+            version = 16
+        if version == 16:
+            self._migrate_v16_to_v17()
+            version = 17
         if version == SCHEMA_VERSION:
             self._validate_schema()
             self.fts5_available = self._enable_fts and self._has_fts()
@@ -1376,6 +1387,8 @@ class SQLiteCatalog:
         self._migrate_v12_to_v13()
         self._migrate_v13_to_v14()
         self._migrate_v14_to_v15()
+        self._migrate_v15_to_v16()
+        self._migrate_v16_to_v17()
         self.fts5_available = self._create_fts() if self._enable_fts else False
 
     def _migrate_v1_to_v2(self) -> None:
@@ -1906,6 +1919,68 @@ class SQLiteCatalog:
                 "Could not migrate SQLite catalog schema version 14 to 15."
             ) from error
 
+    def _migrate_v15_to_v16(self) -> None:
+        try:
+            self._validate_schema(schema_version=15)
+            with self.transaction() as connection:
+                columns = {
+                    row["name"] for row in connection.execute(
+                        "PRAGMA table_info(texture_file_versions)"
+                    )
+                }
+                additions = {
+                    "classification_status": "TEXT NOT NULL DEFAULT 'unverified' "
+                        "CHECK(classification_status IN ('unverified','suggested','confirmed'))",
+                    "workflow_status": "TEXT NOT NULL DEFAULT 'unverified' "
+                        "CHECK(workflow_status IN ('unverified','suggested','confirmed'))",
+                    "dump_organization": "TEXT NOT NULL DEFAULT 'unknown' "
+                        "CHECK(dump_organization IN ('unknown','organized','unorganized'))",
+                    "replacement_location": "TEXT NOT NULL DEFAULT 'unknown' "
+                        "CHECK(replacement_location IN "
+                        "('unknown','active','inactive','backup','work in progress'))",
+                    "classification_revision": "INTEGER NOT NULL DEFAULT 0 "
+                        "CHECK(classification_revision >= 0)",
+                }
+                for name, definition in additions.items():
+                    if name not in columns:
+                        connection.execute(
+                            f"ALTER TABLE texture_file_versions ADD COLUMN {name} {definition}"
+                        )
+                if "classification_status" not in columns:
+                    connection.execute(
+                        """UPDATE texture_file_versions SET classification_status='suggested'
+                           WHERE classification!='unknown'"""
+                    )
+                connection.execute("PRAGMA user_version=16")
+        except sqlite3.Error as error:
+            raise ValueError(
+                "Could not migrate SQLite catalog schema version 15 to 16."
+            ) from error
+
+    def _migrate_v16_to_v17(self) -> None:
+        try:
+            self._validate_schema(schema_version=16)
+            with self.transaction() as connection:
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS scan_undo_version_reviews(
+                           action_id TEXT NOT NULL, texture_id TEXT NOT NULL,
+                           version_id TEXT NOT NULL, classification_revision INTEGER NOT NULL,
+                           PRIMARY KEY(action_id,version_id)
+                       )"""
+                )
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS scan_undo_version_evidence(
+                           action_id TEXT NOT NULL, texture_id TEXT NOT NULL,
+                           version_id TEXT NOT NULL, before_json TEXT NOT NULL,
+                           after_json TEXT NOT NULL, PRIMARY KEY(action_id,version_id)
+                       )"""
+                )
+                connection.execute("PRAGMA user_version=17")
+        except sqlite3.Error as error:
+            raise ValueError(
+                "Could not migrate SQLite catalog schema version 16 to 17."
+            ) from error
+
     def _set_catalog_identity(self, identity: str) -> None:
         if not isinstance(identity, str) or not re.fullmatch(
             r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-"
@@ -2192,6 +2267,18 @@ class SQLiteCatalog:
             expected["texture_file_versions"].update(
                 {"file_mtime_ns", "file_ctime_ns", "file_inode"}
             )
+        if schema_version >= 16:
+            expected["texture_file_versions"].update({
+                "classification_status", "dump_organization", "replacement_location",
+                "classification_revision", "workflow_status",
+            })
+        if schema_version >= 17:
+            expected["scan_undo_version_reviews"] = {
+                "action_id", "texture_id", "version_id", "classification_revision",
+            }
+            expected["scan_undo_version_evidence"] = {
+                "action_id", "texture_id", "version_id", "before_json", "after_json",
+            }
         if schema_version == 1:
             expected["textures"].discard("local_path_key")
         if schema_version < 4:
@@ -3054,6 +3141,21 @@ class SQLiteCatalog:
             connection.execute(
                 "DELETE FROM scan_missing_relationships WHERE action_id=?", (token,)
             )
+            connection.execute(
+                """INSERT OR IGNORE INTO scan_undo_version_reviews(
+                       action_id,texture_id,version_id,classification_revision
+                   )
+                   SELECT ?,v.texture_id,v.id,v.classification_revision
+                   FROM texture_file_versions v
+                   WHERE v.texture_id IN (
+                       SELECT texture_id FROM scan_undo_added WHERE action_id=?
+                       UNION SELECT texture_id FROM scan_undo_paths WHERE action_id=?
+                       UNION SELECT texture_id FROM scan_undo_versions WHERE action_id=?
+                       UNION SELECT texture_id FROM scan_undo_version_states WHERE action_id=?
+                       UNION SELECT texture_id FROM scan_undo_version_evidence WHERE action_id=?
+                   )""",
+                (token, token, token, token, token, token),
+            )
             cancelled()
             has_undo = bool(
                 connection.execute(
@@ -3061,8 +3163,10 @@ class SQLiteCatalog:
                     "UNION ALL SELECT 1 FROM scan_undo_paths WHERE action_id=? "
                     "UNION ALL SELECT 1 FROM scan_undo_versions WHERE action_id=? "
                     "UNION ALL SELECT 1 FROM scan_undo_version_states "
+                    "WHERE action_id=? "
+                    "UNION ALL SELECT 1 FROM scan_undo_version_evidence "
                     "WHERE action_id=? LIMIT 1",
-                    (token, token, token, token),
+                    (token, token, token, token, token),
                 ).fetchone()
             )
             cancelled()
@@ -3095,7 +3199,10 @@ class SQLiteCatalog:
         version_state_count = self.connection.execute(
             "SELECT COUNT(*) FROM scan_undo_version_states WHERE action_id=?", (token,)
         ).fetchone()[0]
-        if not added_count and not path_count and not version_count and not version_state_count:
+        evidence_count = self.connection.execute(
+            "SELECT COUNT(*) FROM scan_undo_version_evidence WHERE action_id=?", (token,)
+        ).fetchone()[0]
+        if not (added_count or path_count or version_count or version_state_count or evidence_count):
             raise ValueError("The scan undo action has no remaining changes.")
         changed_target_count = self.connection.execute(
             """SELECT COUNT(DISTINCT texture_id) FROM (
@@ -3104,12 +3211,41 @@ class SQLiteCatalog:
                    SELECT texture_id FROM scan_undo_versions WHERE action_id=?
                    UNION ALL
                    SELECT texture_id FROM scan_undo_version_states WHERE action_id=?
+                   UNION ALL
+                   SELECT texture_id FROM scan_undo_version_evidence WHERE action_id=?
                ) WHERE texture_id NOT IN (
                    SELECT texture_id FROM scan_undo_added WHERE action_id=?
                )""",
-            (token, token, token, token),
+            (token, token, token, token, token),
         ).fetchone()[0]
         with self.transaction() as connection:
+            if connection.execute(
+                """SELECT 1 FROM texture_file_versions v
+                   LEFT JOIN scan_undo_version_reviews r
+                     ON r.action_id=? AND r.version_id=v.id
+                   WHERE v.texture_id IN (
+                       SELECT texture_id FROM scan_undo_added WHERE action_id=?
+                       UNION SELECT texture_id FROM scan_undo_paths WHERE action_id=?
+                       UNION SELECT texture_id FROM scan_undo_versions WHERE action_id=?
+                       UNION SELECT texture_id FROM scan_undo_version_states WHERE action_id=?
+                       UNION SELECT texture_id FROM scan_undo_version_evidence WHERE action_id=?
+                   ) AND (
+                       (r.version_id IS NOT NULL AND
+                        v.classification_revision!=r.classification_revision)
+                       OR (r.version_id IS NULL AND
+                           (v.classification_revision>0 OR v.classification_status='confirmed'
+                            OR v.workflow_status='confirmed'))
+                       OR (v.id IN (
+                           SELECT version_id FROM scan_undo_versions WHERE action_id=?
+                       ) AND (v.classification_revision>0
+                              OR v.classification_status='confirmed'
+                              OR v.workflow_status='confirmed'))
+                   ) LIMIT 1""",
+                (token, token, token, token, token, token, token),
+            ).fetchone():
+                raise ValueError(
+                    "A local file version was reviewed after scanning; undo was cancelled."
+                )
             added_cursor = connection.execute(
                 """SELECT texture_id,after_json FROM scan_undo_added
                    WHERE action_id=? ORDER BY texture_id""",
@@ -3163,6 +3299,19 @@ class SQLiteCatalog:
                     (row["version_id"],),
                 ).fetchone()
                 if current is None or current["available"] != row["after_available"]:
+                    raise ValueError(
+                        "A local file version changed after scanning; undo was cancelled."
+                    )
+            for row in connection.execute(
+                """SELECT * FROM scan_undo_version_evidence WHERE action_id=?""", (token,)
+            ):
+                current = connection.execute(
+                    "SELECT * FROM texture_file_versions WHERE id=? AND texture_id=?",
+                    (row["version_id"], row["texture_id"]),
+                ).fetchone()
+                if current is None or _json({
+                    key: current[key] for key in VERSION_EVIDENCE_FIELDS
+                }) != row["after_json"]:
                     raise ValueError(
                         "A local file version changed after scanning; undo was cancelled."
                     )
@@ -3243,6 +3392,17 @@ class SQLiteCatalog:
                    )""",
                 (token,),
             )
+            for row in connection.execute(
+                "SELECT * FROM scan_undo_version_evidence WHERE action_id=?", (token,)
+            ):
+                before = json.loads(row["before_json"])
+                connection.execute(
+                    """UPDATE texture_file_versions SET source_kind=?,classification=?,
+                           classification_status=?,dump_organization=?,replacement_location=?,
+                           workflow_status=? WHERE id=? AND texture_id=?""",
+                    (*(before[key] for key in VERSION_EVIDENCE_FIELDS),
+                     row["version_id"], row["texture_id"]),
+                )
             connection.execute(
                 "DELETE FROM texture_file_versions WHERE id IN "
                 "(SELECT version_id FROM scan_undo_versions WHERE action_id=?)",
@@ -3261,6 +3421,7 @@ class SQLiteCatalog:
                 "scan_undo_added", "scan_undo_paths", "scan_undo_games",
                 "scan_undo_folders", "scan_undo_relationships", "scan_undo_assets",
                 "scan_undo_versions", "scan_undo_version_states",
+                "scan_undo_version_reviews", "scan_undo_version_evidence",
             ):
                 connection.execute(f"DELETE FROM {table} WHERE action_id=?", (token,))
         return added_count + changed_target_count
@@ -3273,6 +3434,7 @@ class SQLiteCatalog:
                 "scan_undo_added", "scan_undo_paths", "scan_undo_games",
                 "scan_undo_folders", "scan_undo_relationships", "scan_undo_assets",
                 "scan_undo_versions", "scan_undo_version_states",
+                "scan_undo_version_reviews", "scan_undo_version_evidence",
             ):
                 deleted += connection.execute(
                     f"DELETE FROM {table} WHERE action_id=?", (token,)
@@ -3351,11 +3513,30 @@ class SQLiteCatalog:
             TEXTURE_ID_NAMESPACE,
             _json(["local-file-version", texture_id, path_key, record["file_sha256"]]),
         ).hex
+        matching = connection.execute(
+            """SELECT id FROM texture_file_versions
+               WHERE texture_id=? AND local_path_key=? AND file_sha256=?""",
+            (texture_id, path_key, record["file_sha256"]),
+        ).fetchone()
+        if matching is not None:
+            version_id = matching["id"]
         source_kind = record["source_kind"]
         classification = (
             "replacement" if source_kind == "replacement"
             else "original" if source_kind == "dump"
             else "unknown"
+        )
+        location = classify_folder_location(local_file_parent(path), source_kind=source_kind)
+        organization = location["dump_organization"]
+        if organization not in ("organized", "unorganized"):
+            organization = "unknown"
+        replacement_location = location["replacement_location"]
+        if replacement_location not in ("active", "inactive", "backup", "work in progress"):
+            replacement_location = "unknown"
+        classification_status = "suggested" if classification != "unknown" else "unverified"
+        workflow_status = (
+            "suggested" if organization != "unknown" or replacement_location != "unknown"
+            else "unverified"
         )
         current_available = int(self._file_available(path))
         existing_versions = connection.execute(
@@ -3391,7 +3572,8 @@ class SQLiteCatalog:
             _json(record["palette"]) if record["palette"] is not None else None,
             record["mipmap_count"], source_kind, classification, record["file_size"],
             current_available, record.get("file_mtime_ns"), record.get("file_ctime_ns"),
-            record.get("file_inode"),
+            record.get("file_inode"), classification_status, organization,
+            replacement_location, workflow_status,
         )
         cursor = connection.execute(
             """INSERT OR IGNORE INTO texture_file_versions(
@@ -3399,10 +3581,60 @@ class SQLiteCatalog:
                    decoded_pixel_hash,rgb_hash,alpha_hash,perceptual_hash,
                    width,height,image_format,alpha,transparency_json,palette_json,
                    mipmap_count,source_kind,classification,file_size,available,
-                   file_mtime_ns,file_ctime_ns,file_inode
+                   file_mtime_ns,file_ctime_ns,file_inode,classification_status,
+                   dump_organization,replacement_location,workflow_status
                ) VALUES(""" + ",".join("?" for _ in values) + ")",
             values,
         )
+        if not cursor.rowcount and matching is not None:
+            previous = connection.execute(
+                "SELECT * FROM texture_file_versions WHERE id=?", (version_id,)
+            ).fetchone()
+            before = {key: previous[key] for key in VERSION_EVIDENCE_FIELDS}
+            after = dict(before)
+            after["source_kind"] = source_kind
+            if previous["classification_status"] != "confirmed":
+                after["classification"] = classification
+                after["classification_status"] = classification_status
+            effective_source = {
+                "original": "dump", "replacement": "replacement",
+            }.get(after["classification"], source_kind)
+            if previous["workflow_status"] != "confirmed":
+                effective_location = (
+                    classify_folder_location(local_file_parent(path), source_kind=effective_source)
+                    if effective_source in ("dump", "replacement")
+                    else {"dump_organization": "unspecified",
+                          "replacement_location": "unspecified"}
+                )
+                org = effective_location["dump_organization"]
+                state = effective_location["replacement_location"]
+                after["dump_organization"] = (
+                    org if org in ("organized", "unorganized") else "unknown"
+                )
+                after["replacement_location"] = (
+                    state if state in ("active", "inactive", "backup", "work in progress")
+                    else "unknown"
+                )
+                after["workflow_status"] = (
+                    "suggested" if after["dump_organization"] != "unknown"
+                    or after["replacement_location"] != "unknown" else "unverified"
+                )
+            if before != after:
+                if action_id:
+                    connection.execute(
+                        """INSERT INTO scan_undo_version_evidence(
+                               action_id,texture_id,version_id,before_json,after_json
+                           ) VALUES(?,?,?,?,?)
+                           ON CONFLICT(action_id,version_id) DO UPDATE SET
+                               after_json=excluded.after_json""",
+                        (action_id, texture_id, version_id, _json(before), _json(after)),
+                    )
+                connection.execute(
+                    """UPDATE texture_file_versions SET source_kind=?,classification=?,
+                           classification_status=?,dump_organization=?,replacement_location=?,
+                           workflow_status=? WHERE id=?""",
+                    (*(after[key] for key in VERSION_EVIDENCE_FIELDS), version_id),
+                )
         connection.execute(
             """UPDATE texture_file_versions
                SET file_size=?,file_mtime_ns=?,file_ctime_ns=?,file_inode=?
@@ -3447,6 +3679,88 @@ class SQLiteCatalog:
             )
             versions.append(version)
         return versions
+
+    @staticmethod
+    def verify_file_version_for_classification(expected: dict[str, Any]) -> tuple | None:
+        """Hash available evidence without holding a SQLite transaction."""
+        if not expected.get("available"):
+            return None
+        if not expected.get("file_sha256"):
+            raise ValueError("This file has no recorded SHA-256; rescan before review.")
+        try:
+            path = Path(expected["local_path"])
+            before = path.stat()
+            digest = hashlib.sha256()
+            with path.open("rb") as stream:
+                while chunk := stream.read(1024 * 1024):
+                    digest.update(chunk)
+            after = path.stat()
+        except OSError as error:
+            raise ValueError("The local file is unavailable; refresh review.") from error
+        def signature(stat: os.stat_result) -> tuple:
+            return stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino
+        if signature(before) != signature(after) or digest.hexdigest() != expected["file_sha256"]:
+            raise ValueError("The local file changed; rescan before review.")
+        return signature(after)
+
+    def set_file_version_classification(
+        self, texture_id: str, version_id: str, *, expected: dict[str, Any],
+        classification: str, dump_organization: str = "unknown",
+        replacement_location: str = "unknown", verified_signature: tuple | None = None,
+    ) -> None:
+        """Confirm a reviewed local version without changing its source file."""
+        if classification not in ("original", "replacement", "unknown"):
+            raise ValueError("Invalid file-version role.")
+        if dump_organization not in ("unknown", "organized", "unorganized"):
+            raise ValueError("Invalid dump organization.")
+        if replacement_location not in (
+            "unknown", "active", "inactive", "backup", "work in progress",
+        ):
+            raise ValueError("Invalid replacement location.")
+        if (classification != "original" and dump_organization != "unknown") or (
+            classification != "replacement" and replacement_location != "unknown"
+        ):
+            raise ValueError("Workflow state must match the selected role.")
+        required = (
+            "id", "texture_id", "local_path", "file_sha256", "source_kind", "classification",
+            "classification_status", "dump_organization", "replacement_location",
+            "workflow_status", "classification_revision", "available",
+        )
+        if not isinstance(expected, dict) or any(key not in expected for key in required):
+            raise ValueError("A complete version snapshot is required; refresh review.")
+        if expected["available"] and verified_signature is None:
+            verified_signature = self.verify_file_version_for_classification(expected)
+        with self.transaction() as connection:
+            row = connection.execute(
+                "SELECT * FROM texture_file_versions WHERE id=? AND texture_id=?",
+                (version_id, texture_id),
+            ).fetchone()
+            if row is None or any(
+                row[key] != expected[key] for key in required if key != "available"
+            ):
+                raise ValueError("The local file version changed; refresh review.")
+            if bool(expected.get("available")) != bool(
+                row["available"] and self._file_available(row["local_path"])
+            ):
+                raise ValueError("The local file availability changed; refresh review.")
+            if expected.get("available"):
+                try:
+                    stat = Path(row["local_path"]).stat()
+                except OSError as error:
+                    raise ValueError("The local file is unavailable; refresh review.") from error
+                if (
+                    (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino)
+                    != verified_signature
+                ):
+                    raise ValueError("The local file changed; rescan before review.")
+            connection.execute(
+                """UPDATE texture_file_versions SET classification=?,dump_organization=?,
+                       replacement_location=?,classification_status='confirmed',
+                       workflow_status='confirmed',
+                       classification_revision=classification_revision+1
+                   WHERE id=? AND texture_id=?""",
+                (classification, dump_organization, replacement_location, version_id, texture_id),
+            )
 
     @staticmethod
     def _coverage_cte() -> str:
@@ -4054,13 +4368,26 @@ class SQLiteCatalog:
                     destination_version_id = destination_version["id"]
                     if mode == "move" and destination_version_id != version_id:
                         destination_row = connection.execute(
-                            """SELECT classification FROM texture_file_versions
+                            """SELECT classification,classification_status,dump_organization,
+                                      replacement_location,workflow_status FROM texture_file_versions
                                WHERE id=? AND texture_id=?""",
                             (destination_version_id, texture_id),
                         ).fetchone()
                         if destination_row["classification"] != source_version["classification"]:
                             raise ValueError(
                                 "The destination version has a conflicting classification."
+                            )
+                        if (
+                            "confirmed" in (destination_row["classification_status"],
+                                            source_version["classification_status"])
+                            and any(
+                                destination_row[key] != source_version[key]
+                                for key in ("classification_status", "dump_organization",
+                                            "replacement_location", "workflow_status")
+                            )
+                        ):
+                            raise ValueError(
+                                "The destination version has conflicting reviewed metadata."
                             )
                         for fingerprint_row in connection.execute(
                             """SELECT * FROM image_fingerprints
@@ -4104,14 +4431,20 @@ class SQLiteCatalog:
                         "decoded_pixel_hash,rgb_hash,alpha_hash,perceptual_hash,"
                         "width,height,image_format,alpha,transparency_json,palette_json,"
                         "mipmap_count,source_kind,classification,file_size,available,"
-                        "file_mtime_ns,file_ctime_ns,file_inode"
+                        "file_mtime_ns,file_ctime_ns,file_inode,classification_status,"
+                        "classification_revision"
                     )
                     connection.execute(
                         f"""INSERT OR IGNORE INTO texture_file_versions({columns})
                             SELECT ?,texture_id,?,?,?,decoded_pixel_hash,rgb_hash,alpha_hash,
                                    perceptual_hash,width,height,image_format,alpha,
                                    transparency_json,palette_json,mipmap_count,source_kind,
-                                   classification,?,1,?,?,? FROM texture_file_versions
+                                   classification,?,1,?,?,?,
+                                   classification_status,
+                                   CASE WHEN classification_status='confirmed'
+                                        THEN MAX(classification_revision,1)
+                                        ELSE classification_revision END
+                            FROM texture_file_versions
                             WHERE id=? AND texture_id=?""",
                         (
                             destination_version_id, destination, destination_key,
@@ -4360,6 +4693,10 @@ class SQLiteCatalog:
                             if version_id is None:
                                 result["skipped"] += 1
                                 continue
+                            current_role = connection.execute(
+                                "SELECT classification FROM texture_file_versions WHERE id=?",
+                                (version_id,),
+                            ).fetchone()["classification"]
                             connection.execute(
                                 """UPDATE texture_file_versions SET
                                        file_sha256=?,decoded_pixel_hash=?,rgb_hash=?,
@@ -4379,6 +4716,7 @@ class SQLiteCatalog:
                                 ),
                             )
                             for item in fingerprints["fingerprints"]:
+                                item["image_role"] = current_role
                                 self._insert_image_fingerprint(
                                     connection, version["texture_id"], item,
                                     file_version_id=version_id,
@@ -4412,8 +4750,14 @@ class SQLiteCatalog:
         item: dict[str, Any], queries: dict[str, list[dict[str, Any]]],
     ) -> None:
         """Retain only evidence-bearing digests, even for large version histories."""
-        from image_fingerprints import hamming_distance
+        from image_fingerprints import (
+            alpha_fingerprint_is_informative, hamming_distance,
+        )
 
+        if algorithm in ("alpha_sha256", "alpha_phash64") and not (
+            alpha_fingerprint_is_informative({"algorithm": algorithm, **item})
+        ):
+            return
         references = queries.get(algorithm, [])
         if algorithm in ("phash64", "alpha_phash64"):
             references = [reference for reference in references if reference["version"] == 1]
@@ -4633,7 +4977,9 @@ class SQLiteCatalog:
         ``candidate_limit`` is retained for older callers but never truncates searches.
         Eight disjoint byte bands are complete only for Hamming thresholds below eight.
         """
-        from image_fingerprints import fingerprint_bands, hamming_distance
+        from image_fingerprints import (
+            alpha_fingerprint_is_informative, fingerprint_bands, hamming_distance,
+        )
 
         if not 0 <= max_hamming <= 64:
             raise ValueError("max_hamming must be between 0 and 64.")
@@ -4645,6 +4991,19 @@ class SQLiteCatalog:
             raise ValueError("image_role must be any, original, or replacement.")
         raw_items = fingerprints.get("fingerprints", []) if isinstance(fingerprints, dict) else fingerprints
         query_items = _clean_image_fingerprints(raw_items)
+        query_characteristics = (
+            fingerprints.get("characteristics", {})
+            if isinstance(fingerprints, dict) else {}
+        )
+        if isinstance(query_characteristics, dict):
+            for item in query_items:
+                if not item["characteristics"]:
+                    item["characteristics"] = query_characteristics
+        query_items = [
+            item for item in query_items
+            if item["algorithm"] not in ("alpha_sha256", "alpha_phash64")
+            or alpha_fingerprint_is_informative(item)
+        ]
         if not query_items:
             raise ValueError("The reference image has no supported fingerprints.")
         query_by_algorithm: dict[str, list[dict[str, Any]]] = {}
@@ -4678,8 +5037,9 @@ class SQLiteCatalog:
                 )
                 candidate_selects.append(
                     """SELECT f.texture_id,COALESCE(f.file_version_id,'') AS version_key,
-                              f.image_role
+                              CASE WHEN v.id IS NOT NULL THEN v.classification ELSE f.image_role END AS image_role
                        FROM image_fingerprints f
+                       LEFT JOIN texture_file_versions v ON v.id=f.file_version_id
                        WHERE f.algorithm=? AND f.digest=? AND """ + version_clause
                 )
                 candidate_parameters.extend((algorithm, item["digest"]))
@@ -4692,7 +5052,9 @@ class SQLiteCatalog:
                 if max_hamming >= 8:
                     candidate_selects.append(
                         """SELECT f.texture_id,COALESCE(f.file_version_id,'') AS version_key,
-                                  f.image_role FROM image_fingerprints f
+                                  CASE WHEN v.id IS NOT NULL THEN v.classification ELSE f.image_role END AS image_role
+                           FROM image_fingerprints f
+                           LEFT JOIN texture_file_versions v ON v.id=f.file_version_id
                            WHERE f.algorithm=? AND f.algorithm_version=1"""
                     )
                     candidate_parameters.append(algorithm)
@@ -4700,9 +5062,10 @@ class SQLiteCatalog:
                 for band_number, band_value in enumerate(fingerprint_bands(item["digest"])):
                     candidate_selects.append(
                         """SELECT f.texture_id,COALESCE(f.file_version_id,'') AS version_key,
-                                  f.image_role
+                                  CASE WHEN v.id IS NOT NULL THEN v.classification ELSE f.image_role END AS image_role
                            FROM image_fingerprint_bands b
                            JOIN image_fingerprints f ON f.id=b.fingerprint_id
+                           LEFT JOIN texture_file_versions v ON v.id=f.file_version_id
                            WHERE b.band_number=? AND b.band_value=?
                              AND f.algorithm=? AND f.algorithm_version=1"""
                     )
@@ -4728,7 +5091,11 @@ class SQLiteCatalog:
             filter_clauses.append("g.revision=? COLLATE NOCASE")
             filter_parameters.append(revision.strip())
         if image_role != "any":
-            filter_clauses.append("c.image_role=?")
+            # A local version's explicit classification is authoritative; the
+            # fingerprint role is retained as historical evidence/fallback.
+            filter_clauses.append(
+                "CASE WHEN v.id IS NOT NULL THEN v.classification ELSE c.image_role END=?"
+            )
             filter_parameters.append(image_role)
         if exclude_texture_id:
             filter_clauses.append("c.texture_id!=?")
@@ -4743,6 +5110,7 @@ class SQLiteCatalog:
                 FROM indexed_candidates c
                 JOIN textures t ON t.id=c.texture_id
                 JOIN games g ON g.id=t.game_id
+                LEFT JOIN texture_file_versions v ON v.id=c.version_key
                 {filter_sql}
                 GROUP BY c.texture_id,c.version_key,c.image_role
                 ORDER BY c.texture_id,c.version_key,c.image_role""",
@@ -4769,7 +5137,10 @@ class SQLiteCatalog:
         rows = self.connection.execute(
             """SELECT t.*,g.id AS game_id,g.title AS game,g.disc_serial AS game_serial,
                       g.executable_crc,g.region,g.revision,
-                      f.texture_id AS texture_id,f.file_version_id,f.image_role,
+                      f.texture_id AS texture_id,f.file_version_id,
+                      CASE WHEN v.id IS NOT NULL THEN v.classification ELSE f.image_role END AS image_role,
+                      CASE WHEN v.id IS NOT NULL THEN v.classification ELSE f.image_role END
+                        AS effective_image_role,
                       f.algorithm,f.algorithm_version,
                       f.digest,f.source_file_sha256,f.width AS fingerprint_width,
                       f.height AS fingerprint_height,f.characteristics_json,
@@ -4780,16 +5151,16 @@ class SQLiteCatalog:
                FROM reverse_search_candidates c
                JOIN textures t ON t.id=c.texture_id
                JOIN games g ON g.id=t.game_id
+               LEFT JOIN texture_file_versions v ON v.id=c.version_key
                JOIN image_fingerprints f ON f.texture_id=c.texture_id
                     AND COALESCE(f.file_version_id,'')=c.version_key
-                    AND f.image_role=c.image_role
-               LEFT JOIN texture_file_versions v ON v.id=f.file_version_id
+                    AND (CASE WHEN v.id IS NOT NULL THEN v.classification ELSE f.image_role END)=c.image_role
                ORDER BY c.texture_id,c.version_key,c.image_role,f.algorithm,f.algorithm_version"""
         )
         self._fingerprint_search_cursor = rows
         def candidates():
             for _key, group in groupby(
-                rows, lambda row: (row["texture_id"], row["version_key"], row["image_role"])
+                rows, lambda row: (row["texture_id"], row["version_key"], row["effective_image_role"])
             ):
                 row = next(group)
                 candidate = {
@@ -5336,7 +5707,7 @@ class SQLiteCatalog:
             for record, texture_id in cleaned:
                 target = connection.execute(
                     """SELECT t.pcsx2_filename,t.pcsx2_identifier,t.local_path,
-                              g.disc_serial
+                              g.disc_serial,g.executable_crc,g.region,g.revision
                        FROM textures t JOIN games g ON g.id=t.game_id WHERE t.id=?""",
                     (texture_id,),
                 ).fetchone()
@@ -5348,6 +5719,11 @@ class SQLiteCatalog:
                     != target["pcsx2_identifier"].casefold()
                     or record["file_name"].casefold()
                     != target["pcsx2_filename"].casefold()
+                    or any(
+                        record[field] and target[field]
+                        and record[field].casefold() != target[field].casefold()
+                        for field in ("executable_crc", "region", "revision")
+                    )
                 ):
                     raise ValueError(
                         "A reviewed local file does not match the selected game and "
@@ -7915,10 +8291,16 @@ class SQLiteCatalog:
                         )
                         connection.execute(
                             """UPDATE texture_file_versions
-                               SET source_kind=?,classification=?
-                               WHERE texture_id=? AND local_path_key=?""",
+                               SET source_kind=?,classification=?,
+                                   classification_status=CASE WHEN ?='unknown'
+                                       THEN 'unverified' ELSE 'suggested' END,
+                                   dump_organization='unknown',replacement_location='unknown',
+                                   workflow_status='unverified',
+                                   classification_revision=classification_revision+1
+                               WHERE texture_id=? AND local_path_key=?
+                                 AND classification_status!='confirmed'""",
                             (
-                                source_kind, classification, texture_id,
+                                source_kind, classification, classification, texture_id,
                                 row["local_path_key"],
                             ),
                         )

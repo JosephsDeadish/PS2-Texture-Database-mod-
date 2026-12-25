@@ -65,6 +65,19 @@ class ImageFingerprintTests(unittest.TestCase):
         self.assertEqual(len(histogram), 48)
         self.assertAlmostEqual(sum(histogram[:16]), 1.0, places=3)
 
+    def test_uniform_alpha_plane_is_marked_non_informative(self):
+        opaque = fingerprint_bytes(image_bytes(Image.new("RGBA", (12, 12), (30, 80, 140, 255))))
+        transparent_pattern = Image.new("RGBA", (12, 12), (30, 80, 140, 255))
+        ImageDraw.Draw(transparent_pattern).rectangle((3, 3, 8, 8), fill=(30, 80, 140, 0))
+        transparent = fingerprint_bytes(image_bytes(transparent_pattern))
+
+        self.assertFalse(opaque["characteristics"]["alpha_phash64_informative"])
+        self.assertTrue(transparent["characteristics"]["alpha_phash64_informative"])
+        self.assertFalse(next(
+            item["characteristics"]["alpha_phash64_informative"]
+            for item in opaque["fingerprints"] if item["algorithm"] == "alpha_phash64"
+        ))
+
     def test_resized_visual_pattern_has_small_perceptual_distance(self):
         image = Image.new("RGB", (48, 48), "black")
         draw = ImageDraw.Draw(image)
@@ -481,6 +494,51 @@ class SQLiteImageFingerprintTests(unittest.TestCase):
         self.assertEqual(originals["total"], 1)
         self.assertEqual(originals["results"][0]["texture_id"], "target-1")
 
+    def test_search_prefers_local_version_classification_to_fingerprint_role(self):
+        path = self.root / "classified-version.png"
+        Image.new("RGBA", (16, 16), (80, 80, 80, 255)).save(path)
+        self.add_texture(
+            "classified-target", path, serial="SLUS-12345", target="classified-target",
+            source_kind="replacement",
+        )
+        self.catalog.generate_missing_fingerprints()
+        query = fingerprint_file(path)
+        # Simulate a reviewed per-version classification that differs from the
+        # fingerprint's original image_role evidence.
+        version = next(
+            item for item in self.catalog.file_versions("classified-target")
+            if item["file_sha256"] == query["source_file_sha256"]
+        )
+        stored_role = self.catalog.connection.execute(
+            "SELECT DISTINCT image_role FROM image_fingerprints WHERE file_version_id=?",
+            (version["id"],),
+        ).fetchone()[0]
+        self.catalog.set_file_version_classification(
+            "classified-target", version["id"], expected=version,
+            classification="original",
+        )
+        self.assertEqual(
+            next(
+                item for item in self.catalog.file_versions("classified-target")
+                if item["id"] == version["id"]
+            )["classification_status"],
+            "confirmed",
+        )
+        self.assertEqual(
+            self.catalog.connection.execute(
+                "SELECT DISTINCT image_role FROM image_fingerprints WHERE file_version_id=?",
+                (version["id"],),
+            ).fetchone()[0],
+            stored_role,
+        )
+
+        originals = self.catalog.search_similar_textures(query, image_role="original")
+        replacements = self.catalog.search_similar_textures(query, image_role="replacement")
+
+        self.assertEqual(originals["total"], 1)
+        self.assertEqual(originals["results"][0]["image_role"], "original")
+        self.assertEqual(replacements["total"], 0)
+
     def test_perceptual_and_transparency_matches_are_evidence_not_identity(self):
         reference = Image.new("RGB", (48, 48), "black")
         draw = ImageDraw.Draw(reference)
@@ -523,8 +581,12 @@ class SQLiteImageFingerprintTests(unittest.TestCase):
         self.add_texture("alpha-reference", alpha_reference)
         self.add_texture("alpha-match", alpha_match)
         self.catalog.generate_missing_fingerprints()
+        alpha_query = [
+            item for item in fingerprint_file(alpha_reference)["fingerprints"]
+            if item["algorithm"] in ("alpha_sha256", "alpha_phash64")
+        ]
         alpha_matches = self.catalog.search_similar_textures(
-            fingerprint_file(alpha_reference),
+            alpha_query,
             exclude_texture_id="alpha-reference",
             max_hamming=0,
         )["results"]
@@ -627,3 +689,47 @@ class SQLiteImageFingerprintTests(unittest.TestCase):
             self.assertEqual(match["image_info"]["characteristics"]["alpha_min"], 200)
         exported = manifest_path.read_text(encoding="utf-8")
         self.assertNotIn(str(path), exported)
+
+    def test_similarity_does_not_use_uniform_opaque_alpha_as_evidence(self):
+        reference = Image.new("RGBA", (32, 32), (0, 0, 0, 255))
+        ImageDraw.Draw(reference).rectangle((3, 5, 13, 26), fill=(255, 255, 255, 255))
+        unrelated = Image.new("RGBA", (32, 32), (255, 255, 255, 255))
+        ImageDraw.Draw(unrelated).ellipse((4, 4, 27, 27), fill=(0, 0, 0, 255))
+        reference_path = self.root / "opaque-reference.png"
+        unrelated_path = self.root / "opaque-unrelated.png"
+        reference.save(reference_path)
+        unrelated.save(unrelated_path)
+        self.add_texture("opaque-reference", reference_path)
+        self.add_texture("opaque-unrelated", unrelated_path)
+        self.catalog.generate_missing_fingerprints()
+
+        matches = self.catalog.search_similar_textures(
+            fingerprint_file(reference_path), exclude_texture_id="opaque-reference",
+            max_hamming=0,
+        )["results"]
+
+        self.assertFalse(any(item["texture_id"] == "opaque-unrelated" for item in matches))
+
+    def test_unknown_linked_version_classification_is_authoritative(self):
+        path = self.root / "unknown-version-role.png"
+        Image.new("RGBA", (16, 16), (80, 80, 80, 255)).save(path)
+        self.add_texture("unknown-role", path, source_kind="replacement")
+        self.catalog.generate_missing_fingerprints()
+        source_hash = fingerprint_file(path)["source_file_sha256"]
+        version = next(
+            item for item in self.catalog.file_versions("unknown-role")
+            if item["file_sha256"] == source_hash
+        )
+        self.catalog.set_file_version_classification(
+            "unknown-role", version["id"], expected=version, classification="unknown",
+        )
+
+        query = fingerprint_file(path)
+        any_role = self.catalog.search_similar_textures(query)
+        originals = self.catalog.search_similar_textures(query, image_role="original")
+        replacements = self.catalog.search_similar_textures(query, image_role="replacement")
+
+        self.assertEqual(any_role["total"], 1)
+        self.assertEqual(any_role["results"][0]["image_role"], "unknown")
+        self.assertEqual(originals["total"], 0)
+        self.assertEqual(replacements["total"], 0)

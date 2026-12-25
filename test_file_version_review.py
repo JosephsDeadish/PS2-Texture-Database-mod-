@@ -1,5 +1,6 @@
 import hashlib
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -184,6 +185,53 @@ class FileVersionReviewTests(unittest.TestCase):
             self.assertIn("exactly two", empty.status.get())
         finally:
             empty.close()
+
+    def test_confirm_one_version_and_reject_stale_review(self):
+        source_before = [path.read_bytes() for path in self.paths]
+        item_id = next(item_id for item_id, item in self.review.versions.items()
+                       if item["classification"] == "replacement")
+        self.review.table.selection_set(item_id)
+        self.review._selection_changed()
+        self.review.review_role.set("replacement")
+        self.review.review_location.set("work in progress")
+        self.review.confirm_classification()
+        self.wait_for(lambda: not self.review._classification_pending)
+        self.assertIn("confirmed", self.review.status.get())
+        self.assertEqual(self.review.versions[item_id]["replacement_location"],
+                         "work in progress")
+        stale = self.review.versions[item_id]
+        self.catalog.set_file_version_classification(
+            "target", item_id, expected=stale, classification="replacement",
+            replacement_location="backup",
+        )
+        self.review.confirm_classification()
+        self.wait_for(lambda: not self.review._classification_pending)
+        self.assertIn("changed", self.review.status.get())
+        self.assertEqual([path.read_bytes() for path in self.paths], source_before)
+
+    def test_confirmation_hashing_does_not_block_the_window(self):
+        item_id = next(iter(self.review.versions))
+        self.review.table.selection_set(item_id)
+        self.review._selection_changed()
+        started = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        original = self.catalog.verify_file_version_for_classification
+
+        def slow_verify(expected):
+            started.set()
+            release.wait(5)
+            return original(expected)
+
+        with patch.object(self.catalog, "verify_file_version_for_classification",
+                          side_effect=slow_verify):
+            self.review.confirm_classification()
+            self.wait_for(started.is_set)
+            self.assertTrue(self.review._classification_pending)
+            self.root.update()
+            release.set()
+            self.wait_for(lambda: not self.review._classification_pending)
+        self.assertIn("confirmed", self.review.status.get())
 
 
 if __name__ == "__main__":

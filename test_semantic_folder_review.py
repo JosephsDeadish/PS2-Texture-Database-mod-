@@ -151,6 +151,34 @@ class SemanticFolderReviewTests(unittest.TestCase):
         )
         self.assertTrue(all("role" not in item for item in suggestions))
 
+    def test_nested_material_and_role_suggestions_reach_review(self):
+        texture_id = self.scan(
+            "Locations/Dragon Shores/Buildings/Tor's House/Rooms/Kitchen/"
+            "Interior/Materials/Wood/Walls/wall.png",
+            "red",
+        )
+        page, _ = self.catalog.semantic_folder_suggestions_page(self.root)
+        room = next(
+            item for item in page
+            if item["texture_id"] == texture_id and item["folder_component"] == "Rooms"
+        )
+        self.assertEqual(room["entity_name"], "Kitchen")
+        self.assertEqual(room["entity_type"], "Room")
+        self.assertEqual(room["role"], "Wall")
+        self.assertEqual(room["usage_context"], "interior; material: wood")
+        self.assertNotIn(str(self.root), room["evidence"])
+
+    def test_ambiguous_materials_and_workflow_folders_are_not_guessed(self):
+        suggestions = suggest_semantic_folder_categories([
+            "Characters", "Unorganized Dumps", "Materials", "Wood", "Metal", "Walls",
+        ])
+        self.assertNotIn("entity_name", suggestions[0])
+        room = suggest_semantic_folder_categories([
+            "Rooms", "Kitchen", "Interior", "Wood", "Metal", "Walls",
+        ])[0]
+        self.assertEqual(room["usage_context"], "interior")
+        self.assertEqual(room["role"], "Wall")
+
     def test_scan_review_accept_additive_and_portable(self):
         texture_id = self.scan("Characters/NPC/one.png", "red")
         self.catalog.set_texture_category(

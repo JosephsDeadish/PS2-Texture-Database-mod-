@@ -1502,6 +1502,73 @@ class BackgroundScanTests(unittest.TestCase):
 
 
 @unittest.skipIf(app.tk is None, "Tkinter is unavailable")
+class ReviewCenterCountTests(unittest.TestCase):
+    def test_review_counts_use_existing_bounded_sqlite_queries(self):
+        catalog = Mock()
+        catalog.query_page.side_effect = [([], 18), ([], 3)]
+        catalog.catalog_correction_page.return_value = ([], 5)
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        window._active_sqlite_catalog = Mock(return_value=catalog)
+        window._review_center_count_vars = {
+            key: Mock() for key in ("documentation", "unconfirmed", "corrections")
+        }
+        window._folder_classification_rules = [{"name": "Dump", "source_kind": "dump"}]
+        window.status = Mock()
+
+        window._refresh_review_center_counts()
+
+        self.assertEqual(
+            [call.kwargs["review_missing"] for call in catalog.query_page.call_args_list],
+            [
+                ("name", "description", "category", "entity", "role", "local_image", "confirmation"),
+                ("confirmation",),
+            ],
+        )
+        self.assertTrue(all(
+            call.kwargs["limit"] == 1 for call in catalog.query_page.call_args_list
+        ))
+        catalog.catalog_correction_page.assert_called_once_with(
+            query="", correction_filter="all",
+            folder_rules=window._folder_classification_rules, limit=1, offset=0,
+        )
+        self.assertEqual(
+            [window._review_center_count_vars[key].set.call_args.args[0]
+             for key in ("documentation", "unconfirmed", "corrections")],
+            ["18", "3", "5"],
+        )
+
+    def test_review_counts_are_unavailable_without_sqlite_catalog(self):
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        window._active_sqlite_catalog = Mock(return_value=None)
+        window._review_center_count_vars = {
+            key: Mock() for key in ("documentation", "unconfirmed", "corrections")
+        }
+        window.status = Mock()
+
+        window._refresh_review_center_counts()
+
+        for value in window._review_center_count_vars.values():
+            value.set.assert_called_once_with("—")
+        self.assertIn("open a SQLite catalog", window.status.set.call_args.args[0])
+
+    def test_review_counts_are_discarded_after_catalog_switch(self):
+        catalog = Mock()
+        catalog.query_page.side_effect = [([], 18), ([], 3)]
+        catalog.catalog_correction_page.return_value = ([], 5)
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        window._active_sqlite_catalog = Mock(side_effect=[catalog, object()])
+        window._review_center_count_vars = {
+            key: Mock() for key in ("documentation", "unconfirmed", "corrections")
+        }
+        window.status = Mock()
+
+        window._refresh_review_center_counts()
+
+        for value in window._review_center_count_vars.values():
+            value.set.assert_called_once_with("Not calculated")
+        self.assertIn("catalog changed", window.status.set.call_args.args[0])
+
+
 class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -1597,6 +1664,60 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             self.root.update()
         with ImageGrab.grab() as screenshot:
             screenshot.save(Path(destination) / f"{name}.png")
+
+    def test_review_center_is_discoverable_and_routes_unconfirmed_review(self):
+        catalog = self.window._active_sqlite_catalog()
+        with (
+            patch.object(catalog, "query_page", side_effect=[([], 4), ([], 2)]),
+            patch.object(catalog, "catalog_correction_page", return_value=([], 1)),
+        ):
+            self.window._workspace_nav_buttons["Review Center"].invoke()
+            self.assertEqual(
+                [self.window._review_center_count_vars[key].get()
+                 for key in ("documentation", "unconfirmed", "corrections")],
+                ["Not calculated", "Not calculated", "Not calculated"],
+            )
+            catalog.query_page.assert_not_called()
+            catalog.catalog_correction_page.assert_not_called()
+            self.window._review_center_count_button.invoke()
+
+        self.assertEqual(self.window._review_center_frame.winfo_manager(), "pack")
+        self.assertEqual(self.window.workspace_title.get(), "Review Center")
+        self.assertEqual(
+            [self.window._review_center_count_vars[key].get()
+             for key in ("documentation", "unconfirmed", "corrections")],
+            ["4", "2", "1"],
+        )
+        self.assertEqual(
+            {button.cget("text") for button in (
+                self.window._review_center_scan_button,
+                self.window._review_center_unconfirmed_button,
+                self.window._review_center_documentation_button,
+                self.window._review_center_corrections_button,
+                self.window._review_center_folder_categories_button,
+                self.window._review_center_lod_button,
+                self.window._review_center_conflict_button,
+                self.window._review_center_count_button,
+            )},
+            {
+                "Scan a folder…", "Review unconfirmed classifications",
+                "Review documentation gaps", "Review catalog corrections…",
+                "Review folder categories…", "Select texture for LOD review",
+                "Review local file conflicts…", "Calculate counts",
+            },
+        )
+        with patch.object(self.window, "open_unclassified") as open_queue:
+            self.window._review_center_unconfirmed_button.invoke()
+        open_queue.assert_called_once_with(review_missing=("confirmation",))
+
+    def test_encyclopedia_navigation_hides_review_center(self):
+        self.window._workspace_nav_buttons["Review Center"].invoke()
+        self.assertEqual(self.window._review_center_frame.winfo_manager(), "pack")
+
+        self.window.open_encyclopedia()
+
+        self.assertEqual(self.window._review_center_frame.winfo_manager(), "")
+        self.assertEqual(self.window._encyclopedia_window.winfo_manager(), "pack")
 
     def test_destroyed_dialog_cancels_owned_callbacks_without_tk_errors(self):
         callback_errors = []
@@ -2009,7 +2130,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.assertEqual(
             set(self.window._workspace_nav_buttons),
             {
-                "Home", "Games", "Textures", "Collections",
+                "Home", "Review Center", "Games", "Textures", "Collections",
                 "Encyclopedia", "Review Queue",
             },
         )

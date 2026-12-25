@@ -498,7 +498,7 @@ class ScanGuiIntegrationTests(unittest.TestCase):
             )
             self.assertTrue(any(
                 isinstance(widget, app.ttk.Scrollbar)
-                and widget.cget("orient") == "horizontal"
+                and str(widget.cget("orient")) == "horizontal"
                 for widget in all_widgets(review_dialog)
             ))
             self.assertEqual(len(table.get_children()), 50)

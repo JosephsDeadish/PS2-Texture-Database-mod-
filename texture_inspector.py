@@ -664,7 +664,7 @@ class TextureComparisonWindow:
 
 
 class FileVersionReviewWindow:
-    """Review versions of one texture without changing the catalog or files.
+    """Review and classify local versions without changing source files.
 
     Construct with ``(parent, database, texture_id)`` where database provides
     ``get_texture`` and ``file_versions`` as SQLiteCatalog does. The window
@@ -682,6 +682,7 @@ class FileVersionReviewWindow:
         self.status = tk.StringVar()
         self.identity = tk.StringVar()
         self._closed = False
+        self._classification_pending = False
         self.comparisons: list[TextureComparisonWindow] = []
 
         container = ttk.Frame(self.window, padding=8)
@@ -694,7 +695,9 @@ class FileVersionReviewWindow:
             container,
             text="Select two version records to compare. Recorded hashes and roles are "
                  "evidence, not proof of identity; files may have changed since scanning. "
-                 "Folder states are exact-name hints, not confirmed workflow status.",
+                 "Folder states are exact-name hints, not confirmed workflow status. "
+                 "Scan source is historical evidence; a confirmed role may differ. "
+                 "Select one record to review and confirm its classification.",
             wraplength=1050,
         ).pack(fill="x")
         self.documentation_frame.pack(fill="x")
@@ -726,6 +729,24 @@ class FileVersionReviewWindow:
             text = tk.Text(pane, height=13, wrap="word", state="disabled")
             text.pack(fill="both", expand=True)
             self.details.append(text)
+        review = ttk.LabelFrame(container, text="Confirm classification for one selected version")
+        review.pack(fill="x", pady=(5, 0))
+        self.review_role = tk.StringVar(value="unknown")
+        self.review_organization = tk.StringVar(value="unknown")
+        self.review_location = tk.StringVar(value="unknown")
+        self.review_role.trace_add("write", self._review_role_changed)
+        for label, variable, choices in (
+            ("Role", self.review_role, ("unknown", "original", "replacement")),
+            ("Dump organization", self.review_organization,
+             ("unknown", "organized", "unorganized")),
+            ("Replacement state", self.review_location,
+             ("unknown", "active", "inactive", "backup", "work in progress")),
+        ):
+            ttk.Label(review, text=label).pack(side="left", padx=(5, 2))
+            ttk.Combobox(review, textvariable=variable, values=choices,
+                         state="readonly", width=16).pack(side="left")
+        ttk.Button(review, text="Confirm classification",
+                   command=self.confirm_classification).pack(side="left", padx=8)
         actions = ttk.Frame(container)
         actions.pack(fill="x", pady=(6, 0))
         ttk.Button(actions, text="Refresh", command=self.refresh).pack(side="left")
@@ -772,8 +793,19 @@ class FileVersionReviewWindow:
         selected = set(self.table.selection())
         return [item_id for item_id in self.table.get_children() if item_id in selected]
 
+    def _review_role_changed(self, *_args: Any) -> None:
+        if self.review_role.get() != "original":
+            self.review_organization.set("unknown")
+        if self.review_role.get() != "replacement":
+            self.review_location.set("unknown")
+
     def _selection_changed(self, _event: Any = None) -> None:
         selected = self._selected_ids()
+        if len(selected) == 1:
+            version = self.versions[selected[0]]
+            self.review_role.set(version.get("classification") or "unknown")
+            self.review_organization.set(version.get("dump_organization") or "unknown")
+            self.review_location.set(version.get("replacement_location") or "unknown")
         for index, widget in enumerate(self.details):
             widget.configure(state="normal")
             widget.delete("1.0", "end")
@@ -793,7 +825,11 @@ class FileVersionReviewWindow:
         alpha_text = "unknown" if alpha is None else ("yes" if alpha else "no")
         return "\n".join((
             f"Version ID: {value('id')}",
-            f"Role: {value('classification')} · Source: {value('source_kind')}",
+            f"Role: {value('classification')} · Scan source evidence: {value('source_kind')}",
+            f"Role review: {value('classification_status')} · "
+            f"Workflow review: {value('workflow_status')} · "
+            f"Dump organization: {value('dump_organization')} · "
+            f"Replacement state: {value('replacement_location')}",
             "Folder evidence: "
             + _folder_location_evidence(
                 str(version.get("local_path") or ""), version.get("source_kind"),
@@ -809,6 +845,59 @@ class FileVersionReviewWindow:
             f"Alpha hash: {value('alpha_hash')}",
             f"Perceptual hash: {value('perceptual_hash')}",
         ))
+
+    def confirm_classification(self) -> None:
+        if self._classification_pending:
+            self.status.set("A classification review is already in progress.")
+            return
+        selected = self._selected_ids()
+        if len(selected) != 1:
+            self.status.set("Select exactly one version to confirm its classification.")
+            return
+        version_id = selected[0]
+        expected = dict(self.versions[version_id])
+        values = {
+            "classification": self.review_role.get(),
+            "dump_organization": self.review_organization.get(),
+            "replacement_location": self.review_location.get(),
+        }
+        results: queue.Queue = queue.Queue(maxsize=1)
+        self._classification_pending = True
+        self.status.set("Checking local file before confirming classification…")
+
+        def verify() -> None:
+            try:
+                results.put((self.database.verify_file_version_for_classification(expected), None))
+            except (OSError, ValueError) as error:
+                results.put((None, str(error)))
+
+        def finish() -> None:
+            if self._closed:
+                return
+            try:
+                signature, error = results.get_nowait()
+            except queue.Empty:
+                self.window.after(50, finish)
+                return
+            self._classification_pending = False
+            if error is not None:
+                self.status.set(f"Could not confirm classification: {error}")
+                return
+            try:
+                self.database.set_file_version_classification(
+                    self.texture_id, version_id, expected=expected,
+                    verified_signature=signature, **values,
+                )
+            except (sqlite3.Error, OSError, ValueError) as error:
+                self.status.set(f"Could not confirm classification: {error}")
+                return
+            self.refresh()
+            self.table.selection_set(version_id)
+            self._selection_changed()
+            self.status.set("Classification confirmed for this local version.")
+
+        threading.Thread(target=verify, daemon=True).start()
+        self.window.after(50, finish)
 
     def compare(self) -> None:
         selected = self._selected_ids()
