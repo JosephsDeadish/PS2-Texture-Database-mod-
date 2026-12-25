@@ -56,6 +56,25 @@ separately.
   screens were also reviewed at 1280×720 and 1920×1080 and synthetic Tk
   scaling 1.0, 1.25, and 1.5. These Linux checks do not replace native Windows
   DPI validation.
+- Semantic folder suggestions now recognize an explicit set of role-folder
+  labels (for example, `Head`, `Wall`, or `Lightmap`) and show them alongside
+  category/entity evidence. Creating a suggested entity or associating an
+  existing exact-release entity carries a selected role and usage context as
+  suggested documentation; it does not promote the association to confirmed
+  or replace an existing association. Catalog-correction, semantic-folder, and
+  fingerprint-settings action toolbars share a narrow-window reflow helper.
+  `xvfb-run -a python -m unittest -v test_semantic_folder_review` ran 25 tests:
+  21 passed and 4 Tk-dependent GUI tests were skipped because Tkinter is
+  unavailable in this runtime. The non-GUI role inference regression passed,
+  but the newly added toolbar and updated dialog-interaction regressions still
+  need a Tk-enabled run.
+- A broader focused run,
+  `xvfb-run -a python -m unittest -v test_game_identity
+  test_semantic_folder_review test_database test_ui_features`, ran 184 tests:
+  180 passed and 4 Tk-dependent tests were skipped. `python -m unittest`
+  attempted 641 tests, with 149 skips and 7 Tkinter-related GUI or
+  packaged-smoke errors; it reported no assertion failures. Tk bindings could
+  not be installed in this sandbox, so full GUI regressions remain pending.
 - The two earlier `test_app` failures were stale fixture/expectation issues:
   the documentation fixture inherited an `original` tag, and the navigation
   assertion omitted Encyclopedia. Correcting those assumptions preserved
@@ -350,10 +369,12 @@ separately.
   paginated queue's game context. Nested location, building, room, character,
   creature, equipment and object folder patterns yield typed entity and
   usage-context hints; creation still requires an explicit review action and
-  remains suggested. Focused matcher, queue, and preference round-trip tests
-  pass. The new GUI editor fields and typed entity-create flow have not yet
-  received native Windows acceptance. Tk is available for local Linux/Xvfb
-  tests; the latest full Xvfb result is recorded above.
+  remains suggested. Exact recognized role-folder labels are displayed as
+  role suggestions and flow into suggested entity associations without
+  changing existing links. The current semantic suite ran 25 tests (21 passed,
+  4 Tk-dependent skips); its role-inference regression passed. The role-
+  association GUI path and toolbar-reflow test were skipped because Tkinter is
+  unavailable in this runtime, and native Windows acceptance remains pending.
 - At an earlier checkpoint, the local regression pass ran 73 focused scan,
   semantic, identity, fingerprint/LOD, and GUI tests; all runnable tests
   passed and 10 Tk-dependent tests were skipped. The 620-test suite then had
@@ -446,6 +467,11 @@ separately.
   action was removed; **Open selected** retains game-result navigation while
   each card's **Open game** still opens the distinct overview. Encyclopedia
   collection context, role, pagination and actions use a more compact toolbar.
+  Catalog-correction, semantic-folder, and fingerprint-settings dialogs now
+  share responsive action-toolbar reflow, complementing existing gallery /
+  inspector, game-library, and collection resize handling. The focused
+  semantic test command ran 25 tests (21 passed, 4 Tk-dependent skips); native
+  Windows layouts and Tk-enabled GUI regressions remain pending.
   Entity conflict review compares field values
   side by side, filters review states, reports resolved/unresolved totals,
   supports guarded bulk Keep Existing/Skip, and hides internal IDs behind an
