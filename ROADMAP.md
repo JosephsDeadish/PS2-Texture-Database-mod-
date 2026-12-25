@@ -134,6 +134,30 @@ separately.
 - Existing project tests cover release identity, metadata merging, local image
   handling, GUI browsing, workspace preferences, and offline cover helpers.
   Compilation and `git diff --check` also passed for the current change.
+- The integrated populated-catalog GUI acceptance now exercises game library
+  to overview and entity browsing; Spyro variants and LOD-family navigation;
+  Tor's House interior/exterior and Tor's Farm nested collections; local
+  original/replacement comparison; a replacement rescan preserving confirmed
+  documentation; missing-image review; batch documentation with undo/redo;
+  save/reopen; and Portable Manifest v1 export, import, and merge with an
+  explicit keep-existing entity-conflict choice. It verifies merged
+  relationships, contributor attribution, and revision history. Regional /
+  revision browsing and bulk-cover cancellation have focused GUI regressions;
+  existing-cover preservation and image validation have helper tests. The
+  bulk-cover acceptance mocks the download request and makes no network call.
+  The populated journey passed at both 1280×720 and 1920×1080 under Linux/Xvfb.
+  The full Tk-enabled Linux/Xvfb suite passed all 639 tests. These are
+  simulated local layouts, not native Windows display-scaling validation.
+- Representative screenshots from the synthetic persisted catalog are
+  available at both viewport sizes. They show light and dark themes, entity
+  collections, missing-image review, batch documentation, and the inspector;
+  the catalog content is synthetic, not production game documentation:
+  [Spyro, dark, 1280×720](https://github.com/user-attachments/assets/727d06ce-f076-440b-bc8c-637030b5d91e),
+  [Tor's House interior, 1280×720](https://github.com/user-attachments/assets/505834fb-a45c-4d1a-add9-ef143e4a95cd),
+  [batch documentation, 1280×720](https://github.com/user-attachments/assets/05291a6f-2fce-4c08-9857-eb5f6d539510),
+  [Tor's Farm nested collections, 1920×1080](https://github.com/user-attachments/assets/42e8e872-269f-4243-99f0-5da759103538),
+  [texture inspector, 1920×1080](https://github.com/user-attachments/assets/5b4f9eb7-1b95-4739-9aac-1f93794bb010),
+  [missing-image review, 1920×1080](https://github.com/user-attachments/assets/62986d61-5d22-41ec-95c4-d059d2d3d0df).
 - GitHub Actions run 51659723237 passed all 553 Linux tests under Xvfb and
   produced Windows, macOS, and Linux application artifacts. The Linux
   executable was launched under Xvfb and used to create and open a SQLite
@@ -197,18 +221,20 @@ separately.
   requires human review.
 - The game library has cover cards and table view, configurable cover size,
   favorites, recent games, sorting, local PCSX2 cover discovery, and
-  user-initiated cover downloads. Regional/revision distinctions must still be
-  checked in packaged and populated-catalog workflows.
+  user-initiated cover downloads. GUI regressions verify exact regional /
+  revision browsing; native packaged verification remains pending.
 - Dedicated game overviews and entity browsing, related texture galleries,
   local image inspection, navigation history, and shared workspace inspector
   are implemented. Existing GUI coverage exercises location/building/entity
   navigation, nested texture associations, interior/exterior filters,
   off-page texture editing, and history; populated screenshots also cover
   Spyro, Tor's House, and Tor's Farm. The newly added variant-family GUI
-  traversal passed its native Windows test in run 51768915407. The six
-  requested journeys have not yet all been exercised end-to-end with persisted
-  synthetic catalogs, batch edits, missing-image review, and portable
-  export/import/merge in one acceptance pass.
+  traversal passed its native Windows test in run 51768915407. The consolidated
+  populated-catalog GUI acceptance described above now connects those
+  cross-workspace paths with persistence, missing-image review, batch edits,
+  replacement rescan preservation, and portable export/import/merge. It has
+  only been run in the Linux/Xvfb environment; native Windows acceptance of
+  this integrated journey and real user catalogs remains outstanding.
 - Portable manifest v1 is now documented as the offline exchange contract
   for PS2 Texture Database integrations. It documents release/target identity,
   path redaction, optional metadata arrays, unsupported-version rejection,
@@ -225,14 +251,17 @@ separately.
   attribution, revision history, and no-path export survive an import round
   trip. `python -m unittest -v test_database test_semantic_folder_review
   test_ui_features` passed 154 tests with 3 Tk-dependent GUI tests skipped in
-  this container. The full suite attempted 611 tests but had seven errors
-  because Tk is unavailable (including GUI-only modules and packaged smoke
-  tests); it reported no assertion failures. No Mod Manager files or Mod
-  Manager acceptance tests were changed; cross-application acceptance and
-  consumer implementation remain outstanding.
+  at that earlier checkpoint. The full suite then attempted 611 tests but had
+  seven errors because Tk was unavailable, including GUI-only modules and
+  packaged smoke tests; it reported no assertion failures. The later full
+  Tk-enabled Xvfb run is recorded above. No Mod Manager files or Mod Manager
+  acceptance tests were changed; cross-application acceptance and consumer
+  implementation remain outstanding.
 - Batch documentation, undo/redo, classification suggestions, and review
-  queues have implementation and test coverage, but the full multi-texture
-  workflow and persistence round-trip need additional end-to-end verification.
+  queues have implementation and test coverage. The populated acceptance now
+  applies a shared category to multiple textures, verifies undo/redo, and
+  saves/reopens the catalog with the documentation and entity associations
+  preserved.
 
 ## Partially implemented
 
@@ -269,12 +298,15 @@ separately.
   usage-context hints; creation still requires an explicit review action and
   remains suggested. Focused matcher, queue, and preference round-trip tests
   pass. The new GUI editor fields and typed entity-create flow have not yet
-  received native Windows acceptance; Tk is unavailable locally.
-- The next local regression pass ran 73 focused scan, semantic, identity,
-  fingerprint/LOD, and GUI tests; all runnable tests passed and 10 Tk-dependent
-  tests were skipped. The full 620-test suite had no assertion failures but
-  could not complete because Tkinter is absent: seven GUI test import/runtime
-  errors and 141 skips. Native Windows CI remains required for GUI acceptance.
+  received native Windows acceptance. Tk is available for local Linux/Xvfb
+  tests; the latest full Xvfb result is recorded above.
+- At an earlier checkpoint, the local regression pass ran 73 focused scan,
+  semantic, identity, fingerprint/LOD, and GUI tests; all runnable tests
+  passed and 10 Tk-dependent tests were skipped. The 620-test suite then had
+  no assertion failures but could not complete because Tkinter was absent:
+  seven GUI test import/runtime errors and 141 skips. Tk-enabled Linux/Xvfb
+  testing has since passed all 639 tests; native Windows CI remains required
+  for Windows GUI acceptance.
 - Local version review compares selected linked files, including two competing
   replacements, using existing bounded side-by-side/overlay inspection.
   It shows target and release identity, source paths, dimensions, formats,
@@ -305,34 +337,38 @@ separately.
   native test step encountered the separate scan-review teardown error above.
   No source files are automatically
   renamed, deleted, or overwritten.
-- Cover downloads have cancellable background work and image validation. The
-  bulk workflow still needs populated-catalog responsiveness, cancellation,
-  and no-overwrite checks on supported platforms; downloads remain optional
-  and user initiated.
-- Game-specific overview statistics and texture/entity pages exist. Coverage
-  for all requested classification types and replacement/original comparisons
-  needs richer fixtures and acceptance tests.
+- Cover downloads have cancellable background work and image validation. A
+  populated GUI regression verifies that existing art is skipped and an
+  in-flight bulk request can be canceled; helper tests verify no-overwrite,
+  invalid-image rejection, and pre-canceled requests. GUI cancellation uses a
+  mocked transport, so no external request is made. Native Windows packaged
+  validation remains pending.
+- Game-specific overview statistics and texture/entity pages exist. The
+  populated acceptance exercises documented entities, local original /
+  replacement comparison, batch classifications, and missing-image handling;
+  regional/revision browsing is covered by an exact-release GUI regression.
 - The visual encyclopedia supports searchable collections, associations,
   nested relationships, gallery/table browsing, context filters, and related
   entity navigation. The inspector now pages explicit base/sibling/transitive
   variants and opens each exact record; database and schema migration tests
-  pass locally. Native GUI verification is pending. Full cross-workspace
-  variant, missing-image, collection merge, batch-edit persistence, and
-  responsive-size journeys still need end-to-end acceptance.
-- UI layout, light/dark themes, and saved preferences are implemented. A
-  populated-interface review at 1280×720 and 1920×1080, including Windows
-  scaling at 100%, 125%, and 150%, has not been completed.
+  pass locally. The integrated populated Linux/Xvfb journey now exercises
+  variant navigation, missing-image review, collection merging,
+  batch-edit persistence, and screenshots at 1280×720 and 1920×1080 in light
+  and dark themes. Native Windows testing and 100%, 125%, and 150% display
+  scaling have not been validated.
+- UI layout, light/dark themes, and saved preferences are implemented.
+  Populated screens were reviewed at 1280×720 and 1920×1080 using Linux/Xvfb.
+  Navigation, selection, bulk-edit, and inspector-gesture guidance was added.
+  This is not native Windows scaling validation; the 100%, 125%, and 150%
+  Windows scaling checks remain open.
 - Linux packaged launch and catalog persistence passed the populated-fixture
   smoke test above. Windows packaged acceptance also passed; macOS native
   packaged validation is deferred until release preparation.
 
 ## Not started
 
-- Run one persisted-catalog acceptance pass that connects the six documented
-  visual-encyclopedia journeys with batch edits, missing-image review,
-  replacement-directory rescans, and portable contribution export/import/merge.
-- Visual verification of all specified display dimensions, scaling factors,
-  and both themes.
+- Native Windows GUI acceptance of the consolidated populated-catalog journey
+  and display scaling at 100%, 125%, and 150%.
 
 ## Known bugs and limitations
 
@@ -356,8 +392,11 @@ separately.
   replacement versions, cache reuse, move/delete/restore, and preservation of
   confirmed documentation, while a cancellation regression stops enumeration
   after its first yielded record. A full
-  replacement-directory user journey preserving documentation and conflict
-  decisions remains outstanding; users can always choose **Force rescan**.
+  replacement-rescan journey is included in the consolidated synthetic GUI
+  acceptance, which preserves documentation and a confirmed entity
+  association. Move/delete/restore and individual scan-conflict decisions
+  remain covered by focused regressions rather than this GUI journey; users can
+  always choose **Force rescan**.
 - README documents remaining scaling limits: legacy JSON import materializes
   its input and some legacy export/comparison paths materialize data.
 - Linux packaged builds require compatible system display libraries; packaged
@@ -409,11 +448,11 @@ separately.
   but its packaged acceptance test timed out after three minutes without
   reporting which checks completed. It is not verified release-ready.
   The test's network-blocking check covers scanning, not application startup.
-- The latest local compilation passed. On the current checkout, the full local
-  `python -m unittest` run discovered 625 tests and reported 7 errors plus 142
-  skips because Tkinter is unavailable in this Linux sandbox; Pillow was
-  installed from the existing requirements file. These errors are in GUI or
-  packaged-GUI tests, so native Windows validation remains required.
+- Historical environment note: an earlier checkpoint could not run GUI tests
+  because Tkinter was unavailable and recorded GUI import/runtime errors. Tk
+  and the repository's pinned Pillow dependency are now installed for Linux
+  testing; the latest full Xvfb run passed all 639 tests. This does not replace
+  native Windows GUI, DPI-scaling, or packaged acceptance.
 
 ## Future enhancements
 
@@ -431,8 +470,8 @@ separately.
   richer family-level category, entity-association, and tag editing remains
   available only through the existing encyclopedia workflows, not the dialog.
 - Continue the visual encyclopedia and documentation workflow without replacing
-  the SQLite-backed, offline architecture; retain the persisted six-journey
-  acceptance pass and populated-screen review as release requirements.
+  the SQLite-backed, offline architecture; retain native Windows journey and
+  populated-screen review as release requirements.
 - Verify complete replacement-directory rescan journeys and improve remaining
   large legacy import/export paths while preserving bounded browsing and
   local-data ownership.

@@ -3938,6 +3938,30 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             usage_context="Exterior", confirmation_status="unverified",
         )
         database.associate_texture(
+            "Spyro-Body", entities["Spyro"], role="Body",
+            confirmation_status="confirmed",
+        )
+        rescanned_replacement = TextureCatalog.scan_path_entry(
+            version_paths[-1][0], directory, "SLUS-12345",
+            source_kind="replacement",
+            scan_cache_lookup=database.scan_cache_entry,
+        )
+        scan_integration = database.integrate_scanned_records(
+            [rescanned_replacement],
+        )
+        self.assertEqual(
+            scan_integration.decisions[0].texture_id, "Spyro-Body",
+        )
+        self.assertEqual(
+            database.get_texture("Spyro-Body")["description"], "Body",
+        )
+        self.assertTrue(any(
+            association["entity_id"] == entities["Spyro"]
+            and association["role"] == "Body"
+            and association["confirmation_status"] == "confirmed"
+            for association in database.texture_entities("Spyro-Body")
+        ))
+        database.associate_texture(
             "Tor's House-Roof", entities["Tor's House"], role="Roof",
             usage_context="Interior", confirmation_status="unverified",
         )
@@ -4035,6 +4059,35 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             {"id": "Spyro-Body", "relation": "variant_of"},
             database.get_texture("Spyro-Distant model")["related"],
         )
+        lod_family = database.create_entity(
+            "Spyro body LOD family", "LOD family",
+            description="Synthetic base and distant-model family.",
+            game_identity=("serial", "SLUS-12345"),
+            metadata={
+                "lod_release_game_id": body_target["game_id"],
+                "tags": [],
+            },
+        )
+        database.associate_texture(
+            "Spyro-Body", lod_family, role="Base level",
+            confirmation_status="confirmed",
+        )
+        database.associate_texture(
+            "Spyro-Distant model", lod_family, role="Distant level",
+            confirmation_status="confirmed",
+        )
+        self.window.open_encyclopedia()
+        self.window._encyclopedia_open_entity(lod_family)
+        self.root.update()
+        self.assertEqual(
+            set(self.window._encyclopedia_collection.get_children()),
+            {"Spyro-Body", "Spyro-Distant model"},
+            f"entity={self.window._encyclopedia_entity_id}, "
+            f"associations={database.texture_entities('Spyro-Body')}, "
+            f"query={database.query_entity_textures(lod_family)[0]}",
+        )
+        self.root.update()
+        self._acceptance_screenshot("spyro-lod-family")
         self.window.open_texture_by_id("Spyro-Body")
         self._pump_until(lambda: self.window._detail_id == "Spyro-Body")
         self.window.show_texture_inspector()
