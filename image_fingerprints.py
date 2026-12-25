@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import math
+import os
 import struct
 from pathlib import Path
 from typing import Any
@@ -90,8 +91,6 @@ def alpha_fingerprint_is_informative(fingerprint: dict[str, Any]) -> bool:
     characteristics = fingerprint.get("characteristics")
     if isinstance(characteristics, dict):
         informative = characteristics.get("alpha_phash64_informative")
-        if isinstance(informative, bool):
-            return informative
         alpha_min = characteristics.get("alpha_min")
         alpha_max = characteristics.get("alpha_max")
         if (
@@ -99,7 +98,23 @@ def alpha_fingerprint_is_informative(fingerprint: dict[str, Any]) -> bool:
             and isinstance(alpha_max, int) and not isinstance(alpha_max, bool)
             and 0 <= alpha_min <= alpha_max <= 255
         ):
-            return alpha_min < alpha_max
+            if alpha_min == alpha_max:
+                return False
+            if not isinstance(informative, bool):
+                informative = True
+        if not informative:
+            return False
+        if fingerprint["algorithm"] == "alpha_phash64":
+            counts = [
+                characteristics.get(key)
+                for key in ("transparent_pixels", "partial_alpha_pixels", "opaque_pixels")
+            ]
+            if all(isinstance(value, int) and not isinstance(value, bool) and value >= 0
+                   for value in counts):
+                total = sum(counts)
+                if total and (total - max(counts[0], counts[2])) * 256 < total:
+                    return False
+        return informative is True
     return False
 
 
@@ -165,6 +180,9 @@ def fingerprint_bytes(data: bytes) -> dict[str, Any]:
                 "alpha_min": int(alpha_min),
                 "alpha_max": int(alpha_max),
                 "alpha_phash64_informative": alpha_min < alpha_max,
+                "transparent_pixels": transparent,
+                "partial_alpha_pixels": partial,
+                "opaque_pixels": opaque,
             }
             normalized_rgb.close()
             composited.close()
@@ -220,55 +238,59 @@ def fingerprint_region_image(image: Image.Image) -> dict[str, Any]:
     return fingerprint
 
 
-def fingerprint_file(path: str | Path) -> dict[str, Any]:
-    image_path = Path(path)
-    try:
-        before = image_path.stat()
-        if before.st_size > MAX_FINGERPRINT_FILE_BYTES:
-            raise ValueError("The image exceeds the 64 MiB fingerprinting limit.")
-        with image_path.open("rb") as stream:
-            data = stream.read(MAX_FINGERPRINT_FILE_BYTES + 1)
-        if len(data) > MAX_FINGERPRINT_FILE_BYTES:
-            raise ValueError("The image exceeds the 64 MiB fingerprinting limit.")
-        after = image_path.stat()
-    except OSError as error:
-        raise ValueError(f"The local image is unavailable: {error}") from error
-    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
-        raise ValueError("The image changed while it was being fingerprinted.")
-    result = fingerprint_bytes(data)
-    result["file_size"] = len(data)
-    result["mtime_ns"] = after.st_mtime_ns
-    result["ctime_ns"] = after.st_ctime_ns
-    result["inode"] = after.st_ino
-    return result
+def _file_snapshot(stat: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
 
 
-def file_content_signature(path: str | Path) -> dict[str, int | str]:
+def _read_stable_file(path: str | Path, *, include_data: bool) -> tuple[dict[str, Any], bytes]:
     image_path = Path(path)
     try:
-        before = image_path.stat()
-        if before.st_size > MAX_FINGERPRINT_FILE_BYTES:
-            raise ValueError("The image exceeds the 64 MiB fingerprinting limit.")
-        digest = hashlib.sha256()
-        size = 0
+        path_before = image_path.stat()
         with image_path.open("rb") as stream:
+            before = os.fstat(stream.fileno())
+            if before.st_size > MAX_FINGERPRINT_FILE_BYTES:
+                raise ValueError("The image exceeds the 64 MiB fingerprinting limit.")
+            digest = None if include_data else hashlib.sha256()
+            blocks = []
+            size = 0
             for block in iter(lambda: stream.read(1024 * 1024), b""):
                 size += len(block)
                 if size > MAX_FINGERPRINT_FILE_BYTES:
                     raise ValueError("The image exceeds the 64 MiB fingerprinting limit.")
-                digest.update(block)
-        after = image_path.stat()
+                if digest is not None:
+                    digest.update(block)
+                if include_data:
+                    blocks.append(block)
+            after = os.fstat(stream.fileno())
+            path_after = image_path.stat()
     except OSError as error:
         raise ValueError(f"The local image is unavailable: {error}") from error
-    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
-        raise ValueError("The image changed while its file signature was being checked.")
+    snapshot = _file_snapshot(before)
+    if (
+        snapshot != _file_snapshot(path_before)
+        or snapshot != _file_snapshot(after)
+        or snapshot != _file_snapshot(path_after)
+        or size != before.st_size
+    ):
+        raise ValueError("The image changed while it was being read for fingerprinting.")
     return {
-        "file_sha256": digest.hexdigest(),
+        "file_sha256": digest.hexdigest() if digest is not None else "",
         "file_size": size,
         "mtime_ns": after.st_mtime_ns,
         "ctime_ns": after.st_ctime_ns,
         "inode": after.st_ino,
-    }
+    }, b"".join(blocks)
+
+
+def fingerprint_file(path: str | Path) -> dict[str, Any]:
+    signature, data = _read_stable_file(path, include_data=True)
+    result = fingerprint_bytes(data)
+    result.update({key: value for key, value in signature.items() if key != "file_sha256"})
+    return result
+
+
+def file_content_signature(path: str | Path) -> dict[str, int | str]:
+    return _read_stable_file(path, include_data=False)[0]
 
 
 def hamming_distance(left: str, right: str) -> int:

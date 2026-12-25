@@ -5434,11 +5434,18 @@ class TextureDatabaseApp:
         ttk.Label(
             advanced_card,
             text=(
-                "LOD comparison is opened for a selected texture. Local file conflicts "
-                "remain in their dedicated conflict review workspace."
+                "Review possible repeated replacement targets within a game release. "
+                "These are candidates only; nothing is merged or confirmed. LOD comparison "
+                "and local file conflicts remain separate review workflows. The candidate "
+                "search may take time on large catalogs."
             ),
             style="CardHint.TLabel", wraplength=320, justify="left",
         ).pack(anchor="w", pady=(0, 10))
+        self._review_center_duplicate_targets_button = ttk.Button(
+            advanced_card, text="Review duplicate-target candidates…",
+            command=self.open_duplicate_target_review,
+        )
+        self._review_center_duplicate_targets_button.pack(fill="x", pady=2)
         self._review_center_lod_button = ttk.Button(
             advanced_card, text="Select texture for LOD review",
             command=self._review_center_open_lod,
@@ -6753,10 +6760,13 @@ class TextureDatabaseApp:
     ) -> None:
         """Reflow packed toolbar controls into a grid as their window narrows."""
         previous_columns: int | None = None
+        reflow_scheduled = False
 
-        def reflow(event: Any = None) -> None:
+        def apply_reflow() -> None:
             nonlocal previous_columns
-            width = event.width if event is not None else toolbar.winfo_width()
+            width = int(toolbar.winfo_width())
+            if width <= 1:
+                width = int(toolbar.winfo_reqwidth())
             controls = list(toolbar.winfo_children())
             if not controls:
                 return
@@ -6779,6 +6789,20 @@ class TextureDatabaseApp:
                     row=index // columns, column=index % columns,
                     sticky="ew", padx=3, pady=2,
                 )
+
+        def reflow(_event: Any = None) -> None:
+            nonlocal reflow_scheduled
+            if reflow_scheduled:
+                return
+            reflow_scheduled = True
+
+            def apply_when_idle() -> None:
+                nonlocal reflow_scheduled
+                reflow_scheduled = False
+                if toolbar.winfo_exists():
+                    apply_reflow()
+
+            toolbar.after_idle(apply_when_idle)
 
         toolbar.bind("<Configure>", reflow, add="+")
         reflow()
@@ -7043,6 +7067,391 @@ class TextureDatabaseApp:
             )
             return
         self.open_lod_review(selected[0])
+
+    def open_duplicate_target_review(self) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            messagebox.showinfo(
+                "Duplicate-target review unavailable",
+                "Open a SQLite catalog to review duplicate-target candidates.",
+                parent=self.root,
+            )
+            return
+        filename = str(database.filename)
+        if (
+            filename == ":memory:"
+            or "mode=memory" in filename.lower()
+            or filename.lower().startswith("file::memory:")
+        ):
+            messagebox.showinfo(
+                "Duplicate-target review unavailable",
+                "This review needs a file-backed SQLite catalog so the potentially slow "
+                "search can use a separate read-only connection. The in-memory catalog "
+                "was not accessed from a worker thread.",
+                parent=self.root,
+            )
+            return
+
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Duplicate replacement-target candidates")
+        dialog.geometry("1120x720")
+        dialog.minsize(760, 500)
+        dialog.transient(self.root)
+        dialog.columnconfigure(0, weight=1)
+        dialog.rowconfigure(2, weight=2)
+        dialog.rowconfigure(5, weight=1)
+        query_queue: queue.Queue[tuple[Any, ...]] = queue.Queue(maxsize=1)
+        query_alive = threading.Event()
+        query_alive.set()
+        query_state = {"busy": False, "kind": "", "offset": 0, "representative_id": None}
+        query_marker = {
+            "value": (
+                database.connection.total_changes,
+                database.connection.execute("PRAGMA data_version").fetchone()[0],
+            ),
+        }
+        dialog.bind(
+            "<Destroy>",
+            lambda event: query_alive.clear() if event.widget is dialog else None,
+            add="+",
+        )
+
+        ttk.Label(
+            dialog, text=(
+                "Candidates share a replacement identifier and filename within one release. "
+                "Searching can take time on large catalogs. Review records manually; this view "
+                "does not merge, edit, or confirm them."
+            ),
+            wraplength=1060, justify="left", padding=(12, 10),
+        ).grid(row=0, column=0, sticky="ew")
+        status_var = tk.StringVar(value="Candidate search has not finished yet.")
+        ttk.Label(dialog, textvariable=status_var, padding=(12, 0, 12, 8)).grid(
+            row=1, column=0, sticky="ew",
+        )
+
+        group_frame = ttk.LabelFrame(dialog, text="Candidate groups", padding=8)
+        group_frame.grid(row=2, column=0, sticky="nsew", padx=10, pady=(0, 8))
+        group_frame.columnconfigure(0, weight=1)
+        group_frame.rowconfigure(0, weight=1)
+        group_columns = (
+            "game", "serial", "identifier", "filename", "records",
+            "descriptions", "inferred",
+        )
+        group_table = ttk.Treeview(
+            group_frame, columns=group_columns, show="headings", selectmode="browse",
+        )
+        for column, label, width in (
+            ("game", "Game / release", 250),
+            ("serial", "Serial", 130),
+            ("identifier", "Replacement identifier", 220),
+            ("filename", "Filename key", 240),
+            ("records", "Records", 75),
+            ("descriptions", "Description variants", 125),
+            ("inferred", "Inferred IDs", 90),
+        ):
+            group_table.heading(column, text=label)
+            group_table.column(column, width=width, minwidth=65, stretch=column in (
+                "game", "filename",
+            ))
+        group_table.grid(row=0, column=0, sticky="nsew")
+        self._bind_copy_menu(group_table)
+        group_scroll = ttk.Scrollbar(
+            group_frame, orient="vertical", command=group_table.yview,
+        )
+        group_scroll.grid(row=0, column=1, sticky="ns")
+        group_table.configure(yscrollcommand=group_scroll.set)
+
+        group_nav = ttk.Frame(group_frame)
+        group_nav.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        group_nav.columnconfigure(1, weight=1)
+        group_offset = {"value": 0}
+        group_total = {"value": 0}
+        group_page_size = 50
+        group_prev = ttk.Button(group_nav, text="Previous")
+        group_next = ttk.Button(group_nav, text="Next")
+        group_prev.grid(row=0, column=0, sticky="w")
+        group_next.grid(row=0, column=2, sticky="e")
+        group_page_var = tk.StringVar(value="")
+        ttk.Label(group_nav, textvariable=group_page_var).grid(row=0, column=1)
+
+        member_frame = ttk.LabelFrame(dialog, text="Records in selected group", padding=8)
+        member_frame.grid(row=5, column=0, sticky="nsew", padx=10, pady=(0, 8))
+        member_frame.columnconfigure(0, weight=1)
+        member_frame.rowconfigure(0, weight=1)
+        member_columns = ("id", "filename", "identifier", "description", "versions", "entities")
+        member_table = ttk.Treeview(
+            member_frame, columns=member_columns, show="headings", selectmode="browse",
+        )
+        for column, label, width in (
+            ("id", "Texture ID", 180),
+            ("filename", "Target filename", 250),
+            ("identifier", "Identifier source", 120),
+            ("description", "Description", 90),
+            ("versions", "File versions", 95),
+            ("entities", "Entity links", 85),
+        ):
+            member_table.heading(column, text=label)
+            member_table.column(column, width=width, minwidth=65, stretch=column in (
+                "id", "filename",
+            ))
+        member_table.grid(row=0, column=0, sticky="nsew")
+        self._bind_copy_menu(member_table)
+        member_scroll = ttk.Scrollbar(
+            member_frame, orient="vertical", command=member_table.yview,
+        )
+        member_scroll.grid(row=0, column=1, sticky="ns")
+        member_table.configure(yscrollcommand=member_scroll.set)
+
+        member_nav = ttk.Frame(member_frame)
+        member_nav.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        member_nav.columnconfigure(1, weight=1)
+        member_offset = {"value": 0}
+        member_total = {"value": 0}
+        member_page_size = 50
+        member_prev = ttk.Button(member_nav, text="Previous")
+        member_next = ttk.Button(member_nav, text="Next")
+        member_prev.grid(row=0, column=0, sticky="w")
+        member_next.grid(row=0, column=2, sticky="e")
+        member_page_var = tk.StringVar(value="")
+        ttk.Label(member_nav, textvariable=member_page_var).grid(row=0, column=1)
+        selected_group = {"id": None}
+
+        def clear_rows(table: Any) -> None:
+            for row_id in table.get_children():
+                table.delete(row_id)
+
+        def begin_query(
+            kind: str, offset: int, representative_id: str | None = None,
+        ) -> None:
+            if query_state["busy"] or not query_alive.is_set():
+                return
+            query_state.update(
+                busy=True, kind=kind, offset=offset,
+                representative_id=representative_id,
+            )
+            group_table.configure(selectmode="none")
+            member_table.configure(selectmode="none")
+            group_prev.configure(state="disabled")
+            group_next.configure(state="disabled")
+            member_prev.configure(state="disabled")
+            member_next.configure(state="disabled")
+            if kind == "groups":
+                status_var.set("Searching the catalog for candidate groups…")
+            else:
+                status_var.set("Loading the selected group’s records…")
+
+            def worker() -> None:
+                try:
+                    with SQLiteCatalog.open_reader(filename) as reader:
+                        reader.connection.set_progress_handler(
+                            lambda: int(not query_alive.is_set()), 1000,
+                        )
+                        try:
+                            if not query_alive.is_set():
+                                return
+                            if kind == "groups":
+                                result = reader.duplicate_target_page(
+                                    limit=group_page_size, offset=offset,
+                                )
+                            else:
+                                result = reader.duplicate_target_members(
+                                    representative_id, limit=member_page_size, offset=offset,
+                                )
+                        finally:
+                            reader.connection.set_progress_handler(None, 0)
+                    payload = (kind, offset, representative_id, result, None)
+                except Exception as error:
+                    if not query_alive.is_set():
+                        return
+                    payload = (kind, offset, representative_id, None, error)
+                if query_alive.is_set():
+                    try:
+                        query_queue.put_nowait(payload)
+                    except queue.Full:
+                        pass
+
+            threading.Thread(
+                target=worker, name="duplicate-target-review", daemon=True,
+            ).start()
+
+        def load_member_page() -> None:
+            representative_id = selected_group["id"]
+            clear_rows(member_table)
+            if not representative_id:
+                member_total["value"] = 0
+                member_page_var.set("No group selected")
+                member_prev.configure(state="disabled")
+                member_next.configure(state="disabled")
+                return
+            begin_query("members", member_offset["value"], representative_id)
+
+        def display_member_page(rows: list[dict[str, Any]], total: int) -> None:
+            member_total["value"] = total
+            for row in rows:
+                member_table.insert(
+                    "", "end", iid=row["id"],
+                    values=(
+                        row["id"], row["pcsx2_filename"],
+                        "Inferred" if row["pcsx2_identifier_explicit"] == 0 else "Explicit",
+                        "Yes" if row["description"] else "No",
+                        row["version_count"], row["association_count"],
+                    ),
+                )
+            current_page = member_offset["value"] // member_page_size + 1
+            pages = max(1, (total + member_page_size - 1) // member_page_size)
+            member_page_var.set(f"Page {current_page} of {pages} · {total:,} records")
+            member_prev.configure(
+                state="normal" if member_offset["value"] > 0 else "disabled",
+            )
+            member_next.configure(
+                state="normal"
+                if member_offset["value"] + member_page_size < total else "disabled",
+            )
+
+        def load_group_page() -> None:
+            clear_rows(group_table)
+            clear_rows(member_table)
+            selected_group["id"] = None
+            member_page_var.set("Select a group to review its records")
+            begin_query("groups", group_offset["value"])
+
+        def display_group_page(rows: list[dict[str, Any]], total: int) -> None:
+            group_total["value"] = total
+            for row in rows:
+                game_label = row["game"]
+                if row.get("region"):
+                    game_label += f" · {row['region']}"
+                if row.get("revision"):
+                    game_label += f" · {row['revision']}"
+                group_table.insert(
+                    "", "end", iid=row["representative_id"],
+                    values=(
+                        game_label, row["game_serial"], row["pcsx2_identifier"],
+                        row["filename_key"], row["record_count"],
+                        row["description_count"], row["inferred_identifier_count"],
+                    ),
+                )
+            current_page = group_offset["value"] // group_page_size + 1
+            pages = max(1, (total + group_page_size - 1) // group_page_size)
+            group_page_var.set(f"Page {current_page} of {pages} · {total:,} groups")
+            group_prev.configure(
+                state="normal" if group_offset["value"] > 0 else "disabled",
+            )
+            group_next.configure(
+                state="normal"
+                if group_offset["value"] + group_page_size < total else "disabled",
+            )
+            if rows:
+                representative_id = rows[0]["representative_id"]
+                selected_group["id"] = representative_id
+                group_table.selection_set(representative_id)
+                load_member_page()
+            else:
+                member_page_var.set("No candidate records")
+                status_var.set("No duplicate-target candidates found.")
+
+        def on_group_selected(_event: Any = None) -> None:
+            selected = group_table.selection()
+            selected_id = selected[0] if selected else None
+            if selected_id == selected_group["id"]:
+                return
+            selected_group["id"] = selected_id
+            member_offset["value"] = 0
+            load_member_page()
+
+        def move_group_page(amount: int) -> None:
+            group_offset["value"] = max(
+                0, min(
+                    group_offset["value"] + amount * group_page_size,
+                    max(0, group_total["value"] - 1),
+                ),
+            )
+            load_group_page()
+
+        def move_member_page(amount: int) -> None:
+            member_offset["value"] = max(
+                0, min(
+                    member_offset["value"] + amount * member_page_size,
+                    max(0, member_total["value"] - 1),
+                ),
+            )
+            load_member_page()
+
+        def open_selected_texture() -> None:
+            selected = member_table.selection()
+            if not selected:
+                messagebox.showinfo(
+                    "Select a texture",
+                    "Select a candidate record to open its existing texture review.",
+                    parent=dialog,
+                )
+                return
+            texture_id = selected[0]
+            if self._active_sqlite_catalog() is not database:
+                status_var.set("Catalog changed; close this review and reopen it.")
+                return
+            dialog.destroy()
+            self.open_texture_by_id(texture_id)
+
+        def poll_queries() -> None:
+            if not query_alive.is_set() or not dialog.winfo_exists():
+                return
+            try:
+                kind, offset, representative_id, result, error = query_queue.get_nowait()
+            except queue.Empty:
+                pass
+            else:
+                query_state["busy"] = False
+                group_table.configure(selectmode="browse")
+                member_table.configure(selectmode="browse")
+                if self._active_sqlite_catalog() is not database or (
+                    database.connection.total_changes,
+                    database.connection.execute("PRAGMA data_version").fetchone()[0],
+                ) != query_marker["value"]:
+                    status_var.set("Catalog changed; close this review and reopen it.")
+                    return
+                if error is not None:
+                    status_var.set(f"Candidate query failed: {error}")
+                    group_prev.configure(state="disabled")
+                    group_next.configure(state="disabled")
+                    member_prev.configure(state="disabled")
+                    member_next.configure(state="disabled")
+                elif kind == "groups" and offset == group_offset["value"]:
+                    display_group_page(*result)
+                elif (
+                    kind == "members"
+                    and representative_id == selected_group["id"]
+                    and offset == member_offset["value"]
+                ):
+                    display_member_page(*result)
+                    group_selection = group_table.selection()
+                    if group_selection:
+                        item = group_table.item(group_selection[0], "values")
+                        status_var.set(
+                            f"Review-only candidate · {item[4]} matching records; "
+                            "nothing was merged or confirmed."
+                        )
+            if query_alive.is_set():
+                _schedule_owned_callback(dialog, 80, poll_queries)
+
+        group_table.bind("<<TreeviewSelect>>", on_group_selected)
+        group_prev.configure(command=lambda: move_group_page(-1))
+        group_next.configure(command=lambda: move_group_page(1))
+        member_prev.configure(command=lambda: move_member_page(-1))
+        member_next.configure(command=lambda: move_member_page(1))
+        member_table.bind("<Double-1>", lambda _event: open_selected_texture())
+        buttons = ttk.Frame(dialog, padding=(10, 0, 10, 10))
+        buttons.grid(row=6, column=0, sticky="ew")
+        ttk.Button(
+            buttons, text="Open selected texture…", command=open_selected_texture,
+        ).pack(side="left")
+        ttk.Button(buttons, text="Close", command=dialog.destroy).pack(side="right")
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+        dialog.grab_set()
+        self._duplicate_target_review_dialog = dialog
+        load_group_page()
+        _schedule_owned_callback(dialog, 80, poll_queries)
 
     def _navigate_textures(self) -> None:
         self._show_texture_workspace()
@@ -14096,12 +14505,13 @@ class TextureDatabaseApp:
             window.update_idletasks()
             screen_width = max(1, int(window.winfo_screenwidth()))
             screen_height = max(1, int(window.winfo_screenheight()))
+            frame_safety = 16
             width = min(
-                screen_width,
+                max(1, screen_width - frame_safety),
                 max(int(window.winfo_width()), int(window.winfo_reqwidth())),
             )
             height = min(
-                screen_height,
+                max(1, screen_height - frame_safety),
                 max(int(window.winfo_height()), int(window.winfo_reqheight())),
             )
             minimum_width, minimum_height = window.wm_minsize()

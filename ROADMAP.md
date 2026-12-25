@@ -64,6 +64,27 @@ separately.
   counts, and recognition suggestions against a copy of the real catalog.
 - [ ] Complete unified review, existing-target reconciliation, image-content
   classification, and native Windows cover and layout acceptance.
+- Existing-target reconciliation now has read-only, SQLite-paginated candidate
+  and member queries scoped to a single release and matching replacement
+  identifier and normalized filename. They surface differing descriptions and
+  inferred identifiers in a review-only dialog without changing records or
+  relying on image hashes. Safe consolidation is still needed. Candidate
+  discovery groups the catalog in SQLite and has not been performance-validated
+  at large scale. The dialog uses a cancellable read-only background query;
+  in-memory catalogs cannot use that review.
+  `python -m unittest -v test_texture_coverage` passed 8 tests on Linux.
+- Folder-derived entity suggestions retain multiple distinct exact usage hints
+  such as portrait, head, and hair instead of discarding all but the first.
+  These remain reviewable hints, not confirmed classifications; separate
+  multi-context association editing and real-catalog acceptance remain open.
+- Workflow 51847730273's path-flavor, toolbar reflow, and oversized-dialog
+  failures have targeted fixes. Native Windows verification remains pending;
+  Tk GUI regressions could not run here because `tkinter` is unavailable, and
+  no new Windows build was requested.
+- Similarity review filters near-uniform alpha patterns and fingerprint reads
+  reject files changed during the read. Existing fingerprints without pixel
+  counts keep their earlier behavior; LOD-specific alpha scoring still needs
+  the same conservative treatment without losing resize warnings.
 - Integrated recognition work now records per-local-version role and workflow
   state, with explicit confirmation in version review and conservative folder
   suggestions. Reverse search ignores uniform-alpha evidence and uses the

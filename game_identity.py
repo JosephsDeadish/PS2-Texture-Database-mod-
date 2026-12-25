@@ -10,7 +10,7 @@ import os
 import re
 from collections import Counter
 from functools import lru_cache
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 
@@ -140,7 +140,10 @@ _SEMANTIC_USAGE_CONTEXTS = {
     "exteriors": "exterior", "exterior": "exterior", "outside": "exterior",
     "portraits": "portrait", "portrait": "portrait",
     "heads": "head", "head": "head", "faces": "face", "face": "face",
-    "eyes": "eyes", "icons": "icon", "icon": "icon",
+    "eyes": "eyes", "eye": "eyes", "hair": "hair",
+    "limbs": "limbs", "limb": "limbs", "wings": "wings", "wing": "wings",
+    "tails": "tail", "tail": "tail", "clothing": "clothing", "outfit": "clothing",
+    "icons": "icon", "icon": "icon",
     "inventory": "inventory", "menus": "menu", "menu": "menu",
     "cutscenes": "cutscene", "cutscene": "cutscene",
     "gameplay": "gameplay", "diffuse": "diffuse", "albedo": "diffuse",
@@ -348,15 +351,14 @@ def suggest_semantic_folder_categories(
                             normalize_folder_component(part)
                             for part in components[candidate_index + 1:]
                         ]
-                        usage = next((
+                        contexts = list(dict.fromkeys(
                             _SEMANTIC_USAGE_CONTEXTS[part] for part in descendants
                             if part in _SEMANTIC_USAGE_CONTEXTS
-                        ), "")
+                        ))
                         materials = list(dict.fromkeys(
                             _SEMANTIC_MATERIALS[part] for part in descendants
                             if part in _SEMANTIC_MATERIALS
                         ))
-                        contexts = [usage] if usage else []
                         if len(materials) == 1:
                             contexts.append(f"material: {materials[0]}")
                         if contexts:
@@ -621,7 +623,7 @@ def local_file_parent(path: str | os.PathLike[str]) -> str:
     windows_path = "\\" in value or bool(
         re.match(r"^[A-Za-z]:[/\\]", value)
     )
-    return str(PureWindowsPath(value).parent if windows_path else Path(value).parent)
+    return str(PureWindowsPath(value).parent if windows_path else PurePosixPath(value).parent)
 
 
 def local_file_name(path: str | os.PathLike[str]) -> str:
@@ -630,7 +632,7 @@ def local_file_name(path: str | os.PathLike[str]) -> str:
     windows_path = "\\" in value or bool(
         re.match(r"^[A-Za-z]:[/\\]", value)
     )
-    return PureWindowsPath(value).name if windows_path else Path(value).name
+    return PureWindowsPath(value).name if windows_path else PurePosixPath(value).name
 
 
 def suggest_folder_classifications(

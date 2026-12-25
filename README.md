@@ -227,6 +227,8 @@ size/mtime/ctime/inode signature is unchanged, and checks file SHA-256 if that
 signature changes before decoding again. Changed content creates a distinct
 local image version; older version fingerprints remain associated with that
 version and are marked unavailable rather than being reassigned.
+If a file change or replacement is detected during the read, fingerprinting
+skips it rather than indexing an inconsistent snapshot; retry after writes finish.
 
 Use **Browse → Reverse image search** to choose a local reference image or use
 the selected texture's available local version. Search filters include game
@@ -238,7 +240,11 @@ present when this information is available. Different resolutions alone do
 not distinguish LODs from mipmaps or resized replacements.
 Imported fingerprints remain searchable without their source image files.
 Similarity is evidence for manual review only: it never changes replacement
-identity, transfers classifications, or merges records.
+identity, transfers classifications, or merges records. Near-uniform alpha
+planes (fewer than 1 in 256 pixels differing from fully opaque or fully
+transparent) are excluded as perceptual transparency evidence, although exact
+alpha matches remain available. Older fingerprints without pixel counts retain
+their previous behavior.
 
 Use **Review LOD families** in the texture workspace tools or a gallery
 texture's context menu to compare its indexed candidates from the same exact

@@ -3,11 +3,16 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 from PIL import Image, ImageDraw
 
 from database import SQLiteCatalog
-from image_fingerprints import fingerprint_bytes, fingerprint_file, hamming_distance
+from image_fingerprints import (
+    alpha_fingerprint_is_informative, file_content_signature, fingerprint_bytes,
+    fingerprint_file, hamming_distance,
+)
 
 
 def image_bytes(image, image_format="PNG"):
@@ -78,6 +83,24 @@ class ImageFingerprintTests(unittest.TestCase):
             for item in opaque["fingerprints"] if item["algorithm"] == "alpha_phash64"
         ))
 
+    def test_sparse_alpha_perceptual_signal_is_not_used_as_similarity_evidence(self):
+        image = Image.new("RGBA", (64, 64), (30, 80, 140, 255))
+        image.putpixel((0, 0), (30, 80, 140, 0))
+        fingerprints = {
+            item["algorithm"]: item for item in fingerprint_bytes(image_bytes(image))["fingerprints"]
+        }
+        self.assertFalse(alpha_fingerprint_is_informative(fingerprints["alpha_phash64"]))
+        self.assertTrue(alpha_fingerprint_is_informative(fingerprints["alpha_sha256"]))
+
+        # Older manifests may not contain the pixel counts.
+        legacy = dict(fingerprints["alpha_phash64"])
+        legacy["characteristics"] = {"alpha_min": 0, "alpha_max": 255}
+        self.assertTrue(alpha_fingerprint_is_informative(legacy))
+        image.putpixel((0, 0), (30, 80, 140, 255))
+        ImageDraw.Draw(image).rectangle((0, 0, 15, 15), fill=(30, 80, 140, 0))
+        dense = next(item for item in fingerprint_bytes(image_bytes(image))["fingerprints"]
+                     if item["algorithm"] == "alpha_phash64")
+        self.assertTrue(alpha_fingerprint_is_informative(dense))
     def test_resized_visual_pattern_has_small_perceptual_distance(self):
         image = Image.new("RGB", (48, 48), "black")
         draw = ImageDraw.Draw(image)
@@ -97,6 +120,45 @@ class ImageFingerprintTests(unittest.TestCase):
             fingerprint_bytes(b"not an image")
         with self.assertRaisesRegex(ValueError, "64 MiB"):
             fingerprint_bytes(b"x" * (64 * 1024 * 1024 + 1))
+
+    def test_file_fingerprints_and_signatures_reject_unstable_snapshots(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "texture.png"
+            Image.new("RGB", (16, 16), "blue").save(path)
+            actual = path.stat()
+
+            def modified(**changes):
+                attributes = {
+                    name: getattr(actual, name) for name in (
+                        "st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns",
+                    )
+                }
+                attributes.update(changes)
+                return SimpleNamespace(**attributes)
+
+            for operation in (fingerprint_file, file_content_signature):
+                for changed in (
+                    modified(st_ctime_ns=actual.st_ctime_ns + 1),
+                    modified(st_ino=actual.st_ino + 1),
+                    modified(st_dev=actual.st_dev + 1),
+                ):
+                    with self.subTest(operation=operation.__name__, changed=changed):
+                        with mock.patch.object(Path, "stat", side_effect=[actual, changed]):
+                            with self.assertRaisesRegex(ValueError, "changed"):
+                                operation(path)
+                with self.subTest(operation=operation.__name__, changed="open descriptor"):
+                    with mock.patch(
+                        "image_fingerprints.os.fstat",
+                        side_effect=[actual, modified(st_ctime_ns=actual.st_ctime_ns + 1)],
+                    ):
+                        with self.assertRaisesRegex(ValueError, "changed"):
+                            operation(path)
+
+            fingerprint = fingerprint_file(path)
+            signature = file_content_signature(path)
+            self.assertEqual(fingerprint["source_file_sha256"], signature["file_sha256"])
+            for key in ("file_size", "mtime_ns", "ctime_ns", "inode"):
+                self.assertEqual(fingerprint[key], signature[key])
 
 
 class SQLiteImageFingerprintTests(unittest.TestCase):
@@ -659,6 +721,27 @@ class SQLiteImageFingerprintTests(unittest.TestCase):
         self.assertEqual(result["errors"][0]["texture_id"], "broken")
         self.assertEqual(len(self.catalog.image_fingerprints("valid")), 6)
 
+    def test_unstable_file_is_skipped_and_can_be_retried(self):
+        path = self.root / "changing.png"
+        Image.new("RGB", (16, 16), "blue").save(path)
+        self.add_texture("changing", path)
+        actual = path.stat()
+        changed = SimpleNamespace(**{
+            name: getattr(actual, name) for name in (
+                "st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns",
+            )
+        })
+        changed.st_ctime_ns += 1
+        with mock.patch("image_fingerprints.os.fstat", side_effect=[actual, changed]):
+            result = self.catalog.generate_missing_fingerprints()
+        self.assertEqual(result["skipped"], 1)
+        self.assertIn("changed", result["errors"][0]["error"])
+        self.assertEqual(self.catalog.image_fingerprints("changing"), [])
+
+        result = self.catalog.generate_missing_fingerprints()
+        self.assertEqual(result["fingerprinted"], 1)
+        self.assertEqual(len(self.catalog.image_fingerprints("changing")), 6)
+
     def test_portable_round_trip_keeps_fingerprints_but_omits_local_paths(self):
         path = self.root / "portable.png"
         Image.new("RGBA", (12, 12), (35, 60, 90, 200)).save(path)
@@ -709,6 +792,39 @@ class SQLiteImageFingerprintTests(unittest.TestCase):
         )["results"]
 
         self.assertFalse(any(item["texture_id"] == "opaque-unrelated" for item in matches))
+
+    def test_similarity_excludes_sparse_alpha_perceptual_evidence(self):
+        for name, color, dense in (
+            ("sparse-a", "red", False), ("sparse-b", "blue", False),
+            ("dense-a", "green", True), ("dense-b", "yellow", True),
+        ):
+            image = Image.new("RGBA", (64, 64), color)
+            if dense:
+                ImageDraw.Draw(image).rectangle((0, 0, 15, 15), fill=(0, 0, 0, 0))
+            else:
+                image.putpixel((0, 0), (0, 0, 0, 0))
+            path = self.root / f"{name}.png"
+            image.save(path)
+            self.add_texture(name, path)
+        self.catalog.generate_missing_fingerprints()
+
+        def evidence(reference, candidate):
+            results = self.catalog.search_similar_textures(
+                fingerprint_file(self.root / f"{reference}.png"),
+                exclude_texture_id=reference, max_hamming=64,
+            )["results"]
+            return next(item["evidence"] for item in results if item["texture_id"] == candidate)
+
+        sparse = evidence("sparse-a", "sparse-b")
+        self.assertIn("Exact alpha channel", sparse)
+        self.assertFalse(any(item.startswith("Transparency pattern") for item in sparse))
+        for reference, candidate in (("sparse-a", "dense-a"), ("dense-a", "sparse-a")):
+            self.assertFalse(any(
+                item.startswith("Transparency pattern")
+                for item in evidence(reference, candidate)
+            ))
+        self.assertTrue(any(item.startswith("Transparency pattern")
+                            for item in evidence("dense-a", "dense-b")))
 
     def test_unknown_linked_version_classification_is_authoritative(self):
         path = self.root / "unknown-version-role.png"

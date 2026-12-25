@@ -665,6 +665,9 @@ class SQLiteCatalog:
         self.connection = sqlite3.connect(self.filename)
         self.connection.row_factory = sqlite3.Row
         self.connection.create_function("catalog_path_key", 1, _path_key, deterministic=True)
+        self.connection.create_function(
+            "catalog_target_filename_key", 1, _pcsx2_filename_key, deterministic=True,
+        )
         self.connection.create_function("catalog_file_available", 1, self._file_available)
         self.connection.create_function(
             "catalog_generated_description", 2, _generated_folder_description,
@@ -699,6 +702,9 @@ class SQLiteCatalog:
         instance.connection.row_factory = sqlite3.Row
         instance.connection.create_function(
             "catalog_path_key", 1, _path_key, deterministic=True,
+        )
+        instance.connection.create_function(
+            "catalog_target_filename_key", 1, _pcsx2_filename_key, deterministic=True,
         )
         instance.connection.create_function(
             "catalog_file_available", 1, cls._file_available,
@@ -3826,6 +3832,83 @@ class SQLiteCatalog:
                    WHERE id=? AND texture_id=?""",
                 (classification, dump_organization, replacement_location, version_id, texture_id),
             )
+
+    def duplicate_target_page(
+        self, *, release_id: str | None = None, limit: int = 100, offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Find possible duplicate targets within a release without modifying records."""
+        if not 1 <= limit <= 500 or offset < 0:
+            raise ValueError("Duplicate target pages must contain 1–500 rows.")
+        conditions = [
+            "t.pcsx2_identifier != ''",
+            "catalog_target_filename_key(t.pcsx2_filename) != ''",
+        ]
+        parameters: list[Any] = []
+        if release_id:
+            conditions.append("t.game_id=?")
+            parameters.append(release_id)
+        grouped = """SELECT t.game_id,MIN(g.title) AS game,
+                   MIN(g.disc_serial) AS game_serial,MIN(g.executable_crc) AS executable_crc,
+                   MIN(g.region) AS region,MIN(g.revision) AS revision,
+                   MIN(t.id) AS representative_id,
+                   MIN(t.pcsx2_identifier) AS pcsx2_identifier,
+                   catalog_target_filename_key(t.pcsx2_filename) AS filename_key,
+                   COUNT(*) AS record_count,
+                   SUM(CASE WHEN t.pcsx2_identifier_explicit=0 THEN 1 ELSE 0 END)
+                       AS inferred_identifier_count,
+                   COUNT(DISTINCT NULLIF(TRIM(t.description),'')) AS description_count
+            FROM textures t JOIN games g ON g.id=t.game_id
+            WHERE """ + " AND ".join(conditions) + """
+            GROUP BY t.game_id,t.pcsx2_identifier COLLATE NOCASE,
+                     catalog_target_filename_key(t.pcsx2_filename)
+            HAVING COUNT(*) > 1"""
+        count = int(self.connection.execute(
+            "SELECT COUNT(*) FROM (" + grouped + ")", parameters,
+        ).fetchone()[0])
+        rows = self.connection.execute(
+            "SELECT * FROM (" + grouped + """)
+            ORDER BY game COLLATE NOCASE,game_serial COLLATE NOCASE,game_id,
+                     pcsx2_identifier COLLATE NOCASE,filename_key,representative_id
+            LIMIT ? OFFSET ?""",
+            [*parameters, limit, offset],
+        )
+        return [dict(row) for row in rows], count
+
+    def duplicate_target_members(
+        self, representative_id: str, *, limit: int = 100, offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Return a page of records belonging to a candidate target group."""
+        if not 1 <= limit <= 500 or offset < 0:
+            raise ValueError("Duplicate target pages must contain 1–500 rows.")
+        representative = self.connection.execute(
+            """SELECT game_id,pcsx2_identifier,
+                      catalog_target_filename_key(pcsx2_filename) AS filename_key
+               FROM textures WHERE id=?""",
+            (representative_id,),
+        ).fetchone()
+        if representative is None or not representative["pcsx2_identifier"] \
+                or not representative["filename_key"]:
+            raise ValueError("The candidate target no longer exists.")
+        where = """ FROM textures t
+                    WHERE t.game_id=? AND t.pcsx2_identifier=? COLLATE NOCASE
+                      AND catalog_target_filename_key(t.pcsx2_filename)=?"""
+        parameters = (
+            representative["game_id"], representative["pcsx2_identifier"],
+            representative["filename_key"],
+        )
+        count = int(self.connection.execute(
+            "SELECT COUNT(*)" + where, parameters,
+        ).fetchone()[0])
+        rows = self.connection.execute(
+            """SELECT t.id,t.pcsx2_filename,t.pcsx2_identifier_explicit,
+                      t.description,t.local_path,t.source_kind,
+                      (SELECT COUNT(*) FROM texture_file_versions v
+                       WHERE v.texture_id=t.id) AS version_count,
+                      (SELECT COUNT(*) FROM texture_entity_associations a
+                       WHERE a.texture_id=t.id) AS association_count""" + where +
+            " ORDER BY t.id LIMIT ? OFFSET ?", (*parameters, limit, offset),
+        )
+        return [dict(row) for row in rows], count
 
     @staticmethod
     def _coverage_cte() -> str:

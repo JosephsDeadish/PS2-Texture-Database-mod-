@@ -114,6 +114,73 @@ class TextureCoverageTests(unittest.TestCase):
         self.assertEqual(total, 1)
         self.assertEqual(first[0]["texture_id"], "target-one")
 
+    def test_duplicate_target_candidates_are_release_scoped_and_paged(self):
+        first = self.record("first", filename="00000000ABCDEF01.png",
+                            description="Original notes")
+        first["file_sha256"] = "a" * 64
+        second = self.record("second", filename="00000000ABCDEF01.DDS",
+                             description="Other notes")
+        second["pcsx2_identifier"] = first["pcsx2_identifier"].lower()
+        second["pcsx2_identifier_explicit"] = False
+        different_target = self.record("different", filename="another.png")
+        different_target["file_sha256"] = first["file_sha256"]
+        missing_identifier = self.record("missing-identifier", filename="missing.png")
+        other_release = self.record("other-release", filename=first["file_name"])
+        other_release["revision"] = "2.00"
+        separate_game = self.record("other-game", serial="SLUS-54321",
+                                    filename=first["file_name"])
+        third = self.record("third", filename="second-target.png")
+        fourth = self.record("fourth", filename="second-target.png")
+        self.catalog.import_records([
+            first, second, different_target, missing_identifier, other_release,
+            separate_game, third, fourth,
+        ])
+        self.catalog.connection.execute(
+            "UPDATE textures SET pcsx2_identifier='' WHERE id='missing-identifier'"
+        )
+
+        page, total = self.catalog.duplicate_target_page(limit=1)
+        next_page, next_total = self.catalog.duplicate_target_page(limit=1, offset=1)
+        self.assertEqual((total, next_total), (2, 2))
+        candidates = page + next_page
+        first_group = next(row for row in candidates
+                           if row["pcsx2_identifier"] == first["pcsx2_identifier"])
+        self.assertEqual(first_group["record_count"], 2)
+        self.assertEqual(first_group["inferred_identifier_count"], 1)
+        self.assertEqual(first_group["description_count"], 2)
+        self.assertEqual(first_group["filename_key"], "00000000abcdef01")
+        members, member_total = self.catalog.duplicate_target_members(
+            first_group["representative_id"], limit=1,
+        )
+        remaining, _ = self.catalog.duplicate_target_members(
+            first_group["representative_id"], limit=1, offset=1,
+        )
+        self.assertEqual(member_total, 2)
+        self.assertEqual({row["id"] for row in members + remaining}, {"first", "second"})
+        with self.assertRaises(ValueError):
+            self.catalog.duplicate_target_members("missing")
+        self.assertEqual(
+            self.catalog.duplicate_target_page(release_id=first_group["game_id"])[1], 2,
+        )
+        self.assertEqual(self.catalog.duplicate_target_page(release_id="missing")[1], 0)
+        self.assertEqual(self.catalog.connection.execute(
+            "SELECT COUNT(*) FROM textures"
+        ).fetchone()[0], 8)
+        for values in ({"limit": 0}, {"limit": 501}, {"offset": -1}):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                self.catalog.duplicate_target_page(**values)
+
+    def test_duplicate_target_discovery_on_read_only_connection(self):
+        path = self.root / "catalog.sqlite"
+        writer = SQLiteCatalog(path)
+        self.addCleanup(writer.close)
+        writer.import_records([self.record("one"), self.record("two")])
+        reader = SQLiteCatalog.open_reader(path)
+        self.addCleanup(reader.close)
+        rows, total = reader.duplicate_target_page()
+        self.assertEqual(total, 1)
+        self.assertEqual(reader.duplicate_target_members(rows[0]["representative_id"])[1], 2)
+
     def test_nested_entity_and_category_filters_deduplicate_a_target(self):
         self.catalog.import_records([
             self.record("target-with-associations", tags=("interior",)),

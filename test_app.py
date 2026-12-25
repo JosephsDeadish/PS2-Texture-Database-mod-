@@ -1,6 +1,6 @@
 import copy
 import gc
-from contextlib import closing
+from contextlib import closing, nullcontext
 import errno
 import hashlib
 import json
@@ -1665,6 +1665,21 @@ class ReviewCenterCountTests(unittest.TestCase):
         self.assertIn("catalog changed", window.status.set.call_args.args[0])
 
 
+class DuplicateTargetReviewGuardTests(unittest.TestCase):
+    def test_in_memory_catalog_is_rejected_before_worker_or_dialog_creation(self):
+        catalog = Mock()
+        catalog.filename = ":memory:"
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        window._active_sqlite_catalog = Mock(return_value=catalog)
+        window.root = object()
+
+        with patch("app.messagebox", Mock()) as dialogs:
+            window.open_duplicate_target_review()
+
+        dialogs.showinfo.assert_called_once()
+        self.assertIn("file-backed SQLite catalog", dialogs.showinfo.call_args.args[1])
+
+
 class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -1766,12 +1781,13 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         with (
             patch.object(catalog, "query_page", side_effect=[([], 4), ([], 2)]),
             patch.object(catalog, "catalog_correction_page", return_value=([], 1)),
+            patch.object(catalog, "duplicate_target_page", return_value=([], 3)),
         ):
             self.window._workspace_nav_buttons["Review Center"].invoke()
             self.assertEqual(
                 [self.window._review_center_count_vars[key].get()
                  for key in ("documentation", "unconfirmed", "corrections")],
-                ["Not calculated", "Not calculated", "Not calculated"],
+                ["Not calculated"] * 3,
             )
             catalog.query_page.assert_not_called()
             catalog.catalog_correction_page.assert_not_called()
@@ -1791,6 +1807,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
                 self.window._review_center_documentation_button,
                 self.window._review_center_corrections_button,
                 self.window._review_center_folder_categories_button,
+                self.window._review_center_duplicate_targets_button,
                 self.window._review_center_lod_button,
                 self.window._review_center_conflict_button,
                 self.window._review_center_count_button,
@@ -1798,13 +1815,139 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             {
                 "Scan a folder…", "Review unconfirmed classifications",
                 "Review documentation gaps", "Review catalog corrections…",
-                "Review folder categories…", "Select texture for LOD review",
+                "Review folder categories…", "Review duplicate-target candidates…",
+                "Select texture for LOD review",
                 "Review local file conflicts…", "Calculate counts",
             },
         )
         with patch.object(self.window, "open_unclassified") as open_queue:
             self.window._review_center_unconfirmed_button.invoke()
         open_queue.assert_called_once_with(review_missing=("confirmation",))
+
+    def test_duplicate_target_queue_pages_candidates_and_opens_selected_record_read_only(self):
+        catalog = self.window._active_sqlite_catalog()
+        candidate = {
+            "representative_id": "representative-texture",
+            "game": "GUI Test Game",
+            "game_serial": "SLUS-12345",
+            "region": "North America",
+            "revision": "1.00",
+            "pcsx2_identifier": "target-a",
+            "filename_key": "object.png",
+            "record_count": 2,
+            "description_count": 1,
+            "inferred_identifier_count": 1,
+        }
+        members = [{
+            "id": "candidate-texture",
+            "pcsx2_filename": "object.png",
+            "pcsx2_identifier_explicit": 0,
+            "description": "",
+            "version_count": 2,
+            "association_count": 1,
+        }]
+
+        with (
+            patch.object(catalog, "duplicate_target_page", return_value=([candidate], 1))
+                as group_page,
+            patch.object(catalog, "duplicate_target_members", return_value=(members, 2))
+                as member_page,
+            patch.object(catalog, "create_catalog_undo_capture") as capture,
+            patch.object(self.window, "open_texture_by_id") as open_texture,
+            patch.object(
+                app.SQLiteCatalog, "open_reader", return_value=nullcontext(catalog),
+            ),
+        ):
+            self.window.open_duplicate_target_review()
+            dialog = self.window._duplicate_target_review_dialog
+            self._pump_until(
+                lambda: any(
+                    isinstance(widget, app.ttk.Treeview)
+                    and widget.heading("filename", "text") == "Target filename"
+                    and widget.get_children()
+                    for parent in dialog.winfo_children()
+                    for widget in parent.winfo_children()
+                ),
+            )
+
+            def descendants(widget):
+                result = []
+                for child in widget.winfo_children():
+                    result.append(child)
+                    result.extend(descendants(child))
+                return result
+
+            widgets = descendants(dialog)
+            trees = [widget for widget in widgets if isinstance(widget, app.ttk.Treeview)]
+            group_table = next(
+                tree for tree in trees if tree.heading("filename", "text") == "Filename key"
+            )
+            member_table = next(
+                tree for tree in trees if tree.heading("filename", "text") == "Target filename"
+            )
+            self.assertEqual(group_table.get_children(), ("representative-texture",))
+            self.assertEqual(member_table.get_children(), ("candidate-texture",))
+            self.assertEqual(member_table.item("candidate-texture", "values")[2], "Inferred")
+            status_texts = [
+                str(widget.tk.globalgetvar(widget.cget("textvariable")))
+                for widget in widgets if isinstance(widget, app.ttk.Label)
+                and widget.cget("textvariable")
+            ]
+            self.assertTrue(any("Review-only candidate" in text for text in status_texts))
+            group_page.assert_called_once_with(limit=50, offset=0)
+            member_page.assert_called_once_with(
+                "representative-texture", limit=50, offset=0,
+            )
+            self.assertEqual(member_table.item("candidate-texture", "values")[4:], ("2", "1"))
+
+            member_table.selection_set("candidate-texture")
+            next(
+                widget for widget in widgets
+                if isinstance(widget, app.ttk.Button)
+                and widget.cget("text") == "Open selected texture…"
+            ).invoke()
+
+        open_texture.assert_called_once_with("candidate-texture")
+        capture.assert_not_called()
+        self.assertFalse(dialog.winfo_exists())
+
+    def test_closing_duplicate_target_queue_interrupts_active_sqlite_query(self):
+        catalog = self.window._active_sqlite_catalog()
+        query_started = threading.Event()
+        reader_closed = threading.Event()
+
+        class SlowReader:
+            def __init__(self):
+                self.connection = sqlite3.connect(":memory:")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                self.connection.close()
+                reader_closed.set()
+
+            def duplicate_target_page(self, *, limit, offset):
+                query_started.set()
+                self.connection.execute(
+                    "WITH RECURSIVE n(value) AS (VALUES(1) UNION ALL "
+                    "SELECT value+1 FROM n WHERE value < 100000000) "
+                    "SELECT SUM(value) FROM n"
+                ).fetchone()
+                return [], 0
+
+        with patch.object(
+            app.SQLiteCatalog, "open_reader",
+            side_effect=lambda _filename: SlowReader(),
+        ):
+            self.window.open_duplicate_target_review()
+            dialog = self.window._duplicate_target_review_dialog
+            self.assertTrue(query_started.wait(timeout=3))
+            dialog.destroy()
+            self.assertTrue(
+                reader_closed.wait(timeout=3),
+                "closing the dialog should interrupt and close the query reader",
+            )
 
     def test_encyclopedia_navigation_hides_review_center(self):
         self.window._workspace_nav_buttons["Review Center"].invoke()

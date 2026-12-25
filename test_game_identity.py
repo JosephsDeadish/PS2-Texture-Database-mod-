@@ -19,6 +19,19 @@ from game_identity import (
 )
 
 
+class SemanticContextTests(unittest.TestCase):
+    def test_multiple_folder_contexts_are_retained_without_duplicates(self):
+        suggestions = game_identity.suggest_semantic_folder_categories([
+            "Characters", "Sly", "Portraits", "Head", "Heads", "Hair", "Wood",
+        ])
+        character = next(item for item in suggestions
+                         if item["category_id"] == "builtin:characters")
+        self.assertEqual(character["entity_name"], "Sly")
+        self.assertEqual(character["role"], "Head")
+        self.assertEqual(character["usage_context"], "portrait; head; hair; material: wood")
+        self.assertEqual(character["confidence"], "medium")
+
+
 class SerialTests(unittest.TestCase):
     def test_normalizes_common_spellings_and_other_prefixes(self):
         for raw, expected in (
@@ -240,6 +253,19 @@ class FolderTests(unittest.TestCase):
         )
         self.assertEqual(local_file_parent("/games/dumps/texture.png"), "/games/dumps")
         self.assertEqual(local_file_name("/games/dumps/texture.png"), "texture.png")
+
+    def test_posix_file_paths_do_not_use_the_host_path_flavour(self):
+        with patch.object(game_identity, "Path", PureWindowsPath):
+            for path, parent, name in (
+                ("/games/dumps/texture.png", "/games/dumps", "texture.png"),
+                ("games/dumps/texture.png", "games/dumps", "texture.png"),
+                ("texture.png", ".", "texture.png"),
+                ("C:/games/dumps/texture.png", r"C:\games\dumps", "texture.png"),
+                (r"\\server\share\dumps\texture.png", r"\\server\share\dumps", "texture.png"),
+            ):
+                with self.subTest(path=path):
+                    self.assertEqual(local_file_parent(path), parent)
+                    self.assertEqual(local_file_name(path), name)
 
     def test_title_from_serial_folder_preserves_user_label(self):
         for path, expected in (
