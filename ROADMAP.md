@@ -138,22 +138,30 @@ separately.
   (18 tests). Windows has not been revalidated for this increment.
 - User-defined exact-folder scan rules persist and apply to future scans, but
   broader nested semantic classification suggestions and their review remain
-  incomplete. A separate folder-category review suggests multiple built-in
-  categories from exact nested folder labels and common aliases. Users can
-  bulk edit, accept, or temporarily reject a page of suggestions; acceptance
-  adds confirmed category links without replacing existing classifications.
-  Relative folder evidence stays local and confirmed links use existing
-  metadata-only sharing. Semantic rules, persistent rejection, previews,
-  entity associations, and broad context-aware interpretation remain missing.
-  A focused Xvfb run covering folder review, scan recognition, and related
-  workflows passed 61 tests.
+  incomplete. Folder-category review suggests multiple categories using nested
+  labels and reusable exact-name rules, with local previews and bulk review.
+  Rejections persist for individual file versions and folder evidence; accepted
+  categories do not overwrite existing classifications. Users can create or
+  associate suggested entities within an exact release. Semantic rules are
+  local workspace preferences; accepted classifications are shareable without
+  local paths. Broader context-aware entity inference and a complete rules
+  management interface remain future work. Focused database tests passed
+  (108); semantic, identity, preferences and app tests reported 194 passed
+  and 84 skipped. Semantic GUI workflows were not verified.
 - Local version review compares selected linked files, including two competing
   replacements, using existing bounded side-by-side/overlay inspection.
   It shows target and release identity, source paths, dimensions, formats,
-  transparency and stored hashes. It is not yet a paginated cross-target
-  conflict queue and does not persist review decisions or provide bulk
-  resolution. Nine focused version-review and inspector tests passed under
-  Xvfb. No files are automatically renamed, deleted, or overwritten.
+  transparency and stored hashes. A dedicated paginated conflict workspace
+  groups same-release, exact-target versions and records bulk non-destructive
+  decisions keyed to cataloged version hashes. The local comparison supports
+  synchronized zoom and transparency backgrounds. Newly cataloged or changed
+  versions invalidate decisions; rescan to update changed file hashes. Review
+  of 1,200 synthetic groups passed, but each page currently aggregates all
+  conflict groups; large-catalog performance and rapid-close responsiveness
+  need further work. Reusable conflict review preferences remain unimplemented.
+  Fifteen conflict tests passed under Xvfb, including GUI coverage. No files
+  are automatically renamed, deleted, or overwritten. A Windows executable
+  has not been built for this increment.
 - Cover downloads have cancellable background work and image validation. The
   bulk workflow still needs populated-catalog responsiveness, cancellation,
   and no-overwrite checks on supported platforms; downloads remain optional
@@ -242,9 +250,9 @@ separately.
 ## Future enhancements
 
 - Folder source-type rules remain separate from semantic category review.
-  Semantic suggestions use exact labels and aliases, not inference of named
-  entities, arbitrary locations, roles, or user naming conventions. Persistent
-  semantic rules and a complete previewable review queue remain future work.
+  Semantic suggestions use exact labels and aliases, and limited entity-name
+  hints, not comprehensive inference of arbitrary locations, entities, or
+  roles. Broader reusable rules and semantic review remain future work.
 - Cross-extension target recognition requires an explicit replacement
   identifier plus matching filename stem, game serial, and compatible release
   evidence. It intentionally does not merge records by hash or filename alone.

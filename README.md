@@ -224,6 +224,13 @@ dimensions, formats, transparency, and local paths. Comparisons support
 checkerboard, black, and white backgrounds. Hashes describe the recorded scan
 and may be stale; review does not modify files or save a conflict decision.
 
+Use **Review local file conflicts…** in the File menu or texture workspace
+to browse paginated groups of file versions with the same exact release and
+replacement target. Filter by evidence and review state, select versions for
+comparison, and record a non-destructive decision for selected groups.
+Decisions require known file hashes and become stale when the cataloged version
+set changes. Rescan changed files before relying on recorded hashes.
+
 Use **Atlas regions** to draw, select, move, resize, hide, describe, tag, and
 classify overlapping rectangular regions. Coordinates are top-left-origin
 integer pixel boundaries (`x`, `y`, `width`, `height`) for the recorded
@@ -376,14 +383,14 @@ because their historical normalization cannot be established.
   suggestions explicitly. Accepted suggestions apply to future scans.
 - After scanning into SQLite, **Review folder categories…** reviews local file
   versions under a selected folder in pages of 100. Exact semantic folder
-  labels at multiple depths suggest encyclopedia categories with confidence and
-  label-only evidence. Select rows to accept, edit their category, or reject
-  them for the current review. Acceptance adds confirmed links without changing
-  existing classifications; rescanning never confirms these suggestions.
-  Suggestions and rejection decisions are not saved, and the review does not
-  provide previews, entity associations, or reusable semantic rules. Source-type
-  folder rules above are separate. Accepted categories are portable, but folder
-  evidence and local paths are not exported with them.
+  labels at multiple depths suggest encyclopedia categories with confidence,
+  folder evidence, and local previews. Select rows to accept, edit or reject,
+  and save reviewed labels as reusable local category rules. Rejections are
+  stored per file version and folder evidence; acceptance adds confirmed links
+  without replacing existing classifications. The review can create an entity
+  or associate an existing entity from the exact game release as suggested
+  documentation. Source-type folder rules above are separate. Accepted
+  classifications are portable; local paths and rejection evidence are not.
 - **Add texture file** adds one file when it is outside the folder you want to
   scan. It records a serial from the entered game name or parent folders (and
   falls back to the file path), and the source kind from its parent folders.

@@ -106,19 +106,54 @@ _SEMANTIC_FOLDER_CATEGORIES = {
 }
 
 
-def suggest_semantic_folder_categories(components: list[str]) -> list[dict[str, str]]:
-    """Suggest distinct categories from exact relative directory labels."""
+def suggest_semantic_folder_categories(
+    components: list[str],
+    rules: tuple[dict[str, str], ...] | list[dict[str, str]] = (),
+) -> list[dict[str, str]]:
+    """Suggest categories from exact directory labels and explicit local rules."""
+    custom: dict[str, list[str]] = {}
+    for rule in rules:
+        if (
+            isinstance(rule, dict) and isinstance(rule.get("name"), str)
+            and isinstance(rule.get("category_id"), str) and rule["category_id"]
+        ):
+            values = custom.setdefault(normalize_folder_component(rule["name"]), [])
+            if rule["category_id"] not in values:
+                values.append(rule["category_id"])
     suggestions = []
     seen = set()
     for component in components:
-        category = _SEMANTIC_FOLDER_CATEGORIES.get(normalize_folder_component(component))
-        if category and category not in seen:
-            seen.add(category)
-            suggestions.append({
-                "category_id": "builtin:" + category,
-                "confidence": "medium",
-                "evidence": f"Exact folder label: {component}",
-            })
+        normalized = normalize_folder_component(component)
+        categories = []
+        if normalized in _SEMANTIC_FOLDER_CATEGORIES:
+            categories.append(("builtin:" + _SEMANTIC_FOLDER_CATEGORIES[normalized], "medium"))
+        categories.extend((category_id, "high") for category_id in custom.get(normalized, ()))
+        for category, confidence in categories:
+            if category not in seen:
+                seen.add(category)
+                suggestions.append({
+                    "category_id": category,
+                    "confidence": confidence,
+                    "evidence": f"Exact folder label: {component}",
+                    "folder_component": component,
+                })
+    character_indexes = [
+        index for index, component in enumerate(components)
+        if _SEMANTIC_FOLDER_CATEGORIES.get(normalize_folder_component(component), "")
+        .startswith("character")
+    ]
+    if character_indexes:
+        candidate_index = character_indexes[-1] + 1
+        if candidate_index < len(components):
+            candidate = components[candidate_index].strip()
+            normalized = normalize_folder_component(candidate)
+            if (
+                candidate and len(candidate) <= 120
+                and normalized not in _SEMANTIC_FOLDER_CATEGORIES
+                and not any(char in "/\\\x00" for char in candidate)
+                and suggestions
+            ):
+                suggestions[-1]["entity_name"] = candidate
     return suggestions
 
 

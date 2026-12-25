@@ -23,7 +23,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-from game_identity import suggest_semantic_folder_categories
+from game_identity import normalize_folder_component, suggest_semantic_folder_categories
 
 
 def _cancellable_fingerprint_search(function: Any) -> Any:
@@ -61,7 +61,7 @@ def _cancellable_fingerprint_search(function: Any) -> Any:
     return search
 
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 MANIFEST_VERSION = 1
 FINGERPRINT_SEARCH_CACHE_MAX_BYTES = 512 * 1024 * 1024
 HASH_FIELDS = (
@@ -1128,6 +1128,9 @@ class SQLiteCatalog:
         if version == 12:
             self._migrate_v12_to_v13()
             version = 13
+        if version == 13:
+            self._migrate_v13_to_v14()
+            version = 14
         if version == SCHEMA_VERSION:
             self._validate_schema()
             self.fts5_available = self._enable_fts and self._has_fts()
@@ -1254,6 +1257,7 @@ class SQLiteCatalog:
         self._migrate_v10_to_v11()
         self._migrate_v11_to_v12()
         self._migrate_v12_to_v13()
+        self._migrate_v13_to_v14()
         self.fts5_available = self._create_fts() if self._enable_fts else False
 
     def _migrate_v1_to_v2(self) -> None:
@@ -1741,6 +1745,33 @@ class SQLiteCatalog:
                 "Could not migrate SQLite catalog schema version 12 to 13."
             ) from error
 
+    def _migrate_v13_to_v14(self) -> None:
+        try:
+            self._validate_schema(schema_version=13)
+            with self.transaction() as connection:
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS semantic_folder_rejections(
+                           texture_id TEXT NOT NULL REFERENCES textures(id) ON DELETE CASCADE,
+                           version_id TEXT NOT NULL
+                             REFERENCES texture_file_versions(id) ON DELETE CASCADE,
+                           category_id TEXT NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
+                           folder_component TEXT NOT NULL,
+                           path_key TEXT NOT NULL,
+                           PRIMARY KEY(
+                               texture_id,version_id,category_id,folder_component,path_key
+                           )
+                       )"""
+                )
+                connection.execute(
+                    """CREATE INDEX IF NOT EXISTS semantic_folder_rejections_version_idx
+                       ON semantic_folder_rejections(version_id,category_id)"""
+                )
+                connection.execute("PRAGMA user_version=14")
+        except sqlite3.Error as error:
+            raise ValueError(
+                "Could not migrate SQLite catalog schema version 13 to 14."
+            ) from error
+
     def _set_catalog_identity(self, identity: str) -> None:
         if not isinstance(identity, str) or not re.fullmatch(
             r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-"
@@ -2066,6 +2097,10 @@ class SQLiteCatalog:
                     "fingerprint_id", "band_number", "band_value",
                 },
             })
+        if schema_version >= 14:
+            expected["semantic_folder_rejections"] = {
+                "texture_id", "version_id", "category_id", "folder_component", "path_key",
+            }
         for table, columns in expected.items():
             rows = self.connection.execute(f"PRAGMA table_info({table})").fetchall()
             actual = {row["name"] for row in rows}
@@ -3634,7 +3669,7 @@ class SQLiteCatalog:
 
     def semantic_folder_suggestions_page(
         self, root: str | Path, *, cursor: tuple[str, str] | None = None,
-        limit: int = 100,
+        limit: int = 100, rules: Iterable[dict[str, str]] = (),
     ) -> tuple[list[dict[str, str]], tuple[str, str] | None]:
         """Review at most one page of local versions under a root.
 
@@ -3647,8 +3682,9 @@ class SQLiteCatalog:
         prefix = _path_key(root_path).rstrip("/") + "/"
         after = cursor or ("", "")
         rows = list(self.connection.execute(
-            """SELECT v.id,v.texture_id,v.local_path,v.local_path_key
+            """SELECT v.id,v.texture_id,v.local_path,v.local_path_key,t.game_id
                FROM texture_file_versions v
+               JOIN textures t ON t.id=v.texture_id
                WHERE v.local_path_key>=? AND v.local_path_key<?
                  AND (v.local_path_key>? OR (v.local_path_key=? AND v.id>?))
                ORDER BY v.local_path_key,v.id LIMIT ?""",
@@ -3658,12 +3694,23 @@ class SQLiteCatalog:
         rows = rows[:limit]
         root_parts = [part for part in root_path.split("/") if part]
         suggestions = []
+        semantic_rules = list(rules)
         for row in rows:
             parts = [part for part in posixpath.normpath(
                 row["local_path"].replace("\\", "/")
             ).split("/") if part]
             components = ([root_parts[-1]] if root_parts else []) + parts[len(root_parts):-1]
-            for suggestion in suggest_semantic_folder_categories(components):
+            for suggestion in suggest_semantic_folder_categories(components, semantic_rules):
+                if self.connection.execute(
+                    """SELECT 1 FROM semantic_folder_rejections
+                       WHERE texture_id=? AND version_id=? AND category_id=?
+                         AND folder_component=? AND path_key=?""",
+                    (
+                        row["texture_id"], row["id"], suggestion["category_id"],
+                        suggestion["folder_component"], row["local_path_key"],
+                    ),
+                ).fetchone():
+                    continue
                 if not self.connection.execute(
                     """SELECT 1 FROM categories WHERE id=? AND NOT EXISTS
                        (SELECT 1 FROM texture_categories WHERE texture_id=? AND category_id=?)""",
@@ -3675,6 +3722,8 @@ class SQLiteCatalog:
                     "version_id": row["id"], "path_key": row["local_path_key"],
                     "file_name": parts[-1] if parts else "",
                     "relative_folder": "/".join(parts[len(root_parts):-1]) or ".",
+                    "local_path": row["local_path"],
+                    "game_id": row["game_id"],
                 })
         next_cursor = (rows[-1]["local_path_key"], rows[-1]["id"]) if more else None
         return suggestions, next_cursor
@@ -3699,6 +3748,15 @@ class SQLiteCatalog:
                     "SELECT 1 FROM categories WHERE id=?", (category_id,)
                 ).fetchone():
                     raise ValueError("A selected category no longer exists.")
+                connection.execute(
+                    """DELETE FROM semantic_folder_rejections
+                       WHERE texture_id=? AND version_id=? AND category_id=?
+                         AND folder_component=? AND path_key=?""",
+                    (
+                        texture_id, item["version_id"], category_id,
+                        item["folder_component"], item["path_key"],
+                    ),
+                )
             count = 0
             for texture_id, category_id in categories:
                 count += connection.execute(
@@ -3708,6 +3766,47 @@ class SQLiteCatalog:
                     (texture_id, category_id),
                 ).rowcount
         return count
+
+    def reject_semantic_folder_suggestions(
+        self, suggestions: Iterable[dict[str, str]],
+    ) -> int:
+        """Persist rejection for only the selected evidence on its current version."""
+        selected = list(suggestions)
+        if len(selected) > 5000:
+            raise ValueError("Select at most 5,000 folder suggestions at a time.")
+        rejected = 0
+        with self.transaction() as connection:
+            for item in selected:
+                texture_id = str(item["texture_id"])
+                version_id = str(item["version_id"])
+                category_id = str(item["category_id"])
+                component = str(item["folder_component"])
+                path_key = str(item["path_key"])
+                version = connection.execute(
+                    """SELECT local_path_key,local_path FROM texture_file_versions
+                       WHERE id=? AND texture_id=?""",
+                    (version_id, texture_id),
+                ).fetchone()
+                if version is None or version["local_path_key"] != path_key:
+                    raise ValueError("A selected local version changed; refresh the review.")
+                if not connection.execute(
+                    "SELECT 1 FROM categories WHERE id=?", (category_id,)
+                ).fetchone():
+                    raise ValueError("A selected category no longer exists.")
+                directories = [
+                    part for part in posixpath.normpath(
+                        version["local_path"].replace("\\", "/")
+                    ).split("/") if part
+                ][:-1]
+                if component not in directories:
+                    raise ValueError("A selected folder label changed; refresh the review.")
+                rejected += connection.execute(
+                    """INSERT OR IGNORE INTO semantic_folder_rejections(
+                           texture_id,version_id,category_id,folder_component,path_key
+                       ) VALUES(?,?,?,?,?)""",
+                    (texture_id, version_id, category_id, component, path_key),
+                ).rowcount
+        return rejected
 
     def apply_organization_associations(self, files: Iterable[Any], mode: str) -> int:
         """Register copies or move only the local version associations being organized."""
@@ -5677,6 +5776,7 @@ class SQLiteCatalog:
         description: str = "",
         aliases: Iterable[str] = (),
         game_identity: tuple[str, str] | None = None,
+        game_id: str | None = None,
         confirmation_status: str = "unverified",
         contributor_id: str | None = None,
         metadata: dict[str, Any] | None = None,
@@ -5692,6 +5792,12 @@ class SQLiteCatalog:
         alias_values = list(dict.fromkeys(
             str(alias).strip() for alias in aliases if str(alias).strip()
         ))
+        if game_id is not None and game_identity is not None:
+            raise ValueError("Choose one exact game release for an entity.")
+        if game_id is not None and not self.connection.execute(
+            "SELECT 1 FROM games WHERE id=?", (game_id,)
+        ).fetchone():
+            raise ValueError("The selected game release is no longer in this catalog.")
         type_row = self.connection.execute(
             "SELECT id FROM entity_types WHERE name=? COLLATE NOCASE", (clean_type,)
         ).fetchone()
@@ -5709,6 +5815,8 @@ class SQLiteCatalog:
             ]
             if not game_ids:
                 raise ValueError("The selected game is no longer in this catalog.")
+        elif game_id is not None:
+            game_ids = [game_id]
         if contributor_id and not self.connection.execute(
             "SELECT 1 FROM contributors WHERE id=?", (contributor_id,)
         ).fetchone():
@@ -6419,6 +6527,7 @@ class SQLiteCatalog:
         self, texture_id: str, entity_id: str, *, role: str = "Unspecified",
         usage_context: str = "", confirmation_status: str = "unverified",
         metadata: dict[str, Any] | None = None, contributor_id: str | None = None,
+        preserve_existing: bool = False,
     ) -> str:
         if confirmation_status not in ("confirmed", "suggested", "unverified"):
             raise ValueError("Invalid association confirmation status.")
@@ -6454,7 +6563,12 @@ class SQLiteCatalog:
             raise ValueError("Register the contributor before creating an association.")
         association_id = uuid.uuid4().hex
         with self.transaction() as connection:
-            connection.execute(
+            insert = (
+                """INSERT OR IGNORE INTO texture_entity_associations(
+                       id,texture_id,entity_id,role_id,usage_context,
+                       confirmation_status,metadata_json,contributor_id
+                   ) VALUES(?,?,?,?,?,?,?,?)"""
+                if preserve_existing else
                 """INSERT INTO texture_entity_associations(
                        id,texture_id,entity_id,role_id,usage_context,
                        confirmation_status,metadata_json,contributor_id
@@ -6463,13 +6577,13 @@ class SQLiteCatalog:
                      confirmation_status=excluded.confirmation_status,
                      metadata_json=excluded.metadata_json,
                      contributor_id=COALESCE(excluded.contributor_id,
-                                              texture_entity_associations.contributor_id)""",
-                (
-                    association_id, texture_id, entity_id, role_id,
-                    str(usage_context).strip(), confirmation_status,
-                    _json(_portable(metadata or {})), contributor_id,
-                ),
+                                              texture_entity_associations.contributor_id)"""
             )
+            connection.execute(insert, (
+                association_id, texture_id, entity_id, role_id,
+                str(usage_context).strip(), confirmation_status,
+                _json(_portable(metadata or {})), contributor_id,
+            ))
             existing = connection.execute(
                 """SELECT id FROM texture_entity_associations
                    WHERE texture_id=? AND entity_id=? AND role_id=? AND usage_context=?""",

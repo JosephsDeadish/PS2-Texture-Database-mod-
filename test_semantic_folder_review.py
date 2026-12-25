@@ -1,16 +1,22 @@
 import json
+import queue
+import threading
 import tempfile
-import tkinter as tk
 import unittest
 from pathlib import Path
-from tkinter import ttk
 from unittest.mock import patch
 
 from PIL import Image
 
+try:
+    import tkinter as tk
+    from tkinter import ttk
+except ModuleNotFoundError:
+    tk = ttk = None
+
 import app
 from app import TextureCatalog, TextureDatabaseApp
-from database import SQLiteCatalog
+from database import SCHEMA_VERSION, SQLiteCatalog, _path_key
 from game_identity import suggest_semantic_folder_categories
 
 
@@ -41,6 +47,19 @@ class SemanticFolderReviewTests(unittest.TestCase):
              "builtin:location.rooms", "builtin:objects"],
         )
         self.assertTrue(all(s["confidence"] == "medium" for s in suggestions))
+        custom = suggest_semantic_folder_categories(
+            ["Characters"],
+            [
+                {"name": "characters", "category_id": "custom:people"},
+                {"name": "Characters", "category_id": "custom:cast"},
+            ],
+        )
+        self.assertEqual(
+            [item["category_id"] for item in custom],
+            ["builtin:characters", "custom:people", "custom:cast"],
+        )
+        self.assertEqual(custom[0]["confidence"], "medium")
+        self.assertTrue(all(item["confidence"] == "high" for item in custom[1:]))
 
     def test_scan_review_accept_additive_and_portable(self):
         texture_id = self.scan("Characters/NPC/one.png", "red")
@@ -88,6 +107,205 @@ class SemanticFolderReviewTests(unittest.TestCase):
         self.assertEqual([s["texture_id"] for s in page], [second])
         self.assertIsNone(cursor)
 
+    def test_rejection_persists_per_version_and_texture(self):
+        first = self.scan("characters/a.png", "red")
+        second = self.scan("characters/b.png", "blue")
+        page, _ = self.catalog.semantic_folder_suggestions_page(self.root)
+        first_suggestion = next(
+            item for item in page
+            if item["texture_id"] == first and item["category_id"] == "builtin:characters"
+        )
+        self.assertEqual(self.catalog.reject_semantic_folder_suggestions([first_suggestion]), 1)
+        page, _ = self.catalog.semantic_folder_suggestions_page(self.root)
+        self.assertNotIn(
+            (first, "builtin:characters"),
+            {(item["texture_id"], item["category_id"]) for item in page},
+        )
+        self.assertIn(second, {item["texture_id"] for item in page})
+        # A new version/evidence item under the same label is unaffected.
+        third = self.scan("characters/c.png", "green")
+        page, _ = self.catalog.semantic_folder_suggestions_page(self.root)
+        self.assertIn(third, {item["texture_id"] for item in page})
+
+    def test_rejection_persists_across_catalog_reopen_and_is_undoable(self):
+        filename = Path(self.directory.name) / "semantic.sqlite"
+        persistent = SQLiteCatalog(filename)
+        self.addCleanup(persistent.close)
+        texture_id = self.scan_with_catalog(persistent, "characters/a.png", "red")
+        page, _ = persistent.semantic_folder_suggestions_page(self.root)
+        selected = next(item for item in page if item["category_id"] == "builtin:characters")
+        token = persistent.create_catalog_undo_capture()
+        self.assertEqual(persistent.reject_semantic_folder_suggestions([selected]), 1)
+        persistent.finalize_catalog_undo_capture(token)
+        page, _ = persistent.semantic_folder_suggestions_page(self.root)
+        self.assertNotIn(
+            (texture_id, "builtin:characters"),
+            {(item["texture_id"], item["category_id"]) for item in page},
+        )
+        manifest = Path(self.directory.name) / "portable.json"
+        persistent.export_manifest(manifest)
+        portable = manifest.read_text(encoding="utf-8")
+        self.assertNotIn(str(self.root), portable)
+        self.assertNotIn("semantic_folder_rejections", portable)
+        self.assertEqual(persistent.apply_catalog_undo_capture(token, undo=True), 1)
+        page, _ = persistent.semantic_folder_suggestions_page(self.root)
+        self.assertIn(
+            (texture_id, "builtin:characters"),
+            {(item["texture_id"], item["category_id"]) for item in page},
+        )
+        self.assertEqual(persistent.apply_catalog_undo_capture(token, undo=False), 1)
+        persistent.close()
+        reopened = SQLiteCatalog(filename)
+        self.addCleanup(reopened.close)
+        page, _ = reopened.semantic_folder_suggestions_page(self.root)
+        self.assertNotIn(
+            (texture_id, "builtin:characters"),
+            {(item["texture_id"], item["category_id"]) for item in page},
+        )
+
+    def scan_with_catalog(self, catalog, relative, color):
+        previous = self.catalog
+        self.catalog = catalog
+        try:
+            return self.scan(relative, color)
+        finally:
+            self.catalog = previous
+
+    def test_deep_folder_hierarchy_and_entity_hint(self):
+        texture_id = self.scan(
+            "World/Region/Valley/Characters/NPC/Ada/Outfits/Winter/coat.png", "red",
+        )
+        page, _ = self.catalog.semantic_folder_suggestions_page(self.root)
+        selected = [item for item in page if item["texture_id"] == texture_id]
+        self.assertEqual(
+            {item["category_id"] for item in selected},
+            {
+                "builtin:location.worlds", "builtin:location.regions",
+                "builtin:characters", "builtin:character.npc",
+            },
+        )
+        entity_suggestion = next(item for item in selected if item.get("entity_name"))
+        self.assertEqual(entity_suggestion["entity_name"], "Ada")
+
+    def test_large_review_uses_bounded_keyset_pages(self):
+        texture_id = self.scan("Characters/first.png", "red")
+        rows = []
+        for index in range(1000):
+            path = str(self.root / "Characters" / f"synthetic-{index:04}.png")
+            rows.append((
+                f"synthetic-version-{index:04}", texture_id, path, _path_key(path),
+                f"synthetic-hash-{index:04}",
+            ))
+        with self.catalog.transaction() as connection:
+            connection.executemany(
+                """INSERT INTO texture_file_versions(
+                       id,texture_id,local_path,local_path_key,file_sha256
+                   ) VALUES(?,?,?,?,?)""",
+                rows,
+            )
+        cursor = None
+        total = 0
+        page_sizes = []
+        while True:
+            page, cursor = self.catalog.semantic_folder_suggestions_page(
+                self.root, cursor=cursor, limit=100,
+            )
+            page_sizes.append(len(page))
+            total += len(page)
+            self.assertLessEqual(len(page), 100)
+            if cursor is None:
+                break
+        self.assertEqual(total, 1001)
+        self.assertEqual(max(page_sizes), 100)
+        self.assertGreaterEqual(len(page_sizes), 11)
+
+    def test_custom_semantic_rules_add_multiple_categories(self):
+        self.scan("Characters/NPC/a.png", "red")
+        custom_one = self.catalog.add_category("Custom people")
+        custom_two = self.catalog.add_category("Custom cast")
+        page, _ = self.catalog.semantic_folder_suggestions_page(
+            self.root,
+            rules=[
+                {"name": "Characters", "category_id": custom_one},
+                {"name": "characters", "category_id": custom_two},
+            ],
+        )
+        ids = {item["category_id"] for item in page}
+        self.assertIn("builtin:characters", ids)
+        self.assertIn(custom_one, ids)
+        self.assertIn(custom_two, ids)
+
+    def test_entity_suggestion_creation_keeps_exact_release_and_confirmed_link(self):
+        texture_id = self.scan("Characters/Ada/a.png", "red")
+        game_id = self.catalog._record_by_id(texture_id)["game_id"]
+        entity_id = self.catalog.create_entity(
+            "Ada", game_id=game_id, confirmation_status="suggested",
+        )
+        association_id = self.catalog.associate_texture(
+            texture_id, entity_id, confirmation_status="confirmed",
+        )
+        self.catalog.associate_texture(
+            texture_id, entity_id, confirmation_status="suggested",
+            preserve_existing=True,
+        )
+        association = self.catalog.connection.execute(
+            "SELECT confirmation_status FROM texture_entity_associations WHERE id=?",
+            (association_id,),
+        ).fetchone()
+        self.assertEqual(association["confirmation_status"], "confirmed")
+
+    def test_existing_entity_search_is_scoped_to_exact_game_release(self):
+        first = self.scan("Characters/Ada/a.png", "red")
+        second_path = self.root / "other" / "Characters" / "Ada" / "b.png"
+        second_path.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (2, 2), "blue").save(second_path)
+        second_entry = TextureCatalog.scan_path_entry(
+            second_path, self.root, "SLES-54321",
+        )
+        second = self.catalog.integrate_scanned_records([second_entry]).decisions[0].texture_id
+        first_game = self.catalog._record_by_id(first)["game_id"]
+        second_game = self.catalog._record_by_id(second)["game_id"]
+        first_entity = self.catalog.create_entity(
+            "Ada", game_id=first_game, confirmation_status="confirmed",
+        )
+        second_entity = self.catalog.create_entity(
+            "Ada", game_id=second_game, confirmation_status="confirmed",
+        )
+        matches, total = self.catalog.search_entities("Ada", release_id=first_game, limit=100)
+        self.assertEqual(total, 1)
+        self.assertEqual([item["id"] for item in matches], [first_entity])
+        self.assertNotIn(second_entity, {item["id"] for item in matches})
+
+    def test_schema_v13_migration_adds_rejection_state(self):
+        filename = Path(self.directory.name) / "schema-v13.sqlite"
+        catalog = SQLiteCatalog(filename)
+        catalog.connection.execute("DROP TABLE semantic_folder_rejections")
+        catalog.connection.execute("PRAGMA user_version=13")
+        catalog.close()
+        migrated = SQLiteCatalog(filename)
+        self.addCleanup(migrated.close)
+        self.assertEqual(
+            migrated.connection.execute("PRAGMA user_version").fetchone()[0],
+            SCHEMA_VERSION,
+        )
+        self.assertTrue(migrated.connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='semantic_folder_rejections'"
+        ).fetchone())
+
+    def test_workspace_semantic_rules_round_trip_without_paths(self):
+        path = Path(self.directory.name) / "workspace-preferences.json"
+        with patch("app._workspace_preferences_path", return_value=path):
+            app._write_workspace_preferences({
+                "semantic_folder_rules": [
+                    {"name": "Characters", "category_id": "custom:one"},
+                    {"name": "characters", "category_id": "custom:two"},
+                ],
+            })
+            preferences = app._read_workspace_preferences()
+        self.assertEqual(len(preferences["semantic_folder_rules"]), 2)
+        self.assertNotIn(str(self.root), path.read_text(encoding="utf-8"))
+
     def test_empty_page_and_root_boundary(self):
         self.scan("aaa/a.png", "red")
         target = self.scan("characters/b.png", "blue")
@@ -116,6 +334,7 @@ class SemanticFolderReviewTests(unittest.TestCase):
             "SELECT COUNT(*) FROM texture_categories"
         ).fetchone()[0], 0)
 
+    @unittest.skipIf(tk is None, "Tk is unavailable")
     def test_review_dialog_bulk_edit_reject_and_accept(self):
         texture_id = self.scan("characters/npc/a.png", "red")
         try:
@@ -129,6 +348,23 @@ class SemanticFolderReviewTests(unittest.TestCase):
         window._active_sqlite_catalog = lambda: self.catalog
         window._confirm_detail_draft = lambda: True
         window.refresh = lambda: None
+        window._semantic_folder_rules = []
+        window._thumbnail_generations = {}
+        window._thumbnail_pending = {}
+        window._semantic_review_preview_targets = {}
+        window._thumbnail_tasks = queue.Queue()
+        window._thumbnail_results = queue.Queue()
+        window._thumbnail_threads = []
+        window._thumbnail_stop = threading.Event()
+        window._thumbnail_cache = {}
+        window._ensure_thumbnail_workers = lambda: None
+        catalog_capture_tokens = []
+        window._push_sqlite_catalog_capture = (
+            lambda _label, token: (
+                catalog_capture_tokens.append(token),
+                self.catalog.finalize_catalog_undo_capture(token),
+            )[1]
+        )
         window._push_sqlite_documentation_delta = (
             lambda token: self.catalog.finalize_documentation_undo_capture(token)
         )
@@ -145,6 +381,10 @@ class SemanticFolderReviewTests(unittest.TestCase):
         self.assertEqual(tree.item(children[0], "values")[1], "characters/npc")
         tree.selection_set(children[0])
         buttons["Reject selected"].invoke()
+        self.assertEqual(len(tree.get_children()), 1)
+        self.catalog.apply_catalog_undo_capture(catalog_capture_tokens[-1], undo=True)
+        buttons["Refresh from start"].invoke()
+        self.assertEqual(len(tree.get_children()), 2)
         tree.selection_set(tree.get_children())
         combo = next(child for child in controls.winfo_children() if isinstance(child, ttk.Combobox))
         combo.set(next(value for value in combo["values"] if "builtin:effects" in value))
@@ -155,8 +395,15 @@ class SemanticFolderReviewTests(unittest.TestCase):
             (texture_id,),
         ).fetchall()
         self.assertEqual([tuple(row) for row in categories], [("builtin:effects", "confirmed")])
+        accepted_token = catalog_capture_tokens[-1]
+        self.catalog.apply_catalog_undo_capture(accepted_token, undo=True)
+        self.assertEqual(self.catalog.connection.execute(
+            "SELECT COUNT(*) FROM texture_categories WHERE texture_id=?", (texture_id,)
+        ).fetchone()[0], 0)
+        self.catalog.apply_catalog_undo_capture(accepted_token, undo=False)
         dialog.destroy()
 
+    @unittest.skipIf(tk is None, "Tk is unavailable")
     def test_local_versions_opens_review_window(self):
         texture_id = self.scan("characters/a.png", "red")
         try:

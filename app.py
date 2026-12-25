@@ -77,6 +77,7 @@ except ModuleNotFoundError as error:
     tk = ttk = filedialog = messagebox = simpledialog = None
 
 if tk is not None:
+    from conflict_review import ConflictReviewWindow
     from texture_inspector import (
         AtlasAnnotationWindow, FileVersionReviewWindow, TextureInspectorWindow,
     )
@@ -626,6 +627,27 @@ def _read_workspace_preferences() -> dict[str, Any]:
             seen.add(normalized)
             rules.append({"name": name.strip(), "source_kind": source_kind})
         preferences["folder_classification_rules"] = rules
+    raw_semantic_rules = payload.get("semantic_folder_rules")
+    if isinstance(raw_semantic_rules, list):
+        rules = []
+        seen = set()
+        for rule in raw_semantic_rules[:100]:
+            if not isinstance(rule, dict):
+                continue
+            name, category_id = rule.get("name"), rule.get("category_id")
+            if (
+                not isinstance(name, str) or not name.strip() or len(name) > 120
+                or any(char in name for char in "/\\\x00")
+                or not isinstance(category_id, str) or not category_id
+                or len(category_id) > 128 or "\x00" in category_id
+            ):
+                continue
+            normalized = normalize_folder_component(name)
+            if not normalized or (normalized, category_id) in seen:
+                continue
+            seen.add((normalized, category_id))
+            rules.append({"name": name.strip(), "category_id": category_id})
+        preferences["semantic_folder_rules"] = rules
     return preferences
 
 
@@ -1575,10 +1597,11 @@ class TextureDatabaseApp:
 
     @catalog.setter
     def catalog(self, value: TextureCatalog) -> None:
-        self._catalog = value
         if hasattr(self, "sqlite_catalog"):
+            self._close_conflict_review_workspaces()
             self._cancel_sqlite_query()
             self._sqlite_compat_override = True
+        self._catalog = value
 
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
@@ -1586,6 +1609,9 @@ class TextureDatabaseApp:
         self._workspace_preferences = _read_workspace_preferences()
         self._folder_classification_rules = list(
             self._workspace_preferences.get("folder_classification_rules", ())
+        )
+        self._semantic_folder_rules = list(
+            self._workspace_preferences.get("semantic_folder_rules", ())
         )
         self._recent_games = self._workspace_preferences.get("recent_games", [])
         saved_favorites = self._workspace_preferences.get("favorite_games", [])
@@ -1707,6 +1733,7 @@ class TextureDatabaseApp:
             "main": 0, "entity": 0, "coverage": 0,
             "main-detail": 0, "entity-detail": 0,
         }
+        self._semantic_review_preview_targets: dict[str, dict[str, Any]] = {}
         self._thumbnail_tasks: queue.Queue[tuple[Any, ...] | None] = queue.Queue(
             maxsize=MAX_GALLERY_ITEMS * 2
         )
@@ -1778,6 +1805,7 @@ class TextureDatabaseApp:
         self._coverage_queries: list[dict[str, Any]] = []
         self._coverage_exports: list[dict[str, Any]] = []
         self._sqlite_background_tasks: list[dict[str, Any]] = []
+        self._conflict_review_workspaces: set[Any] = set()
         self._organization_states: list[dict[str, Any]] = []
         self._integrity_task: dict[str, Any] | None = None
         self._recovery_roots_path = _title_mapping_config_path().with_name(
@@ -1842,6 +1870,34 @@ class TextureDatabaseApp:
         if getattr(self, "_sqlite_compat_override", False):
             return None
         return getattr(self, "sqlite_catalog", None)
+
+    def _close_conflict_review_workspaces(self) -> None:
+        workspaces = getattr(self, "_conflict_review_workspaces", set())
+        for workspace in tuple(workspaces):
+            workspace.on_catalog_changed()
+        workspaces.clear()
+
+    def _open_conflict_review_workspace(self) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            messagebox.showinfo(
+                "Local conflict review", "Open a SQLite catalog first.", parent=self.root,
+            )
+            return
+        if not self._confirm_detail_draft():
+            return
+        workspace = ConflictReviewWindow(
+            self.root, database, on_change=self._push_sqlite_catalog_capture,
+            background_tasks=self._sqlite_background_tasks,
+        )
+        workspaces = self._conflict_review_workspaces
+        workspaces.add(workspace)
+
+        def forget_closed_workspace(event: Any) -> None:
+            if event.widget is workspace.window:
+                workspaces.discard(workspace)
+
+        workspace.window.bind("<Destroy>", forget_closed_workspace, add="+")
 
     def _cancel_sqlite_query(self, *, discard_pending: bool = True) -> None:
         self._sqlite_query_generation = getattr(self, "_sqlite_query_generation", 0) + 1
@@ -2209,6 +2265,7 @@ class TextureDatabaseApp:
         if getattr(self, "_working_database_shutdown", False):
             return
         self._working_database_shutdown = True
+        self._close_conflict_review_workspaces()
         self._sqlite_query_shutting_down = True
         self._cancel_sqlite_query()
         if self._sqlite_query_poll_after is not None:
@@ -2420,6 +2477,38 @@ class TextureDatabaseApp:
             if generation != self._thumbnail_generations.get(context):
                 continue
             self._thumbnail_pending[context].discard(texture_id)
+            if context.startswith("semantic-review-"):
+                target = self._semantic_review_preview_targets.get(context)
+                if (
+                    target is None
+                    or not target["dialog"].winfo_exists()
+                    or self._active_sqlite_catalog() is not target["database"]
+                ):
+                    continue
+                label = target["label"]
+                if error:
+                    label.configure(text=error, image="")
+                    target["image"] = None
+                    continue
+                image = self._thumbnail_cache.get(cache_key)
+                if image is None:
+                    try:
+                        image = tk.PhotoImage(data=encoded)
+                    except (OSError, tk.TclError):
+                        label.configure(text="Preview could not be decoded.", image="")
+                        target["image"] = None
+                        continue
+                    self._thumbnail_cache[cache_key] = image
+                    while len(self._thumbnail_cache) > MAX_THUMBNAIL_CACHE:
+                        self._thumbnail_cache.popitem(last=False)
+                else:
+                    self._thumbnail_cache.move_to_end(cache_key)
+                label.configure(
+                    text=f"{metadata['width']} × {metadata['height']} · local preview",
+                    image=image, compound="left",
+                )
+                target["image"] = image
+                continue
             if context in ("main-detail", "entity-detail"):
                 expected_id = (
                     getattr(self, "_detail_id", None)
@@ -3169,6 +3258,7 @@ class TextureDatabaseApp:
         temporary, catalog = self._working_database_from(source)
         old_catalog = getattr(self, "sqlite_catalog", None)
         old_directory = getattr(self, "_sqlite_working_directory", None)
+        self._close_conflict_review_workspaces()
         self._cancel_sqlite_query()
         if old_catalog is not None:
             self._stop_sqlite_background_tasks(old_catalog.filename, wait=True)
@@ -3210,6 +3300,9 @@ class TextureDatabaseApp:
         file_menu.add_command(label="Remember current title mapping…", command=self.remember_title_mapping)
         file_menu.add_command(label="Forget saved title mapping…", command=self.forget_title_mapping)
         file_menu.add_command(label="Compare database…", command=self.compare_database)
+        file_menu.add_command(
+            label="Review local file conflicts…", command=self._open_conflict_review_workspace,
+        )
         file_menu.add_command(
             label="Export portable contribution…", command=self.export_contribution
         )
@@ -3523,6 +3616,10 @@ class TextureDatabaseApp:
         ttk.Button(
             self._texture_actions_options, text="Review folder categories…",
             command=self._review_semantic_folder_categories,
+        ).pack(side="left", padx=(2, 2))
+        ttk.Button(
+            self._texture_actions_options, text="Review file conflicts…",
+            command=self._open_conflict_review_workspace,
         ).pack(side="left", padx=(2, 2))
 
         searchbar = ttk.Frame(self.root, padding=(10, 4))
@@ -4889,6 +4986,9 @@ class TextureDatabaseApp:
                 "folder_classification_rules": list(
                     getattr(self, "_folder_classification_rules", ())
                 ),
+                "semantic_folder_rules": list(
+                    getattr(self, "_semantic_folder_rules", ())
+                ),
             }
             _write_workspace_preferences(preferences)
             self._workspace_preferences = preferences
@@ -4916,18 +5016,37 @@ class TextureDatabaseApp:
             frame, wraplength=800,
             text=("Review local versions under the selected folder. Exact nested "
                   "folder labels are hints, not proof. Only accepted selections are confirmed; "
-                  "existing categories are never changed. Rejections last until refresh."),
+                  "existing categories are never changed. Rejections apply only to the selected "
+                  "file version and its current folder evidence."),
         ).pack(fill="x")
-        columns = ("file", "folder", "category", "confidence", "evidence")
+        columns = ("file", "folder", "category", "confidence", "entity", "evidence")
         table = ttk.Treeview(frame, columns=columns, show="headings", selectmode="extended")
         for column, title, width in (
             ("file", "File", 180), ("folder", "Relative folder (local)", 200),
             ("category", "Category", 180),
-            ("confidence", "Confidence", 90), ("evidence", "Evidence", 280),
+            ("confidence", "Confidence", 90), ("entity", "Entity suggestion", 150),
+            ("evidence", "Evidence", 280),
         ):
             table.heading(column, text=title)
             table.column(column, width=width)
         table.pack(fill="both", expand=True, pady=8)
+        preview = ttk.Label(frame, text="Select a suggestion to preview its local image.")
+        preview.pack(fill="x", pady=(0, 8))
+        preview_context = f"semantic-review-{id(dialog)}"
+        self._thumbnail_generations.setdefault(preview_context, 0)
+        self._thumbnail_pending.setdefault(preview_context, set())
+        self._semantic_review_preview_targets[preview_context] = {
+            "dialog": dialog, "label": preview, "database": database, "image": None,
+        }
+
+        def cleanup_preview(event: Any) -> None:
+            if event.widget is not dialog:
+                return
+            self._thumbnail_generations[preview_context] += 1
+            self._thumbnail_pending.pop(preview_context, None)
+            self._semantic_review_preview_targets.pop(preview_context, None)
+
+        dialog.bind("<Destroy>", cleanup_preview, add="+")
         category_rows = database.categories()
         labels = {
             f"{item['name']} ({item['id']})": item["id"] for item in category_rows
@@ -4940,17 +5059,28 @@ class TextureDatabaseApp:
             controls, textvariable=selected_category, values=list(labels),
             state="readonly", width=42,
         ).pack(side="left")
-        rows: dict[str, dict[str, str]] = {}
+        rows: dict[str, dict[str, Any]] = {}
         cursor: tuple[str, str] | None = None
         next_cursor: tuple[str, str] | None = None
         status = tk.StringVar()
+
+        def database_is_current() -> bool:
+            if self._active_sqlite_catalog() is database:
+                return True
+            status.set("The active catalog changed. Close this review and reopen it.")
+            return False
 
         def load_page() -> None:
             nonlocal next_cursor
             table.delete(*table.get_children())
             rows.clear()
+            if not database_is_current():
+                return
             try:
-                page, next_cursor = database.semantic_folder_suggestions_page(root, cursor=cursor)
+                page, next_cursor = database.semantic_folder_suggestions_page(
+                    root, cursor=cursor,
+                    rules=getattr(self, "_semantic_folder_rules", ()),
+                )
             except (ValueError, sqlite3.Error) as error:
                 messagebox.showerror("Folder review failed", str(error), parent=dialog)
                 return
@@ -4960,12 +5090,42 @@ class TextureDatabaseApp:
                 table.insert("", "end", iid=iid, values=(
                     item["file_name"], item["relative_folder"],
                     names.get(item["category_id"], item["category_id"]),
-                    item["confidence"], item["evidence"],
+                    item["confidence"], item.get("entity_name", ""), item["evidence"],
                 ))
             next_button.configure(state="normal" if next_cursor else "disabled")
             status.set(f"{len(page)} suggestions in this page of up to 100 local versions.")
 
+        def show_preview(_event: Any = None) -> None:
+            self._thumbnail_generations[preview_context] += 1
+            generation = self._thumbnail_generations[preview_context]
+            selected = table.selection()
+            if not selected:
+                preview.configure(text="Select a suggestion to preview its local image.", image="")
+                self._semantic_review_preview_targets[preview_context]["image"] = None
+                return
+            if not database_is_current():
+                preview.configure(text="The active catalog changed; preview cancelled.", image="")
+                return
+            item = rows.get(selected[0])
+            if item is None:
+                return
+            preview.configure(text="Loading local preview…", image="")
+            self._semantic_review_preview_targets[preview_context]["image"] = None
+            self._ensure_thumbnail_workers()
+            try:
+                self._thumbnail_tasks.put_nowait((
+                    preview_context, generation, str(item["texture_id"]),
+                    str(item["local_path"]), 240,
+                ))
+                self._thumbnail_pending[preview_context].add(str(item["texture_id"]))
+            except queue.Full:
+                preview.configure(text="Preview queue is busy; try selecting the row again.")
+
+        table.bind("<<TreeviewSelect>>", show_preview)
+
         def edit_selected() -> None:
+            if not database_is_current():
+                return
             category_id = labels.get(selected_category.get())
             if not category_id:
                 return
@@ -4974,24 +5134,308 @@ class TextureDatabaseApp:
                 table.set(iid, "category", names[category_id])
 
         def reject_selected() -> None:
-            for iid in table.selection():
-                rows.pop(iid, None)
-                table.delete(iid)
+            if not database_is_current():
+                return
+            selected = [rows[iid] for iid in table.selection() if iid in rows]
+            if not selected:
+                return
+            token = None
+            try:
+                token = database.create_catalog_undo_capture()
+                count = database.reject_semantic_folder_suggestions(selected)
+                self._push_sqlite_catalog_capture("Reject folder suggestions", token)
+            except (ValueError, KeyError, sqlite3.Error) as error:
+                if token:
+                    database.discard_catalog_undo_capture(token)
+                messagebox.showerror("Could not reject suggestions", str(error), parent=dialog)
+                return
+            self.refresh()
+            load_page()
+            status.set(f"Saved {count} rejection(s) for the selected file-version evidence.")
+
+        def save_rules() -> None:
+            if not database_is_current():
+                return
+            selected = [rows[iid] for iid in table.selection() if iid in rows]
+            additions = []
+            existing = {
+                (normalize_folder_component(rule["name"]), rule["category_id"])
+                for rule in getattr(self, "_semantic_folder_rules", ())
+            }
+            for item in selected:
+                name = str(item["folder_component"])
+                category_id = str(item["category_id"])
+                key = (normalize_folder_component(name), category_id)
+                if key not in existing:
+                    existing.add(key)
+                    additions.append({"name": name, "category_id": category_id})
+            semantic_rules = getattr(self, "_semantic_folder_rules", [])
+            if len(semantic_rules) + len(additions) > 100:
+                messagebox.showerror(
+                    "Semantic rule limit", "Remove rules in workspace preferences first.",
+                    parent=dialog,
+                )
+                return
+            semantic_rules.extend(additions)
+            self._semantic_folder_rules = semantic_rules
+            self._save_workspace_preferences()
+            self.refresh()
+            load_page()
+            status.set(f"Saved {len(additions)} reusable exact-folder category rule(s).")
+
+        def remove_rules() -> None:
+            if not database_is_current():
+                return
+            selected = [rows[iid] for iid in table.selection() if iid in rows]
+            keys = {
+                (normalize_folder_component(str(item["folder_component"])),
+                 str(item["category_id"]))
+                for item in selected
+            }
+            semantic_rules = getattr(self, "_semantic_folder_rules", [])
+            retained = [
+                rule for rule in semantic_rules
+                if (
+                    normalize_folder_component(rule["name"]),
+                    rule["category_id"],
+                ) not in keys
+            ]
+            removed = len(semantic_rules) - len(retained)
+            self._semantic_folder_rules = retained
+            if removed:
+                self._save_workspace_preferences()
+                self.refresh()
+                load_page()
+            status.set(f"Removed {removed} reusable exact-folder category rule(s).")
+
+        def create_category() -> None:
+            if not database_is_current():
+                return
+            name = simpledialog.askstring(
+                "Create category", "New category name:", parent=dialog,
+            )
+            if not name or not name.strip():
+                return
+            token = database.create_catalog_undo_capture()
+            try:
+                category_id = database.add_category(name.strip())
+                self._push_sqlite_catalog_capture("Create category", token)
+            except (ValueError, sqlite3.Error) as error:
+                database.discard_catalog_undo_capture(token)
+                messagebox.showerror("Could not create category", str(error), parent=dialog)
+                return
+            category_rows = database.categories()
+            labels.clear()
+            names.clear()
+            for item in category_rows:
+                label = f"{item['name']} ({item['id']})"
+                if label in labels:
+                    label = f"{label} [{item['id'][:6]}]"
+                labels[label] = item["id"]
+                names[item["id"]] = label
+            picker = next(
+                child for child in controls.winfo_children()
+                if isinstance(child, ttk.Combobox)
+            )
+            picker.configure(values=list(labels))
+            selected_category.set(names[category_id])
+
+        def create_entity() -> None:
+            if not database_is_current():
+                return
+            selected = [rows[iid] for iid in table.selection() if iid in rows]
+            entity_names = {
+                str(item.get("entity_name", "")).strip()
+                for item in selected if item.get("entity_name")
+            }
+            game_ids = {str(item["game_id"]) for item in selected}
+            texture_ids = list(dict.fromkeys(str(item["texture_id"]) for item in selected))
+            if not selected or len(entity_names) != 1 or len(game_ids) != 1:
+                messagebox.showinfo(
+                    "Select entity suggestions",
+                    "Select rows for one entity suggestion and one exact game release.",
+                    parent=dialog,
+                )
+                return
+            suggested_name = next(iter(entity_names))
+            name = simpledialog.askstring(
+                "Create entity", "Review entity name:", initialvalue=suggested_name,
+                parent=dialog,
+            )
+            if not name or not name.strip():
+                return
+            token = database.create_catalog_undo_capture()
+            try:
+                with database.transaction():
+                    entity_id = database.create_entity(
+                        name.strip(), "Other", game_id=next(iter(game_ids)),
+                        confirmation_status="suggested",
+                    )
+                    for texture_id in texture_ids:
+                        database.associate_texture(
+                            texture_id, entity_id, role="Unspecified",
+                            confirmation_status="suggested", preserve_existing=True,
+                        )
+                self._push_sqlite_catalog_capture("Create entity from folder", token)
+            except (ValueError, KeyError, sqlite3.Error) as error:
+                database.discard_catalog_undo_capture(token)
+                messagebox.showerror("Could not create entity", str(error), parent=dialog)
+                return
+            self.refresh()
+            load_page()
+            status.set(
+                f"Created suggested entity {name.strip()!r} for {len(texture_ids)} texture(s)."
+            )
+
+        def choose_existing_entity() -> None:
+            if not database_is_current():
+                return
+            selected = [rows[iid] for iid in table.selection() if iid in rows]
+            game_ids = {str(item["game_id"]) for item in selected}
+            texture_ids = list(dict.fromkeys(str(item["texture_id"]) for item in selected))
+            if not selected or len(game_ids) != 1:
+                messagebox.showinfo(
+                    "Select textures from one release",
+                    "Select one or more suggestions belonging to the same exact game release.",
+                    parent=dialog,
+                )
+                return
+            query = simpledialog.askstring(
+                "Choose encyclopedia entity",
+                "Search entities associated with the selected exact game release:",
+                parent=dialog,
+            )
+            if query is None:
+                return
+            release_id = next(iter(game_ids))
+            try:
+                matches, total = database.search_entities(
+                    query, release_id=release_id, limit=100,
+                )
+            except (ValueError, sqlite3.Error) as error:
+                messagebox.showerror("Could not search entities", str(error), parent=dialog)
+                return
+            if not matches:
+                messagebox.showinfo(
+                    "No matching entities",
+                    "No entities matched that search within the selected game release.",
+                    parent=dialog,
+                )
+                return
+
+            release = database.connection.execute(
+                """SELECT title,disc_serial,region,revision FROM games WHERE id=?""",
+                (release_id,),
+            ).fetchone()
+            release_label = " · ".join(filter(None, (
+                release["title"] if release else "",
+                release["disc_serial"] if release else "",
+                release["region"] if release else "",
+                f"Revision {release['revision']}" if release and release["revision"] else "",
+                f"release {release_id[:8]}",
+            )))
+            chooser = tk.Toplevel(dialog)
+            chooser.title("Select exact-release entity")
+            chooser.transient(dialog)
+            panel = ttk.Frame(chooser, padding=10)
+            panel.pack(fill="both", expand=True)
+            ttk.Label(
+                panel,
+                text=(
+                    f"Release scope: {release_label}. Choose an entity already associated "
+                    "with this exact release; unscoped entities are excluded. Names are not "
+                    "unique, so confirm the type and identifier."
+                    + (f" Showing the first 100 of {total} matches." if total > 100 else "")
+                ),
+                wraplength=560,
+            ).pack(fill="x", pady=(0, 8))
+            entity_table = ttk.Treeview(
+                panel, columns=("name", "type", "status", "id"),
+                show="headings", selectmode="browse", height=min(12, len(matches)),
+            )
+            for column, title, width in (
+                ("name", "Entity", 200), ("type", "Type", 130),
+                ("status", "Status", 110), ("id", "Identifier", 180),
+            ):
+                entity_table.heading(column, text=title)
+                entity_table.column(column, width=width)
+            entity_table.pack(fill="both", expand=True)
+            for item in matches:
+                entity_table.insert(
+                    "", "end", iid=item["id"],
+                    values=(
+                        item["name"], item["entity_type"],
+                        item["confirmation_status"], item["id"],
+                    ),
+                )
+            apply_button = ttk.Button(panel, text="Associate selected", state="disabled")
+            apply_button.pack(side="right", pady=(8, 0))
+            ttk.Button(panel, text="Cancel", command=chooser.destroy).pack(
+                side="right", padx=(0, 6), pady=(8, 0),
+            )
+
+            def update_entity_selection(_event: Any = None) -> None:
+                apply_button.configure(
+                    state="normal" if entity_table.selection() else "disabled"
+                )
+
+            entity_table.bind("<<TreeviewSelect>>", update_entity_selection)
+
+            def associate_selected_entity() -> None:
+                if not database_is_current():
+                    chooser.destroy()
+                    return
+                entity_selection = entity_table.selection()
+                if not entity_selection:
+                    return
+                entity_id = entity_selection[0]
+                token = None
+                try:
+                    token = database.create_catalog_undo_capture()
+                    with database.transaction():
+                        for texture_id in texture_ids:
+                            database.associate_texture(
+                                texture_id, entity_id, role="Unspecified",
+                                confirmation_status="suggested", preserve_existing=True,
+                            )
+                    self._push_sqlite_catalog_capture(
+                        "Associate existing encyclopedia entity", token,
+                    )
+                except (ValueError, KeyError, sqlite3.Error) as error:
+                    if token:
+                        database.discard_catalog_undo_capture(token)
+                    messagebox.showerror(
+                        "Could not associate entity", str(error), parent=chooser,
+                    )
+                    return
+                chooser.destroy()
+                self.refresh()
+                status.set(
+                    f"Associated the selected entity with {len(texture_ids)} texture(s) "
+                    "as suggested documentation."
+                )
+
+            apply_button.configure(command=associate_selected_entity)
+            chooser.protocol("WM_DELETE_WINDOW", chooser.destroy)
+            try:
+                chooser.grab_set()
+            except tk.TclError:
+                pass
 
         def accept_selected() -> None:
+            if not database_is_current():
+                return
             selected = [rows[iid] for iid in table.selection()]
             if not selected:
                 return
             token = None
             try:
-                token = database.create_documentation_undo_capture(
-                    item["texture_id"] for item in selected
-                )
+                token = database.create_catalog_undo_capture()
                 count = database.accept_semantic_folder_suggestions(selected)
-                self._push_sqlite_documentation_delta(token)
+                self._push_sqlite_catalog_capture("Accept folder categories", token)
             except (ValueError, KeyError, sqlite3.Error) as error:
                 if token:
-                    database.discard_documentation_undo_capture(token)
+                    database.discard_catalog_undo_capture(token)
                 messagebox.showerror("Could not accept suggestions", str(error), parent=dialog)
                 return
             self.refresh()
@@ -5011,6 +5455,13 @@ class TextureDatabaseApp:
         ttk.Button(controls, text="Edit selected", command=edit_selected).pack(side="left", padx=4)
         ttk.Button(controls, text="Accept selected", command=accept_selected).pack(side="left")
         ttk.Button(controls, text="Reject selected", command=reject_selected).pack(side="left", padx=4)
+        ttk.Button(controls, text="Save rule", command=save_rules).pack(side="left", padx=4)
+        ttk.Button(controls, text="Remove rule", command=remove_rules).pack(side="left", padx=4)
+        ttk.Button(controls, text="Create category…", command=create_category).pack(side="left")
+        ttk.Button(controls, text="Create entity…", command=create_entity).pack(side="left", padx=4)
+        ttk.Button(
+            controls, text="Choose entity…", command=choose_existing_entity,
+        ).pack(side="left")
         navigation = ttk.Frame(frame)
         navigation.pack(fill="x", pady=(8, 0))
         ttk.Label(navigation, textvariable=status).pack(side="left")
