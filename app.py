@@ -7332,8 +7332,12 @@ class TextureDatabaseApp:
         ) or "Release details unavailable")
         counts = database.connection.execute(
             """SELECT COUNT(*) AS known,
-                      SUM(CASE WHEN TRIM(description)!=''
+                      SUM(CASE WHEN (TRIM(description)!=''
+                                 AND COALESCE(json_extract(
+                                     metadata_json,'$.description_origin'),'')
+                                     !='folder_filename_suggestion')
                                  OR COALESCE(json_extract(metadata_json,'$.display_name'),'')!=''
+                                 OR json_array_length(tags_json)>0
                                  OR EXISTS(SELECT 1 FROM texture_categories tc
                                            WHERE tc.texture_id=textures.id)
                                  OR EXISTS(SELECT 1 FROM texture_entity_associations a
