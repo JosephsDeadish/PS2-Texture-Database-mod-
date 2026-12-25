@@ -1211,6 +1211,7 @@ class SQLiteCatalogTests(unittest.TestCase):
                 game=f"Library Game {index:02}",
                 game_serial=f"SLUS-{30000 + index}",
                 description="Documented" if index == 29 else "",
+                tags=[],
             )
             for index in range(30)
         ]
