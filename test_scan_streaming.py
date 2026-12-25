@@ -229,6 +229,27 @@ class ScanGuiIntegrationTests(unittest.TestCase):
         self.addCleanup(window._sqlite_working_directory.cleanup)
         self.addCleanup(window.sqlite_catalog.close)
 
+        def close_scan_review_if_open():
+            for child in window_root.winfo_children():
+                if (
+                    isinstance(child, app.tk.Toplevel)
+                    and child.title() == "Scan recognition review"
+                ):
+                    close_review = child.protocol("WM_DELETE_WINDOW")
+                    if close_review:
+                        child.tk.call(close_review)
+
+        self.addCleanup(close_scan_review_if_open)
+        integration_workers = []
+        release_integration = threading.Event()
+
+        def release_and_join_integration():
+            release_integration.set()
+            for worker in integration_workers:
+                worker.join(5)
+
+        self.addCleanup(release_and_join_integration)
+
         spool = tempfile.TemporaryFile(mode="w+t", encoding="utf-8")
         for index in range(60):
             spool.write(app.json.dumps({
@@ -252,14 +273,18 @@ class ScanGuiIntegrationTests(unittest.TestCase):
                 yield child
                 yield from all_widgets(child)
 
-        with patch.object(app.messagebox, "showinfo"):
+        with (
+            patch.object(app.messagebox, "showinfo"),
+            patch.object(app.messagebox, "showerror"),
+            patch.object(app.messagebox, "showwarning"),
+        ):
             integration_threads = []
             original_integrate = app.SQLiteCatalog.integrate_scanned_records
             integration_started = threading.Event()
-            release_integration = threading.Event()
 
             def measure_worker(*args, **kwargs):
                 integration_threads.append(threading.current_thread().name)
+                integration_workers.append(threading.current_thread())
                 integration_started.set()
                 if not release_integration.wait(10):
                     raise TimeoutError("test did not release background integration")
@@ -275,13 +300,22 @@ class ScanGuiIntegrationTests(unittest.TestCase):
                 elif len(timer_ticks) >= 6:
                     responsive.set(True)
 
+            def wait_for_variable(variable, message, timeout=5):
+                deadline = time.monotonic() + timeout
+                while not variable.get() and time.monotonic() < deadline:
+                    window_root.update()
+                    time.sleep(0.002)
+                self.assertTrue(variable.get(), message)
+
             window_root.after(2, tick)
             with patch.object(
                 app.SQLiteCatalog, "integrate_scanned_records", measure_worker
             ):
                 window._poll_scan_result()
                 self.assertTrue(integration_started.wait(5))
-                window_root.wait_variable(responsive)
+                wait_for_variable(
+                    responsive, "Tk callbacks stalled during integration"
+                )
                 release_integration.set()
                 scan_finished = app.tk.BooleanVar(master=window_root, value=False)
 
@@ -292,7 +326,12 @@ class ScanGuiIntegrationTests(unittest.TestCase):
                         scan_finished.set(True)
 
                 window_root.after(2, check_scan_finished)
-                window_root.wait_variable(scan_finished)
+                wait_for_variable(
+                    scan_finished, "background integration did not finish"
+                )
+                for worker in integration_workers:
+                    worker.join(5)
+                    self.assertFalse(worker.is_alive(), "integration worker did not exit")
             self.assertFalse(window._scan_active, "background integration did not finish")
             self.assertEqual(integration_threads, ["texture-scan-integration"])
             self.assertGreater(len(timer_ticks), 5, "Tk callbacks stalled during integration")
@@ -325,9 +364,7 @@ class ScanGuiIntegrationTests(unittest.TestCase):
                 "uncertain invalid identities must not create catalog records",
             )
             self.assertIn("ambiguous", window.status.get().casefold())
-            review_dialog.destroy()
-            if window._scan_review_filename:
-                window._remove_scan_review_database(window._scan_review_filename)
+            close_scan_review_if_open()
 
     def test_ambiguous_match_can_be_explicitly_linked_from_review(self):
         try:
