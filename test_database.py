@@ -1019,6 +1019,11 @@ class SQLiteCatalogTests(unittest.TestCase):
                 region="NTSC-J",
             ),
             self.record(
+                id="variant-c", file_name="variant-c.png",
+                pcsx2_identifier="variant-target-c", variant_of="variant-a",
+                region="NTSC-K",
+            ),
+            self.record(
                 id="unrelated-same-image.png", file_name="unrelated.png",
                 pcsx2_identifier="unrelated-target", file_sha256="a" * 64,
             ),
@@ -1031,17 +1036,24 @@ class SQLiteCatalogTests(unittest.TestCase):
             second_page, second_total = catalog.texture_variant_page(
                 "variant-a", limit=1, offset=1,
             )
+            third_page, third_total = catalog.texture_variant_page(
+                "variant-a", limit=1, offset=2,
+            )
 
-            self.assertEqual(total, 2)
-            self.assertEqual(second_total, 2)
+            self.assertEqual(total, 3)
+            self.assertEqual(second_total, 3)
+            self.assertEqual(third_total, 3)
             self.assertEqual(
-                {first_page[0]["id"], second_page[0]["id"]},
-                {"base", "variant-b"},
+                {
+                    first_page[0]["id"], second_page[0]["id"],
+                    third_page[0]["id"],
+                },
+                {"base", "variant-b", "variant-c"},
             )
             family_page, family_total = catalog.texture_variant_page(
                 "base", limit=50,
             )
-            self.assertEqual(family_total, 2)
+            self.assertEqual(family_total, 3)
             self.assertEqual(
                 {
                     (item["id"], item["pcsx2_identifier"], item["region"])
@@ -1050,6 +1062,7 @@ class SQLiteCatalogTests(unittest.TestCase):
                 {
                     ("variant-a", "variant-target-a", "PAL"),
                     ("variant-b", "variant-target-b", "NTSC-J"),
+                    ("variant-c", "variant-target-c", "NTSC-K"),
                 },
             )
             with self.assertRaisesRegex(ValueError, "Variant pages"):

@@ -9838,20 +9838,20 @@ class SQLiteCatalog:
         """Page explicitly linked base and sibling variants without hash matching."""
         if not 1 <= limit <= 200 or offset < 0:
             raise ValueError("Variant pages must contain 1–200 records and use a non-negative offset.")
-        family = """WITH base(id) AS (
-                         SELECT target_texture_id FROM texture_relationships
-                         WHERE source_texture_id=? AND relation_type='variant_of'
-                         UNION SELECT ?
-                     ), family(id) AS (
-                         SELECT id FROM base
+        family = """WITH RECURSIVE family(id) AS (
+                         SELECT ?
+                         UNION
+                         SELECT r.target_texture_id FROM texture_relationships r
+                         JOIN family f ON f.id=r.source_texture_id
+                         WHERE r.relation_type='variant_of'
                          UNION
                          SELECT r.source_texture_id FROM texture_relationships r
-                         JOIN base b ON b.id=r.target_texture_id
+                         JOIN family f ON f.id=r.target_texture_id
                          WHERE r.relation_type='variant_of'
                      )"""
         total = self.connection.execute(
             family + " SELECT COUNT(*) FROM family WHERE id<>?",
-            (texture_id, texture_id, texture_id),
+            (texture_id, texture_id),
         ).fetchone()[0]
         rows = self.connection.execute(
             family + """ SELECT t.*,g.id AS game_id,g.title AS game,
@@ -9864,7 +9864,7 @@ class SQLiteCatalog:
                                   g.executable_crc,g.region,g.revision,
                                   t.pcsx2_filename COLLATE NOCASE,t.id
                          LIMIT ? OFFSET ?""",
-            (texture_id, texture_id, texture_id, limit, offset),
+            (texture_id, texture_id, limit, offset),
         )
         return [self._row_to_record(row) for row in rows], int(total)
 
