@@ -4252,6 +4252,45 @@ class TextureDatabaseApp:
         )
         self.detail_variant_picker.pack(fill="x", pady=(2, 6))
         self.detail_variant_picker.bind("<KeyRelease>", self._search_detail_variants)
+        ttk.Label(documentation, text="Navigate linked variants").pack(anchor="w")
+        variant_navigation = ttk.Frame(documentation)
+        variant_navigation.pack(fill="x", pady=(2, 6))
+        self.detail_variant_navigation = tk.StringVar()
+        self.detail_variant_navigation_picker = ttk.Combobox(
+            variant_navigation, textvariable=self.detail_variant_navigation,
+            state="readonly",
+        )
+        self.detail_variant_navigation_picker.pack(
+            side="left", fill="x", expand=True,
+        )
+        self._detail_variant_navigation_labels: dict[str, str] = {}
+        self._detail_variant_navigation_offset = 0
+        self._detail_variant_navigation_total = 0
+        self.detail_variant_previous = ttk.Button(
+            variant_navigation, text="‹",
+            command=lambda: self._page_detail_variant_navigation(-1),
+            width=3,
+        )
+        self.detail_variant_previous.pack(side="left", padx=(4, 0))
+        self.detail_variant_next = ttk.Button(
+            variant_navigation, text="›",
+            command=lambda: self._page_detail_variant_navigation(1),
+            width=3,
+        )
+        self.detail_variant_next.pack(side="left", padx=(2, 0))
+        self.detail_variant_open = ttk.Button(
+            variant_navigation, text="Open",
+            command=self._open_selected_detail_variant,
+        )
+        self.detail_variant_open.pack(side="left", padx=(4, 0))
+        self.detail_variant_navigation_status = tk.StringVar(value="No linked variants")
+        ttk.Label(
+            documentation, textvariable=self.detail_variant_navigation_status,
+        ).pack(anchor="w", pady=(0, 4))
+        self._attach_tooltip(
+            self.detail_variant_navigation_picker,
+            "Browse only explicit variant_of links; each PCSX2 replacement target remains distinct.",
+        )
         self._set_detail_category_choices(self._detail_category_choices)
         self._set_detail_entity_choices(self._detail_entity_choices)
         self._detail_variant_labels: dict[str, str] = {}
@@ -13437,6 +13476,89 @@ class TextureDatabaseApp:
         choices = database.search(query, limit=30) if query else database.search(limit=30)
         self._set_detail_variant_choices(choices)
 
+    def _load_detail_variant_navigation(self, *, reset: bool = False) -> None:
+        database = self._active_sqlite_catalog()
+        texture_id = getattr(self, "_detail_id", None)
+        if (
+            database is None or texture_id is None
+            or not hasattr(self, "detail_variant_navigation_picker")
+        ):
+            return
+        if reset:
+            self._detail_variant_navigation_offset = 0
+        page_size = 50
+        choices, total = database.texture_variant_page(
+            texture_id, limit=page_size,
+            offset=self._detail_variant_navigation_offset,
+        )
+        if self._detail_variant_navigation_offset >= total and total:
+            self._detail_variant_navigation_offset = (
+                (total - 1) // page_size
+            ) * page_size
+            choices, total = database.texture_variant_page(
+                texture_id, limit=page_size,
+                offset=self._detail_variant_navigation_offset,
+            )
+        self._detail_variant_navigation_total = total
+        self._detail_variant_navigation_labels.clear()
+        labels = []
+        for item in choices:
+            release = item.get("game_serial") or item["game"]
+            release_parts = [
+                str(item.get(field) or "")
+                for field in ("region", "revision", "executable_crc")
+                if item.get(field)
+            ]
+            if release_parts:
+                release += " [" + " / ".join(release_parts) + "]"
+            label = (
+                f"{_texture_display_title(item)} · {item['file_name']} · "
+                f"{item.get('pcsx2_identifier') or '(no target)'} · {release}"
+            )
+            if label in self._detail_variant_navigation_labels:
+                label += f" · {item['id'][:8]}"
+            if label in self._detail_variant_navigation_labels:
+                label += f" · {item['id']}"
+            self._detail_variant_navigation_labels[label] = item["id"]
+            labels.append(label)
+        self.detail_variant_navigation_picker.configure(values=labels)
+        self.detail_variant_navigation.set(labels[0] if labels else "")
+        page = self._detail_variant_navigation_offset // page_size + 1
+        pages = (total + page_size - 1) // page_size
+        self.detail_variant_navigation_status.set(
+            f"{total} linked variant{'' if total == 1 else 's'}"
+            + (f" · page {page} of {pages}" if total > page_size else "")
+            if total else "No linked variants"
+        )
+        self.detail_variant_previous.configure(
+            state="normal" if self._detail_variant_navigation_offset else "disabled",
+        )
+        self.detail_variant_next.configure(
+            state="normal"
+            if self._detail_variant_navigation_offset + page_size < total
+            else "disabled",
+        )
+        self.detail_variant_open.configure(state="normal" if labels else "disabled")
+
+    def _page_detail_variant_navigation(self, direction: int) -> None:
+        page_size = 50
+        last_offset = max(
+            0,
+            ((self._detail_variant_navigation_total - 1) // page_size) * page_size,
+        )
+        self._detail_variant_navigation_offset = min(
+            last_offset,
+            max(0, self._detail_variant_navigation_offset + direction * page_size),
+        )
+        self._load_detail_variant_navigation()
+
+    def _open_selected_detail_variant(self) -> None:
+        texture_id = self._detail_variant_navigation_labels.get(
+            self.detail_variant_navigation.get(),
+        )
+        if texture_id:
+            self.open_texture_by_id(texture_id)
+
     def _create_detail_category(self) -> None:
         database = self._active_sqlite_catalog()
         if database is None:
@@ -13769,6 +13891,7 @@ class TextureDatabaseApp:
                     ))
             else:
                 self.detail_vars["variant"].set("")
+            self._load_detail_variant_navigation(reset=True)
             category_rows = [dict(row) for row in database.connection.execute(
                 """SELECT c.id,c.name,c.parent_id,p.name AS parent_name,
                           tc.confirmation_status
@@ -13825,6 +13948,19 @@ class TextureDatabaseApp:
                 self.detail_vars["confirmation_status"].set("unverified")
             getattr(self, "_detail_category_labels", {}).clear()
             getattr(self, "_detail_entity_labels", {}).clear()
+            if hasattr(self, "detail_variant_navigation_picker"):
+                self._detail_variant_navigation_labels.clear()
+                self.detail_variant_navigation_picker.configure(values=())
+                self.detail_variant_navigation.set("")
+                self.detail_variant_navigation_status.set(
+                    "Linked variant navigation requires a SQLite catalog"
+                )
+                for button in (
+                    self.detail_variant_previous,
+                    self.detail_variant_next,
+                    self.detail_variant_open,
+                ):
+                    button.configure(state="disabled")
         filename = entry["file_name"]
         serial = entry.get("game_serial", "")
         conflicts = conflicting_database_titles(serial)
@@ -14802,6 +14938,19 @@ class TextureDatabaseApp:
         getattr(self, "_detail_category_labels", {}).clear()
         getattr(self, "_detail_entity_labels", {}).clear()
         getattr(self, "_detail_variant_labels", {}).clear()
+        getattr(self, "_detail_variant_navigation_labels", {}).clear()
+        variant_navigation_picker = getattr(
+            self, "detail_variant_navigation_picker", None,
+        )
+        if variant_navigation_picker is not None:
+            variant_navigation_picker.configure(values=())
+        for name in ("detail_variant_previous", "detail_variant_next", "detail_variant_open"):
+            button = getattr(self, name, None)
+            if button is not None:
+                button.configure(state="disabled")
+        variant_status = getattr(self, "detail_variant_navigation_status", None)
+        if variant_status is not None:
+            variant_status.set("No linked variants")
         remove_associations = getattr(
             self, "remove_detail_associations_button", None
         )

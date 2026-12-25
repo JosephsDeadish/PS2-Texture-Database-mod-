@@ -124,6 +124,23 @@ class SQLiteCatalogTests(unittest.TestCase):
                 1,
             )
 
+    def test_schema_v14_migration_adds_variant_navigation_index(self):
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.connection.execute("DROP INDEX texture_relationships_target_idx")
+            catalog.connection.execute("PRAGMA user_version=14")
+        with SQLiteCatalog(self.path) as migrated:
+            self.assertEqual(
+                migrated.connection.execute("PRAGMA user_version").fetchone()[0],
+                SCHEMA_VERSION,
+            )
+            self.assertEqual(
+                migrated.connection.execute(
+                    "SELECT COUNT(*) FROM pragma_index_list('texture_relationships') "
+                    "WHERE name='texture_relationships_target_idx'"
+                ).fetchone()[0],
+                1,
+            )
+
     def test_local_file_versions_are_not_exported_with_community_metadata(self):
         source = Path(self.temporary.name) / "private-version.png"
         source.write_bytes(b"texture data")
@@ -987,6 +1004,56 @@ class SQLiteCatalogTests(unittest.TestCase):
                 "FROM texture_relationships"
             ).fetchone()
             self.assertEqual(tuple(relationship), ("variant", "texture-a", "variant_of"))
+
+    def test_variant_navigation_pages_only_explicit_base_and_sibling_links(self):
+        records = [
+            self.record(id="base", pcsx2_identifier="base-target"),
+            self.record(
+                id="variant-a", file_name="variant-a.png",
+                pcsx2_identifier="variant-target-a", variant_of="base",
+                region="PAL",
+            ),
+            self.record(
+                id="variant-b", file_name="variant-b.png",
+                pcsx2_identifier="variant-target-b", variant_of="base",
+                region="NTSC-J",
+            ),
+            self.record(
+                id="unrelated-same-image.png", file_name="unrelated.png",
+                pcsx2_identifier="unrelated-target", file_sha256="a" * 64,
+            ),
+        ]
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records(records)
+            first_page, total = catalog.texture_variant_page(
+                "variant-a", limit=1,
+            )
+            second_page, second_total = catalog.texture_variant_page(
+                "variant-a", limit=1, offset=1,
+            )
+
+            self.assertEqual(total, 2)
+            self.assertEqual(second_total, 2)
+            self.assertEqual(
+                {first_page[0]["id"], second_page[0]["id"]},
+                {"base", "variant-b"},
+            )
+            family_page, family_total = catalog.texture_variant_page(
+                "base", limit=50,
+            )
+            self.assertEqual(family_total, 2)
+            self.assertEqual(
+                {
+                    (item["id"], item["pcsx2_identifier"], item["region"])
+                    for item in family_page
+                },
+                {
+                    ("variant-a", "variant-target-a", "PAL"),
+                    ("variant-b", "variant-target-b", "NTSC-J"),
+                },
+            )
+            with self.assertRaisesRegex(ValueError, "Variant pages"):
+                catalog.texture_variant_page("base", limit=201)
 
     def test_search_uses_fts_and_indexed_fallback(self):
         records = [

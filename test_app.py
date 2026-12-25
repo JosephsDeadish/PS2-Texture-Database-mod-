@@ -3713,6 +3713,63 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.window._encyclopedia_load_selected()
         self.assertEqual(collection.get_children(), ("interior",))
 
+    def test_inspector_opens_explicit_base_and_sibling_texture_variants(self):
+        database = self.window.sqlite_catalog
+        database.import_records([
+            self.record(
+                id="variant-base", file_name="base.png",
+                pcsx2_identifier="base-target", related=[],
+            ),
+            self.record(
+                id="variant-pal", file_name="pal.png",
+                pcsx2_identifier="pal-target", variant_of="variant-base",
+                region="PAL", related=[],
+            ),
+            self.record(
+                id="variant-japan", file_name="japan.png",
+                pcsx2_identifier="japan-target", variant_of="variant-base",
+                region="NTSC-J", related=[],
+            ),
+        ])
+
+        self.window.open_texture_by_id("variant-base")
+        self._pump_until(lambda: self.window._detail_id == "variant-base")
+        self.assertEqual(
+            {
+                database.get_texture(texture_id)["pcsx2_identifier"]
+                for texture_id in self.window._detail_variant_navigation_labels.values()
+            },
+            {"pal-target", "japan-target"},
+        )
+
+        pal_label = next(
+            label for label, texture_id
+            in self.window._detail_variant_navigation_labels.items()
+            if texture_id == "variant-pal"
+        )
+        self.window.detail_variant_navigation.set(pal_label)
+        self.window.detail_variant_open.invoke()
+        self._pump_until(lambda: self.window._detail_id == "variant-pal")
+        self.assertEqual(database.get_texture("variant-pal")["region"], "PAL")
+        self.assertIn(
+            "variant-base",
+            self.window._detail_variant_navigation_labels.values(),
+        )
+
+        japan_label = next(
+            label for label, texture_id
+            in self.window._detail_variant_navigation_labels.items()
+            if texture_id == "variant-japan"
+        )
+        self.window.detail_variant_navigation.set(japan_label)
+        self.window.detail_variant_open.invoke()
+        self._pump_until(lambda: self.window._detail_id == "variant-japan")
+        self.assertEqual(
+            database.get_texture("variant-japan")["pcsx2_identifier"],
+            "japan-target",
+        )
+        self.assertEqual(database.table_count("textures"), 3)
+
     def test_synthetic_entity_gallery_roles_contexts_and_nested_associations(self):
         if os.environ.get("PS2TDB_ACCEPTANCE_GEOMETRY"):
             self.root.geometry(os.environ["PS2TDB_ACCEPTANCE_GEOMETRY"] + "+0+0")

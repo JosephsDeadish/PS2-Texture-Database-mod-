@@ -61,7 +61,7 @@ def _cancellable_fingerprint_search(function: Any) -> Any:
     return search
 
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 MANIFEST_VERSION = 1
 FINGERPRINT_SEARCH_CACHE_MAX_BYTES = 512 * 1024 * 1024
 HASH_FIELDS = (
@@ -1182,6 +1182,9 @@ class SQLiteCatalog:
         if version == 13:
             self._migrate_v13_to_v14()
             version = 14
+        if version == 14:
+            self._migrate_v14_to_v15()
+            version = 15
         if version == SCHEMA_VERSION:
             self._validate_schema()
             self.fts5_available = self._enable_fts and self._has_fts()
@@ -1268,6 +1271,8 @@ class SQLiteCatalog:
                     PRIMARY KEY (source_texture_id, target_texture_id, relation_type),
                     CHECK(source_texture_id != target_texture_id)
                 );
+                CREATE INDEX texture_relationships_target_idx
+                    ON texture_relationships(target_texture_id, relation_type, source_texture_id);
                 CREATE TABLE search_terms (
                     texture_id TEXT NOT NULL REFERENCES textures(id) ON DELETE CASCADE,
                     term TEXT NOT NULL,
@@ -1309,6 +1314,7 @@ class SQLiteCatalog:
         self._migrate_v11_to_v12()
         self._migrate_v12_to_v13()
         self._migrate_v13_to_v14()
+        self._migrate_v14_to_v15()
         self.fts5_available = self._create_fts() if self._enable_fts else False
 
     def _migrate_v1_to_v2(self) -> None:
@@ -1821,6 +1827,22 @@ class SQLiteCatalog:
         except sqlite3.Error as error:
             raise ValueError(
                 "Could not migrate SQLite catalog schema version 13 to 14."
+            ) from error
+
+    def _migrate_v14_to_v15(self) -> None:
+        try:
+            self._validate_schema(schema_version=14)
+            with self.transaction() as connection:
+                connection.execute(
+                    """CREATE INDEX IF NOT EXISTS texture_relationships_target_idx
+                       ON texture_relationships(
+                           target_texture_id,relation_type,source_texture_id
+                       )"""
+                )
+                connection.execute("PRAGMA user_version=15")
+        except sqlite3.Error as error:
+            raise ValueError(
+                "Could not migrate SQLite catalog schema version 14 to 15."
             ) from error
 
     def _set_catalog_identity(self, identity: str) -> None:
@@ -9809,6 +9831,42 @@ class SQLiteCatalog:
             )
         ]
         return record
+
+    def texture_variant_page(
+        self, texture_id: str, *, limit: int = 50, offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Page explicitly linked base and sibling variants without hash matching."""
+        if not 1 <= limit <= 200 or offset < 0:
+            raise ValueError("Variant pages must contain 1–200 records and use a non-negative offset.")
+        family = """WITH base(id) AS (
+                         SELECT target_texture_id FROM texture_relationships
+                         WHERE source_texture_id=? AND relation_type='variant_of'
+                         UNION SELECT ?
+                     ), family(id) AS (
+                         SELECT id FROM base
+                         UNION
+                         SELECT r.source_texture_id FROM texture_relationships r
+                         JOIN base b ON b.id=r.target_texture_id
+                         WHERE r.relation_type='variant_of'
+                     )"""
+        total = self.connection.execute(
+            family + " SELECT COUNT(*) FROM family WHERE id<>?",
+            (texture_id, texture_id, texture_id),
+        ).fetchone()[0]
+        rows = self.connection.execute(
+            family + """ SELECT t.*,g.id AS game_id,g.title AS game,
+                                g.disc_serial AS game_serial,g.executable_crc,
+                                g.region,g.revision
+                         FROM family f JOIN textures t ON t.id=f.id
+                         JOIN games g ON g.id=t.game_id
+                         WHERE f.id<>?
+                         ORDER BY g.title COLLATE NOCASE,g.disc_serial,
+                                  g.executable_crc,g.region,g.revision,
+                                  t.pcsx2_filename COLLATE NOCASE,t.id
+                         LIMIT ? OFFSET ?""",
+            (texture_id, texture_id, texture_id, limit, offset),
+        )
+        return [self._row_to_record(row) for row in rows], int(total)
 
     def texture_file_order_offset(
         self, texture_id: str, release_id: str | None = None,

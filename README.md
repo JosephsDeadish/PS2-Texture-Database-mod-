@@ -338,7 +338,10 @@ because their historical normalization cannot be established.
   descriptions, tags, and folders change only when their operation is chosen.
   Categories and entities can be created inline. Type into the entity selector
   to search its paginated catalog choices. Save and next advances through the
-  current selection. Presets are stored with the local catalog.
+  current selection. The inspector's linked-variant navigator follows only
+  explicit `variant_of` relationships, pages large families, and opens each
+  base or sibling record with its game release and exact PCSX2 target intact.
+  Presets are stored with the local catalog.
 - **Browse → Collections** includes folders and metadata-based collections for
   categories (including subcategories), entities and their hierarchical
   descendants, texture roles, usage contexts, and tags. These views filter
