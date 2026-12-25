@@ -4389,6 +4389,7 @@ class TextureDatabaseApp:
             self.detail_associations.heading(column, text=heading)
             self.detail_associations.column(column, width=width, minwidth=45)
         self.detail_associations.pack(fill="x", pady=(2, 4))
+        self._bind_copy_menu(self.detail_associations)
         self.detail_associations.bind(
             "<<TreeviewSelect>>", self._detail_association_selection_changed,
         )
@@ -4607,6 +4608,7 @@ class TextureDatabaseApp:
         self._universal_results.configure(yscrollcommand=results_scroll.set)
         results_scroll.pack(side="right", fill="y")
         self._universal_results.pack(fill="both", expand=True)
+        self._bind_copy_menu(self._universal_results)
         self._game_library_frame = ttk.Frame(self._universal_search_frame)
         game_library_toolbar = ttk.Frame(self._game_library_frame)
         self._game_library_toolbar = game_library_toolbar
@@ -4712,6 +4714,7 @@ class TextureDatabaseApp:
         self._game_library_table.bind(
             "<Double-1>", lambda _event: self._open_selected_game_library_row(),
         )
+        self._bind_copy_menu(self._game_library_table)
         self._game_overview_frame = ttk.Frame(self.root, padding=24)
         self._game_overview_release_id: str | None = None
         overview_banner = ttk.Frame(
@@ -5305,6 +5308,7 @@ class TextureDatabaseApp:
             table.heading(column, text=title)
             table.column(column, width=width)
         table.pack(fill="both", expand=True, pady=8)
+        self._bind_copy_menu(table)
         preview = ttk.Label(frame, text="Select a suggestion to preview its local image.")
         preview.pack(fill="x", pady=(0, 8))
         preview_context = f"semantic-review-{id(dialog)}"
@@ -5660,6 +5664,7 @@ class TextureDatabaseApp:
                 entity_table.heading(column, text=title)
                 entity_table.column(column, width=width)
             entity_table.pack(fill="both", expand=True)
+            self._bind_copy_menu(entity_table)
             for item in matches:
                 entity_table.insert(
                     "", "end", iid=item["id"],
@@ -8058,6 +8063,16 @@ class TextureDatabaseApp:
         filter_picker.bind("<<ComboboxSelected>>", reset_page_and_load)
         table.bind("<Button-3>", copy_review_row)
         table.bind("<Control-Button-1>", copy_review_row)
+        table.bind(
+            "<Control-c>",
+            lambda event: self._copy_treeview_selection(event.widget),
+            add="+",
+        )
+        table.bind(
+            "<Command-c>",
+            lambda event: self._copy_treeview_selection(event.widget),
+            add="+",
+        )
         load_page()
         query_entry.focus_set()
         try:
@@ -8631,6 +8646,7 @@ class TextureDatabaseApp:
         )
         self._encyclopedia_collection.configure(yscrollcommand=collection_scroll.set)
         self._encyclopedia_collection.pack(side="left", fill="both", expand=True)
+        self._bind_copy_menu(self._encyclopedia_collection)
         collection_scroll.pack(side="right", fill="y")
         self._encyclopedia_collection.bind(
             "<<TreeviewSelect>>", self._encyclopedia_texture_selected
@@ -9257,6 +9273,7 @@ class TextureDatabaseApp:
             directories.heading(column, text=title)
             directories.column(column, width=width, minwidth=100, stretch=column == "root")
         directories.grid(row=0, column=0, sticky="ew")
+        self._bind_copy_menu(directories)
         state["directories"] = directories
         directory_buttons = ttk.Frame(directory_frame)
         directory_buttons.grid(row=1, column=0, sticky="w", pady=(6, 0))
@@ -9279,6 +9296,7 @@ class TextureDatabaseApp:
             events.heading(column, text=title)
             events.column(column, width=width, minwidth=80, stretch=column == "path")
         events.grid(row=0, column=0, sticky="nsew")
+        self._bind_copy_menu(events)
         event_scroll = ttk.Scrollbar(events_frame, orient="vertical", command=events.yview)
         events.configure(yscrollcommand=event_scroll.set)
         event_scroll.grid(row=0, column=1, sticky="ns")
@@ -9856,6 +9874,7 @@ class TextureDatabaseApp:
             table.heading(column, text=title)
             table.column(column, width=width, minwidth=70, stretch=column == "target")
         table.grid(row=0, column=0, sticky="nsew")
+        self._bind_copy_menu(table)
         table_scroll = ttk.Scrollbar(table_frame, orient="vertical", command=table.yview)
         table.configure(yscrollcommand=table_scroll.set)
         table_scroll.grid(row=0, column=1, sticky="ns")
@@ -10508,6 +10527,7 @@ class TextureDatabaseApp:
             tree.heading(column, text=heading)
             tree.column(column, width=width, minwidth=80)
         tree.grid(row=1, column=0, sticky="nsew", padx=12)
+        self._bind_copy_menu(tree)
         status = tk.StringVar(value="")
         ttk.Label(
             dialog, textvariable=status, wraplength=850, justify="left",
@@ -11051,6 +11071,7 @@ class TextureDatabaseApp:
         scroll = ttk.Scrollbar(table_frame, orient="vertical", command=preview.yview)
         preview.configure(yscrollcommand=scroll.set)
         preview.grid(row=0, column=0, sticky="nsew")
+        self._bind_copy_menu(preview)
         scroll.grid(row=0, column=1, sticky="ns")
         folder_tree = ttk.Treeview(table_frame, show="tree headings", height=12)
         folder_tree.heading("#0", text="Proposed folder tree")
@@ -11060,6 +11081,7 @@ class TextureDatabaseApp:
         )
         folder_tree.configure(yscrollcommand=folder_scroll.set)
         folder_tree.grid(row=0, column=2, sticky="nsew", padx=(8, 0))
+        self._bind_copy_menu(folder_tree)
         folder_scroll.grid(row=0, column=3, sticky="ns")
 
         def edit_destination(_event: Any) -> None:
@@ -11707,6 +11729,7 @@ class TextureDatabaseApp:
                 "target", "explanation",
             ))
         candidate_table.grid(row=0, column=0, sticky="nsew")
+        self._bind_copy_menu(candidate_table)
         candidate_scroll = ttk.Scrollbar(
             candidate_frame, orient="vertical", command=candidate_table.yview,
         )
@@ -12332,6 +12355,7 @@ class TextureDatabaseApp:
             table.heading(column, text=heading)
             table.column(column, width=width, minwidth=70, stretch=column in ("game", "target", "evidence"))
         table.grid(row=0, column=0, sticky="nsew")
+        self._bind_copy_menu(table)
         scrollbar = ttk.Scrollbar(results_frame, orient="vertical", command=table.yview)
         scrollbar.grid(row=0, column=1, sticky="ns")
         table.configure(yscrollcommand=scrollbar.set)
@@ -13143,12 +13167,37 @@ class TextureDatabaseApp:
         widget._tooltip_after_id = None
 
     def _bind_copy_menu(self, widget: Any, editable: bool = False) -> None:
+        treeview_type = getattr(ttk, "Treeview", ()) if ttk is not None else ()
+        if isinstance(widget, treeview_type):
+            widget.bind(
+                "<Button-3>", lambda event: self._treeview_context_menu(event), add="+"
+            )
+            widget.bind(
+                "<Button-2>", lambda event: self._treeview_context_menu(event), add="+"
+            )
+            widget.bind(
+                "<Control-1>", lambda event: self._treeview_context_menu(event), add="+"
+            )
+            widget.bind(
+                "<Control-c>",
+                lambda event: self._copy_treeview_selection(event.widget),
+                add="+",
+            )
+            widget.bind(
+                "<Command-c>",
+                lambda event: self._copy_treeview_selection(event.widget),
+                add="+",
+            )
+            return
         widget.bind("<Button-3>", lambda event: self._widget_context_menu(event, editable), add="+")
         widget.bind("<Button-2>", lambda event: self._widget_context_menu(event, editable), add="+")
         widget.bind("<Control-1>", lambda event: self._widget_context_menu(event, editable), add="+")
 
     def _widget_context_menu(self, event: Any, editable: bool = False) -> str:
         widget = event.widget
+        treeview_type = getattr(ttk, "Treeview", ()) if ttk is not None else ()
+        if isinstance(widget, treeview_type):
+            return self._treeview_context_menu(event)
         menu = self.copy_menu
         menu.delete(0, "end")
         if isinstance(widget, ttk.Label):
@@ -13168,6 +13217,70 @@ class TextureDatabaseApp:
             menu.add_separator()
             menu.add_command(label="Select all", command=lambda: self._select_widget_all(widget))
         menu.tk_popup(event.x_root, event.y_root)
+        return "break"
+
+    def _treeview_context_menu(self, event: Any) -> str:
+        tree = event.widget
+        row = tree.identify_row(event.y)
+        column = tree.identify_column(event.x)
+        if row and row not in tree.selection():
+            tree.selection_set(row)
+            tree.focus(row)
+        menu = self.copy_menu
+        menu.delete(0, "end")
+        if row and column:
+            cell = (
+                tree.item(row, "text")
+                if column == "#0"
+                else tree.set(row, column)
+            )
+            menu.add_command(
+                label="Copy cell",
+                command=lambda value=str(cell): self._copy_to_clipboard(value),
+            )
+        if row:
+            row_text = self._treeview_row_text(tree, row)
+            menu.add_command(
+                label="Copy row",
+                command=lambda value=row_text: self._copy_to_clipboard(value),
+            )
+        if tree.selection():
+            selected_text = self._treeview_selection_text(tree)
+            menu.add_command(
+                label="Copy selected rows",
+                command=lambda value=selected_text: self._copy_to_clipboard(value),
+            )
+        if not row and column:
+            heading = tree.heading(column, "text")
+            menu.add_command(
+                label="Copy column heading",
+                command=lambda value=str(heading): self._copy_to_clipboard(value),
+            )
+        if menu.index("end") is not None:
+            menu.tk_popup(event.x_root, event.y_root)
+        return "break"
+
+    @staticmethod
+    def _treeview_row_text(tree: Any, row: str) -> str:
+        values = tree.item(row, "values")
+        if isinstance(values, str):
+            values = (values,)
+        show = tree.cget("show")
+        if isinstance(show, str):
+            show = show.split()
+        parts = [str(value) for value in values]
+        if "tree" in show:
+            parts.insert(0, str(tree.item(row, "text") or ""))
+        return "\t".join(parts)
+
+    def _treeview_selection_text(self, tree: Any) -> str:
+        return "\n".join(
+            self._treeview_row_text(tree, row) for row in tree.selection()
+        )
+
+    def _copy_treeview_selection(self, tree: Any) -> str:
+        if tree.selection():
+            self._copy_to_clipboard(self._treeview_selection_text(tree))
         return "break"
 
     def _table_context_menu(self, event: Any) -> str:
@@ -17240,6 +17353,7 @@ class TextureDatabaseApp:
             tree.heading(column, text=heading)
             tree.column(column, width=width, stretch=column in ("current", "incoming"))
         tree.pack(fill="both", expand=True)
+        self._bind_copy_menu(tree)
         vertical = ttk.Scrollbar(tree, orient="vertical", command=tree.yview)
         tree.configure(yscrollcommand=vertical.set)
         vertical.pack(side="right", fill="y")
@@ -17894,6 +18008,7 @@ class TextureDatabaseApp:
             tree.heading(column, text=heading)
             tree.column(column, width=width, stretch=column == "entity")
         tree.pack(fill="both", expand=True)
+        self._bind_copy_menu(tree)
         tree_scroll = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
         tree.configure(yscrollcommand=tree_scroll.set)
         tree_scroll.place(in_=tree, relx=1.0, rely=0, relheight=1.0, anchor="ne")
@@ -17912,6 +18027,7 @@ class TextureDatabaseApp:
                 column, width=width, stretch=column != "field",
             )
         field_comparison.pack(fill="x", expand=True)
+        self._bind_copy_menu(field_comparison)
         detail_note = tk.StringVar(value="Select a conflict to compare its values.")
         ttk.Label(
             details_frame, textvariable=detail_note, wraplength=960,
@@ -19515,6 +19631,7 @@ class TextureDatabaseApp:
         table.column("kind", width=140, anchor="center")
         table.column("count", width=100, anchor="center")
         table.pack(fill="both", expand=True)
+        self._bind_copy_menu(table)
         for index, suggestion in enumerate(suggestions):
             table.insert(
                 "", "end", iid=str(index),

@@ -198,6 +198,88 @@ class TextureReferenceFieldTests(unittest.TestCase):
         self.assertIn("<Button-2>", sequences)
         self.assertIn("<Control-1>", sequences)
 
+    def test_treeview_copy_menu_copies_cell_row_and_multiple_selected_rows(self):
+        class Treeview:
+            def __init__(tree):
+                tree.rows = {
+                    "first": {"text": "", "values": ("Game A", "first.png")},
+                    "second": {"text": "", "values": ("Game B", "second.png")},
+                }
+                tree.selected = ("first", "second")
+
+            def identify_row(tree, _y):
+                return "second"
+
+            def identify_column(tree, _x):
+                return "#2"
+
+            def selection(tree):
+                return tree.selected
+
+            def selection_set(tree, row):
+                tree.selected = (row,)
+
+            def focus(tree, _row):
+                pass
+
+            def set(tree, row, column):
+                return tree.rows[row]["values"][int(column[1:]) - 1]
+
+            def item(tree, row, option):
+                return tree.rows[row][option]
+
+            def cget(tree, option):
+                return {"show": "headings"}[option]
+
+        self.window.root = Mock()
+        self.window.copy_menu = Mock()
+        self.window.copy_menu.index.return_value = 2
+        tree = Treeview()
+        event = SimpleNamespace(widget=tree, x=10, y=20, x_root=10, y_root=20)
+        with patch.object(app, "ttk", SimpleNamespace(Treeview=Treeview)):
+            self.assertEqual(self.window._widget_context_menu(event), "break")
+
+        commands = {
+            call.kwargs["label"]: call.kwargs["command"]
+            for call in self.window.copy_menu.add_command.call_args_list
+        }
+        commands["Copy cell"]()
+        self.window.root.clipboard_append.assert_called_with("second.png")
+        commands["Copy row"]()
+        self.window.root.clipboard_append.assert_called_with("Game B\tsecond.png")
+        commands["Copy selected rows"]()
+        self.window.root.clipboard_append.assert_called_with(
+            "Game A\tfirst.png\nGame B\tsecond.png"
+        )
+
+    def test_treeview_copy_shortcut_and_context_bindings(self):
+        class Treeview:
+            def __init__(tree):
+                tree.bindings = []
+
+            def bind(tree, sequence, callback, add=None):
+                tree.bindings.append((sequence, callback, add))
+
+        tree = Treeview()
+        self.window.root = Mock()
+        self.window.copy_menu = Mock()
+        with patch.object(app, "ttk", SimpleNamespace(Treeview=Treeview)):
+            self.window._bind_copy_menu(tree)
+
+        sequences = [sequence for sequence, _callback, _add in tree.bindings]
+        self.assertIn("<Button-3>", sequences)
+        self.assertIn("<Button-2>", sequences)
+        self.assertIn("<Control-1>", sequences)
+        shortcut = next(
+            callback for sequence, callback, _add in tree.bindings
+            if sequence == "<Control-c>"
+        )
+        selected_tree = Mock()
+        selected_tree.selection.return_value = ("row",)
+        with patch.object(self.window, "_treeview_selection_text", return_value="copied"):
+            self.assertEqual(shortcut(SimpleNamespace(widget=selected_tree)), "break")
+        self.window.root.clipboard_append.assert_called_once_with("copied")
+
     def test_right_click_copies_current_label_textvariable(self):
         self.window.root = Mock()
         self.window.copy_menu = Mock()
