@@ -83,6 +83,11 @@ separately.
   build from run 51763998625 is available as
   [artifact 17840357962](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51763998625/artifacts/17840357962),
   with [smoke logs 17840201889](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51763998625/artifacts/17840201889).
+  After that successful run, the inspector gained paged navigation across
+  explicit, transitive `variant_of` families and schema v15 adds the reverse
+  relationship index. Its database, migration, and GUI acceptance regressions
+  were added; native GUI/build verification is pending the next manual Windows
+  workflow.
 - Scan recognition now skips the bundled serial-title lookup when the scanned
   title already matches the catalog title. This avoids unnecessary bundled
   database loading in the background worker while preserving title-conflict
@@ -157,9 +162,10 @@ separately.
   [manual run 51740521231](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51740521231);
   its downloadable
   [Windows executable](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51740521231/artifacts/17830683071)
-  was built from `4cc24fc`. That run predates the final release-isolation
-  hardening commit `0a6b457`, so the latest commit has not had a native
-  Windows rebuild. The LOD workflow is functionally tested, but heuristic
+  was built from `4cc24fc`; it predates later release-isolation hardening.
+  Windows run 51765450160 subsequently passed the then-current 633-test suite
+  and packaged acceptance, but predates the new variant-family navigator.
+  The LOD workflow is functionally tested, but heuristic
   separation of true LODs from resizes, mipmaps, and similar textures still
   requires human review.
 - The game library has cover cards and table view, configurable cover size,
@@ -168,8 +174,13 @@ separately.
   checked in packaged and populated-catalog workflows.
 - Dedicated game overviews and entity browsing, related texture galleries,
   local image inspection, navigation history, and shared workspace inspector
-  are implemented. The complete requested Spyro, Tor's House, and Tor's Farm
-  journeys have not all been exercised with full synthetic catalogs.
+  are implemented. Existing GUI coverage exercises location/building/entity
+  navigation, nested texture associations, interior/exterior filters,
+  off-page texture editing, and history; populated screenshots also cover
+  Spyro, Tor's House, and Tor's Farm. The newly added variant-family GUI
+  traversal awaits native execution. The six requested journeys have not yet
+  all been exercised end-to-end with persisted synthetic catalogs, batch edits,
+  missing-image review, and portable export/import/merge in one acceptance pass.
 - Portable manifest v1 is now documented as the offline exchange contract
   for PS2 Texture Database integrations. It documents release/target identity,
   path redaction, optional metadata arrays, unsupported-version rejection,
@@ -204,7 +215,9 @@ separately.
   or a confirmed relationship. Existing background search and side-by-side
   previews are reused. Focused fingerprint and GUI search tests passed:
   `xvfb-run -a python -m unittest -v test_image_fingerprints test_reverse_image_search_gui`
-  (18 tests). Windows has not been revalidated for this increment.
+  (18 tests). Subsequent Windows run 51765450160 passed the native suite and
+  packaged smoke acceptance for these earlier changes; the later variant
+  navigator is still pending native verification.
 - User-defined exact-folder scan rules persist and apply to future scans.
   Semantic folder review suggests multiple categories using nested labels and
   reusable exact-name rules, with local previews and bulk review. Rejections
@@ -256,10 +269,11 @@ separately.
   workers without joining them on the Tk thread and defers working-directory
   cleanup to a helper thread. The focused conflict suite passed all 25 tests
   under Xvfb. After fixing the table-paging test setup and the semantic-root
-  path mismatch, the complete Xvfb suite passes all 619 tests. Native Windows
-  tests and packaged smoke testing passed for the preceding build; the latest
-  semantic, scan-cache and LOD-navigation changes still need native Windows
-  tests and packaged smoke acceptance. No source files are automatically
+  path mismatch, the complete Xvfb suite passed all 619 tests. Windows run
+  51765450160 later passed 633 native tests with one expected skip, plus
+  standalone packaging and startup/shutdown smoke acceptance for the semantic,
+  scan-cache, and LOD-navigation changes. The subsequent variant-family change
+  still needs native Windows tests and packaged smoke acceptance. No source files are automatically
   renamed, deleted, or overwritten.
 - Cover downloads have cancellable background work and image validation. The
   bulk workflow still needs populated-catalog responsiveness, cancellation,
@@ -269,9 +283,12 @@ separately.
   for all requested classification types and replacement/original comparisons
   needs richer fixtures and acceptance tests.
 - The visual encyclopedia supports searchable collections, associations,
-  nested relationships, and gallery/table browsing. Validation remains for
-  variants, usage contexts, related-entity navigation, missing-image states,
-  and all responsive sizes.
+  nested relationships, gallery/table browsing, context filters, and related
+  entity navigation. The inspector now pages explicit base/sibling/transitive
+  variants and opens each exact record; database and schema migration tests
+  pass locally. Native GUI verification is pending. Full cross-workspace
+  variant, missing-image, collection merge, batch-edit persistence, and
+  responsive-size journeys still need end-to-end acceptance.
 - UI layout, light/dark themes, and saved preferences are implemented. A
   populated-interface review at 1280×720 and 1920×1080, including Windows
   scaling at 100%, 125%, and 150%, has not been completed.
@@ -282,7 +299,8 @@ separately.
 ## Not started
 
 - Complete user-journey acceptance tests for all six specified scenarios,
-  including replacement-directory rescans that preserve confirmed metadata.
+  including persisted representative catalogs, replacement-directory rescans
+  that preserve confirmed metadata, and contribution export/import/merge.
 - Visual verification of all specified display dimensions, scaling factors,
   and both themes.
 
@@ -296,9 +314,15 @@ separately.
   Missing/coarse signatures and ambiguous cache rows fall back to reading the
   source; **Force rescan** bypasses caching. Focused tests verify reuse,
   persistence, same-size content changes, and forced rescans. This is a
-  stat-signature optimization, not a content-proof guarantee on filesystems
-  with unreliable timestamps; replacement-directory end-to-end acceptance,
-  moves/renames, and broad native-platform verification remain outstanding.
+  stat-signature optimization, not a content-proof guarantee if a filesystem
+  permits content changes without changing the complete cached signature.
+  Focused regressions cover path relocation/repeated integration, missing-path
+  repair and undo, same-size modifications, cancellation rollback, and
+  conservative coarse-timestamp cache misses. Windows run 51765450160 passed
+  those native tests; the cache-reuse test was skipped because that runner's
+  filesystem did not provide safe subsecond signatures. A full
+  replacement-directory user journey preserving documentation and conflict
+  decisions remains outstanding; users can always choose **Force rescan**.
 - README documents remaining scaling limits: legacy JSON import materializes
   its input and some legacy export/comparison paths materialize data.
 - Linux packaged builds require compatible system display libraries; packaged
@@ -372,8 +396,9 @@ separately.
   the SQLite-backed, offline architecture.
 - Complete documented user journeys, folder organization, game-library
   usability, and portable interoperability with PS2 Mod Manager.
-- Improve incremental scan reuse and remaining large legacy import/export
-  paths while preserving bounded browsing and local-data ownership.
+- Verify complete replacement-directory rescan journeys and improve remaining
+  large legacy import/export paths while preserving bounded browsing and
+  local-data ownership.
 - Before final release, validate the full Windows experience, revisit optional
   Linux and deferred macOS compatibility, and verify packaged artifacts.
 - Preserve a clean interoperability boundary for the separate PS2 Texture and
