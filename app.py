@@ -17496,7 +17496,8 @@ class TextureDatabaseApp:
 
         window = tk.Toplevel(self.root)
         window.title("Resolve encyclopedia entities")
-        window.geometry("1060x650")
+        available_height = max(420, window.winfo_screenheight() - 80)
+        window.geometry(f"1060x{min(650, available_height)}")
         window.minsize(760, 420)
         window.transient(self.root)
         frame = ttk.Frame(window, padding=8)
@@ -17528,7 +17529,10 @@ class TextureDatabaseApp:
         filter_picker.pack(side="right")
         ttk.Label(review_controls, text="Show").pack(side="right", padx=(0, 5))
         columns = ("entity", "match", "decision")
-        tree = ttk.Treeview(frame, columns=columns, show="headings", selectmode="extended")
+        tree = ttk.Treeview(
+            frame, columns=columns, show="headings", selectmode="extended",
+            height=7,
+        )
         for column, heading, width in (
             ("entity", "Incoming entity", 280),
             ("match", "Existing match", 300),
@@ -17544,7 +17548,7 @@ class TextureDatabaseApp:
         details_frame.pack(fill="x", pady=(6, 0))
         field_comparison = ttk.Treeview(
             details_frame, columns=("field", "existing", "incoming"),
-            show="headings", height=4,
+            show="headings", height=3,
         )
         for column, heading, width in (
             ("field", "Field", 150), ("existing", "Existing", 380),
@@ -17603,10 +17607,10 @@ class TextureDatabaseApp:
 
         def candidate_label(candidate_id: str) -> str:
             if database is None:
-                return f"Existing entity (id: {candidate_id})"
+                return "Existing entity unavailable"
             entity = database.get_entity(candidate_id, include_relationships=False)
             if entity is None:
-                return f"Existing entity (id: {candidate_id})"
+                return "Existing entity unavailable"
             name = entity.get("name") or "Unnamed entity"
             entity_type = entity.get("entity_type") or "Other"
             games = entity.get("games") or []
@@ -17618,7 +17622,7 @@ class TextureDatabaseApp:
                     f"{title} [{serial}]" if title and serial else title or serial
                 )
             context = f" · {', '.join(game_labels)}" if game_labels else ""
-            return f"{name} · {entity_type}{context} (id: {candidate_id})"
+            return f"{name} · {entity_type}{context}"
 
         for index, (entry, kind) in enumerate(conflicts):
             incoming_id = str(entry.get("incoming_id") or "")
@@ -17943,11 +17947,14 @@ class TextureDatabaseApp:
             tree.item(item_id, values=values)
             update_review_counts()
 
-        ttk.Button(frame, text="Apply choice to selected entity", command=apply_decision).pack(
-            anchor="w", pady=(0, 8)
-        )
-        bulk_row = ttk.Frame(frame)
-        bulk_row.pack(fill="x", pady=(0, 5))
+        resolution_actions = ttk.Frame(frame)
+        resolution_actions.pack(fill="x", pady=(0, 5))
+        ttk.Button(
+            resolution_actions, text="Apply choice to selected entity",
+            command=apply_decision,
+        ).pack(side="left")
+        bulk_row = ttk.Frame(resolution_actions)
+        bulk_row.pack(side="right")
 
         def apply_bulk_entity_decision(action: str) -> None:
             selected = tree.selection()

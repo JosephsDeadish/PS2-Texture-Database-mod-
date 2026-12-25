@@ -855,13 +855,13 @@ class EncyclopediaMergeGuiEndToEndTests(unittest.TestCase):
                     keep_choice = next(
                         (
                             value for value in chooser.cget("values")
-                            if "Keep existing" in value and local_entity_id in value
+                            if value.startswith("Keep existing: The Keep")
                         ),
                         None,
                     )
                     if keep_choice is None:
                         raise AssertionError(
-                            f"No keep-existing choice for {local_entity_id}: "
+                            "No human-readable keep-existing choice: "
                             f"{chooser.cget('values')}"
                         )
                     chooser.set(keep_choice)
@@ -884,6 +884,23 @@ class EncyclopediaMergeGuiEndToEndTests(unittest.TestCase):
                     continue_button = next(
                         button for label, button in buttons.items()
                         if label.startswith("Continue merge")
+                    )
+                    candidate_notes = [
+                        root.getvar(widget.cget("textvariable"))
+                        for widget in descendants(resolution)
+                        if isinstance(widget, ttk.Label) and widget.cget("textvariable")
+                        and "Possible existing matches:" in root.getvar(
+                            widget.cget("textvariable")
+                        )
+                    ]
+                    self.assertEqual(len(candidate_notes), 1)
+                    self.assertNotIn("id:", candidate_notes[0])
+                    root.update()
+                    self.assertTrue(continue_button.winfo_ismapped())
+                    self.assertLessEqual(
+                        continue_button.winfo_rooty() + continue_button.winfo_height(),
+                        root.winfo_screenheight(),
+                        "The merge confirmation action must remain visible on screen.",
                     )
                     apply_button.invoke()
                     dialog_steps.append("resolution")
