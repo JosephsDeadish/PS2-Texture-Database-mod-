@@ -23,6 +23,12 @@ separately.
 
 ## Completed and verified
 
+- Folder scanning supports persistent, exact-name user rules; nested rules
+  follow deepest-folder precedence. Scans offer unconfirmed source-type
+  suggestions from unrecognized folder components containing unambiguous dump
+  or replacement terms. Explicit PCSX2 targets with the same filename stem and
+  supported image extensions now share one texture record while retaining
+  distinct local file versions.
 - On commit `26fb746`, [run 51714245423, attempt 2](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51714245423)
   passed its Windows and Linux jobs, including the Windows packaged smoke test.
   The overall run failed on macOS, which is deferred until release preparation.
@@ -185,12 +191,14 @@ separately.
 
 ## Future enhancements
 
-- Folder scanning recognizes standard and several organized dump/replacement
-  names, with nested source-type precedence. User-defined naming rules and
-  reviewable semantic suggestions from folder hierarchies remain to be added.
-- Scan integration retains local versions and reports conflicting or ambiguous
-  targets, but broader cross-extension duplicate-target handling needs review
-  and regression coverage before it can be considered complete.
+- Folder suggestions currently infer only dump/replacement source type from
+  explicit folder-name terms. Entity, location, object, role, and category
+  inference from arbitrary folder structure remains future work; suggestions
+  are accepted only as rules for future scans and do not reclassify records
+  already imported.
+- Cross-extension target recognition requires an explicit replacement
+  identifier plus matching filename stem, game serial, and compatible release
+  evidence. It intentionally does not merge records by hash or filename alone.
 - LOD family proposals, visual comparison, confidence and manual decisions,
   and documentation sharing across confirmed families remain future work.
 - Continue the visual encyclopedia and documentation workflow without replacing

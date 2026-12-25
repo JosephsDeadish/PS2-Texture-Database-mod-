@@ -7566,7 +7566,10 @@ class SQLiteCatalog:
             candidate = self.get_texture(row["id"])
             if (
                 not record["pcsx2_identifier_explicit"]
-                or self._same_texture_key(candidate, record)
+                or (
+                    self._same_texture_key(candidate, record)
+                    and self._scan_release_status(record, candidate) == "match"
+                )
             ):
                 return candidate
         return None

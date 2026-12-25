@@ -220,6 +220,61 @@ class SQLiteScanRecognitionTests(unittest.TestCase):
                 {".png", ".dds"},
             )
             self.assertEqual(self.catalog.table_count("textures"), 1)
+            different_target = self.record(
+                id="same-id-different-target",
+                file_name="000000000000EF01.png",
+                pcsx2_identifier="000000000000ABCD",
+                path=str(root / "other" / "000000000000EF01.png"),
+                file_sha256="4" * 64,
+            )
+            distinct = self.catalog.integrate_scanned_records([different_target])
+            self.assertEqual(distinct.imported, 1)
+            self.assertEqual(self.catalog.table_count("textures"), 2)
+
+    def test_same_scan_target_extensions_register_one_record_and_two_versions(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            records = []
+            for extension, digest in ((".png", "1"), (".dds", "2")):
+                path = root / extension.lstrip(".") / f"target{extension}"
+                path.parent.mkdir()
+                path.write_bytes(extension.encode())
+                records.append(self.record(
+                    id=f"scan-{extension[1:]}",
+                    file_name=path.name,
+                    path=str(path),
+                    pcsx2_identifier="same-explicit-target",
+                    file_sha256=digest * 64,
+                ))
+
+            result = self.catalog.integrate_scanned_records(records)
+
+            self.assertEqual((result.imported, result.recognized), (1, 1))
+            self.assertEqual(self.catalog.table_count("textures"), 1)
+            versions = self.catalog.file_versions(result.decisions[0].texture_id)
+            self.assertEqual(len(versions), 2)
+            self.assertEqual(
+                {Path(item["local_path"]).suffix.lower() for item in versions},
+                {".png", ".dds"},
+            )
+
+    def test_find_duplicate_keeps_implicit_hash_matching_without_release_metadata(self):
+        existing = self.record(
+            id="implicit-target", pcsx2_identifier_explicit=False,
+            file_sha256="5" * 64, executable_crc="AB12CD34",
+            region="NTSC-U", revision="1.01",
+        )
+        self.catalog.import_records([existing])
+        incoming = self.record(
+            id="scanned-implicit-target",
+            pcsx2_identifier_explicit=False,
+            file_sha256="5" * 64,
+            executable_crc="", region="", revision="",
+        )
+
+        duplicate = self.catalog.find_duplicate(incoming)
+
+        self.assertEqual(duplicate["id"], "implicit-target")
 
     def test_worker_connection_scan_undo_is_visible_to_primary_connection(self):
         with tempfile.TemporaryDirectory() as temporary:

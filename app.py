@@ -16610,6 +16610,10 @@ class TextureDatabaseApp:
         spool = None
         folder_suggestions: Counter[tuple[str, str]] = Counter()
         suggestion_labels: dict[tuple[str, str], str] = {}
+        known_folder_names = {
+            normalize_folder_component(rule["name"])
+            for rule in getattr(self, "_scan_folder_rules", ())
+        }
         try:
             if getattr(self, "_scan_use_sqlite", False):
                 spool = tempfile.TemporaryFile(mode="w+t", encoding="utf-8")
@@ -16625,7 +16629,7 @@ class TextureDatabaseApp:
                 ):
                     for suggestion in suggest_folder_classifications(
                         [entry.get("folder", "")],
-                        getattr(self, "_scan_folder_rules", ()),
+                        known_folder_names=known_folder_names,
                     ):
                         key = (str(suggestion["name"]).casefold(),
                                str(suggestion["source_kind"]))

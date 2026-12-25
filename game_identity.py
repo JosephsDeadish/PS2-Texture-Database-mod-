@@ -253,9 +253,11 @@ def classify_folder(
 def suggest_folder_classifications(
     paths: list[str],
     rules: tuple[dict[str, str], ...] | list[dict[str, str]] = (),
+    *,
+    known_folder_names: set[str] | None = None,
 ) -> list[dict[str, str | int]]:
     """Suggest exact-name source rules from unrecognized nested folder labels."""
-    custom = {
+    custom = known_folder_names if known_folder_names is not None else {
         normalize_folder_component(rule["name"])
         for rule in rules
         if isinstance(rule, dict) and isinstance(rule.get("name"), str)

@@ -330,6 +330,12 @@ because their historical normalization cannot be established.
   classification, so a replacement folder inside a dump is excluded, while a
   dump inside a replacement folder is included. Skipped-file counts include
   excluded supported files, duplicates, and unreadable files.
+- Use **Folder rules…** in the scan options to persist exact custom directory
+  names as dump or replacement classifications. The deepest matching folder
+  wins, and rules are stored in local workspace preferences rather than
+  catalogs or community exports. Scans can suggest source types for nested
+  folder names containing unambiguous dump/replacement terms; review and accept
+  suggestions explicitly. Accepted suggestions apply to future scans.
 - **Add texture file** adds one file when it is outside the folder you want to
   scan. It records a serial from the entered game name or parent folders (and
   falls back to the file path), and the source kind from its parent folders.
