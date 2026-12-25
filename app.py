@@ -6259,6 +6259,28 @@ class TextureDatabaseApp:
             if int(picker.cget("width")) != width:
                 picker.configure(width=width)
 
+    def _resize_encyclopedia_collection_filters(self, event: Any) -> None:
+        compact = event.width < 540
+        if compact == self._encyclopedia_collection_filter_compact:
+            return
+        self._encyclopedia_collection_filter_compact = compact
+        self._encyclopedia_nested_toggle.pack_forget()
+        self._encyclopedia_collection_filter_choices.pack_forget()
+        if compact:
+            self._encyclopedia_nested_toggle.configure(text="Include nested")
+            self._encyclopedia_nested_toggle.pack(fill="x", anchor="w")
+            self._encyclopedia_collection_filter_choices.pack(fill="x")
+            context_width, role_width = 9, 10
+        else:
+            self._encyclopedia_nested_toggle.configure(text="Include nested entities")
+            self._encyclopedia_nested_toggle.pack(side="left")
+            self._encyclopedia_collection_filter_choices.pack(
+                side="left", padx=(6, 0),
+            )
+            context_width, role_width = 14, 16
+        self._encyclopedia_context_picker.configure(width=context_width)
+        self._encyclopedia_role_filter_picker.configure(width=role_width)
+
     def _refresh_workspace_overview(self) -> None:
         database = self._active_sqlite_catalog()
         if database is None or not hasattr(self, "_overview_stats"):
@@ -8697,16 +8719,24 @@ class TextureDatabaseApp:
             variable=self._encyclopedia_nested,
             command=lambda: self._encyclopedia_load_collection(reset=True),
         )
+        self._encyclopedia_nested_toggle = nested_toggle
         nested_toggle.pack(side="left")
         self._attach_tooltip(
             nested_toggle, "Include textures linked to child entities in the hierarchy."
         )
+        self._encyclopedia_collection_filter_choices = ttk.Frame(
+            collection_toolbar_filters,
+        )
+        self._encyclopedia_collection_filter_choices.pack(
+            side="left", padx=(6, 0),
+        )
         self._encyclopedia_context = tk.StringVar(value="All uses")
         self._encyclopedia_context_picker = ttk.Combobox(
-            collection_toolbar_filters, textvariable=self._encyclopedia_context,
+            self._encyclopedia_collection_filter_choices,
+            textvariable=self._encyclopedia_context,
             values=["All uses"], state="readonly", width=14,
         )
-        self._encyclopedia_context_picker.pack(side="left", padx=(6, 0))
+        self._encyclopedia_context_picker.pack(side="left")
         self._encyclopedia_context_picker.bind(
             "<<ComboboxSelected>>", lambda _event: self._encyclopedia_load_collection(reset=True)
         )
@@ -8740,12 +8770,16 @@ class TextureDatabaseApp:
             collection_toolbar_navigation,
             textvariable=self._encyclopedia_collection_status,
         ).pack(side="right", padx=(8, 0))
-        ttk.Label(collection_toolbar_filters, text="Role").pack(
+        self._encyclopedia_role_filter_label = ttk.Label(
+            self._encyclopedia_collection_filter_choices, text="Role",
+        )
+        self._encyclopedia_role_filter_label.pack(
             side="left", padx=(8, 0),
         )
         self._encyclopedia_role_filter = tk.StringVar(value="All roles")
         self._encyclopedia_role_filter_picker = ttk.Combobox(
-            collection_toolbar_filters, textvariable=self._encyclopedia_role_filter,
+            self._encyclopedia_collection_filter_choices,
+            textvariable=self._encyclopedia_role_filter,
             values=["All roles", *self._encyclopedia_roles], state="readonly",
             width=16,
         )
@@ -8753,6 +8787,10 @@ class TextureDatabaseApp:
         self._encyclopedia_role_filter_picker.bind(
             "<<ComboboxSelected>>",
             lambda _event: self._encyclopedia_load_collection(reset=True),
+        )
+        self._encyclopedia_collection_filter_compact = None
+        collection_toolbar_filters.bind(
+            "<Configure>", self._resize_encyclopedia_collection_filters, add="+",
         )
         collection_pane = ttk.Panedwindow(collection_frame, orient="horizontal")
         collection_pane.pack(fill="both", expand=True, pady=(5, 0))
