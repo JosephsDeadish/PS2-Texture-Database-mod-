@@ -146,7 +146,7 @@ _SEMANTIC_USAGE_CONTEXTS = {
     "icons": "icon", "icon": "icon",
     "inventory": "inventory", "menus": "menu", "menu": "menu",
     "cutscenes": "cutscene", "cutscene": "cutscene",
-    "gameplay": "gameplay", "diffuse": "diffuse", "albedo": "diffuse",
+    "gameplay": "gameplay",
     "normal": "normal map", "normals": "normal map", "normal map": "normal map",
     "specular": "specular", "emissive": "emissive", "collision": "collision",
 }
@@ -175,6 +175,7 @@ _SEMANTIC_TEXTURE_ROLES = {
     "shadow": "Shadow", "reflection": "Reflection", "highlight": "Highlight",
     "decal": "Decal", "detail overlay": "Detail overlay",
     "animation frame": "Animation frame",
+    "diffuse": "Diffuse", "albedo": "Diffuse",
 }
 
 _NON_ENTITY_FOLDER_LABELS = {

@@ -4116,7 +4116,7 @@ class TextureDatabaseApp:
             self._save_workspace_preferences()
 
         review_menu.add_checkbutton(
-            label="Suggest categories after scan fingerprinting",
+            label="After auto-fingerprinting, suggest scan categories",
             variable=self._image_content_auto_after_scan,
             command=save_image_content_preference,
         )
@@ -7424,6 +7424,7 @@ class TextureDatabaseApp:
                             if cancelled or result["next_offset"] is None:
                                 break
                             offset = result["next_offset"]
+                    cancelled = cancelled or cancel_event.is_set()
                     publish((
                         "done", {"processed": processed, "total": total,
                                  "cancelled": cancelled},
@@ -7891,18 +7892,6 @@ class TextureDatabaseApp:
                 else "disabled"
             ),
         )
-        elif row["review_source"] == "image_content":
-        detail += (
-            f"\nSuggested category: {row.get('category_name') or row.get('category_id')}"
-            f"\nHeuristic confidence: {row.get('confidence', 0):.3f}"
-            f"\nEvidence: {'; '.join(row.get('evidence', ())) or '—'}"
-        )
-        for label, key in (
-            ("Entity", "entity_name"), ("Role", "role"),
-            ("Usage", "usage_context"),
-        ):
-            if row.get(key):
-                detail += f"\nFolder hint for {label.lower()}: {row[key]}"
         self._review_center_refresh_history_buttons()
 
     def _review_center_refresh_history_buttons(self) -> None:
@@ -8058,6 +8047,12 @@ class TextureDatabaseApp:
                 f"\nHeuristic confidence: {row.get('confidence', 0):.3f}"
                 f"\nEvidence: {'; '.join(row.get('evidence', ())) or '—'}"
             )
+            for label, key in (
+                ("Entity", "entity_name"), ("Role", "role"),
+                ("Usage", "usage_context"),
+            ):
+                if row.get(key):
+                    detail += f"\nFolder hint for {label.lower()}: {row[key]}"
         elif row["review_source"] == "corrections":
             detail += (
                 f"\nSuggested source: {row.get('suggested_source_kind') or '—'}"
@@ -14423,8 +14418,20 @@ class TextureDatabaseApp:
             text="Automatically check and fingerprint images after successful scans",
             variable=automatic_after_scan, command=save_automatic_preference,
         ).grid(row=11, column=0, sticky="w", padx=12, pady=(0, 4))
+        def save_image_content_preference() -> None:
+            self._workspace_preferences["image_content_auto_after_scan"] = (
+                self._image_content_auto_after_scan.get()
+            )
+            self._save_workspace_preferences()
+
+        ttk.Checkbutton(
+            dialog,
+            text="After auto-fingerprinting, suggest categories for these scanned images",
+            variable=self._image_content_auto_after_scan,
+            command=save_image_content_preference,
+        ).grid(row=12, column=0, sticky="w", padx=12, pady=(0, 4))
         buttons = ttk.Frame(dialog, padding=12)
-        buttons.grid(row=12, column=0, sticky="e")
+        buttons.grid(row=13, column=0, sticky="e")
         progress_queue: queue.Queue[tuple[Any, ...]] = queue.Queue(maxsize=1)
         cancel_event = threading.Event()
         active = {"running": False}

@@ -244,7 +244,9 @@ class SemanticFolderReviewTests(unittest.TestCase):
         self.assertEqual(
             {item["role"] for item in character if "role" in item}, {"Head"},
         )
-        self.assertTrue(all("role" not in item for item in suggestions))
+        self.assertEqual(
+            {item["role"] for item in suggestions if "role" in item}, {"Diffuse"},
+        )
 
     def test_nested_material_and_role_suggestions_reach_review(self):
         texture_id = self.scan(

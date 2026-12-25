@@ -101,7 +101,7 @@ class AutomaticFingerprintPreferenceTests(unittest.TestCase):
         with patch.object(window, "_active_sqlite_catalog", return_value=object()), \
                 patch("app._schedule_owned_callback") as schedule, \
                 patch.object(window, "generate_missing_fingerprints") as generate:
-            window._maybe_start_automatic_fingerprinting()
+            window._maybe_start_automatic_fingerprinting(("scan-texture",))
             schedule.assert_called_once()
             self.assertEqual(schedule.call_args.args[:2], (window.root, 1200))
             schedule.call_args.args[2]()
