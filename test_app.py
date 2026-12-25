@@ -3981,6 +3981,15 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
 
         self.window.open_game_library()
         self._pump_until(lambda: len(self.window._game_library_rows) == 1)
+        self.assertEqual(self.window.workspace_title.get(), "Game library")
+        self.assertEqual(
+            self.window._workspace_nav_buttons["Games"].cget("style"),
+            "NavActive.TButton",
+        )
+        self.assertEqual(
+            self.window._workspace_nav_buttons["Textures"].cget("style"),
+            "Nav.TButton",
+        )
         self._acceptance_screenshot("games-page")
         self.window.toggle_theme()
         self.root.update()

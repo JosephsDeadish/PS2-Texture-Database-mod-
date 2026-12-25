@@ -6289,6 +6289,9 @@ class TextureDatabaseApp:
             self._show_universal_search_workspace()
         self._browsing_collections = False
         self._browsing_game_library = game_library
+        if game_library:
+            self.workspace_title.set("Game library")
+            self._update_workspace_nav_selection("Game library")
         self._collection_search_frame.pack_forget()
         active_results = (
             self._game_library_frame if self._game_library_frame.winfo_manager()
