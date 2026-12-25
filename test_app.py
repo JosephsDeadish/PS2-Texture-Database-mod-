@@ -3696,7 +3696,11 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         if os.environ.get("PS2TDB_ACCEPTANCE_GEOMETRY"):
             self.root.geometry(os.environ["PS2TDB_ACCEPTANCE_GEOMETRY"] + "+0+0")
         else:
-            self.root.geometry("1280x760+0+0")
+            screen_width = max(1, self.root.winfo_screenwidth())
+            screen_height = max(1, self.root.winfo_screenheight())
+            self.root.geometry(
+                f"{min(1280, screen_width)}x{min(760, screen_height)}+0+0"
+            )
         database = self.window.sqlite_catalog
         directory = Path(self.temporary.name) / "synthetic-encyclopedia"
         directory.mkdir()
@@ -3755,6 +3759,23 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         )
 
         self.window.open_encyclopedia()
+        self.root.update_idletasks()
+        if (
+            self.window._encyclopedia_panes.winfo_width() < 600
+            and self.window._workspace_sidebar_visible
+        ):
+            self.window._toggle_workspace_sidebar()
+            self.root.update_idletasks()
+        if (
+            self.window._encyclopedia_panes.winfo_width() < 600
+            and self.window._workspace_inspector_visible
+        ):
+            self.window._toggle_workspace_inspector()
+            self.root.update_idletasks()
+        self.assertGreaterEqual(
+            self.window._encyclopedia_panes.winfo_width(), 600,
+            self._entity_split_diagnostics(),
+        )
         self.window._encyclopedia_search_var.set("Spyro")
         self.window._encyclopedia_search(reset=True)
         self.window._encyclopedia_list.selection_set(0)
@@ -3776,7 +3797,11 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.root.update()
         self.assertEqual(len(self.window._encyclopedia_panes.panes()), 2)
         self.window.detail_tabs.select(self.window.detail_edit_tab)
-        self._acceptance_screenshot("spyro-gallery-inspector")
+        screenshot_name = (
+            "spyro-gallery-inspector"
+            if self.window._workspace_inspector_visible else "spyro-gallery"
+        )
+        self._acceptance_screenshot(screenshot_name)
         self.assertGreaterEqual(
             self.window._encyclopedia_panes.sashpos(0), 240,
             self._entity_split_diagnostics(),

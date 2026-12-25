@@ -141,12 +141,21 @@ separately.
   also ran 554 tests with one failure and one error. The packaged smoke test
   reported startup and bundled resources, then timed out before confirming
   scanning. Its exact blocking point was not captured.
-- Targeted Linux Xvfb regressions passed after changes to Tk trace ownership,
-  worker cleanup, and the packaged smoke harness. Windows has not yet verified
-  those changes; the gallery splitter failure remains unexplained. The
-  acceptance harness now records stage and thread diagnostics, handles the
-  expected scan dialogs, and uploads its logs. Its socket checks begin after
-  application construction and do not prove offline startup.
+- [Windows run 51712416829, attempt 2](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51712416829)
+  ran 562 tests with one failure and no errors. The previous unsaved-changes
+  error and Tk variable cleanup exceptions did not recur. The gallery test
+  timed out waiting for a sash position of 240 pixels: on the runner the
+  root measured 1028×729 and the available results pane measured 414 pixels,
+  yielding a 180-pixel sash under the existing minimum-detail-width clamp.
+- The packaged Windows acceptance test in that run passed startup, bundled
+  icon and serial data, local scan, gallery preview, metadata editing, save,
+  reopen, and clean shutdown. Socket checks start after application
+  construction and do not prove offline startup. Its
+  [stage and diagnostic logs](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51712416829/artifacts/17819383520)
+  and [Windows application](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51712416829/artifacts/17819563075)
+  are available.
+- The macOS native test step in the same run exited with code 139. Its cause
+  remains uninvestigated in this Windows-focused session.
 - The same run built and uploaded a
   [Windows executable](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51705038155/artifacts/17817386460),
   but its packaged acceptance test timed out after three minutes without
