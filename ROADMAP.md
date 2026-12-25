@@ -50,7 +50,17 @@ separately.
   setter reset the view to gallery and selection events were not dispatched),
   now corrected in the GUI tests. The earlier Windows executable artifact
   ([17835711624](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51751732812/artifacts/17835711624))
-  predates these fixes; a new Windows build is pending.
+  predates these fixes. The first follow-up run (51758483947) built and smoke
+  tested an executable but found two Windows-only semantic test setup issues:
+  the large-page fixture did not use the canonical Windows temp root, and the
+  advanced rule-editor test assumed Tk widget child enumeration order. The
+  fixtures now use the canonical root and grid coordinates. Latest Windows
+  run [51759736025](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51759736025)
+  passed all 627 native tests, standalone packaging, and packaged startup /
+  shutdown smoke acceptance. Its downloadable
+  [Windows executable](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51759736025/artifacts/17837923873)
+  and [smoke logs](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51759736025/artifacts/17838252761)
+  include the current changes.
 - Scan recognition now skips the bundled serial-title lookup when the scanned
   title already matches the catalog title. This avoids unnecessary bundled
   database loading in the background worker while preserving title-conflict
@@ -188,10 +198,10 @@ separately.
   (`*` and `**`); all configured conditions must match. Legacy exact-name rules
   still work, while per-version rejections remain explicit local exceptions and
   accepted suggestions remain review-gated/additive. New focused matcher and
-  preference round-trip tests pass. The GUI rule-editor acceptance test now
-  covers the advanced fields but could not run in this container because Tk is
-  unavailable. Broader entity inference and game/release-dependent rules remain
-  future work.
+  preference round-trip tests pass. The GUI rule-editor acceptance test covers
+  the advanced fields and passed in the latest native Windows suite; Tk is
+  unavailable in this local container. Broader entity inference and
+  game/release-dependent rules remain future work.
 - Local version review compares selected linked files, including two competing
   replacements, using existing bounded side-by-side/overlay inspection.
   It shows target and release identity, source paths, dimensions, formats,
