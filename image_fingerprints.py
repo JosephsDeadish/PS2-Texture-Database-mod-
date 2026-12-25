@@ -113,6 +113,14 @@ def fingerprint_bytes(data: bytes) -> dict[str, Any]:
             transparent = alpha_histogram[0]
             partial = sum(alpha_histogram[1:255])
             opaque = alpha_histogram[255]
+            color_histogram = []
+            pixel_count = width * height
+            for channel in (red, green, blue):
+                histogram = channel.histogram()
+                color_histogram.extend(
+                    round(sum(histogram[index:index + 16]) / pixel_count, 6)
+                    for index in range(0, 256, 16)
+                )
             black = Image.new("RGBA", rgba.size, (0, 0, 0, 255))
             composited = Image.alpha_composite(black, rgba).convert("L")
             perceptual = _dct_hash(composited)
@@ -124,6 +132,7 @@ def fingerprint_bytes(data: bytes) -> dict[str, Any]:
                 "partial_alpha_pixels": partial,
                 "opaque_pixels": opaque,
                 "alpha_phash64": alpha_perceptual,
+                "color_histogram_16": color_histogram,
                 "normalization": "exif-transpose;frame-0;RGBA;ignore-ICC",
             }
     except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as error:

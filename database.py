@@ -4551,6 +4551,274 @@ class SQLiteCatalog:
             cache_connection.commit()
         return self._fingerprint_result_page(offset, limit, candidate_count)
 
+    def suggest_lod_candidates(
+        self, texture_id: str, *, limit: int = 100, max_hamming: int = 18,
+    ) -> list[dict[str, Any]]:
+        """Rank review-only LOD possibilities using indexed image evidence."""
+        if not 1 <= limit <= 100:
+            raise ValueError("LOD candidate pages must contain 1–100 results.")
+        if not 0 <= max_hamming <= 64:
+            raise ValueError("max_hamming must be between 0 and 64.")
+        reference = self.get_texture(texture_id)
+        if reference is None:
+            raise ValueError("The selected texture no longer exists.")
+        fingerprints = self.image_fingerprints(texture_id)
+        query = [
+            item for item in fingerprints
+            if item["algorithm"] in ("phash64", "alpha_phash64")
+            and item["version"] == 1
+        ]
+        if not query:
+            raise ValueError("Generate image fingerprints for this texture before LOD review.")
+        reference_hashes = {
+            algorithm: [item["digest"] for item in query if item["algorithm"] == algorithm]
+            for algorithm in ("phash64", "alpha_phash64")
+        }
+        reference_info = next(
+            (item for item in fingerprints if item["algorithm"] == "phash64"),
+            next((item for item in fingerprints if item["algorithm"] == "rgba_sha256"), {}),
+        )
+        reference_width = reference_info.get("width") or reference.get("width")
+        reference_height = reference_info.get("height") or reference.get("height")
+        if not reference_width or not reference_height:
+            raise ValueError("The selected texture has no indexed image dimensions.")
+        reference_aspect = reference_width / reference_height
+        results = self.search_similar_textures(
+            query, max_hamming=max_hamming, game_serial=reference["game_serial"],
+            region=reference["region"], revision=reference["revision"],
+            limit=min(max(limit * 4, limit), 100), exclude_texture_id=texture_id,
+        )
+        rejected = {
+            row["texture_id"] for row in self.connection.execute(
+                """SELECT CASE WHEN source_texture_id=? THEN target_texture_id
+                               ELSE source_texture_id END AS texture_id
+                   FROM texture_relationships WHERE relation_type='lod_rejected'
+                     AND (source_texture_id=? OR target_texture_id=?)""",
+                (texture_id, texture_id, texture_id),
+            )
+        }
+        reference_families = {
+            item["id"] for item in self.lod_families_for_texture(texture_id)
+        }
+        confirmed = set()
+        for family_id in reference_families:
+            confirmed.update(
+                item["id"] for item in self.lod_family_members(family_id)
+            )
+        from image_fingerprints import hamming_distance
+
+        candidates = []
+        for item in results["results"]:
+            record = item["record"]
+            if (
+                record["game_id"] != reference["game_id"]
+                or record["pcsx2_identifier"].casefold()
+                == reference["pcsx2_identifier"].casefold()
+                or item["texture_id"] in rejected | confirmed
+            ):
+                continue
+            info = item.get("image_info", {})
+            width, height = info.get("width"), info.get("height")
+            if not width or not height:
+                continue
+            aspect_delta = abs((width / height) - reference_aspect) / reference_aspect
+            if aspect_delta > 0.035:
+                continue
+            scale = max(
+                width / reference_width, reference_width / width,
+                height / reference_height, reference_height / height,
+            )
+            area_scale = (width * height) / (reference_width * reference_height)
+            if scale < 1.4 or scale > 8 or not (area_scale >= 1.8 or area_scale <= 1 / 1.8):
+                continue
+            perceptual_distances = [
+                int(match.group(1))
+                for evidence in item["evidence"]
+                if (match := re.search(r"Perceptual image pattern distance (\d+)/64", evidence))
+            ]
+            perceptual_distance = min(perceptual_distances, default=64)
+            if perceptual_distance > max_hamming:
+                continue
+            characteristics = info.get("characteristics", {})
+            reference_alpha = reference_info.get("characteristics", {}).get("alpha_phash64", "")
+            candidate_alpha = characteristics.get("alpha_phash64", "")
+            alpha_distance = (
+                hamming_distance(reference_alpha, candidate_alpha)
+                if reference_alpha and candidate_alpha else None
+            )
+            reference_histogram = reference_info.get("characteristics", {}).get(
+                "color_histogram_16"
+            )
+            candidate_histogram = characteristics.get("color_histogram_16")
+            color_delta = None
+            if (
+                isinstance(reference_histogram, list)
+                and isinstance(candidate_histogram, list)
+                and len(reference_histogram) == len(candidate_histogram) == 48
+            ):
+                color_delta = sum(
+                    abs(float(left) - float(right))
+                    for left, right in zip(reference_histogram, candidate_histogram)
+                ) / 2
+            same_folder = bool(
+                reference.get("folder")
+                and reference["folder"].casefold() == record.get("folder", "").casefold()
+            )
+            score = (
+                max(0, 40 - perceptual_distance * 2)
+                + max(0, 20 - aspect_delta * 500)
+                + 15
+                + (10 if same_folder else 0)
+                + (10 if alpha_distance is not None and alpha_distance <= 12 else 0)
+                + (5 if color_delta is not None and color_delta <= 0.25 else 0)
+            )
+            warnings = []
+            if (
+                perceptual_distance <= 1 and alpha_distance is not None
+                and alpha_distance <= 1 and (color_delta is None or color_delta <= 0.02)
+            ):
+                score -= 25
+                warnings.append("near-identical normalized pixels suggest a resized replacement")
+            if (
+                reference.get("mipmap_count", 0) or record.get("mipmap_count", 0)
+            ) and scale in (2, 4, 8):
+                score -= 20
+                warnings.append("mipmap metadata and power-of-two scaling need review")
+            if re.search(r"(?:frame|anim|animation)[ _.-]*\d+", record["file_name"], re.I):
+                score -= 15
+                warnings.append("filename resembles an animation frame")
+            confidence = "high" if score >= 78 and not warnings else (
+                "medium" if score >= 58 else "low"
+            )
+            explanations = [
+                f"normalized perceptual distance {perceptual_distance}/64",
+                f"resolution {width}×{height} versus {reference_width}×{reference_height}",
+                f"aspect ratio differs by {aspect_delta * 100:.1f}%",
+            ]
+            if same_folder:
+                explanations.append("same catalog folder")
+            if alpha_distance is not None:
+                explanations.append(f"transparency-shape distance {alpha_distance}/64")
+            if color_delta is not None:
+                explanations.append(f"color histogram distance {color_delta:.3f}")
+            explanations.extend(warnings)
+            candidates.append({
+                **item, "confidence": confidence, "confidence_score": max(0, min(100, round(score))),
+                "lod_explanation": explanations, "resolution_scale": round(scale, 2),
+                "review_warning": bool(warnings),
+            })
+        candidates.sort(
+            key=lambda item: (-item["confidence_score"], -item["similarity"],
+                              item["record"]["file_name"].casefold(), item["texture_id"])
+        )
+        return candidates[:limit]
+
+    def lod_families_for_texture(self, texture_id: str) -> list[dict[str, Any]]:
+        return [
+            dict(row) for row in self.connection.execute(
+                """SELECT e.id,e.name,e.description,e.confirmation_status,
+                          a.id AS association_id
+                   FROM texture_entity_associations a
+                   JOIN entities e ON e.id=a.entity_id
+                   JOIN entity_types t ON t.id=e.entity_type_id
+                   WHERE a.texture_id=? AND t.name='LOD family' COLLATE NOCASE
+                   ORDER BY e.name COLLATE NOCASE,e.id""",
+                (texture_id,),
+            )
+        ]
+
+    def lod_family_members(self, family_id: str) -> list[dict[str, Any]]:
+        family = self.get_entity(family_id)
+        if family is None or family["entity_type"].casefold() != "lod family":
+            raise ValueError("The selected LOD family no longer exists.")
+        return [
+            dict(row) for row in self.connection.execute(
+                """SELECT t.id,t.pcsx2_identifier,t.pcsx2_filename AS file_name,
+                          t.width,t.height,t.image_format,t.alpha,
+                          g.title AS game,g.disc_serial AS game_serial,g.region,g.revision,
+                          a.id AS association_id
+                   FROM texture_entity_associations a
+                   JOIN textures t ON t.id=a.texture_id
+                   JOIN games g ON g.id=t.game_id
+                   WHERE a.entity_id=? ORDER BY t.width*t.height DESC,t.id""",
+                (family_id,),
+            )
+        ]
+
+    def save_lod_family(
+        self, texture_ids: Iterable[str], name: str, description: str = "",
+        *, family_id: str | None = None,
+    ) -> str:
+        identifiers = list(dict.fromkeys(str(item) for item in texture_ids))
+        if len(identifiers) < 2:
+            raise ValueError("An LOD family requires at least two textures.")
+        records = [self.get_texture(identifier) for identifier in identifiers]
+        if any(record is None for record in records):
+            raise ValueError("An LOD family member no longer exists.")
+        if len({record["game_id"] for record in records}) != 1:
+            raise ValueError("LOD family members must belong to the same game release.")
+        clean_name = str(name).strip()
+        if not clean_name:
+            raise ValueError("LOD family names must not be blank.")
+        with self.transaction():
+            if family_id is None:
+                family_id = self.create_entity(
+                    clean_name, "LOD family", description=description,
+                    game_identity=(
+                        records[0]["game_serial"], records[0]["executable_crc"],
+                    ),
+                    confirmation_status="confirmed",
+                )
+            else:
+                family = self.get_entity(family_id)
+                if family is None or family["entity_type"].casefold() != "lod family":
+                    raise ValueError("The selected LOD family no longer exists.")
+                self.update_entity(
+                    family_id, name=clean_name, description=description,
+                    confirmation_status="confirmed",
+                )
+            role = "LOD family member"
+            for member in self.lod_family_members(family_id):
+                if member["id"] not in identifiers:
+                    self.remove_texture_entity_association(member["association_id"])
+            for identifier in identifiers:
+                other_families = [
+                    item for item in self.lod_families_for_texture(identifier)
+                    if item["id"] != family_id
+                ]
+                for other_family in other_families:
+                    self.remove_texture_entity_association(
+                        other_family["association_id"]
+                    )
+                self.associate_texture(
+                    identifier, family_id, role=role,
+                    confirmation_status="confirmed",
+                )
+            for index, identifier in enumerate(identifiers):
+                for other_identifier in identifiers[index + 1:]:
+                    self.connection.execute(
+                        """DELETE FROM texture_relationships
+                           WHERE relation_type='lod_rejected'
+                             AND ((source_texture_id=? AND target_texture_id=?)
+                               OR (source_texture_id=? AND target_texture_id=?))""",
+                        (identifier, other_identifier, other_identifier, identifier),
+                    )
+        return family_id
+
+    def reject_lod_candidate(self, texture_id: str, candidate_id: str) -> None:
+        if texture_id == candidate_id:
+            raise ValueError("A texture cannot be rejected as its own LOD candidate.")
+        source, candidate = self.get_texture(texture_id), self.get_texture(candidate_id)
+        if source is None or candidate is None or source["game_id"] != candidate["game_id"]:
+            raise ValueError("LOD rejections must refer to textures in the same game release.")
+        with self.transaction() as connection:
+            connection.executemany(
+                """INSERT OR IGNORE INTO texture_relationships(
+                       source_texture_id,target_texture_id,relation_type
+                   ) VALUES(?,?,'lod_rejected')""",
+                ((texture_id, candidate_id), (candidate_id, texture_id)),
+            )
+
     def set_preferred_file_version(self, texture_id: str, version_id: str) -> None:
         version = self.connection.execute(
             """SELECT local_path,available FROM texture_file_versions
