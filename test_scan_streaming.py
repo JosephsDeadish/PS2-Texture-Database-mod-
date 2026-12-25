@@ -148,6 +148,128 @@ class StreamingScanTests(unittest.TestCase):
                 )
             self.assertEqual(forced["sha256"], changed["sha256"])
 
+    def test_real_rescans_preserve_documentation_across_move_delete_and_restore(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            dump = root / "dumps" / "0000000012345678.png"
+            replacement_a = root / "replacements-a" / dump.name
+            replacement_b = root / "replacements-b" / dump.name
+            moved_replacement = root / "renamed-replacements" / dump.name
+            for path, color in (
+                (dump, "red"),
+                (replacement_a, "green"),
+                (replacement_b, "blue"),
+            ):
+                path.parent.mkdir(parents=True)
+                Image.new("RGB", (8, 8), color).save(path)
+
+            with SQLiteCatalog(root / "catalog.sqlite") as catalog:
+                def scan(path, source_kind):
+                    return TextureCatalog.scan_path_entry(
+                        path, root, "SLUS-12345", source_kind=source_kind,
+                        scan_cache_lookup=catalog.scan_cache_entry,
+                    )
+
+                imported = catalog.integrate_scanned_records([scan(dump, "dump")])
+                texture_id = imported.decisions[0].texture_id
+                category_id = catalog.add_category("Character body")
+                entity_id = catalog.create_entity(
+                    "Spyro", "Character", game_identity=("serial", "SLUS-12345"),
+                )
+                catalog.update_texture_fields(
+                    texture_id, {"description": "Curated character texture"},
+                )
+                catalog.set_texture_category(texture_id, category_id)
+                catalog.associate_texture(
+                    texture_id, entity_id, role="Body",
+                    usage_context="Character model",
+                    confirmation_status="confirmed",
+                )
+
+                first_replacement = scan(replacement_a, "replacement")
+                catalog.integrate_scanned_records([first_replacement])
+                second_replacement = scan(replacement_b, "replacement")
+                catalog.integrate_scanned_records([second_replacement])
+                self.assertEqual(len(catalog.file_versions(texture_id)), 3)
+
+                if catalog.scan_cache_entry(replacement_b, replacement_b.stat()) is None:
+                    self.skipTest("Filesystem timestamps do not support safe cache reuse.")
+                with patch("app.image_metadata", side_effect=AssertionError("decoded")), \
+                        patch("app._file_sha256", side_effect=AssertionError("hashed")):
+                    unchanged = scan(replacement_b, "replacement")
+                self.assertEqual(
+                    unchanged["file_sha256"], second_replacement["file_sha256"],
+                )
+                catalog.integrate_scanned_records([unchanged])
+                self.assertEqual(len(catalog.file_versions(texture_id)), 3)
+
+                moved_replacement.parent.mkdir(parents=True)
+                replacement_b.rename(moved_replacement)
+                catalog.integrate_scanned_records([scan(moved_replacement, "replacement")])
+                versions = catalog.file_versions(texture_id)
+                self.assertEqual(len(versions), 4)
+                self.assertFalse(next(
+                    version for version in versions
+                    if version["local_path"] == str(replacement_b)
+                )["available"])
+                self.assertTrue(next(
+                    version for version in versions
+                    if version["local_path"] == str(moved_replacement)
+                )["available"])
+
+                replacement_a.unlink()
+                self.assertFalse(next(
+                    version for version in catalog.file_versions(texture_id)
+                    if version["local_path"] == str(replacement_a)
+                )["available"])
+                replacement_a.parent.mkdir(parents=True, exist_ok=True)
+                Image.new("RGB", (8, 8), "green").save(replacement_a)
+                catalog.integrate_scanned_records([scan(replacement_a, "replacement")])
+
+                self.assertEqual(
+                    catalog.get_texture(texture_id)["description"],
+                    "Curated character texture",
+                )
+                self.assertEqual(
+                    catalog.connection.execute(
+                        "SELECT confirmation_status FROM texture_categories "
+                        "WHERE texture_id=? AND category_id=?",
+                        (texture_id, category_id),
+                    ).fetchone()["confirmation_status"],
+                    "confirmed",
+                )
+                association = catalog.texture_entities(texture_id)[0]
+                self.assertEqual(
+                    (association["entity_id"], association["role"],
+                     association["usage_context"], association["confirmation_status"]),
+                    (entity_id, "Body", "Character model", "confirmed"),
+                )
+                self.assertEqual(
+                    sum(version["available"] for version in catalog.file_versions(texture_id)),
+                    3,
+                )
+
+    def test_scan_cancellation_after_progress_stops_before_the_next_file(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for name in ("a.png", "b.png", "c.png"):
+                Image.new("RGB", (2, 2), "navy").save(root / name)
+            cancellation = threading.Event()
+            progress = []
+
+            def cancel_after_first(count):
+                progress.append(count)
+                if count == 1:
+                    cancellation.set()
+
+            records = list(TextureCatalog.scan_entries(
+                root, "SLUS-12345", progress_callback=cancel_after_first,
+                cancel_event=cancellation,
+            ))
+
+        self.assertEqual(len(records), 1)
+        self.assertEqual(progress, [1])
+
 
 @unittest.skipIf(app.tk is None, "Tkinter is unavailable")
 class ScanGuiIntegrationTests(unittest.TestCase):

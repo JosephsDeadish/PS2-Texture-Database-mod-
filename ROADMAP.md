@@ -318,9 +318,9 @@ separately.
 
 ## Not started
 
-- Complete user-journey acceptance tests for all six specified scenarios,
-  including persisted representative catalogs, replacement-directory rescans
-  that preserve confirmed metadata, and contribution export/import/merge.
+- Run one persisted-catalog acceptance pass that connects the six documented
+  visual-encyclopedia journeys with batch edits, missing-image review,
+  replacement-directory rescans, and portable contribution export/import/merge.
 - Visual verification of all specified display dimensions, scaling factors,
   and both themes.
 
@@ -340,7 +340,12 @@ separately.
   repair and undo, same-size modifications, cancellation rollback, and
   conservative coarse-timestamp cache misses. Windows run 51765450160 passed
   those native tests; the cache-reuse test was skipped because that runner's
-  filesystem did not provide safe subsecond signatures. A full
+  filesystem did not provide safe subsecond signatures. The current local
+  `test_scan_streaming` and `test_scan_recognition` run passes 40 tests (4
+  Tk-dependent skips); an added real-file rescan regression exercises multiple
+  replacement versions, cache reuse, move/delete/restore, and preservation of
+  confirmed documentation, while a cancellation regression stops enumeration
+  after its first yielded record. A full
   replacement-directory user journey preserving documentation and conflict
   decisions remains outstanding; users can always choose **Force rescan**.
 - README documents remaining scaling limits: legacy JSON import materializes
@@ -394,15 +399,18 @@ separately.
   but its packaged acceptance test timed out after three minutes without
   reporting which checks completed. It is not verified release-ready.
   The test's network-blocking check covers scanning, not application startup.
-- The latest local compilation passed. A local Linux test attempt could not
-  validate the suite because the environment lacked Pillow and Tkinter.
+- The latest local compilation passed. On the current checkout, the full local
+  `python -m unittest` run discovered 625 tests and reported 7 errors plus 142
+  skips because Tkinter is unavailable in this Linux sandbox; Pillow was
+  installed from the existing requirements file. These errors are in GUI or
+  packaged-GUI tests, so native Windows validation remains required.
 
 ## Future enhancements
 
 - Folder source-type rules remain separate from semantic category review.
-  Semantic suggestions use exact labels and aliases, and limited entity-name
-  hints, not comprehensive inference of arbitrary locations, entities, or
-  roles. Broader reusable rules and semantic review remain future work.
+  Semantic suggestions, contextual entity hints, and reusable semantic rules
+  are implemented, but do not comprehensively infer arbitrary locations,
+  entities, or roles from folder names.
 - Cross-extension target recognition requires an explicit replacement
   identifier plus matching filename stem, game serial, and compatible release
   evidence. It intentionally does not merge records by hash or filename alone.
@@ -413,9 +421,8 @@ separately.
   richer family-level category, entity-association, and tag editing remains
   available only through the existing encyclopedia workflows, not the dialog.
 - Continue the visual encyclopedia and documentation workflow without replacing
-  the SQLite-backed, offline architecture.
-- Complete documented user journeys, folder organization, game-library
-  usability, and portable interoperability with PS2 Mod Manager.
+  the SQLite-backed, offline architecture; retain the persisted six-journey
+  acceptance pass and populated-screen review as release requirements.
 - Verify complete replacement-directory rescan journeys and improve remaining
   large legacy import/export paths while preserving bounded browsing and
   local-data ownership.

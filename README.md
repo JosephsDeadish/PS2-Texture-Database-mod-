@@ -176,7 +176,14 @@ collections, unclassified textures, and paginated universal search across games,
 entities, and textures. The GUI also supports game-library navigation, entity
 browsing, local previews, and per-field merge conflict choices. The
 `TextureCatalog` adapter remains for legacy compatibility. JSON import still
-materializes its input, as do several legacy export and comparison paths. Incremental scan caching remains future work. The indexed token fallback
+materializes its input, as do several legacy export and comparison paths.
+Incremental scan caching reuses stored hashes and image metadata only when the
+same local path has a unique, non-coarse signature matching its size,
+nanosecond modification/change times, and file identity. Missing, ambiguous,
+or coarse signatures fall back to reading the source; **Force rescan** bypasses
+the cache. This is a stat-signature optimization, not proof of unchanged content
+on a filesystem that permits modifications without changing the complete
+signature. The indexed token fallback
 matches complete normalized words, whereas FTS5 also supports token-prefix
 search. Three consecutive
 synthetic 10,000-record runs on Linux (Python 3.12.3, SQLite 3.45.1) measured a
