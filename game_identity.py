@@ -519,6 +519,81 @@ def classify_folder(
     return None
 
 
+def classify_folder_location(
+    path: str | os.PathLike[str],
+    rules: tuple[dict[str, str], ...] | list[dict[str, str]] = (),
+) -> dict[str, str]:
+    """Describe exact folder-name evidence without treating it as confirmation."""
+    components = [
+        normalize_folder_component(part)
+        for part in re.split(r"[/\\]", os.fspath(path))
+        if normalize_folder_component(part)
+    ]
+    source_kind = classify_folder(path, rules) or "unknown"
+    dump_organized = {
+        "organized", "organised", "organized dump", "organized dumps",
+        "organised dump", "organised dumps", "sorted dump", "sorted dumps",
+        "organized dumped textures", "organised dumped textures",
+        "organized texture dumps", "organised texture dumps",
+        "dumps organized", "dumps organised", "dump organized", "dump organised",
+    }
+    dump_unorganized = {
+        "unorganized", "unorganised", "unorganized dump", "unorganized dumps",
+        "unorganised dump", "unorganised dumps", "dump not organized",
+        "dumps not organized", "dump not organised", "dumps not organised",
+    }
+    backup = {
+        "backup", "backups", "backup replacement", "backup replacements",
+        "replacement backup", "replacement backups",
+    }
+    work_in_progress = {
+        "wip", "work in progress", "wip replacement", "wip replacements",
+        "replacement wip", "replacement wips", "work in progress replacement",
+        "work in progress replacements", "draft replacement", "draft replacements",
+    }
+    active = {
+        "active", "active replacement", "active replacements",
+        "current replacement", "current replacements",
+    }
+    inactive = {
+        "inactive", "inactive replacement", "inactive replacements",
+        "disabled", "disabled replacement", "disabled replacements",
+        "archived", "archived replacement", "archived replacements",
+    }
+    organization_signals = set()
+    location_signals = set()
+    for component in components:
+        if component in dump_organized:
+            organization_signals.add("organized")
+        if component in dump_unorganized:
+            organization_signals.add("unorganized")
+        if component in backup:
+            location_signals.add("backup")
+        if component in work_in_progress:
+            location_signals.add("work in progress")
+        if source_kind == "replacement":
+            if component in active:
+                location_signals.add("active")
+            if component in inactive:
+                location_signals.add("inactive")
+
+    organization = (
+        next(iter(organization_signals))
+        if len(organization_signals) == 1 else
+        "conflicting evidence" if organization_signals else "unspecified"
+    )
+    location = (
+        next(iter(location_signals))
+        if len(location_signals) == 1 else
+        "conflicting evidence" if location_signals else "unspecified"
+    )
+    return {
+        "source_kind": source_kind,
+        "dump_organization": organization,
+        "replacement_location": location,
+    }
+
+
 def suggest_folder_classifications(
     paths: list[str],
     rules: tuple[dict[str, str], ...] | list[dict[str, str]] = (),

@@ -406,7 +406,11 @@ class ScanGuiIntegrationTests(unittest.TestCase):
                 "file_name": f"record-{index:04d}.png",
                 "pcsx2_identifier": "not-the-filename-stem",
                 "pcsx2_identifier_explicit": False,
-                "path": f"/local/review/record-{index:04d}.png",
+                "source_kind": "replacement" if index == 0 else "",
+                "path": (
+                    "/local/review/replacements/active/record-0000.png"
+                    if index == 0 else f"/local/review/record-{index:04d}.png"
+                ),
                 "related": [],
             }) + "\n")
         spool.seek(0)
@@ -493,6 +497,19 @@ class ScanGuiIntegrationTests(unittest.TestCase):
                 if isinstance(widget, app.ttk.Treeview)
             )
             self.assertEqual(len(table.get_children()), 50)
+            row_values = table.item("1", "values")
+            self.assertIn("filename-derived: not-the-filename-stem", row_values[2])
+            self.assertEqual(row_values[3], "replacement")
+            self.assertEqual(row_values[4], "active")
+            table.selection_set("1")
+            window_root.update()
+            detail_text = next(
+                widget for widget in all_widgets(review_dialog)
+                if isinstance(widget, app.tk.Text)
+                and "Identifier evidence:" in widget.get("1.0", "end")
+            ).get("1.0", "end")
+            self.assertIn("Identifier evidence: inferred from the filename", detail_text)
+            self.assertIn("Folder location evidence: active", detail_text)
             next_button = next(
                 widget for widget in all_widgets(review_dialog)
                 if isinstance(widget, app.ttk.Button) and widget.cget("text") == "Next →"
@@ -543,7 +560,8 @@ class ScanGuiIntegrationTests(unittest.TestCase):
             for revision in ("1.00", "2.00")
         ])
         with tempfile.TemporaryDirectory() as temporary:
-            local_path = Path(temporary) / "target.png"
+            local_path = Path(temporary) / "replacements" / "active" / "target.png"
+            local_path.parent.mkdir(parents=True)
             local_path.write_bytes(b"scanned replacement")
             spool = tempfile.TemporaryFile(mode="w+t", encoding="utf-8")
             spool.write(app.json.dumps({
@@ -587,6 +605,17 @@ class ScanGuiIntegrationTests(unittest.TestCase):
                     if isinstance(widget, app.ttk.Treeview)
                 )
                 self.assertEqual(len(table.get_children()), 1)
+                row_values = table.item(table.get_children()[0], "values")
+                self.assertIn("explicit: target", row_values[2])
+                self.assertEqual(row_values[4], "active")
+                table.selection_set(table.get_children()[0])
+                window_root.update()
+                details = next(
+                    widget for widget in all_widgets(review_dialog)
+                    if isinstance(widget, app.tk.Text)
+                    and "Identifier evidence:" in widget.get("1.0", "end")
+                ).get("1.0", "end")
+                self.assertIn("Identifier evidence: explicitly supplied", details)
                 candidate_picker = next(
                     widget for widget in all_widgets(review_dialog)
                     if isinstance(widget, app.ttk.Combobox)

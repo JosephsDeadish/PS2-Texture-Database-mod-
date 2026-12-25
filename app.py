@@ -32,7 +32,8 @@ from typing import Any, Callable, Iterable, Iterator
 from PIL import Image
 
 from game_identity import (
-    classify_folder, conflicting_database_titles, extract_serial, extract_serials, known_title, normalize_serial,
+    classify_folder, classify_folder_location, conflicting_database_titles,
+    extract_serial, extract_serials, known_title, normalize_serial,
     normalize_folder_component, suggest_folder_classifications, title_from_serial_folder,
 )
 from database import SCHEMA_VERSION, SQLiteCatalog, migrate_legacy_catalog
@@ -20042,16 +20043,21 @@ class TextureDatabaseApp:
         self._attach_tooltip(
             search, "Search every scanned record by filename, serial, identifier, path, or decision."
         )
-        columns = ("action", "game_serial", "identifier", "filename", "reason")
+        columns = (
+            "action", "game_serial", "identifier", "source", "location",
+            "filename", "reason",
+        )
         table = ttk.Treeview(
             container, columns=columns, show="headings", selectmode="extended", height=12,
         )
         for column, title, width in (
             ("action", "Decision", 110),
             ("game_serial", "Game serial", 100),
-            ("identifier", "PCSX2 identifier", 160),
+            ("identifier", "PCSX2 identifier evidence", 190),
+            ("source", "Source kind", 100),
+            ("location", "Folder state evidence", 190),
             ("filename", "Local file", 180),
-            ("reason", "Recognition evidence", 450),
+            ("reason", "Recognition evidence", 360),
         ):
             table.heading(column, text=title)
             table.column(column, width=width, minwidth=80, stretch=column == "reason")
@@ -20116,10 +20122,27 @@ class TextureDatabaseApp:
             for row in rows:
                 row_key = str(row["record_number"])
                 current_rows[row_key] = row
+                record = json.loads(row["record_json"])
+                identifier_evidence = (
+                    "explicit: " if record.get("pcsx2_identifier_explicit")
+                    else "filename-derived: "
+                ) + str(record.get("pcsx2_identifier") or "unknown")
+                location = classify_folder_location(
+                    Path(str(record.get("path") or "")).parent,
+                )
+                location_evidence = " · ".join(
+                    item for item in (
+                        location["dump_organization"]
+                        if location["dump_organization"] != "unspecified" else "",
+                        location["replacement_location"]
+                        if location["replacement_location"] != "unspecified" else "",
+                    ) if item
+                ) or "unspecified"
                 table.insert(
                     "", "end", iid=row_key,
                     values=(
-                        row["action"], row["game_serial"], row["pcsx2_identifier"],
+                        row["action"], row["game_serial"], identifier_evidence,
+                        record.get("source_kind") or "Unknown", location_evidence,
                         row["file_name"], row["reason"],
                     ),
                 )
@@ -20172,6 +20195,17 @@ class TextureDatabaseApp:
             row = rows[0]
             record = json.loads(row["record_json"])
             evidence = json.loads(row["evidence_json"])
+            folder_location = classify_folder_location(
+                Path(str(record.get("path") or "")).parent,
+            )
+            folder_status = ", ".join(
+                value for value in (
+                    folder_location["dump_organization"]
+                    if folder_location["dump_organization"] != "unspecified" else "",
+                    folder_location["replacement_location"]
+                    if folder_location["replacement_location"] != "unspecified" else "",
+                ) if value
+            ) or "unspecified"
             text = [
                 f"Decision: {row['action']}",
                 f"Reason: {row['reason']}",
@@ -20179,6 +20213,11 @@ class TextureDatabaseApp:
                 f"Game: {record.get('game', '')} [{record.get('game_serial', '')}]",
                 f"Replacement target: {record.get('pcsx2_identifier', '')} / "
                 f"{record.get('file_name', '')}",
+                "Identifier evidence: "
+                + ("explicitly supplied" if record.get("pcsx2_identifier_explicit")
+                   else "inferred from the filename"),
+                f"Source kind: {record.get('source_kind') or 'unknown'}",
+                f"Folder location evidence: {folder_status}",
                 f"File SHA-256: {record.get('file_sha256', '')}",
                 f"Decoded image hash: {record.get('decoded_pixel_hash', '')}",
                 f"Dimensions / format: {record.get('width')} × {record.get('height')} "

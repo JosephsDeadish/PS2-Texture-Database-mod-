@@ -16,7 +16,20 @@ from tkinter import colorchooser, filedialog, messagebox, simpledialog, ttk
 from image_decoding import (
     MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, decode_local_image, inspection_mode_image,
 )
+from game_identity import classify_folder_location
 INSPECTION_MODES = ("RGBA", "RGB", "Alpha", "Red", "Green", "Blue")
+
+
+def _folder_location_evidence(path: str | Path) -> str:
+    location = classify_folder_location(Path(path).parent)
+    return " · ".join(
+        value for value in (
+            location["dump_organization"]
+            if location["dump_organization"] != "unspecified" else "",
+            location["replacement_location"]
+            if location["replacement_location"] != "unspecified" else "",
+        ) if value
+    ) or "unspecified"
 
 
 def _label(version: dict[str, Any]) -> str:
@@ -230,6 +243,7 @@ class TextureInspectorWindow:
         )
         self.image_info.set(
             f"{version.get('classification', 'unknown').capitalize()} · "
+            f"{_folder_location_evidence(version['local_path'])} · "
             f"{self.metadata['width']} × {self.metadata['height']} · "
             f"{self.metadata['format']}{transparency} · "
             f"SHA-256 {version.get('file_sha256') or 'unavailable'} · "
@@ -682,12 +696,13 @@ class FileVersionReviewWindow:
         table_frame = ttk.Frame(container)
         table_frame.pack(fill="both", expand=True, pady=6)
         self.table = ttk.Treeview(
-            table_frame, columns=("role", "status", "preferred", "path"),
+            table_frame, columns=("role", "location", "status", "preferred", "path"),
             show="headings", selectmode="extended", height=7,
         )
         for column, title, width in (
             ("role", "Role", 120), ("status", "Availability", 100),
-            ("preferred", "Preview", 85), ("path", "Local path", 600),
+            ("location", "Folder evidence", 150), ("preferred", "Preview", 85),
+            ("path", "Local path", 600),
         ):
             self.table.heading(column, text=title)
             self.table.column(column, width=width, stretch=column == "path")
@@ -738,6 +753,7 @@ class FileVersionReviewWindow:
         for item_id, item in self.versions.items():
             self.table.insert("", "end", iid=item_id, values=(
                 item.get("classification") or "unknown",
+            _folder_location_evidence(item["local_path"]),
                 "Available" if item.get("available") else "Unavailable",
                 "Preferred" if item.get("is_preferred") else "",
                 item.get("local_path") or "",
@@ -773,6 +789,7 @@ class FileVersionReviewWindow:
         return "\n".join((
             f"Version ID: {value('id')}",
             f"Role: {value('classification')} · Source: {value('source_kind')}",
+            f"Folder evidence: {_folder_location_evidence(str(version.get('local_path') or ''))}",
             f"Availability: {'available' if version.get('available') else 'unavailable'}"
             f" · Preferred preview: {'yes' if version.get('is_preferred') else 'no'}",
             f"Local path: {value('local_path')}",

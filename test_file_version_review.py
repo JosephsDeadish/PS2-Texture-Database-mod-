@@ -23,8 +23,13 @@ class FileVersionReviewTests(unittest.TestCase):
         self.addCleanup(self.root.destroy)
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
-        self.paths = [Path(self.directory.name) / f"version-{i}.png" for i in range(3)]
+        self.paths = [
+            Path(self.directory.name) / "organized dumps" / "version-0.png",
+            Path(self.directory.name) / "replacements" / "active" / "version-1.png",
+            Path(self.directory.name) / "replacements" / "backups" / "version-2.png",
+        ]
         for index, path in enumerate(self.paths):
+            path.parent.mkdir(parents=True, exist_ok=True)
             with Image.new("RGBA", (12 + index, 10), (index * 50, 20, 30, 128)) as image:
                 image.save(path)
         self.catalog = SQLiteCatalog(Path(self.directory.name) / "catalog.sqlite")
@@ -79,12 +84,20 @@ class FileVersionReviewTests(unittest.TestCase):
             item_id for item_id, item in self.review.versions.items()
             if item["classification"] == "replacement"
         ]
+        rows = {
+            Path(item["local_path"]).name: self.review.table.item(item_id, "values")
+            for item_id, item in self.review.versions.items()
+        }
+        self.assertEqual(rows["version-0.png"][1], "organized")
+        self.assertEqual(rows["version-1.png"][1], "active")
+        self.assertEqual(rows["version-2.png"][1], "backup")
         self.review.table.selection_set(replacements)
         self.review._selection_changed()
         for widget in self.review.details:
             evidence = widget.get("1.0", "end")
             for expected in ("replacement", "png", "12 × 10", "SHA-256",
-                             "b" * 64, "transparent_pixels", "Local path"):
+                             "b" * 64, "transparent_pixels", "Local path",
+                             "Folder evidence"):
                 self.assertIn(expected, evidence)
         self.review.compare()
         comparison = self.review.comparisons[-1]

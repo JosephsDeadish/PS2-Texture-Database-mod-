@@ -6,6 +6,7 @@ from unittest.mock import patch
 import game_identity
 from game_identity import (
     classify_folder,
+    classify_folder_location,
     extract_serial,
     extract_serials,
     known_title,
@@ -146,6 +147,58 @@ class SerialTests(unittest.TestCase):
 
 
 class FolderTests(unittest.TestCase):
+    def test_folder_location_evidence_separates_dump_and_replacement_states(self):
+        cases = (
+            (
+                "/games/SLUS-20884/Texture Dumps/Unorganized Dumps/World",
+                ("dump", "unorganized", "unspecified"),
+            ),
+            (
+                "/games/SLUS-20884/Organized Dumps/World",
+                ("dump", "organized", "unspecified"),
+            ),
+            (
+                "/games/SLUS-20884/Replacements/Backup/World",
+                ("replacement", "unspecified", "backup"),
+            ),
+            (
+                "/games/SLUS-20884/Replacements/WIP/World",
+                ("replacement", "unspecified", "work in progress"),
+            ),
+            (
+                "/games/SLUS-20884/Replacements/Active/World",
+                ("replacement", "unspecified", "active"),
+            ),
+            (
+                "/games/SLUS-20884/Replacements/Inactive/World",
+                ("replacement", "unspecified", "inactive"),
+            ),
+            (
+                "/games/SLUS-20884/Replacements/Active/Backup/World",
+                ("replacement", "unspecified", "conflicting evidence"),
+            ),
+        )
+        for path, expected in cases:
+            with self.subTest(path=path):
+                result = classify_folder_location(path)
+                self.assertEqual(
+                    (
+                        result["source_kind"], result["dump_organization"],
+                        result["replacement_location"],
+                    ),
+                    expected,
+                )
+
+    def test_unknown_folder_state_is_not_inferred_from_absence(self):
+        self.assertEqual(
+            classify_folder_location("/games/SLUS-20884/Textures/World"),
+            {
+                "source_kind": "unknown",
+                "dump_organization": "unspecified",
+                "replacement_location": "unspecified",
+            },
+        )
+
     def test_title_from_serial_folder_preserves_user_label(self):
         for path, expected in (
             ("/games/SLUS-12345 - Example Game/dump", "Example Game"),
