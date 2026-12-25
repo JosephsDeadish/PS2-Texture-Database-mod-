@@ -1728,6 +1728,57 @@ class ReviewCenterCountTests(unittest.TestCase):
 
 
 class ReviewCenterQueueTests(unittest.TestCase):
+    def test_encyclopedia_version_review_uses_selected_collection_texture(self):
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        database = Mock()
+        window.root = object()
+        window._active_sqlite_catalog = Mock(return_value=database)
+        window._encyclopedia_collection = Mock()
+        window._encyclopedia_collection.selection.return_value = ("linked-texture",)
+        window._encyclopedia_collection_rows = {
+            "linked-texture": {"id": "linked-texture"},
+        }
+
+        with patch("app.FileVersionReviewWindow") as review_window:
+            window._encyclopedia_review_selected_versions()
+
+        review_window.assert_called_once_with(
+            window.root, database, "linked-texture",
+        )
+
+    def test_encyclopedia_version_and_lod_reviews_require_a_current_selection(self):
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        window.root = object()
+        window._active_sqlite_catalog = Mock(return_value=Mock())
+        window._encyclopedia_collection = Mock()
+        window._encyclopedia_collection.selection.return_value = ("removed-row",)
+        window._encyclopedia_collection_rows = {}
+        window.open_lod_review = Mock()
+
+        with (
+            patch("app.FileVersionReviewWindow") as review_window,
+            patch.object(app.messagebox, "showinfo") as showinfo,
+        ):
+            window._encyclopedia_review_selected_versions()
+            window._encyclopedia_compare_selected_lods()
+
+        review_window.assert_not_called()
+        window.open_lod_review.assert_not_called()
+        self.assertEqual(showinfo.call_count, 2)
+
+    def test_encyclopedia_lod_review_uses_selected_collection_texture(self):
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        window._encyclopedia_collection = Mock()
+        window._encyclopedia_collection.selection.return_value = ("linked-texture",)
+        window._encyclopedia_collection_rows = {
+            "linked-texture": {"id": "linked-texture"},
+        }
+        window.open_lod_review = Mock()
+
+        window._encyclopedia_compare_selected_lods()
+
+        window.open_lod_review.assert_called_once_with("linked-texture")
+
     def test_standard_treeview_copy_bindings_route_menu_and_selection_once(self):
         class Treeview:
             def __init__(self):

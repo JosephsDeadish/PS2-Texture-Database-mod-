@@ -11540,6 +11540,14 @@ class TextureDatabaseApp:
             collection_toolbar_navigation, text="Classify selected",
             command=self._encyclopedia_classify_selected_texture,
         ).pack(side="left", padx=(8, 0))
+        ttk.Button(
+            collection_toolbar_navigation, text="Review versions…",
+            command=self._encyclopedia_review_selected_versions,
+        ).pack(side="left", padx=(4, 0))
+        ttk.Button(
+            collection_toolbar_navigation, text="Compare LODs…",
+            command=self._encyclopedia_compare_selected_lods,
+        ).pack(side="left", padx=(4, 0))
         ttk.Label(
             collection_toolbar_navigation,
             textvariable=self._encyclopedia_collection_status,
@@ -16080,6 +16088,36 @@ class TextureDatabaseApp:
             messagebox.showerror(
                 "Could not classify texture", str(error), parent=self.root
             )
+
+    def _encyclopedia_selected_texture_id(self) -> str | None:
+        selection = self._encyclopedia_collection.selection()
+        texture_id = selection[0] if selection else None
+        if texture_id not in getattr(self, "_encyclopedia_collection_rows", {}):
+            return None
+        return texture_id
+
+    def _encyclopedia_review_selected_versions(self) -> None:
+        database = self._active_sqlite_catalog()
+        texture_id = self._encyclopedia_selected_texture_id()
+        if database is None or texture_id is None:
+            messagebox.showinfo(
+                "Select a linked texture",
+                "Select a texture in the encyclopedia collection to review its local versions.",
+                parent=self.root,
+            )
+            return
+        FileVersionReviewWindow(self.root, database, texture_id)
+
+    def _encyclopedia_compare_selected_lods(self) -> None:
+        texture_id = self._encyclopedia_selected_texture_id()
+        if texture_id is None:
+            messagebox.showinfo(
+                "Select a linked texture",
+                "Select a texture in the encyclopedia collection to compare LOD candidates.",
+                parent=self.root,
+            )
+            return
+        self.open_lod_review(texture_id)
 
     def _encyclopedia_add_relationship(self) -> None:
         database = self._active_sqlite_catalog()
