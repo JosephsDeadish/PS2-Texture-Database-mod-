@@ -120,8 +120,10 @@ complete acceptance for the broader requirements above.
   ```
 - Linux/Xvfb: the combined focused run covering cover discovery/assignment,
   scanning, paging, gallery virtualization, cancellation reporting, and
-  inspector regressions passed **64 tests**.
-- Linux/Xvfb: `xvfb-run -a python -m unittest` — **707 tests passed**. The
+  inspector regressions passed **64 tests**. A follow-up cover-specific run
+  passed **19 tests**, including late network cancellation, stale preview
+  generations, and assignment refresh.
+- Linux/Xvfb: `xvfb-run -a python -m unittest` — **708 tests passed**. The
   run printed a Tk teardown `invalid command name ... update` message but
   reported no test failures; native Windows/DPI validation remains outstanding.
 - `python -m unittest test_app test_texture_coverage test_game_identity test_scan_streaming test_pcsx2_covers test_database test_semantic_folder_review test_image_fingerprints test_workspace_preferences test_ui_features` — **388 tests passed, 92 skipped**. Tk-dependent tests were skipped because this Python runtime has no `tkinter`.

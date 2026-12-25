@@ -1460,6 +1460,7 @@ class BackgroundScanTests(unittest.TestCase):
         self.window._cover_card_labels = {}
         self.window._cover_card_images = {}
         self.window._cover_card_signatures = {}
+        self.window._cover_thumbnail_pending = {"release-id"}
         self.window._game_library_dir_signature = ("old",)
         assigned = Path("/pcsx2/covers/SLUS-21306_AB12CD34.png")
         with (
@@ -1480,6 +1481,7 @@ class BackgroundScanTests(unittest.TestCase):
         )
         self.assertEqual(self.window._cover_thumbnail_generation, 5)
         self.assertEqual(self.window._cover_card_labels, {"release-id": self.window._game_overview_cover})
+        self.assertNotIn("release-id", self.window._cover_thumbnail_pending)
         self.assertIsNone(self.window._game_library_dir_signature)
         preview.assert_called_once_with(release, 5)
         refresh.assert_called_once_with()
@@ -1505,6 +1507,21 @@ class BackgroundScanTests(unittest.TestCase):
 
         refresh.assert_not_called()
         self.assertEqual(showerror.call_args.args[0], "Cover already exists")
+
+    def test_stale_cover_thumbnail_does_not_clear_new_pending_request(self):
+        self.window._cover_thumbnail_results = app.queue.Queue()
+        self.window._cover_thumbnail_results.put(
+            (4, "release-id", None, None, None)
+        )
+        self.window._cover_thumbnail_generation = 5
+        self.window._cover_thumbnail_pending = {"release-id"}
+        self.window._browsing_game_library = True
+        self.window._cover_poll_scheduled = False
+        with patch.object(app, "_schedule_owned_callback") as schedule:
+            self.window._poll_game_cover_results()
+
+        self.assertEqual(self.window._cover_thumbnail_pending, {"release-id"})
+        schedule.assert_called_once()
 
     def test_cancelled_scan_discards_partial_results(self):
         scanned = TextureCatalog([{
@@ -2025,7 +2042,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             request_started.set()
             if not cancel_event.wait(timeout=3):
                 raise TimeoutError("the GUI did not cancel the active cover request")
-            raise InterruptedError("Cover download canceled.")
+            raise OSError("network request interrupted during cancellation")
 
         with (
             patch.object(
@@ -2058,6 +2075,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             )
             download.assert_called_once()
             self.assertEqual(download.call_args.args, (cover_directory, "SLUS-30001"))
+            self.assertIn("failed 0", self.window._cover_download_widgets[2].get())
         self.assertEqual(existing_cover.read_bytes(), original_cover)
 
     def test_game_overview_is_distinct_and_opens_release_scoped_views(self):

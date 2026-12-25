@@ -294,15 +294,17 @@ class Pcsx2CoverTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             cancellation = threading.Event()
             cancellation.set()
+            destination = Path(temporary) / "not-created"
             with patch(
                 "pcsx2_covers.urllib.request.urlopen",
                 side_effect=AssertionError("cancelled requests must not start"),
             ):
                 with self.assertRaises(InterruptedError):
                     download_cover(
-                        temporary, "SLUS-21306",
+                        destination, "SLUS-21306",
                         cancel_event=cancellation,
                     )
+            self.assertFalse(destination.exists())
 
 
 if __name__ == "__main__":

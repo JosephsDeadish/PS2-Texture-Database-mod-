@@ -56,7 +56,7 @@ separately.
   covers directory. It refuses replacement and keeps artwork outside SQLite.
   Synthetic UI/core checks pass; actual Windows PCSX2 installation discovery
   and artwork refresh remain to be tested on the reported installation.
-- Linux/Xvfb `xvfb-run -a python -m unittest` passed **707 tests** after these
+- Linux/Xvfb `xvfb-run -a python -m unittest` passed **708 tests** after these
   connected changes. A Tk teardown `invalid command name ... update` message
   appeared during the run, but no test failed; native Windows validation and
   the downloadable build are still pending.

@@ -7535,9 +7535,9 @@ class TextureDatabaseApp:
                 )
             except queue.Empty:
                 break
-            self._cover_thumbnail_pending.discard(game_id)
             if generation != self._cover_thumbnail_generation:
                 continue
+            self._cover_thumbnail_pending.discard(game_id)
             self._cover_card_signatures[game_id] = (
                 (*signature, cover_path) if signature else None
             )
@@ -7893,6 +7893,7 @@ class TextureDatabaseApp:
         self._cover_card_labels = {release_id: self._game_overview_cover}
         self._cover_card_images.clear()
         self._cover_card_signatures.clear()
+        self._cover_thumbnail_pending.discard(release_id)
         self._queue_game_cover_preview(
             dict(game), self._cover_thumbnail_generation,
         )
@@ -8030,6 +8031,8 @@ class TextureDatabaseApp:
                 except InterruptedError:
                     break
                 except Exception as error:
+                    if self._cover_download_cancel.is_set():
+                        break
                     failed += 1
                     failed_games.append(game)
                     self._cover_download_results.put(
@@ -8054,7 +8057,10 @@ class TextureDatabaseApp:
 
     def _poll_cover_download_results(self) -> None:
         dialog = getattr(self, "_cover_download_dialog", None)
-        if dialog is None or not dialog.winfo_exists():
+        try:
+            if dialog is None or not dialog.winfo_exists():
+                return
+        except tk.TclError:
             return
         status, progress, summary, cancel = self._cover_download_widgets
         done = False
@@ -8085,7 +8091,9 @@ class TextureDatabaseApp:
                     ).pack(anchor="e", pady=(8, 0))
                 done = True
         if not done:
-            self.root.after(100, self._poll_cover_download_results)
+            _schedule_owned_callback(
+                self.root, 100, self._poll_cover_download_results,
+            )
         elif self._browsing_game_library:
             self._refresh_game_library_artwork()
         elif self._game_overview_frame.winfo_ismapped():

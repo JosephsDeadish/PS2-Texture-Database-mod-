@@ -400,12 +400,12 @@ def download_cover(
         raise ValueError("Unsupported PCSX2 cover extension.")
     url = render_download_url(source_template, serial)
     destination_dir = Path(covers_directory).expanduser()
-    destination_dir.mkdir(parents=True, exist_ok=True)
     destination = destination_dir / f"{normalize_serial(serial)}{extension}"
     if destination.exists():
         raise FileExistsError(destination)
     if cancel_event is not None and cancel_event.is_set():
         raise InterruptedError("Cover download cancelled.")
+    destination_dir.mkdir(parents=True, exist_ok=True)
     request = urllib.request.Request(
         url, headers={"User-Agent": "PS2-Texture-Database/cover-artwork"},
     )
