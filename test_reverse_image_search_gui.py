@@ -70,7 +70,7 @@ class ReverseImageSearchGuiTests(unittest.TestCase):
             table.selection_set("surface-low")
             next(
                 item for item in controls if isinstance(item, app.ttk.Button)
-                and item.cget("text") == "Add selected suggestions"
+                and item.cget("text") == "Add selected catalog textures / suggestions"
             ).invoke()
             entries = [item for item in controls if isinstance(item, app.ttk.Entry)]
             entries[-2].delete(0, "end")

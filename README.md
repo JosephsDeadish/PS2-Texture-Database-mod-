@@ -178,6 +178,34 @@ Imported fingerprints remain searchable without their source image files.
 Similarity is evidence for manual review only: it never changes replacement
 identity, transfers classifications, or merges records.
 
+Use **Review LOD families** in the texture workspace tools or a gallery
+texture's context menu to compare its indexed candidates from the same exact
+game release. Suggestions combine normalized 16×16 RGB samples, perceptual and
+transparency fingerprints, color histograms, aspect ratio, resolution, source
+folder and available mipmap/filename metadata. Candidates with matching
+replacement identifiers, incompatible proportions, unrelated releases, or
+persistently rejected pairs are not proposed. Likely resizes, mipmaps, and
+animation-like filenames are shown with cautions and reduced confidence;
+suggestions are never confirmed automatically.
+
+Select one or more suggestions to compare their bounded local previews
+side-by-side, change preview zoom and choose a checkerboard, black, or white
+transparency background. Create a family from the reference and selected
+candidates, or select an existing family to add/remove members, rename it, and
+edit its shared description. This does not overwrite each texture's own
+description or replacement identifier. LOD families are stored as ordinary
+release-scoped encyclopedia entities with confirmed texture associations, so
+their shared metadata follows the existing metadata-only manifest import,
+export, and merge workflow. Rejected suggestion pairs are persisted as typed
+texture relationships and travel with those manifests. Use the existing
+Edit→Undo/Redo actions to reverse family edits or rejections.
+
+LOD suggestions require stored image fingerprints. Older fingerprint records
+are reprocessed by **Generate missing fingerprints** when they lack the
+normalized RGB samples. The heuristic is intended to prioritize review, not
+determine identity: it can still confuse LODs with deliberately resized
+replacements, mipmaps, or similar animation frames.
+
 ## Texture inspection and atlas regions
 
 Select a texture and use **Inspect image** to choose an available local version

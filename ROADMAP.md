@@ -87,6 +87,23 @@ separately.
 
 ## Implemented but not fully verified
 
+- A reviewable LOD-family workflow now proposes same-release candidates using
+  indexed perceptual and transparency fingerprints, normalized RGB samples,
+  color histograms, dimensions/aspect ratios, source folders, and available
+  mipmap/filename metadata. The UI shows confidence, reasons and warnings,
+  bounded side-by-side previews, adjustable zoom/background, persistent
+  rejection, manual family membership editing, and shared family names and
+  descriptions. Confirmed family membership uses existing encyclopedia
+  entities and associations; rejection uses typed texture relationships.
+  Existing manifest import/export/merge and catalog undo/redo capture those
+  records without embedding local paths. Synthetic database and GUI regressions
+  exercise detection, resized/mipmap cautions, release scoping, rejection,
+  persistence, merge, metadata sharing, and undo/redo. Focused validation:
+  `xvfb-run -a python -m unittest -v test_image_fingerprints test_reverse_image_search_gui`
+  passed 20 tests. The full repository suite then passed 571 tests under Xvfb;
+  Python compilation and `git diff --check` also passed. Native Windows
+  acceptance and the requested Windows packaged executable are still pending
+  this manual build run.
 - The game library has cover cards and table view, configurable cover size,
   favorites, recent games, sorting, local PCSX2 cover discovery, and
   user-initiated cover downloads. Regional/revision distinctions must still be
@@ -211,10 +228,12 @@ separately.
 - Cross-extension target recognition requires an explicit replacement
   identifier plus matching filename stem, game serial, and compatible release
   evidence. It intentionally does not merge records by hash or filename alone.
-- LOD-specific proposals, confidence, family editing and shared documentation,
-  persistent rejection, undo/redo, and portable family relationships remain
-  future work. The existing generic visual search cannot distinguish LODs
-  from animations, regional variants, mipmaps, or resized/upscaled images.
+- LOD proposals remain heuristic and require indexed fingerprints. They
+  deliberately show likely resizes, mipmaps, and animation-like names as
+  cautions rather than conclusively distinguishing them; manual visual review
+  is still required. The LOD dialog edits shared name/description and membership;
+  richer family-level category, entity-association, and tag editing remains
+  available only through the existing encyclopedia workflows, not the dialog.
 - Continue the visual encyclopedia and documentation workflow without replacing
   the SQLite-backed, offline architecture.
 - Complete documented user journeys, folder organization, game-library

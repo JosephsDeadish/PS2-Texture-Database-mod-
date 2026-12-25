@@ -10204,6 +10204,17 @@ class TextureDatabaseApp:
                 parent=self.root,
             )
             return
+        initially_selected_ids = list(dict.fromkeys(
+            [texture_id]
+            + list(getattr(self, "_selected_texture_ids", set()))
+            + list(getattr(self, "_gallery_selection", set()))
+            + list(self.table.selection() if self.table.winfo_exists() else ())
+        ))
+        manual_members = [
+            member_id for member_id in initially_selected_ids
+            if (member := database.get_texture(member_id)) is not None
+            and member["game_id"] == reference["game_id"]
+        ]
         reference_path = reference.get("path", "")
         if not reference_path or not Path(reference_path).is_file():
             reference_path = next(
@@ -10333,7 +10344,7 @@ class TextureDatabaseApp:
         ttk.Label(family_panel, text="Members").grid(row=2, column=0, sticky="nw", pady=(6, 0))
         member_list = tk.Listbox(family_panel, height=3, exportselection=False)
         member_list.grid(row=2, column=1, columnspan=2, sticky="ew", pady=(6, 0))
-        family_members: list[str] = [texture_id]
+        family_members: list[str] = list(manual_members)
 
         def display_members() -> None:
             member_list.delete(0, "end")
@@ -10348,7 +10359,7 @@ class TextureDatabaseApp:
             family_id = family_label_to_id.get(family_var.get())
             family_members.clear()
             if family_id is None:
-                family_members.append(texture_id)
+                family_members.extend(manual_members)
                 name_var.set(f"{Path(reference['file_name']).stem} LOD family")
                 description_var.set("")
             else:
@@ -10377,7 +10388,9 @@ class TextureDatabaseApp:
             load_family_members()
 
         def add_selected_members() -> None:
-            for candidate_id in candidate_table.selection():
+            for candidate_id in dict.fromkeys(
+                [*manual_members, *candidate_table.selection()]
+            ):
                 if candidate_id not in family_members:
                     family_members.append(candidate_id)
             display_members()
@@ -10436,7 +10449,8 @@ class TextureDatabaseApp:
             status_var.set(f"Saved {len(selected_candidates)} persistent rejection(s).")
 
         ttk.Button(
-            family_panel, text="Add selected suggestions", command=add_selected_members,
+            family_panel, text="Add selected catalog textures / suggestions",
+            command=add_selected_members,
         ).grid(row=3, column=1, sticky="w", pady=(6, 0))
         ttk.Button(
             family_panel, text="Remove selected member", command=remove_selected_members,
