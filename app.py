@@ -8744,6 +8744,7 @@ class TextureDatabaseApp:
         self._encyclopedia_load_related()
         self._encyclopedia_update_related_choices()
         self._encyclopedia_context.set("All uses")
+        self._encyclopedia_role_filter.set("All roles")
         self._encyclopedia_load_collection(reset=True)
         self._encyclopedia_update_breadcrumbs()
         self._encyclopedia_clean_editor_state = self._encyclopedia_editor_state()

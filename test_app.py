@@ -4079,12 +4079,10 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.window.open_encyclopedia()
         self.window._encyclopedia_open_entity(lod_family)
         self.root.update()
+        self.assertEqual(self.window._encyclopedia_role_filter.get(), "All roles")
         self.assertEqual(
             set(self.window._encyclopedia_collection.get_children()),
             {"Spyro-Body", "Spyro-Distant model"},
-            f"entity={self.window._encyclopedia_entity_id}, "
-            f"associations={database.texture_entities('Spyro-Body')}, "
-            f"query={database.query_entity_textures(lod_family)[0]}",
         )
         self.root.update()
         self._acceptance_screenshot("spyro-lod-family")

@@ -145,6 +145,8 @@ separately.
   revision browsing and bulk-cover cancellation have focused GUI regressions;
   existing-cover preservation and image validation have helper tests. The
   bulk-cover acceptance mocks the download request and makes no network call.
+  Entity navigation now resets a stale role filter that otherwise hid valid
+  linked textures during the LOD-family journey.
   The populated journey passed at both 1280×720 and 1920×1080 under Linux/Xvfb.
   The full Tk-enabled Linux/Xvfb suite passed all 639 tests. These are
   simulated local layouts, not native Windows display-scaling validation.
@@ -156,6 +158,8 @@ separately.
   [Tor's House interior, 1280×720](https://github.com/user-attachments/assets/505834fb-a45c-4d1a-add9-ef143e4a95cd),
   [batch documentation, 1280×720](https://github.com/user-attachments/assets/05291a6f-2fce-4c08-9857-eb5f6d539510),
   [Tor's Farm nested collections, 1920×1080](https://github.com/user-attachments/assets/42e8e872-269f-4243-99f0-5da759103538),
+  [Spyro LOD family, 1280×720](https://github.com/user-attachments/assets/6a34c866-e3cd-47ca-9d20-71acd5452eba),
+  [Spyro LOD family, 1920×1080](https://github.com/user-attachments/assets/38120abe-0a92-4155-9473-bd5d80431e9a),
   [texture inspector, 1920×1080](https://github.com/user-attachments/assets/5b4f9eb7-1b95-4739-9aac-1f93794bb010),
   [missing-image review, 1920×1080](https://github.com/user-attachments/assets/62986d61-5d22-41ec-95c4-d059d2d3d0df).
 - GitHub Actions run 51659723237 passed all 553 Linux tests under Xvfb and
@@ -392,11 +396,11 @@ separately.
   replacement versions, cache reuse, move/delete/restore, and preservation of
   confirmed documentation, while a cancellation regression stops enumeration
   after its first yielded record. A full
-  replacement-rescan journey is included in the consolidated synthetic GUI
-  acceptance, which preserves documentation and a confirmed entity
-  association. Move/delete/restore and individual scan-conflict decisions
-  remain covered by focused regressions rather than this GUI journey; users can
-  always choose **Force rescan**.
+  replacement-file rescan/integration is included in the consolidated
+  synthetic GUI acceptance, which preserves documentation and a confirmed
+  entity association. The complete move/delete/restore and individual
+  scan-conflict decisions remain covered by focused regressions rather than
+  this GUI journey; users can always choose **Force rescan**.
 - README documents remaining scaling limits: legacy JSON import materializes
   its input and some legacy export/comparison paths materialize data.
 - Linux packaged builds require compatible system display libraries; packaged
