@@ -40,12 +40,12 @@ separately.
   considers redirected Documents, OneDrive and user-profile locations, and
   additional serial/CRC spellings. Neither change establishes real-catalog or
   native-Windows acceptance.
-- The main gallery now uses the selected page size and larger preview options,
-  with viewport-limited thumbnails. Scan completion separates excluded,
+- The main gallery has larger preview options and viewport-limited thumbnails.
+  Its 24-item page cap remains because a 250-card Tk stress attempt aborted
+  under Xvfb with `BadValue (X_CreatePixmap, 0x0)` while the gallery canvas was
+  unmapped; the cause is not established. Scan completion separates excluded,
   unreadable, invalid and duplicate counts, while SQLite integration skips
-  remain grouped. Focused tests passed, but a 250-card Tk stress attempt
-  aborted under Xvfb with `BadValue (X_CreatePixmap, 0x0)` while the gallery
-  canvas was unmapped; full 250/500-card rendering and native Windows remain
+  remain grouped. Full 250/500-card rendering and native Windows remain
   unverified.
 - [ ] Recheck the Sly 3 scan's skipped-file reasons, folder and documentation
   counts, and recognition suggestions against a copy of the real catalog.

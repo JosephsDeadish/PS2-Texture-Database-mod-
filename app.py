@@ -2212,7 +2212,10 @@ class TextureDatabaseApp:
             "sort_column": self.sort_column,
             "descending": self.sort_descending,
             "page": self.current_page,
-            "page_size": self.page_size,
+            "page_size": (
+                MAX_GALLERY_ITEMS if getattr(self, "view_mode", "table") == "gallery"
+                else self.page_size
+            ),
             "debounce_ms": debounce_ms,
         }
         task = self._sqlite_query_task
@@ -8270,7 +8273,7 @@ class TextureDatabaseApp:
         )
         self.release_filter.set(release_label)
         offset = database.texture_file_order_offset(texture_id, entry.get("game_id"))
-        page_size = self.page_size
+        page_size = MAX_GALLERY_ITEMS if self.view_mode == "gallery" else self.page_size
         self.current_page = (offset // page_size + 1) if offset is not None else 1
         self.refresh()
         if self.table.exists(texture_id):
@@ -14340,7 +14343,10 @@ class TextureDatabaseApp:
                 ),
                 self.sort_column, self.sort_descending,
             )
-            legacy_page_size = self.page_size
+            legacy_page_size = (
+                MAX_GALLERY_ITEMS if getattr(self, "view_mode", "table") == "gallery"
+                else self.page_size
+            )
             page_rows, _ = paginate_textures(results_before_render, self.current_page, legacy_page_size)
             if self._detail_id not in {entry["id"] for entry in page_rows}:
                 if not self._confirm_detail_draft():
@@ -14375,7 +14381,10 @@ class TextureDatabaseApp:
             self.sort_column,
             self.sort_descending,
         )
-        legacy_page_size = self.page_size
+        legacy_page_size = (
+            MAX_GALLERY_ITEMS if getattr(self, "view_mode", "table") == "gallery"
+            else self.page_size
+        )
         total_pages = max(1, (len(results) + legacy_page_size - 1) // legacy_page_size)
         self.current_page = min(self.current_page, total_pages)
         page_results, _ = paginate_textures(results, self.current_page, legacy_page_size)
@@ -14429,6 +14438,12 @@ class TextureDatabaseApp:
         self.page_status.set(
             f"Page {self.current_page} of {total_pages} · Showing "
             f"{len(page_results)} of {len(results)}"
+            + (
+                f" · Gallery limit: {MAX_GALLERY_ITEMS} cards/page "
+                "(Rows setting only affects Table view)"
+                if getattr(self, "view_mode", "table") == "gallery"
+                and self.page_size != MAX_GALLERY_ITEMS else ""
+            )
         )
         self.previous_page_button.configure(state="normal" if self.current_page > 1 else "disabled")
         self.next_page_button.configure(state="normal" if self.current_page < total_pages else "disabled")
@@ -14559,6 +14574,12 @@ class TextureDatabaseApp:
         self.page_status.set(
             f'Page {self.current_page} of {total_pages} · Showing '
             f'{len(page_results)} of {result_count}'
+            + (
+                f" · Gallery limit: {MAX_GALLERY_ITEMS} cards/page "
+                "(Rows setting only affects Table view)"
+                if getattr(self, "view_mode", "table") == "gallery"
+                and self.page_size != MAX_GALLERY_ITEMS else ""
+            )
         )
         self.previous_page_button.configure(
             state="normal" if self.current_page > 1 else "disabled",

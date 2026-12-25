@@ -89,7 +89,7 @@ complete acceptance for the broader requirements above.
 
 - Linux/Xvfb: `TMPDIR="$PWD/.test-work" xvfb-run -a python -m unittest -v test_semantic_folder_review test_scan_recognition test_game_identity` — **81 tests passed**. Synthetic Sly-style folder evidence, release/target separation, review decisions, and persistent rejection were exercised; no real catalog was used.
 - Linux/Xvfb: `xvfb-run -a python -m unittest test_pcsx2_covers -v` — **11 tests passed**, including simulated redirected Documents/OneDrive paths and serial/CRC variants. Native Windows discovery remains unverified.
-- Linux/Xvfb: the following focused gallery, inspector and scanning command ran **17 tests successfully**:
+- Linux/Xvfb: before the large-gallery page-size change was reverted, the following focused gallery, inspector and scanning command ran **17 tests successfully**:
   ```sh
   TMPDIR="$PWD/.test-tmp" xvfb-run -a python -m unittest -v \
     test_app.SQLiteWorkingGuiIntegrationTests.test_gallery_switch_is_sqlite_paged_and_selection_survives_view_changes \
@@ -100,7 +100,20 @@ complete acceptance for the broader requirements above.
     test_texture_inspector_gui.TextureInspectorGuiTests.test_unsupported_reload_releases_previous_image_and_reports_error \
     test_scan_streaming.StreamingScanTests
   ```
-- A 250-card gallery stress attempt under Linux/Xvfb aborted with `BadValue (X_CreatePixmap, 0x0)` while the main gallery canvas was unmapped. The cause is not established; query/viewport tests do not establish successful full 250/500-card rendering or native Windows behavior.
+- A 250-card gallery stress attempt under Linux/Xvfb aborted with `BadValue (X_CreatePixmap, 0x0)` while the main gallery canvas was unmapped. The cause is not established. The main gallery's 24-item cap was restored pending safe large-page rendering; the earlier query/viewport tests do not establish successful 250/500-card rendering or native Windows behavior.
+- After restoring the cap, Linux/Xvfb: the following focused command ran **19 tests successfully**:
+  ```sh
+  TMPDIR="$PWD/.test-tmp" xvfb-run -a python -m unittest -v \
+    test_app.TextureCatalogTests.test_page_size_change_resets_to_first_page_and_refreshes \
+    test_app.TextureCatalogTests.test_invalid_page_size_does_not_change_pagination \
+    test_app.SQLiteWorkingGuiIntegrationTests.test_gallery_switch_is_sqlite_paged_and_selection_survives_view_changes \
+    test_app.SQLiteWorkingGuiIntegrationTests.test_gallery_previews_load_only_near_viewport_and_release_scrolled_photos \
+    test_app.SQLiteWorkingGuiIntegrationTests.test_coverage_gallery_keeps_eager_previews_for_its_bounded_page \
+    test_app.SQLiteWorkingGuiIntegrationTests.test_large_catalog_gallery_renders_one_bounded_sqlite_page \
+    test_texture_inspector_gui.TextureInspectorGuiTests.test_unexpected_decode_failure_finishes_loading_with_a_visible_error \
+    test_texture_inspector_gui.TextureInspectorGuiTests.test_unsupported_reload_releases_previous_image_and_reports_error \
+    test_scan_streaming.StreamingScanTests
+  ```
 - `python -m unittest test_app test_texture_coverage test_game_identity test_scan_streaming test_pcsx2_covers test_database test_semantic_folder_review test_image_fingerprints test_workspace_preferences test_ui_features` — **388 tests passed, 92 skipped**. Tk-dependent tests were skipped because this Python runtime has no `tkinter`.
 - `python -m unittest -v test_ui_features` — **25 tests passed**.
 - `python -m unittest -v test_app test_ui_features test_semantic_folder_review test_workspace_preferences test_table_paging` — **222 tests run, 95 Tk-dependent skips** because this Python runtime has no `tkinter`; no failures.
