@@ -4796,6 +4796,31 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             self.window._encyclopedia_collection.get_children(), ("encyclopedia-gui",)
         )
 
+    def test_encyclopedia_collection_review_buttons_route_selected_texture(self):
+        database = self.window.sqlite_catalog
+        database.import_records([self.record(id="linked-review-texture", related=[])])
+        entity_id = database.create_entity("Review Location", "Location")
+        database.associate_texture(
+            "linked-review-texture", entity_id, role="Wall",
+            usage_context="Interior",
+        )
+        self.window.open_encyclopedia()
+        self.window._encyclopedia_open_entity(entity_id)
+        self.root.update()
+        self.window._encyclopedia_collection.selection_set("linked-review-texture")
+
+        with (
+            patch("app.FileVersionReviewWindow") as review_window,
+            patch.object(self.window, "open_lod_review") as lod_review,
+        ):
+            self.window._encyclopedia_review_versions_button.invoke()
+            self.window._encyclopedia_compare_lods_button.invoke()
+
+        review_window.assert_called_once_with(
+            self.root, database, "linked-review-texture",
+        )
+        lod_review.assert_called_once_with("linked-review-texture")
+
     def test_encyclopedia_hierarchy_expands_without_losing_search_context(self):
         database = self.window.sqlite_catalog
         database.import_records([self.record(id="hierarchy-texture", related=[])])

@@ -11540,18 +11540,31 @@ class TextureDatabaseApp:
             collection_toolbar_navigation, text="Classify selected",
             command=self._encyclopedia_classify_selected_texture,
         ).pack(side="left", padx=(8, 0))
-        ttk.Button(
+        self._encyclopedia_review_versions_button = ttk.Button(
             collection_toolbar_navigation, text="Review versions…",
             command=self._encyclopedia_review_selected_versions,
-        ).pack(side="left", padx=(4, 0))
-        ttk.Button(
+        )
+        self._encyclopedia_review_versions_button.pack(side="left", padx=(4, 0))
+        self._attach_tooltip(
+            self._encyclopedia_review_versions_button,
+            "Review and confirm original/replacement classifications for this texture's local files.",
+        )
+        self._encyclopedia_compare_lods_button = ttk.Button(
             collection_toolbar_navigation, text="Compare LODs…",
             command=self._encyclopedia_compare_selected_lods,
-        ).pack(side="left", padx=(4, 0))
+        )
+        self._encyclopedia_compare_lods_button.pack(side="left", padx=(4, 0))
+        self._attach_tooltip(
+            self._encyclopedia_compare_lods_button,
+            "Compare review-only LOD candidates for the selected linked texture.",
+        )
         ttk.Label(
             collection_toolbar_navigation,
             textvariable=self._encyclopedia_collection_status,
         ).pack(side="right", padx=(8, 0))
+        self._bind_responsive_toolbar(
+            collection_toolbar_navigation, minimum_cell_width=145,
+        )
         self._encyclopedia_role_filter_label = ttk.Label(
             self._encyclopedia_collection_filter_choices, text="Role",
         )
