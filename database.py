@@ -151,17 +151,25 @@ class _ManifestJSONArray(Sequence):
 class _ManifestJSONReader:
     """Incrementally decode top-level manifest members and spool array values."""
 
-    def __init__(self, stream: Any, spool: sqlite3.Connection):
+    def __init__(
+        self,
+        stream: Any,
+        spool: sqlite3.Connection,
+        *,
+        description: str = "contribution manifest",
+        require_texture_ids: bool = True,
+    ):
         self.stream = stream
         self.spool = spool
+        self.description = description
+        self.require_texture_ids = require_texture_ids
         self.decoder = json.JSONDecoder(parse_constant=self._reject_constant)
         self.buffer = ""
         self.position = 0
         self.eof = False
 
-    @staticmethod
-    def _reject_constant(value: str) -> None:
-        raise ValueError(f"Invalid JSON constant in contribution manifest: {value}")
+    def _reject_constant(self, value: str) -> None:
+        raise ValueError(f"Invalid JSON constant in {self.description}: {value}")
 
     def _fill(self) -> None:
         if not self.eof:
@@ -194,7 +202,7 @@ class _ManifestJSONReader:
 
     def _take(self, expected: str) -> None:
         if self._peek() != expected:
-            raise ValueError("Malformed contribution manifest.")
+            raise ValueError(f"Malformed {self.description}.")
         self.position += 1
 
     def _decode(self) -> Any:
@@ -206,7 +214,7 @@ class _ManifestJSONReader:
                 return value
             except json.JSONDecodeError as error:
                 if self.eof:
-                    raise ValueError("Malformed contribution manifest.") from error
+                    raise ValueError(f"Malformed {self.description}.") from error
                 self._compact()
                 self._fill()
 
@@ -220,18 +228,24 @@ class _ManifestJSONReader:
             value = self._decode()
             if name == "textures":
                 if not isinstance(value, dict):
-                    raise ValueError("Malformed texture record in contribution manifest.")
-                texture_id = str(value.get("id") or "").strip()
-                if not texture_id:
-                    raise ValueError("Manifest texture ids must be non-empty and unique.")
-                try:
-                    self.spool.execute(
-                        "INSERT INTO manifest_texture_ids(id) VALUES (?)", (texture_id,)
-                    )
-                except sqlite3.IntegrityError as error:
-                    raise ValueError(
-                        "Manifest texture ids must be non-empty and unique."
-                    ) from error
+                    raise ValueError(f"Malformed texture record in {self.description}.")
+                if self.require_texture_ids:
+                    texture_id = str(value.get("id") or "").strip()
+                    if not texture_id:
+                        raise ValueError(
+                            f"{self.description.capitalize()} texture ids must be "
+                            "non-empty and unique."
+                        )
+                    try:
+                        self.spool.execute(
+                            "INSERT INTO manifest_texture_ids(id) VALUES (?)",
+                            (texture_id,),
+                        )
+                    except sqlite3.IntegrityError as error:
+                        raise ValueError(
+                            f"{self.description.capitalize()} texture ids must be "
+                            "non-empty and unique."
+                        ) from error
             self.spool.execute(
                 "INSERT INTO manifest_items(array_name,ordinal,payload) VALUES (?,?,?)",
                 (name, ordinal, _json(value)),
@@ -264,14 +278,24 @@ class _ManifestJSONReader:
                     self.position += 1
                     break
                 self._take(",")
+        self._finish()
+        return scalars, arrays
+
+    def read_legacy_catalog(self) -> tuple[dict[str, Any], dict[str, int]]:
+        if self._peek() != "[":
+            return self.read()
+        arrays = {"textures": self._array("textures")}
+        self._finish()
+        return {}, arrays
+
+    def _finish(self) -> None:
         self._skip_space()
         if self.position != len(self.buffer) or not self.eof:
             self._compact()
             self._fill()
             self._skip_space()
         if self.position != len(self.buffer):
-            raise ValueError("Malformed contribution manifest.")
-        return scalars, arrays
+            raise ValueError(f"Malformed {self.description}.")
 
 
 @dataclass(frozen=True)
@@ -5390,30 +5414,58 @@ class SQLiteCatalog:
     def import_legacy(self, filename: str | Path) -> int:
         path = Path(filename)
         if path.suffix.lower() == ".json":
-            with path.open(encoding="utf-8") as stream:
-                data = json.load(stream)
-            if isinstance(data, list):
-                records = data
-                folders = []
-            elif (isinstance(data, dict) and type(data.get("schema_version", 1)) is int
-                  and data.get("schema_version", 1) == 1):
-                records = data.get("textures", [])
-                folders = data.get("folders", [])
-                if (not isinstance(records, list) or not isinstance(folders, list)
-                        or any(not isinstance(folder, str) for folder in folders)):
-                    raise ValueError("Legacy catalog textures and folders must be lists.")
-            else:
-                raise ValueError("Unsupported or malformed legacy JSON catalog.")
+            with tempfile.TemporaryDirectory(prefix="ps2tdb-legacy-import-") as staging:
+                spool = sqlite3.connect(Path(staging) / "legacy-import.sqlite")
+                spool.row_factory = sqlite3.Row
+                try:
+                    spool.execute("PRAGMA cache_size=-2048")
+                    spool.execute(
+                        """CREATE TABLE manifest_items(
+                               array_name TEXT NOT NULL, ordinal INTEGER NOT NULL,
+                               payload TEXT NOT NULL, processed INTEGER NOT NULL DEFAULT 0,
+                               PRIMARY KEY(array_name,ordinal)
+                           )"""
+                    )
+                    spool.execute(
+                        "CREATE TABLE manifest_texture_ids(id TEXT PRIMARY KEY)"
+                    )
+                    with path.open(encoding="utf-8") as stream:
+                        scalars, lengths = _ManifestJSONReader(
+                            stream, spool, description="legacy JSON catalog",
+                            require_texture_ids=False,
+                        ).read_legacy_catalog()
+                    if (
+                        "textures" in scalars or "folders" in scalars
+                        or type(scalars.get("schema_version", 1)) is not int
+                        or scalars.get("schema_version", 1) != 1
+                    ):
+                        raise ValueError("Unsupported or malformed legacy JSON catalog.")
+                    records = _ManifestJSONArray(
+                        spool, "textures", lengths.get("textures", 0),
+                    )
+                    folders = _ManifestJSONArray(
+                        spool, "folders", lengths.get("folders", 0),
+                    )
+                    if any(not isinstance(folder, str) for folder in folders):
+                        raise ValueError(
+                            "Legacy catalog textures and folders must be lists."
+                        )
+                    return self.import_records(records, folders)
+                finally:
+                    spool.close()
         else:
             dialect = csv.excel_tab if path.suffix.lower() == ".txt" else csv.excel
-            with path.open(newline="", encoding="utf-8-sig") as stream:
-                reader = csv.DictReader(stream, dialect=dialect)
-                if not reader.fieldnames or "record_type" not in reader.fieldnames:
-                    raise ValueError("Legacy CSV/TXT database must have a record_type header.")
-                folders = []
-                for row in reader:
-                    if row.get("record_type") == "folder" and row.get("folder"):
-                        folders.append(row["folder"])
+            def folders_from_csv() -> Iterator[str]:
+                with path.open(newline="", encoding="utf-8-sig") as stream:
+                    reader = csv.DictReader(stream, dialect=dialect)
+                    if not reader.fieldnames or "record_type" not in reader.fieldnames:
+                        raise ValueError(
+                            "Legacy CSV/TXT database must have a record_type header."
+                        )
+                    for row in reader:
+                        if row.get("record_type") == "folder" and row.get("folder"):
+                            yield row["folder"]
+
             def records_from_csv() -> Iterator[dict[str, Any]]:
                 with path.open(newline="", encoding="utf-8-sig") as stream:
                     reader = csv.DictReader(stream, dialect=dialect)
@@ -5449,6 +5501,7 @@ class SQLiteCatalog:
                                     raise ValueError("Legacy CSV/TXT JSON tags must be a list of strings.")
                                 row["tags"] = decoded_tags
                             yield row
+            folders = folders_from_csv()
             records = records_from_csv()
         return self.import_records(records, folders)
 

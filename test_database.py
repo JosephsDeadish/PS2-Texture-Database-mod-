@@ -1883,6 +1883,27 @@ class SQLiteCatalogTests(unittest.TestCase):
                                  else ["tree", "green"])
                 self.assertIn("Empty", catalog.folders())
 
+    def test_legacy_json_import_spools_records_and_keeps_idless_list_compatibility(self):
+        first_record = self.record(id="first")
+        second_record = self.record(file_name="generated-id.png")
+        second_record.pop("id")
+        legacy = Path(self.temporary.name) / "legacy-list.json"
+        legacy.write_text(
+            json.dumps([first_record, second_record]), encoding="utf-8",
+        )
+        with SQLiteCatalog(self.path) as catalog:
+            with patch(
+                "database.json.load",
+                side_effect=AssertionError("legacy JSON must not be materialized"),
+            ):
+                self.assertEqual(catalog.import_legacy(legacy), 2)
+            self.assertEqual(catalog.table_count("textures"), 2)
+            self.assertTrue(catalog.get_texture("first"))
+            self.assertEqual(
+                catalog.search(query="generated-id.png", limit=2)[0]["file_name"],
+                "generated-id.png",
+            )
+
     def test_legacy_migration_verifies_backup_and_preserves_source(self):
         source = Path(self.temporary.name) / "legacy.json"
         source.write_text(json.dumps({"textures": [self.record()], "folders": ["Empty"]}),
