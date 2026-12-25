@@ -218,9 +218,10 @@ class SemanticFolderReviewTests(unittest.TestCase):
 
     def test_large_review_uses_bounded_keyset_pages(self):
         texture_id = self.scan("Characters/first.png", "red")
+        canonical_root = self.root.resolve()
         rows = []
         for index in range(1000):
-            path = str(self.root / "Characters" / f"synthetic-{index:04}.png")
+            path = str(canonical_root / "Characters" / f"synthetic-{index:04}.png")
             rows.append((
                 f"synthetic-version-{index:04}", texture_id, path, _path_key(path),
                 f"synthetic-hash-{index:04}",
@@ -237,7 +238,7 @@ class SemanticFolderReviewTests(unittest.TestCase):
         page_sizes = []
         while True:
             page, cursor = self.catalog.semantic_folder_suggestions_page(
-                self.root, cursor=cursor, limit=100,
+                canonical_root, cursor=cursor, limit=100,
             )
             page_sizes.append(len(page))
             total += len(page)
@@ -386,9 +387,10 @@ class SemanticFolderReviewTests(unittest.TestCase):
                            if isinstance(child, tk.Listbox))
             fields = next(child for child in frame.winfo_children()
                           if isinstance(child, ttk.Frame))
-            entries = [child for child in fields.winfo_children()
-                       if isinstance(child, ttk.Entry)]
-            entry = entries[0]
+            entries = {
+                (int(child.grid_info()["row"]), int(child.grid_info()["column"])): child
+                for child in fields.winfo_children() if isinstance(child, ttk.Entry)
+            }
             picker = next(child for child in fields.winfo_children()
                           if isinstance(child, ttk.Combobox))
             actions = next(child for child in frame.winfo_children()
@@ -396,11 +398,11 @@ class SemanticFolderReviewTests(unittest.TestCase):
             buttons = {child.cget("text"): child for child in actions.winfo_children()
                        if isinstance(child, ttk.Button)}
 
-            entry.insert(0, "Arena")
-            entries[1].insert(0, "Battle room,Coliseum")
-            entries[2].insert(0, "Building")
-            entries[3].insert(0, "World,Region")
-            entries[4].insert(0, "World/**/Building/*/Arena")
+            entries[(0, 1)].insert(0, "Arena")
+            entries[(1, 1)].insert(0, "Battle room,Coliseum")
+            entries[(1, 3)].insert(0, "Building")
+            entries[(2, 1)].insert(0, "World,Region")
+            entries[(2, 3)].insert(0, "World/**/Building/*/Arena")
             picker.set(picker["values"][0])
             buttons["Add rule"].invoke()
             self.assertEqual(listing.size(), 1)
