@@ -5,8 +5,27 @@ feature is not marked release-ready merely because code or a test exists; the
 platform, fixture, and workflow validation needed for release are recorded
 separately.
 
+## Development and release policy
+
+- Windows 11 is the primary development and testing platform, and Windows is
+  the default packaging target. Desktop builds are manually dispatched, avoiding
+  duplicate push and pull-request builds; Linux and macOS remain optional
+  manual targets until final release preparation.
+- Produce a downloadable Windows executable after substantial user-facing
+  improvements or on request. Run focused regressions for changed functionality
+  and full regressions at meaningful milestones. Repeat benchmarks only for
+  relevant performance-sensitive changes.
+- Preserve the SQLite architecture, compatibility, offline operation,
+  existing features, and user data. Do not rewrite completed architecture,
+  migrate GUI frameworks, or unnecessarily reimplement functionality.
+- Defer macOS compatibility investigation, including the recorded native
+  test exit code 139, until final release preparation.
+
 ## Completed and verified
 
+- On commit `26fb746`, [run 51714245423, attempt 2](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51714245423)
+  passed its Windows and Linux jobs, including the Windows packaged smoke test.
+  The overall run failed on macOS, which is deferred until release preparation.
 - The full 553-test unittest suite passed on Linux under Xvfb using system
   Tkinter and the repository's pinned Pillow dependency in an isolated
   environment.
@@ -94,8 +113,8 @@ separately.
   populated-interface review at 1280×720 and 1920×1080, including Windows
   scaling at 100%, 125%, and 150%, has not been completed.
 - Linux packaged launch and catalog persistence passed the populated-fixture
-  smoke test above. Windows and macOS packaged launch and catalog persistence
-  still need native smoke tests.
+  smoke test above. Windows packaged acceptance also passed; macOS native
+  packaged validation is deferred until release preparation.
 
 ## Not started
 
@@ -166,9 +185,21 @@ separately.
 
 ## Future enhancements
 
+- Folder scanning recognizes standard and several organized dump/replacement
+  names, with nested source-type precedence. User-defined naming rules and
+  reviewable semantic suggestions from folder hierarchies remain to be added.
+- Scan integration retains local versions and reports conflicting or ambiguous
+  targets, but broader cross-extension duplicate-target handling needs review
+  and regression coverage before it can be considered complete.
+- LOD family proposals, visual comparison, confidence and manual decisions,
+  and documentation sharing across confirmed families remain future work.
 - Continue the visual encyclopedia and documentation workflow without replacing
   the SQLite-backed, offline architecture.
+- Complete documented user journeys, folder organization, game-library
+  usability, and portable interoperability with PS2 Mod Manager.
 - Improve incremental scan reuse and remaining large legacy import/export
   paths while preserving bounded browsing and local-data ownership.
+- Before final release, validate the full Windows experience, revisit optional
+  Linux and deferred macOS compatibility, and verify packaged artifacts.
 - Preserve a clean interoperability boundary for the separate PS2 Texture and
   Mod Manager; mod installation and management remain out of scope.

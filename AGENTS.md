@@ -14,6 +14,16 @@
 
 ## Development
 
+- Windows 11 is the primary development and testing platform. Package Windows
+  by default; Linux and macOS builds are optional manual targets until final
+  release preparation. Defer macOS compatibility work until that preparation.
+- Avoid duplicate push and pull-request builds. Produce a downloadable Windows
+  executable after substantial user-facing improvements or on request.
+- Run focused regressions for changed functionality and the full suite at
+  meaningful milestones. Repeat benchmarks only when relevant
+  performance-sensitive code changes.
+- Do not rewrite completed architecture, migrate GUI frameworks, or reimplement
+  existing functionality unnecessarily.
 - This application is for texture documentation, identification, browsing, and organization. Mod installation and management belong to the separate PS2 Mod Manager; do not add those workflows here.
 - Keep core catalog behavior independent from the GUI.
 - Preserve distinct PCSX2 replacement identifiers even when image hashes match.

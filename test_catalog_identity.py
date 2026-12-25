@@ -585,6 +585,32 @@ class CatalogIdentityTests(unittest.TestCase):
             self.assertEqual(entry["game_serial"], "SLUS-20312")
             self.assertEqual(entry["game"], "Final Fantasy X")
 
+    def test_scan_nested_reordered_organized_folders_and_preserves_relative_paths(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            dump = root / "SLUS-20312" / "Dumps Organized" / "World" / "tree.png"
+            replacement = (root / "SLUS-20312" / "Dumps Organized"
+                           / "Organized Replacements" / "World" / "tree.png")
+            for path, content in ((dump, b"dump"), (replacement, b"replacement")):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
+            entries = list(TextureCatalog.scan_entries(
+                root, AUTO_DETECT_GAME, include_replacements=True,
+            ))
+            self.assertEqual(
+                {(entry["source_kind"], entry["folder"]) for entry in entries},
+                {
+                    ("dump", "SLUS-20312/Dumps Organized/World"),
+                    ("replacement", "SLUS-20312/Dumps Organized/Organized Replacements/World"),
+                },
+            )
+            skipped = [0]
+            dumps = list(TextureCatalog.scan_entries(
+                root, AUTO_DETECT_GAME, dumps_only=True, skipped=skipped,
+            ))
+            self.assertEqual([entry["path"] for entry in dumps], [str(dump.resolve())])
+            self.assertEqual(skipped, [1])
+
     def test_auto_scan_suggests_unverified_folder_label_only_for_unambiguous_serial(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

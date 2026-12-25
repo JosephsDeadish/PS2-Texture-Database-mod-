@@ -214,9 +214,13 @@ class FolderTests(unittest.TestCase):
             ("/games/organised texture/World", "dump"),
             ("/games/organized dumps/World", "dump"),
             ("/games/organised dumps/World", "dump"),
+            ("/games/Dumps Organized/World", "dump"),
+            ("/games/Texture_Dumps_Organised/World", "dump"),
             (r"C:\games\Replacements\World", "replacement"),
             ("/games/replacement-textures/World", "replacement"),
             ("/games/texture replacements/World", "replacement"),
+            ("/games/Organized Replacement Textures/World", "replacement"),
+            ("/games/Replacements Organised/World", "replacement"),
         ):
             with self.subTest(path=path):
                 self.assertEqual(classify_folder(path), expected)
@@ -226,6 +230,8 @@ class FolderTests(unittest.TestCase):
         self.assertEqual(classify_folder("/replacements/game/organized/World"), "dump")
         self.assertEqual(classify_folder("/organized dumps/game/replacements"), "replacement")
         self.assertEqual(classify_folder("/replacements/game/organised dumps"), "dump")
+        self.assertEqual(classify_folder("/dumps/game/organized replacements"), "replacement")
+        self.assertEqual(classify_folder("/replacements/game/dumps organized"), "dump")
 
     def test_does_not_match_substrings_or_generic_texture_folders(self):
         for path in (
@@ -234,6 +240,7 @@ class FolderTests(unittest.TestCase):
             "/games/undumped/textures",
             "/games/SLUS-20312/textures",
             "/games/my_organized_collection",
+            "/games/custom organized replacements collection",
         ):
             with self.subTest(path=path):
                 self.assertIsNone(classify_folder(path))

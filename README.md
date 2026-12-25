@@ -23,11 +23,12 @@ to catalogs or contributions.
 
 ## Download a ready-to-run app
 
-Every push, pull request, and manual run builds standalone applications for
-Windows, Linux, and macOS:
+Desktop builds are manually dispatched, defaulting to Windows. Linux and macOS
+are optional targets; macOS compatibility is deferred until release preparation:
 
 1. Open this repository's **Actions** tab and select **Build desktop app**.
-2. Open the latest successful run for your branch.
+2. Select **Run workflow**, choose the branch and target platform, and run it.
+   Open the completed run and verify that the selected platform job passed.
 3. Download the matching artifact under **Artifacts**:
    `ps2-texture-database-windows`, `ps2-texture-database-linux`, or
    `ps2-texture-database-macos`.
@@ -316,9 +317,12 @@ because their historical normalization cannot be established.
   absolute `XDG_CONFIG_HOME` on other systems (falling back to `~/.config`),
   under `PS2-Texture-Database/title-mapping.json`. It is not saved in the
   database, and loading or remembering it does not change existing records.
-- Folders named `dump`, `dumps`, `organized`, `organized dumps`, and similar
-  recognized names are marked as dumps; `replacements` folders are marked as
-  replacements. Replacement folders are skipped during scans unless **Include
+- Folders named `dump`, `dumps`, `organized`, `organized dumps`, `dumps organized`,
+  and similar recognized names are marked as dumps; `replacements` and
+  `organized replacements` folders are marked as replacements. Recognition
+  uses complete folder names, not arbitrary substrings; unrecognized names
+  remain unknown unless a recognized ancestor supplies the source type.
+  Replacement folders are skipped during scans unless **Include
   replacements** is checked. Other files are still scanned and marked unknown.
   Choose **Dumps only** to scan only recognized dump/organized folders,
   including when the selected folder itself is a dump folder. This overrides

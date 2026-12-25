@@ -1,9 +1,6 @@
 name: Build desktop app
 
 on:
-  push:
-    branches: ["**"]
-  pull_request:
   workflow_dispatch:
     inputs:
       target_platform:
@@ -12,6 +9,8 @@ on:
         type: choice
         options:
           - windows
+          - linux
+          - macos
           - all
         default: windows
 
@@ -26,9 +25,10 @@ jobs:
       fail-fast: false
       matrix:
         include: >-
-          ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.target_platform == 'windows'
-          && '[{"platform":"windows","runner":"windows-latest"}]'
-          || '[{"platform":"windows","runner":"windows-latest"},{"platform":"linux","runner":"ubuntu-22.04"},{"platform":"macos","runner":"macos-latest"}]') }}
+          ${{ fromJSON(inputs.target_platform == 'linux' && '[{"platform":"linux","runner":"ubuntu-22.04"}]'
+          || inputs.target_platform == 'macos' && '[{"platform":"macos","runner":"macos-latest"}]'
+          || inputs.target_platform == 'all' && '[{"platform":"windows","runner":"windows-latest"},{"platform":"linux","runner":"ubuntu-22.04"},{"platform":"macos","runner":"macos-latest"}]'
+          || '[{"platform":"windows","runner":"windows-latest"}]') }}
 
     steps:
       - name: Check out source
@@ -59,13 +59,8 @@ jobs:
         if: runner.os == 'Linux'
         run: xvfb-run -a python -m unittest -v
 
-      - name: Run targeted Windows regressions
-        if: runner.os == 'Windows'
-        id: windows-regressions
-        run: python -m unittest -v test_app.UnsavedChangesTests test_app.SQLiteWorkingGuiIntegrationTests.test_synthetic_entity_gallery_roles_contexts_and_nested_associations
-
       - name: Run tests on native platforms
-        if: ${{ !cancelled() && runner.os != 'Linux' && (success() || (failure() && steps.windows-regressions.outcome == 'failure')) }}
+        if: runner.os != 'Linux'
         run: python -m unittest -v
 
       - name: Build standalone Windows application

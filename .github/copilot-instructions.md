@@ -1,5 +1,18 @@
 # Copilot instructions
 
+## Development and packaging
+
+- Windows 11 is the primary development and testing platform. Windows is the
+  default packaging target; Linux and macOS are optional manual targets until
+  final release preparation, when macOS compatibility should be revisited.
+- Avoid duplicate push and pull-request builds. Produce downloadable Windows
+  executables after substantial user-facing improvements or on request.
+- Run focused regressions for changed functionality and the full suite at
+  meaningful milestones. Repeat benchmarks only for relevant
+  performance-sensitive changes.
+- Do not rewrite completed architecture, migrate GUI frameworks, or
+  unnecessarily reimplement existing functionality.
+
 ## Permanent offline operation
 
 This repository builds a standalone, completely offline PS2 texture database
