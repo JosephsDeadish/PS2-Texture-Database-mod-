@@ -240,11 +240,11 @@ present when this information is available. Different resolutions alone do
 not distinguish LODs from mipmaps or resized replacements.
 Imported fingerprints remain searchable without their source image files.
 Similarity is evidence for manual review only: it never changes replacement
-identity, transfers classifications, or merges records. Near-uniform alpha
-planes (fewer than 1 in 256 pixels differing from fully opaque or fully
-transparent) are excluded as perceptual transparency evidence, although exact
-alpha matches remain available. Older fingerprints without pixel counts retain
-their previous behavior.
+identity, transfers classifications, or merges records. Uniform alpha planes
+with no alpha range are excluded as evidence. Sparse and partially transparent
+alpha masks remain usable, including exact alpha matches; newer fingerprints
+and imported legacy alpha characteristics agree on uniform-plane and
+variable-plane behavior.
 
 Use **Review LOD families** in the texture workspace tools or a gallery
 texture's context menu to compare its indexed candidates from the same exact

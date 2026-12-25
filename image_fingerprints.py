@@ -85,7 +85,13 @@ def _hash_alpha_image(alpha: Image.Image) -> str:
 
 
 def alpha_fingerprint_is_informative(fingerprint: dict[str, Any]) -> bool:
-    """Return whether an alpha fingerprint contains a spatially useful signal."""
+    """Return whether an alpha fingerprint can add useful evidence.
+
+    Uniform planes are not useful as perceptual or exact-alpha evidence.  Exact
+    sparse alpha channels and variable legacy alpha channels remain evidence;
+    the old pixel-count sparse-alpha heuristic is intentionally not used,
+    because it could discard legitimate one-pixel or partially sparse masks.
+    """
     if fingerprint.get("algorithm") not in ("alpha_sha256", "alpha_phash64"):
         return True
     characteristics = fingerprint.get("characteristics")
@@ -104,16 +110,6 @@ def alpha_fingerprint_is_informative(fingerprint: dict[str, Any]) -> bool:
                 informative = True
         if not informative:
             return False
-        if fingerprint["algorithm"] == "alpha_phash64":
-            counts = [
-                characteristics.get(key)
-                for key in ("transparent_pixels", "partial_alpha_pixels", "opaque_pixels")
-            ]
-            if all(isinstance(value, int) and not isinstance(value, bool) and value >= 0
-                   for value in counts):
-                total = sum(counts)
-                if total and (total - max(counts[0], counts[2])) * 256 < total:
-                    return False
         return informative is True
     return False
 

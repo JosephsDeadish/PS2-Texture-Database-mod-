@@ -5487,7 +5487,9 @@ class SQLiteCatalog:
             confirmed.update(
                 item["id"] for item in self.lod_family_members(family_id)
             )
-        from image_fingerprints import hamming_distance
+        from image_fingerprints import (
+            alpha_fingerprint_is_informative, hamming_distance,
+        )
 
         candidates = []
         for item in results["results"]:
@@ -5522,12 +5524,21 @@ class SQLiteCatalog:
             if perceptual_distance > max_hamming:
                 continue
             characteristics = info.get("characteristics", {})
-            reference_alpha = reference_info.get("characteristics", {}).get("alpha_phash64", "")
+            reference_characteristics = reference_info.get("characteristics", {})
+            reference_alpha = reference_characteristics.get("alpha_phash64", "")
             candidate_alpha = characteristics.get("alpha_phash64", "")
-            alpha_distance = (
-                hamming_distance(reference_alpha, candidate_alpha)
-                if reference_alpha and candidate_alpha else None
-            )
+            alpha_distance = None
+            if reference_alpha and candidate_alpha:
+                reference_alpha_evidence = alpha_fingerprint_is_informative({
+                    "algorithm": "alpha_phash64",
+                    "characteristics": reference_characteristics,
+                })
+                candidate_alpha_evidence = alpha_fingerprint_is_informative({
+                    "algorithm": "alpha_phash64",
+                    "characteristics": characteristics,
+                })
+                if reference_alpha_evidence and candidate_alpha_evidence:
+                    alpha_distance = hamming_distance(reference_alpha, candidate_alpha)
             reference_histogram = reference_info.get("characteristics", {}).get(
                 "color_histogram_16"
             )

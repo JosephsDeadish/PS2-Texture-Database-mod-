@@ -83,13 +83,13 @@ class ImageFingerprintTests(unittest.TestCase):
             for item in opaque["fingerprints"] if item["algorithm"] == "alpha_phash64"
         ))
 
-    def test_sparse_alpha_perceptual_signal_is_not_used_as_similarity_evidence(self):
+    def test_sparse_alpha_perceptual_signal_remains_similarity_evidence(self):
         image = Image.new("RGBA", (64, 64), (30, 80, 140, 255))
         image.putpixel((0, 0), (30, 80, 140, 0))
         fingerprints = {
             item["algorithm"]: item for item in fingerprint_bytes(image_bytes(image))["fingerprints"]
         }
-        self.assertFalse(alpha_fingerprint_is_informative(fingerprints["alpha_phash64"]))
+        self.assertTrue(alpha_fingerprint_is_informative(fingerprints["alpha_phash64"]))
         self.assertTrue(alpha_fingerprint_is_informative(fingerprints["alpha_sha256"]))
 
         # Older manifests may not contain the pixel counts.
@@ -817,12 +817,7 @@ class SQLiteImageFingerprintTests(unittest.TestCase):
 
         sparse = evidence("sparse-a", "sparse-b")
         self.assertIn("Exact alpha channel", sparse)
-        self.assertFalse(any(item.startswith("Transparency pattern") for item in sparse))
-        for reference, candidate in (("sparse-a", "dense-a"), ("dense-a", "sparse-a")):
-            self.assertFalse(any(
-                item.startswith("Transparency pattern")
-                for item in evidence(reference, candidate)
-            ))
+        self.assertTrue(any(item.startswith("Transparency pattern") for item in sparse))
         self.assertTrue(any(item.startswith("Transparency pattern")
                             for item in evidence("dense-a", "dense-b")))
 
