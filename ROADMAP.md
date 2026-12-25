@@ -145,23 +145,31 @@ separately.
   associate suggested entities within an exact release. Semantic rules are
   local workspace preferences; accepted classifications are shareable without
   local paths. Broader context-aware entity inference and a complete rules
-  management interface remain future work. Focused database tests passed
-  (108); semantic, identity, preferences and app tests reported 194 passed
-  and 84 skipped. Semantic GUI workflows were not verified.
+  management interface remain future work. The current semantic review regression run
+  passed 14 tests; its two Tk GUI tests were skipped because Tkinter is
+  unavailable in this environment, so GUI acceptance remains pending.
 - Local version review compares selected linked files, including two competing
   replacements, using existing bounded side-by-side/overlay inspection.
   It shows target and release identity, source paths, dimensions, formats,
   transparency and stored hashes. A dedicated paginated conflict workspace
   groups same-release, exact-target versions and records bulk non-destructive
   decisions keyed to cataloged version hashes. The local comparison supports
-  synchronized zoom and transparency backgrounds. Newly cataloged or changed
-  versions invalidate decisions; rescan to update changed file hashes. Review
-  of 1,200 synthetic groups passed, but each page currently aggregates all
-  conflict groups; large-catalog performance and rapid-close responsiveness
-  need further work. Reusable conflict review preferences remain unimplemented.
-  Fifteen conflict tests passed under Xvfb, including GUI coverage. No files
-  are automatically renamed, deleted, or overwritten. A Windows executable
-  has not been built for this increment.
+  synchronized zoom and transparency backgrounds. Conflict summaries and
+  signatures are cached incrementally in SQLite; indexed filters and keyset
+  paging avoid rescanning unchanged groups. A regression adds 4,000 unrelated
+  textures and verifies that warm-page SQLite VM work remains bounded. Worker
+  requests coalesce and cancel stale work, and closing the workspace does not
+  join workers on the Tk thread. Reusable local review preferences can match
+  version source kind, classification, format, folder component, dimensions,
+  and alpha; they provide paginated previews and apply decisions only to
+  undecided groups, preserving individual exceptions with undo/redo support.
+  Preferences are review metadata only: they never deploy replacements or
+  change files. The focused conflict suite passed 18 tests; its GUI test was
+  skipped locally because Tkinter is unavailable. Semantic review tests passed
+  14 tests, with two GUI tests similarly skipped. Native Windows GUI
+  interaction, full-suite regressions, and the next Windows executable build
+  are still pending. No source files are automatically renamed, deleted, or
+  overwritten.
 - Cover downloads have cancellable background work and image validation. The
   bulk workflow still needs populated-catalog responsiveness, cancellation,
   and no-overwrite checks on supported platforms; downloads remain optional

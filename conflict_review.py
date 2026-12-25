@@ -33,6 +33,9 @@ DEFAULT_PAGE_SIZE = 50
 MAX_PAGE_SIZE = 200
 _HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 _DECISION_TABLE = "local_conflict_review_decisions"
+_PREFERENCE_TABLE = "local_conflict_review_preferences"
+_CACHE_TABLE = "local_conflict_review_groups"
+_DIRTY_TABLE = "local_conflict_review_dirty"
 _TARGET_IMAGE_EXTENSIONS = frozenset({
     ".bmp", ".dds", ".gif", ".jpeg", ".jpg", ".png", ".tga", ".webp",
 })
@@ -67,6 +70,14 @@ def _target_key(game_id: str, pcsx2_identifier: str, filename_key: str) -> str:
 
 def _decision_key(target_key: str, signature: str) -> str:
     return hashlib.sha256(_json_key([target_key, signature])).hexdigest()
+
+
+def _path_has_component(path: str, component: str) -> int:
+    parts = re.split(r"[/\\]+", str(path))
+    return int(
+        str(component).casefold() in
+        {part.casefold() for part in parts[:-1]}
+    )
 
 
 class _ConflictSignature:
@@ -112,7 +123,7 @@ def _register_aggregates(connection: sqlite3.Connection) -> None:
 
 
 def ensure_conflict_review_schema(connection: sqlite3.Connection) -> None:
-    """Install the private decision table on the active catalog, idempotently."""
+    """Install private, rebuildable review data without SQL functions in triggers."""
     connection.execute(
         f"""CREATE TABLE IF NOT EXISTS {_DECISION_TABLE}(
                 decision_key TEXT PRIMARY KEY,
@@ -128,6 +139,108 @@ def ensure_conflict_review_schema(connection: sqlite3.Connection) -> None:
         f"""CREATE INDEX IF NOT EXISTS local_conflict_review_target_idx
             ON {_DECISION_TABLE}(target_key,signature)"""
     )
+    connection.execute(f"""CREATE TABLE IF NOT EXISTS {_PREFERENCE_TABLE}(
+        preference_id TEXT PRIMARY KEY, name TEXT NOT NULL,
+        criteria_json TEXT NOT NULL, decision TEXT NOT NULL CHECK(
+            decision IN ('confirmed-distinct','same-image','keep-both')
+        ), created_at TEXT NOT NULL
+    )""")
+    connection.execute(
+        f"CREATE INDEX IF NOT EXISTS local_conflict_review_preference_name_idx "
+        f"ON {_PREFERENCE_TABLE}(name COLLATE NOCASE,preference_id)"
+    )
+    connection.execute(f"""CREATE TABLE IF NOT EXISTS {_CACHE_TABLE}(
+        game_id TEXT NOT NULL, game TEXT NOT NULL, game_serial TEXT NOT NULL,
+        executable_crc TEXT NOT NULL, region TEXT NOT NULL, revision TEXT NOT NULL,
+        target TEXT NOT NULL COLLATE NOCASE, target_filename TEXT NOT NULL,
+        filename_key TEXT NOT NULL, version_count INTEGER NOT NULL,
+        distinct_file_hashes INTEGER NOT NULL, known_file_hash_count INTEGER NOT NULL,
+        distinct_pixel_hashes INTEGER NOT NULL, known_pixel_hash_count INTEGER NOT NULL,
+        original_count INTEGER NOT NULL, replacement_count INTEGER NOT NULL,
+        missing_count INTEGER NOT NULL, signature TEXT, evidence TEXT NOT NULL,
+        target_key TEXT NOT NULL,
+        PRIMARY KEY(game_id, target, filename_key)
+    )""")
+    connection.execute(f"""CREATE TABLE IF NOT EXISTS {_DIRTY_TABLE}(
+        game_id TEXT NOT NULL, target TEXT NOT NULL COLLATE NOCASE,
+        filename TEXT NOT NULL, PRIMARY KEY(game_id,target,filename)
+    )""")
+    connection.execute("""CREATE TABLE IF NOT EXISTS local_conflict_review_cache_state(
+        id INTEGER PRIMARY KEY CHECK(id=1), initialized INTEGER NOT NULL
+    )""")
+    connection.execute(
+        "INSERT OR IGNORE INTO local_conflict_review_cache_state VALUES(1,0)"
+    )
+    for column, collation in (("game", " COLLATE NOCASE"), ("target", " COLLATE NOCASE"),
+                              ("version_count", ""), ("evidence", " COLLATE NOCASE")):
+        connection.execute(
+            f"CREATE INDEX IF NOT EXISTS local_conflict_review_sort_{column} "
+            f"ON {_CACHE_TABLE}({column}{collation},game_id,target COLLATE NOCASE,filename_key)"
+        )
+    connection.execute("""CREATE INDEX IF NOT EXISTS local_conflict_review_texture_group
+        ON textures(game_id,pcsx2_identifier COLLATE NOCASE)""")
+
+    def mark_texture(prefix: str) -> str:
+        return f"""INSERT OR IGNORE INTO {_DIRTY_TABLE}(game_id,target,filename)
+            SELECT {prefix}.game_id,{prefix}.pcsx2_identifier,{prefix}.pcsx2_filename
+            WHERE {prefix}.pcsx2_identifier_explicit=1
+              AND trim({prefix}.pcsx2_identifier)<>'';"""
+
+    def mark_version(prefix: str) -> str:
+        return f"""INSERT OR IGNORE INTO {_DIRTY_TABLE}(game_id,target,filename)
+            SELECT game_id,pcsx2_identifier,pcsx2_filename FROM textures
+            WHERE id={prefix}.texture_id AND pcsx2_identifier_explicit=1
+              AND trim(pcsx2_identifier)<>'';"""
+
+    for name, event, body in (
+        ("texture_insert", "INSERT ON textures", mark_texture("NEW")),
+        ("texture_delete", "DELETE ON textures", mark_texture("OLD")),
+        ("texture_update", "UPDATE OF id,game_id,pcsx2_identifier,pcsx2_filename,"
+         "pcsx2_identifier_explicit ON textures", mark_texture("OLD") + mark_texture("NEW")),
+        ("version_insert", "INSERT ON texture_file_versions", mark_version("NEW")),
+        ("version_delete", "DELETE ON texture_file_versions", mark_version("OLD")),
+        ("version_update", "UPDATE OF id,texture_id,file_sha256,decoded_pixel_hash,"
+         "classification,available ON texture_file_versions",
+         mark_version("OLD") + mark_version("NEW")),
+    ):
+        connection.execute(
+            f"CREATE TRIGGER IF NOT EXISTS local_conflict_review_{name} "
+            f"AFTER {event} BEGIN {body} END"
+        )
+    connection.execute(f"""CREATE TRIGGER IF NOT EXISTS local_conflict_review_texture_replace
+        BEFORE INSERT ON textures BEGIN
+            INSERT OR IGNORE INTO {_DIRTY_TABLE}(game_id,target,filename)
+            SELECT game_id,pcsx2_identifier,pcsx2_filename FROM textures
+            WHERE id=NEW.id AND pcsx2_identifier_explicit=1
+              AND trim(pcsx2_identifier)<>'';
+        END""")
+    connection.execute(f"""CREATE TRIGGER IF NOT EXISTS local_conflict_review_version_replace
+        BEFORE INSERT ON texture_file_versions BEGIN
+            INSERT OR IGNORE INTO {_DIRTY_TABLE}(game_id,target,filename)
+            SELECT t.game_id,t.pcsx2_identifier,t.pcsx2_filename
+            FROM texture_file_versions v JOIN textures t ON t.id=v.texture_id
+            WHERE (v.id=NEW.id OR (v.texture_id=NEW.texture_id
+                    AND v.local_path_key=NEW.local_path_key AND v.file_sha256=NEW.file_sha256))
+              AND t.pcsx2_identifier_explicit=1 AND trim(t.pcsx2_identifier)<>'';
+        END""")
+    connection.execute(f"""CREATE TRIGGER IF NOT EXISTS local_conflict_review_game_update
+        AFTER UPDATE OF title,disc_serial,executable_crc,region,revision ON games
+        BEGIN UPDATE {_CACHE_TABLE} SET game=NEW.title,game_serial=NEW.disc_serial,
+            executable_crc=NEW.executable_crc,region=NEW.region,revision=NEW.revision
+            WHERE game_id=NEW.id; END""")
+    connection.execute(f"""CREATE TRIGGER IF NOT EXISTS local_conflict_review_game_delete
+        AFTER DELETE ON games BEGIN
+            DELETE FROM {_CACHE_TABLE} WHERE game_id=OLD.id;
+            DELETE FROM {_DIRTY_TABLE} WHERE game_id=OLD.id;
+        END""")
+    connection.execute(f"""CREATE TRIGGER IF NOT EXISTS local_conflict_review_game_id_update
+        AFTER UPDATE OF id ON games WHEN OLD.id<>NEW.id BEGIN
+            DELETE FROM {_CACHE_TABLE} WHERE game_id=OLD.id;
+            INSERT OR IGNORE INTO {_DIRTY_TABLE}(game_id,target,filename)
+            SELECT game_id,pcsx2_identifier,pcsx2_filename FROM textures
+            WHERE game_id IN (OLD.id,NEW.id) AND pcsx2_identifier_explicit=1
+              AND trim(pcsx2_identifier)<>'';
+        END""")
 
 
 class ConflictReviewStore:
@@ -137,10 +250,13 @@ class ConflictReviewStore:
         self.catalog = catalog
         self.connection = catalog.connection
         self._register_sql_functions(self.connection)
+        had_transaction = self.connection.in_transaction
         ensure_conflict_review_schema(self.connection)
+        if not had_transaction:
+            self.connection.commit()
 
     @staticmethod
-    def _group_ctes() -> str:
+    def _group_ctes(scope: str = "") -> str:
         return f"""
             WITH grouped AS (
                 SELECT
@@ -177,6 +293,7 @@ class ConflictReviewStore:
                 JOIN texture_file_versions v ON v.texture_id=t.id
                 WHERE t.pcsx2_identifier_explicit=1
                   AND trim(t.pcsx2_identifier)<>''
+                  {scope}
                 GROUP BY g.id,t.pcsx2_identifier COLLATE NOCASE,
                          conflict_review_filename_key(t.pcsx2_filename)
                 HAVING COUNT(v.id)>1
@@ -210,6 +327,61 @@ class ConflictReviewStore:
             )
         """
 
+    def _refresh_cache(self) -> None:
+        connection = self.connection
+        columns = (
+            "game_id,game,game_serial,executable_crc,region,revision,target,"
+            "target_filename,filename_key,version_count,distinct_file_hashes,"
+            "known_file_hash_count,distinct_pixel_hashes,known_pixel_hash_count,"
+            "original_count,replacement_count,missing_count,signature,evidence"
+        )
+        select_columns = columns + ",conflict_review_target_key(game_id,target,filename_key)"
+        insert_columns = columns + ",target_key"
+        initialized = connection.execute(
+            "SELECT initialized FROM local_conflict_review_cache_state WHERE id=1"
+        ).fetchone()[0]
+        if not initialized:
+            connection.execute(
+                self._group_ctes()
+                + f" INSERT INTO {_CACHE_TABLE}({insert_columns}) "
+                  f"SELECT {select_columns} FROM identified"
+            )
+            connection.execute(f"DELETE FROM {_DIRTY_TABLE}")
+            connection.execute(
+                "UPDATE local_conflict_review_cache_state SET initialized=1 WHERE id=1"
+            )
+            return
+        # Dirty keys retain raw filenames so triggers work on any SQLite connection.
+        # Process in bounded batches; distinct raw names can normalize to one group.
+        while True:
+            dirty = connection.execute(
+                f"SELECT game_id,target,filename FROM {_DIRTY_TABLE} LIMIT 256"
+            ).fetchall()
+            if not dirty:
+                break
+            groups = {
+                (row[0], _sqlite_nocase(row[1]), _filename_key(row[2]))
+                for row in dirty
+            }
+            for game_id, target, filename_key in groups:
+                connection.execute(
+                    f"DELETE FROM {_CACHE_TABLE} WHERE game_id=? "
+                    "AND target=? COLLATE NOCASE AND filename_key=?",
+                    (game_id, target, filename_key),
+                )
+                scope = """AND g.id=? AND t.pcsx2_identifier=? COLLATE NOCASE
+                           AND conflict_review_filename_key(t.pcsx2_filename)=?"""
+                connection.execute(
+                    self._group_ctes(scope)
+                    + f" INSERT INTO {_CACHE_TABLE}({insert_columns}) "
+                      f"SELECT {select_columns} FROM identified",
+                    (game_id, target, filename_key),
+                )
+            connection.executemany(
+                f"DELETE FROM {_DIRTY_TABLE} WHERE game_id=? AND target=? COLLATE NOCASE "
+                "AND filename=?", [tuple(row) for row in dirty],
+            )
+
     @staticmethod
     def _register_target_function(connection: sqlite3.Connection) -> None:
         connection.create_function(
@@ -217,6 +389,13 @@ class ConflictReviewStore:
         )
         connection.create_function(
             "conflict_review_filename_key", 1, _filename_key, deterministic=True,
+        )
+        connection.create_function(
+            "conflict_review_decision_key", 2, _decision_key, deterministic=True,
+        )
+        connection.create_function(
+            "conflict_review_path_has_component", 2, _path_has_component,
+            deterministic=True,
         )
 
     def _register_sql_functions(self, connection: sqlite3.Connection) -> None:
@@ -226,9 +405,16 @@ class ConflictReviewStore:
     @staticmethod
     def _filters(
         *, search: str, evidence: str, review_state: str,
+        game_id: str = "", release: str = "",
     ) -> tuple[str, list[Any]]:
         clauses: list[str] = []
         parameters: list[Any] = []
+        if game_id:
+            clauses.append("game_id=?")
+            parameters.append(game_id)
+        if release:
+            clauses.append("game_id=?")
+            parameters.append(release)
         needle = search.strip()
         if needle:
             escaped = needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -259,6 +445,8 @@ class ConflictReviewStore:
         review_state: str = "All",
         sort: str = "game",
         descending: bool = False,
+        game_id: str = "",
+        release: str = "",
     ) -> dict[str, Any]:
         if not 1 <= limit <= MAX_PAGE_SIZE:
             raise ValueError(f"Page size must be between 1 and {MAX_PAGE_SIZE}.")
@@ -278,7 +466,9 @@ class ConflictReviewStore:
         self._register_sql_functions(connection)
         where, parameters = self._filters(
             search=search, evidence=evidence, review_state=review_state,
+            game_id=game_id, release=release,
         )
+        count_parameters = list(parameters)
         sort_expression = sort_columns[sort]
         direction = "DESC" if descending else "ASC"
         compare = "<" if descending else ">"
@@ -290,30 +480,48 @@ class ConflictReviewStore:
         cursor_clause = ""
         if after is not None:
             cursor_clause = f"""
-                {"AND" if where else "WHERE"} (
-                    ({sort_operand} {compare} {sort_parameter})
-                    OR ({sort_operand} = {sort_parameter} AND game_id {compare} ?)
-                    OR ({sort_operand} = {sort_parameter} AND game_id = ?
-                        AND target COLLATE NOCASE {compare} ?)
-                    OR ({sort_operand} = {sort_parameter} AND game_id = ?
-                        AND target COLLATE NOCASE = ? COLLATE NOCASE
-                        AND filename_key {compare} ?)
-                )
+                {"AND" if where else "WHERE"}
+                ({sort_operand},game_id,target COLLATE NOCASE,filename_key)
+                {compare} ({sort_parameter},?,?,?)
             """
-            parameters.extend((
-                after[0], after[0], after[1], after[0], after[1], after[2],
-                after[0], after[1], after[2], after[3],
-            ))
-        sql = self._group_ctes() + f"""
+            parameters.extend(after)
+        sql = f"""
+            WITH reviewed AS (
+                SELECT c.*,d.decision AS saved_decision,d.decision_key
+                FROM {_CACHE_TABLE} c
+                LEFT JOIN {_DECISION_TABLE} d
+                  ON d.target_key=c.target_key AND d.signature=c.signature
+            )
             SELECT reviewed.* FROM reviewed
             {where}
             {cursor_clause}
-            ORDER BY {sort_expression} COLLATE NOCASE {direction},
+            ORDER BY {sort_operand} {direction},
                      game_id {direction}, target COLLATE NOCASE {direction},
                      filename_key {direction}
             LIMIT ?
         """
-        rows = [dict(row) for row in connection.execute(sql, [*parameters, limit + 1])]
+        connection.execute("SAVEPOINT conflict_review_page")
+        try:
+            self._refresh_cache()
+            if review_state == "All":
+                count_sql = f"SELECT COUNT(*) FROM {_CACHE_TABLE} {where}"
+            else:
+                count_sql = f"""SELECT COUNT(*) FROM (
+                    SELECT c.*,d.decision AS saved_decision
+                    FROM {_CACHE_TABLE} c
+                    LEFT JOIN {_DECISION_TABLE} d
+                      ON d.target_key=c.target_key AND d.signature=c.signature
+                ) {where}"""
+            total_count = connection.execute(count_sql, count_parameters).fetchone()[0]
+            rows = [dict(row) for row in connection.execute(sql, [*parameters, limit + 1])]
+            connection.execute("RELEASE conflict_review_page")
+        except BaseException:
+            try:
+                connection.execute("ROLLBACK TO conflict_review_page")
+                connection.execute("RELEASE conflict_review_page")
+            except sqlite3.Error:
+                pass
+            raise
         has_more = len(rows) > limit
         rows = rows[:limit]
         for row in rows:
@@ -329,7 +537,8 @@ class ConflictReviewStore:
                 last[sort_columns[sort]], last["game_id"], last["target"],
                 last["filename_key"],
             )
-        return {"rows": rows, "has_more": has_more, "next_cursor": next_cursor}
+        return {"rows": rows, "has_more": has_more, "next_cursor": next_cursor,
+                "total_count": total_count}
 
     def versions_page(
         self,
@@ -540,6 +749,308 @@ class ConflictReviewStore:
             ),
         )
 
+    @staticmethod
+    def _clean_preference_criteria(criteria: dict[str, Any]) -> dict[str, Any]:
+        allowed = {"source_kind", "classification", "image_format", "folder_component",
+                   "width", "height", "alpha"}
+        if not isinstance(criteria, dict) or set(criteria) - allowed:
+            raise ValueError("A conflict preference contains unsupported criteria.")
+        cleaned: dict[str, Any] = {}
+        for key in ("source_kind", "classification", "image_format", "folder_component"):
+            value = criteria.get(key)
+            if value is not None and value != "":
+                if not isinstance(value, str) or len(value) > 160 or "\x00" in value:
+                    raise ValueError("A conflict preference contains an invalid text value.")
+                cleaned[key] = value.strip().casefold() if key != "folder_component" \
+                    else value.strip()
+        for key in ("width", "height"):
+            value = criteria.get(key)
+            if value is not None:
+                if type(value) is not int or value < 1 or value > 131072:
+                    raise ValueError("A conflict preference contains invalid dimensions.")
+                cleaned[key] = value
+        if "alpha" in criteria and criteria["alpha"] is not None:
+            if type(criteria["alpha"]) is not bool:
+                raise ValueError("A conflict preference contains an invalid alpha value.")
+            cleaned["alpha"] = criteria["alpha"]
+        if not cleaned:
+            raise ValueError("Choose at least one version attribute for the preference.")
+        return cleaned
+
+    @staticmethod
+    def _preference_match_sql(criteria: dict[str, Any], group_alias: str = "c") -> tuple[str, list[Any]]:
+        clauses = [
+            f"t.game_id={group_alias}.game_id",
+            f"t.pcsx2_identifier={group_alias}.target COLLATE NOCASE",
+            "t.pcsx2_identifier_explicit=1",
+            f"conflict_review_filename_key(t.pcsx2_filename)={group_alias}.filename_key",
+        ]
+        parameters: list[Any] = []
+        version_clauses = []
+        for key in ("source_kind", "classification", "image_format"):
+            if key in criteria:
+                field = "image_format" if key == "image_format" else key
+                version_clauses.append(f"lower(v.{field})=lower(?)")
+                parameters.append(criteria[key])
+        for key in ("width", "height"):
+            if key in criteria:
+                version_clauses.append(f"v.{key}=?")
+                parameters.append(criteria[key])
+        if "alpha" in criteria:
+            version_clauses.append("v.alpha=?")
+            parameters.append(int(criteria["alpha"]))
+        if "folder_component" in criteria:
+            version_clauses.append(
+                "conflict_review_path_has_component(v.local_path,?)=1"
+            )
+            parameters.append(criteria["folder_component"])
+        clauses.extend(version_clauses)
+        return (
+            f"EXISTS (SELECT 1 FROM textures t "
+            f"JOIN texture_file_versions v ON v.texture_id=t.id "
+            f"WHERE {' AND '.join(clauses)})",
+            parameters,
+        )
+
+    def save_preference(
+        self, name: str, criteria: dict[str, Any], *, decision: str,
+        preference_id: str | None = None,
+        on_change: Callable[[str, str | None], Any] | None = None,
+    ) -> str:
+        clean_name = str(name).strip()
+        if not clean_name or len(clean_name) > 120 or "\x00" in clean_name:
+            raise ValueError("Enter a preference name up to 120 characters.")
+        if decision not in DECISIONS:
+            raise ValueError("Choose one of the supported review decisions.")
+        clean_criteria = self._clean_preference_criteria(criteria)
+        if preference_id is not None and not self.connection.execute(
+            f"SELECT 1 FROM {_PREFERENCE_TABLE} WHERE preference_id=?", (preference_id,),
+        ).fetchone():
+            raise ValueError("The selected review preference no longer exists.")
+        if preference_id is None:
+            preference_id = hashlib.sha256(
+                _json_key([clean_name, clean_criteria, decision,
+                           datetime.now(timezone.utc).isoformat()])
+            ).hexdigest()
+        create_capture = getattr(self.catalog, "create_catalog_undo_capture", None)
+        token = create_capture() if callable(create_capture) else None
+        try:
+            with self.catalog.transaction() if callable(
+                getattr(self.catalog, "transaction", None)
+            ) else _connection_transaction(self.connection):
+                if self.connection.execute(
+                    f"SELECT 1 FROM {_PREFERENCE_TABLE} WHERE preference_id=?",
+                    (preference_id,),
+                ).fetchone():
+                    self.connection.execute(
+                        f"""UPDATE {_PREFERENCE_TABLE}
+                            SET name=?,criteria_json=?,decision=? WHERE preference_id=?""",
+                        (clean_name, _json_key(clean_criteria).decode("utf-8"),
+                         decision, preference_id),
+                    )
+                else:
+                    self.connection.execute(
+                        f"""INSERT INTO {_PREFERENCE_TABLE}(
+                               preference_id,name,criteria_json,decision,created_at
+                           ) VALUES(?,?,?,?,?)""",
+                        (
+                            preference_id, clean_name,
+                            _json_key(clean_criteria).decode("utf-8"),
+                            decision, datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                        ),
+                    )
+        except BaseException:
+            if token and callable(getattr(self.catalog, "discard_catalog_undo_capture", None)):
+                self.catalog.discard_catalog_undo_capture(token)
+            raise
+        self._finish_preference_capture(token, "Save conflict review preference", on_change)
+        return preference_id
+
+    def delete_preference(
+        self, preference_id: str, *,
+        on_change: Callable[[str, str | None], Any] | None = None,
+    ) -> bool:
+        if not self.connection.execute(
+            f"SELECT 1 FROM {_PREFERENCE_TABLE} WHERE preference_id=?", (preference_id,),
+        ).fetchone():
+            return False
+        create_capture = getattr(self.catalog, "create_catalog_undo_capture", None)
+        token = create_capture() if callable(create_capture) else None
+        try:
+            with self.catalog.transaction() if callable(
+                getattr(self.catalog, "transaction", None)
+            ) else _connection_transaction(self.connection):
+                changed = self.connection.execute(
+                    f"DELETE FROM {_PREFERENCE_TABLE} WHERE preference_id=?",
+                    (preference_id,),
+                ).rowcount > 0
+        except BaseException:
+            if token and callable(getattr(self.catalog, "discard_catalog_undo_capture", None)):
+                self.catalog.discard_catalog_undo_capture(token)
+            raise
+        if changed:
+            self._finish_preference_capture(
+                token, "Delete conflict review preference", on_change,
+            )
+        elif token and callable(getattr(self.catalog, "discard_catalog_undo_capture", None)):
+            self.catalog.discard_catalog_undo_capture(token)
+        return changed
+
+    def _finish_preference_capture(
+        self, token: str | None, label: str,
+        on_change: Callable[[str, str | None], Any] | None,
+    ) -> None:
+        if token is None:
+            return
+        finalize = getattr(self.catalog, "finalize_catalog_undo_capture", None)
+        if on_change is not None:
+            try:
+                on_change(label, token)
+            except Exception:
+                if callable(finalize):
+                    try:
+                        finalize(token)
+                    except (ValueError, sqlite3.Error):
+                        pass
+                raise
+        elif callable(finalize):
+            finalize(token)
+
+    def list_preferences(self) -> list[dict[str, Any]]:
+        return [
+            {**dict(row), "criteria": json.loads(row["criteria_json"])}
+            for row in self.connection.execute(
+                f"SELECT * FROM {_PREFERENCE_TABLE} ORDER BY name COLLATE NOCASE,preference_id"
+            )
+        ]
+
+    def preview_preference(
+        self, preference_id: str, *, limit: int = 20,
+        after: tuple[str, str, str, str] | None = None,
+    ) -> dict[str, Any]:
+        if not 1 <= limit <= MAX_PAGE_SIZE:
+            raise ValueError(f"Preview page size must be between 1 and {MAX_PAGE_SIZE}.")
+        self._register_sql_functions(self.connection)
+        preference = self.connection.execute(
+            f"SELECT criteria_json FROM {_PREFERENCE_TABLE} WHERE preference_id=?",
+            (preference_id,),
+        ).fetchone()
+        if preference is None:
+            raise ValueError("The selected review preference no longer exists.")
+        criteria = self._clean_preference_criteria(json.loads(preference["criteria_json"]))
+        match_sql, parameters = self._preference_match_sql(criteria)
+        self.connection.execute("SAVEPOINT conflict_review_preference_preview")
+        try:
+            self._refresh_cache()
+            where = f"WHERE {match_sql}"
+            total = self.connection.execute(
+                f"SELECT COUNT(*) FROM {_CACHE_TABLE} c {where}", parameters,
+            ).fetchone()[0]
+            undecided = self.connection.execute(
+                f"""SELECT COUNT(*) FROM {_CACHE_TABLE} c
+                    WHERE {match_sql} AND NOT EXISTS (
+                      SELECT 1 FROM {_DECISION_TABLE} d
+                      WHERE d.target_key=conflict_review_target_key(
+                          c.game_id,c.target,c.filename_key)
+                        AND d.signature=c.signature)""",
+                parameters,
+            ).fetchone()[0]
+            cursor_sql = ""
+            page_parameters = list(parameters)
+            if after is not None:
+                cursor_sql = " AND (c.game COLLATE NOCASE,c.game_id,c.target COLLATE NOCASE," \
+                    "c.filename_key)>(?,?,?,?)"
+                page_parameters.extend(after)
+            rows = [
+                dict(row) for row in self.connection.execute(
+                    f"""SELECT c.*,d.decision AS saved_decision
+                        FROM {_CACHE_TABLE} c
+                        LEFT JOIN {_DECISION_TABLE} d
+                          ON d.target_key=conflict_review_target_key(
+                              c.game_id,c.target,c.filename_key)
+                         AND d.signature=c.signature
+                        {where}{cursor_sql}
+                        ORDER BY c.game COLLATE NOCASE,c.game_id,
+                                 c.target COLLATE NOCASE,c.filename_key LIMIT ?""",
+                    [*page_parameters, limit + 1],
+                )
+            ]
+            self.connection.execute("RELEASE conflict_review_preference_preview")
+        except BaseException:
+            self.connection.execute("ROLLBACK TO conflict_review_preference_preview")
+            self.connection.execute("RELEASE conflict_review_preference_preview")
+            raise
+        has_more = len(rows) > limit
+        rows = rows[:limit]
+        next_cursor = None
+        if rows and has_more:
+            last = rows[-1]
+            next_cursor = (last["game"], last["game_id"], last["target"], last["filename_key"])
+        return {
+            "total_count": total, "undecided_count": undecided, "rows": rows,
+            "has_more": has_more, "next_cursor": next_cursor,
+        }
+
+    def apply_preference(
+        self, preference_id: str, *,
+        on_change: Callable[[str, str | None], Any] | None = None,
+    ) -> int:
+        self._register_sql_functions(self.connection)
+        preference = self.connection.execute(
+            f"""SELECT name,criteria_json,decision FROM {_PREFERENCE_TABLE}
+                WHERE preference_id=?""", (preference_id,),
+        ).fetchone()
+        if preference is None:
+            raise ValueError("The selected review preference no longer exists.")
+        criteria = self._clean_preference_criteria(json.loads(preference["criteria_json"]))
+        match_sql, parameters = self._preference_match_sql(criteria)
+        self.connection.execute("SAVEPOINT conflict_review_preference_cache")
+        try:
+            self._refresh_cache()
+            self.connection.execute("RELEASE conflict_review_preference_cache")
+        except BaseException:
+            self.connection.execute("ROLLBACK TO conflict_review_preference_cache")
+            self.connection.execute("RELEASE conflict_review_preference_cache")
+            raise
+        create_capture = getattr(self.catalog, "create_catalog_undo_capture", None)
+        token = create_capture() if callable(create_capture) else None
+        try:
+            with self.catalog.transaction() if callable(
+                getattr(self.catalog, "transaction", None)
+            ) else _connection_transaction(self.connection):
+                inserted = self.connection.execute(
+                    f"""INSERT OR IGNORE INTO {_DECISION_TABLE}(
+                           decision_key,target_key,signature,decision,updated_at
+                       )
+                       SELECT conflict_review_decision_key(
+                                  conflict_review_target_key(c.game_id,c.target,c.filename_key),
+                                  c.signature),
+                              conflict_review_target_key(c.game_id,c.target,c.filename_key),
+                              c.signature,?,?
+                       FROM {_CACHE_TABLE} c
+                       WHERE c.signature IS NOT NULL AND {match_sql}
+                         AND NOT EXISTS (
+                           SELECT 1 FROM {_DECISION_TABLE} d
+                           WHERE d.target_key=conflict_review_target_key(
+                               c.game_id,c.target,c.filename_key)
+                             AND d.signature=c.signature)""",
+                    (preference["decision"],
+                     datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                     *parameters),
+                )
+                count = inserted.rowcount
+        except BaseException:
+            if token and callable(getattr(self.catalog, "discard_catalog_undo_capture", None)):
+                self.catalog.discard_catalog_undo_capture(token)
+            raise
+        if count:
+            self._finish_preference_capture(
+                token, f"Apply conflict preference: {preference['name']}", on_change,
+            )
+        elif token and callable(getattr(self.catalog, "discard_catalog_undo_capture", None)):
+            self.catalog.discard_catalog_undo_capture(token)
+        return count
+
 
 class _ReviewWorker:
     def __init__(
@@ -558,6 +1069,15 @@ class _ReviewWorker:
         self.generation = 0
         self.thread: threading.Thread | None = None
 
+    def stop(self) -> None:
+        self.cancel.set()
+        connection = self.task_state.get("connection")
+        if connection is not None:
+            try:
+                connection.interrupt()
+            except sqlite3.Error:
+                pass
+
     def start(
         self,
         result: queue.Queue[tuple[int, Any, Exception | None]],
@@ -572,10 +1092,10 @@ class _ReviewWorker:
                 if self.task_state["closed"]:
                     return
                 path = Path(self.filename).expanduser().resolve()
-                connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)
+                connection = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=0.5)
                 self.task_state["connection"] = connection
                 connection.row_factory = sqlite3.Row
-                connection.execute("PRAGMA busy_timeout=5000")
+                connection.execute("PRAGMA busy_timeout=500")
                 _register_aggregates(connection)
                 connection.create_function(
                     "conflict_review_target_key", 3, _target_key, deterministic=True,
@@ -592,25 +1112,42 @@ class _ReviewWorker:
                     result_value = ConflictReviewStore._page_connection(
                         connection, **self.arguments
                     )
+                elif self.operation == "preference_preview":
+                    proxy = object.__new__(ConflictReviewStore)
+                    proxy.connection = connection
+                    proxy._register_sql_functions(connection)
+                    result_value = ConflictReviewStore.preview_preference(
+                        proxy, **self.arguments
+                    )
                 else:
                     result_value = ConflictReviewStore._versions_connection(
                         connection, **self.arguments
                     )
                 error = None
                 if not self.cancel.is_set() and not self.task_state["closed"]:
-                    self.result.put((self.generation, result_value, error))
+                    self.result.put((
+                        self.generation, (
+                            {"_conflict_operation": self.operation, "payload": result_value}
+                            if self.operation == "preference_preview" else result_value
+                        ), error,
+                    ))
             except Exception as caught:
                 result_value, error = None, caught
                 if not self.cancel.is_set() and not self.task_state["closed"]:
-                    self.result.put((self.generation, result_value, error))
+                    self.result.put((
+                        self.generation, (
+                            {"_conflict_operation": self.operation, "payload": result_value}
+                            if self.operation == "preference_preview" else result_value
+                        ), error,
+                    ))
             finally:
+                self.task_state["connection"] = None
                 if connection is not None:
                     try:
                         connection.set_progress_handler(None, 0)
                     except sqlite3.Error:
                         pass
                     connection.close()
-                self.task_state["connection"] = None
                 self.task_state["closed"] = True
                 if self.background_tasks is not None:
                     try:
@@ -631,12 +1168,14 @@ def _readonly_page(
     connection: sqlite3.Connection,
     *,
     limit: int = DEFAULT_PAGE_SIZE,
-    after: tuple[Any, str, str] | None = None,
+    after: tuple[Any, str, str, str] | None = None,
     search: str = "",
     evidence: str = "All evidence",
     review_state: str = "All",
     sort: str = "game",
     descending: bool = False,
+    game_id: str = "",
+    release: str = "",
 ) -> dict[str, Any]:
     # Keep query construction and validation identical for both worker and model paths.
     proxy = object.__new__(ConflictReviewStore)
@@ -645,6 +1184,7 @@ def _readonly_page(
     return ConflictReviewStore.page(
         proxy, limit=limit, after=after, search=search, evidence=evidence,
         review_state=review_state, sort=sort, descending=descending,
+        game_id=game_id, release=release,
     )
 
 
@@ -667,6 +1207,271 @@ def _readonly_versions(
 # Worker entry points are attached here to keep one implementation of the SQL.
 ConflictReviewStore._page_connection = staticmethod(_readonly_page)  # type: ignore[attr-defined]
 ConflictReviewStore._versions_connection = staticmethod(_readonly_versions)  # type: ignore[attr-defined]
+
+
+class ConflictPreferenceWindow:
+    """Create reusable local review rules and preview/apply them non-destructively."""
+
+    def __init__(self, owner: ConflictReviewWindow):
+        self.owner = owner
+        self.window = tk.Toplevel(owner.window)
+        self.window.title("Reusable conflict review preferences")
+        self.window.geometry("860x650")
+        self.window.transient(owner.window)
+        self.preference_id: str | None = None
+        self.preview_cursor: tuple[str, str, str, str] | None = None
+        self.last_preview: dict[str, Any] | None = None
+        self.name = tk.StringVar()
+        self.source_kind = tk.StringVar()
+        self.classification = tk.StringVar()
+        self.image_format = tk.StringVar()
+        self.folder_component = tk.StringVar()
+        self.width = tk.StringVar()
+        self.height = tk.StringVar()
+        self.alpha = tk.StringVar(value="Any")
+        self.decision = tk.StringVar(value=DECISION_LABELS[DECISIONS[0]])
+        self.status = tk.StringVar(value="Preferences are local review rules only.")
+        self._build()
+        self.refresh()
+        self.window.protocol("WM_DELETE_WINDOW", self.close)
+
+    def _build(self) -> None:
+        split = ttk.Panedwindow(self.window, orient="horizontal")
+        split.pack(fill="both", expand=True, padx=8, pady=8)
+        list_frame = ttk.Frame(split, padding=4)
+        edit_frame = ttk.Frame(split, padding=4)
+        split.add(list_frame, weight=1)
+        split.add(edit_frame, weight=2)
+        ttk.Label(list_frame, text="Saved preferences").pack(anchor="w")
+        self.listing = ttk.Treeview(
+            list_frame, columns=("name", "decision"), show="headings", height=12,
+        )
+        self.listing.heading("name", text="Name")
+        self.listing.heading("decision", text="Decision")
+        self.listing.column("name", width=170)
+        self.listing.column("decision", width=120)
+        self.listing.pack(fill="both", expand=True, pady=4)
+        self.listing.bind("<<TreeviewSelect>>", self._selected)
+        ttk.Button(list_frame, text="Delete selected", command=self._delete).pack(
+            anchor="w", pady=4,
+        )
+
+        fields = (
+            ("Preference name", self.name),
+            ("Version source kind", self.source_kind),
+            ("Version classification", self.classification),
+            ("Image format", self.image_format),
+            ("Source folder component", self.folder_component),
+            ("Width (pixels)", self.width),
+            ("Height (pixels)", self.height),
+        )
+        for row, (label, variable) in enumerate(fields):
+            ttk.Label(edit_frame, text=label).grid(row=row, column=0, sticky="w", pady=3)
+            ttk.Entry(edit_frame, textvariable=variable).grid(
+                row=row, column=1, sticky="ew", padx=(8, 0), pady=3,
+            )
+        row = len(fields)
+        ttk.Label(edit_frame, text="Transparency").grid(row=row, column=0, sticky="w", pady=3)
+        ttk.Combobox(
+            edit_frame, textvariable=self.alpha, state="readonly",
+            values=("Any", "Transparent", "Opaque"),
+        ).grid(row=row, column=1, sticky="ew", padx=(8, 0), pady=3)
+        row += 1
+        ttk.Label(edit_frame, text="Review decision").grid(row=row, column=0, sticky="w", pady=3)
+        ttk.Combobox(
+            edit_frame, textvariable=self.decision, state="readonly",
+            values=tuple(DECISION_LABELS[item] for item in DECISIONS),
+        ).grid(row=row, column=1, sticky="ew", padx=(8, 0), pady=3)
+        row += 1
+        actions = ttk.Frame(edit_frame)
+        actions.grid(row=row, column=0, columnspan=2, sticky="ew", pady=(10, 4))
+        ttk.Button(actions, text="Save / update", command=self._save).pack(side="left")
+        ttk.Button(actions, text="Preview affected groups", command=self._preview).pack(
+            side="left", padx=5,
+        )
+        ttk.Button(actions, text="Apply to undecided groups", command=self._apply).pack(
+            side="left", padx=5,
+        )
+        self.more = ttk.Button(actions, text="More preview", command=self._more_preview,
+                               state="disabled")
+        self.more.pack(side="right")
+        row += 1
+        self.preview = tk.Text(edit_frame, height=14, wrap="word", state="disabled")
+        self.preview.grid(row=row, column=0, columnspan=2, sticky="nsew", pady=5)
+        edit_frame.columnconfigure(1, weight=1)
+        edit_frame.rowconfigure(row, weight=1)
+        ttk.Label(
+            self.window, textvariable=self.status, anchor="w", wraplength=820, padding=8,
+        ).pack(fill="x")
+        ttk.Label(
+            self.window,
+            text="Applying a preference records local review decisions only. It never deploys "
+                 "a replacement or edits, renames, or deletes texture files.",
+            anchor="w", wraplength=820, padding=(8, 0, 8, 8),
+        ).pack(fill="x")
+
+    def _criteria(self) -> dict[str, Any]:
+        criteria: dict[str, Any] = {}
+        for key, value in (
+            ("source_kind", self.source_kind.get()),
+            ("classification", self.classification.get()),
+            ("image_format", self.image_format.get()),
+            ("folder_component", self.folder_component.get()),
+        ):
+            if value.strip():
+                criteria[key] = value.strip()
+        for key, variable in (("width", self.width), ("height", self.height)):
+            text = variable.get().strip()
+            if text:
+                try:
+                    criteria[key] = int(text)
+                except ValueError as error:
+                    raise ValueError(f"{key.title()} must be a whole number.") from error
+        if self.alpha.get() != "Any":
+            criteria["alpha"] = self.alpha.get() == "Transparent"
+        return ConflictReviewStore._clean_preference_criteria(criteria)
+
+    def refresh(self) -> None:
+        for row in self.listing.get_children():
+            self.listing.delete(row)
+        for item in self.owner.store.list_preferences():
+            self.listing.insert(
+                "", "end", iid=item["preference_id"],
+                values=(item["name"], DECISION_LABELS[item["decision"]]),
+            )
+
+    def _selected(self, _event: Any = None) -> None:
+        selection = self.listing.selection()
+        if not selection:
+            return
+        self.preference_id = selection[0]
+        item = next(
+            pref for pref in self.owner.store.list_preferences()
+            if pref["preference_id"] == self.preference_id
+        )
+        criteria = item["criteria"]
+        self.name.set(item["name"])
+        self.source_kind.set(criteria.get("source_kind", ""))
+        self.classification.set(criteria.get("classification", ""))
+        self.image_format.set(criteria.get("image_format", ""))
+        self.folder_component.set(criteria.get("folder_component", ""))
+        self.width.set(str(criteria.get("width", "")))
+        self.height.set(str(criteria.get("height", "")))
+        self.alpha.set(
+            "Any" if "alpha" not in criteria
+            else "Transparent" if criteria["alpha"] else "Opaque"
+        )
+        self.decision.set(DECISION_LABELS[item["decision"]])
+        self.preview_cursor = None
+        self.last_preview = None
+
+    def _save(self) -> None:
+        decision = next(
+            key for key, label in DECISION_LABELS.items() if label == self.decision.get()
+        )
+        try:
+            self.preference_id = self.owner.store.save_preference(
+                self.name.get(), self._criteria(), decision=decision,
+                preference_id=self.preference_id, on_change=self.owner.on_change,
+            )
+            self.refresh()
+            self.listing.selection_set(self.preference_id)
+            self.last_preview = None
+            self.status.set("Saved. Select Preview affected groups before applying this rule.")
+        except (ValueError, sqlite3.Error) as error:
+            self.status.set(str(error))
+
+    def _preview(self) -> None:
+        if self.preference_id is None:
+            self.status.set("Save the preference before previewing affected groups.")
+            return
+        self.preview_cursor = None
+        self.last_preview = None
+        self._request_preview(after=None)
+
+    def _more_preview(self) -> None:
+        if self.preference_id is not None and self.preview_cursor is not None:
+            self._request_preview(after=self.preview_cursor)
+
+    def _request_preview(
+        self, *, after: tuple[str, str, str, str] | None,
+    ) -> None:
+        self.status.set("Checking matching conflict groups…")
+        self.owner._start_worker(
+            "preference_preview",
+            {"preference_id": self.preference_id, "limit": 20, "after": after},
+        )
+
+    def display_preview(self, result: dict[str, Any]) -> None:
+        self.last_preview = result
+        self.preview_cursor = result["next_cursor"]
+        self.more.configure(state="normal" if result["has_more"] else "disabled")
+        self.preview.configure(state="normal")
+        if self.preview_cursor is None:
+            self.preview.delete("1.0", "end")
+        for item in result["rows"]:
+            self.preview.insert(
+                "end",
+                f"{item['game']} — {item['target']} / {item['target_filename']} "
+                f"({item['version_count']} versions; {item['evidence']}; "
+                f"{item['saved_decision'] or 'undecided'})\n",
+            )
+        self.preview.configure(state="disabled")
+        self.status.set(
+            f"{result['total_count']} matching conflict groups; "
+            f"{result['undecided_count']} currently undecided."
+        )
+
+    def _apply(self) -> None:
+        if self.preference_id is None:
+            self.status.set("Save a preference before applying it.")
+            return
+        if self.last_preview is None:
+            self.status.set("Preview the matching groups before applying this preference.")
+            return
+        preview = self.last_preview
+        if not preview["undecided_count"]:
+            self.status.set("There are no undecided matching conflict groups.")
+            return
+        if not messagebox.askyesno(
+            "Apply review preference",
+            f"Record this decision for {preview['undecided_count']} currently undecided "
+            "conflict groups? Existing individual decisions are preserved. No files will "
+            "be changed or deployed.",
+            parent=self.window,
+        ):
+            return
+        try:
+            count = self.owner.store.apply_preference(
+                self.preference_id, on_change=self.owner.on_change,
+            )
+        except (ValueError, sqlite3.Error) as error:
+            self.status.set(str(error))
+            return
+        self.status.set(
+            f"Recorded the preference for {count} groups; texture files were not changed."
+        )
+        self.last_preview = None
+        self.owner._request_page(reset=True)
+
+    def _delete(self) -> None:
+        selection = self.listing.selection()
+        if not selection:
+            return
+        try:
+            self.owner.store.delete_preference(
+                selection[0], on_change=self.owner.on_change,
+            )
+            self.preference_id = None
+            self.refresh()
+            self.status.set("Deleted the reusable rule; existing review decisions remain.")
+        except sqlite3.Error as error:
+            self.status.set(str(error))
+
+    def close(self) -> None:
+        if self.owner._preference_window is self:
+            self.owner._preference_window = None
+        self.window.destroy()
 
 
 class ConflictReviewWindow:
@@ -694,6 +1499,8 @@ class ConflictReviewWindow:
         self._closed = False
         self._generation = 0
         self._workers: list[_ReviewWorker] = []
+        self._pending_worker: tuple[str, dict[str, Any], int] | None = None
+        self._page_loading = False
         self._poll_after: str | None = None
         self._results: queue.Queue[tuple[int, Any, Exception | None]] = queue.Queue()
         self._cursor: tuple[Any, str, str, str] | None = None
@@ -704,7 +1511,9 @@ class ConflictReviewWindow:
         self._version_cursor = ""
         self._version_has_more = False
         self._comparisons: list[TextureComparisonWindow] = []
+        self._preference_window: ConflictPreferenceWindow | None = None
         self.search = tk.StringVar()
+        self.release = tk.StringVar()
         self.evidence = tk.StringVar(value="All evidence")
         self.review_state = tk.StringVar(value="Needs review")
         self.sort = tk.StringVar(value="game")
@@ -724,6 +1533,10 @@ class ConflictReviewWindow:
         search = ttk.Entry(filters, textvariable=self.search, width=28)
         search.pack(side="left", padx=5)
         search.bind("<Return>", lambda _event: self._request_page(reset=True))
+        ttk.Label(filters, text="Release ID").pack(side="left", padx=(8, 2))
+        release_entry = ttk.Entry(filters, textvariable=self.release, width=14)
+        release_entry.pack(side="left")
+        release_entry.bind("<Return>", lambda _event: self._request_page(reset=True))
         ttk.Label(filters, text="Evidence").pack(side="left", padx=(8, 2))
         evidence_picker = ttk.Combobox(
             filters, textvariable=self.evidence, state="readonly", width=20,
@@ -817,6 +1630,9 @@ class ConflictReviewWindow:
             state="disabled",
         )
         self.save_button.pack(side="left", padx=5)
+        ttk.Button(
+            controls, text="Reusable preferences", command=self._open_preferences,
+        ).pack(side="left", padx=5)
         ttk.Button(controls, text="Previous", command=self.previous_page).pack(
             side="right", padx=3,
         )
@@ -828,32 +1644,52 @@ class ConflictReviewWindow:
         ttk.Label(
             self.window,
             text="Evidence is a review aid, not proof. Decisions are local and non-destructive; "
-                 "unknown file hashes cannot be approved.",
+                 "unknown file hashes cannot be approved. Review preferences do not deploy "
+                 "replacements or modify files.",
             anchor="w", wraplength=1080, padding=(8, 2),
         ).pack(fill="x")
 
     def _start_worker(self, operation: str, arguments: dict[str, Any]) -> None:
+        if self._closed:
+            return
+        self._generation += 1
         if self.catalog.filename == ":memory:":
             try:
                 if operation == "page":
                     result = self.store.page(**arguments)
                     self._display_page(result)
+                elif operation == "preference_preview":
+                    result = self.store.preview_preference(**arguments)
+                    if self._preference_window is not None:
+                        self._preference_window.display_preview(result)
                 else:
                     result = self.store.versions_page(**arguments)
                     self._display_versions(result)
             except (ValueError, sqlite3.Error) as error:
+                self._page_loading = False
                 self.status.set(f"Conflict query failed: {error}")
             return
+        self._pending_worker = (operation, arguments, self._generation)
         for worker in self._workers:
-            worker.cancel.set()
-        self._generation += 1
+            worker.stop()
+        self._launch_pending()
+        self._schedule_poll()
+
+    def _launch_pending(self) -> None:
+        self._workers = [
+            worker for worker in self._workers
+            if worker.thread is not None and worker.thread.is_alive()
+        ]
+        if self._closed or self._workers or self._pending_worker is None:
+            return
+        operation, arguments, generation = self._pending_worker
+        self._pending_worker = None
         worker = _ReviewWorker(
             str(self.catalog.filename), operation, arguments,
             background_tasks=self.background_tasks,
         )
         self._workers.append(worker)
-        worker.start(self._results, self._generation)
-        self._schedule_poll()
+        worker.start(self._results, generation)
 
     def _schedule_poll(self) -> None:
         if not self._closed and self._poll_after is None:
@@ -871,17 +1707,26 @@ class ConflictReviewWindow:
             if generation != self._generation:
                 continue
             if error is not None:
-                self.status.set(f"Conflict query failed: {error}")
+                self._page_loading = False
+                text = f"Conflict query failed: {error}"
+                self.status.set(text)
+                if (
+                    isinstance(result, dict)
+                    and result.get("_conflict_operation") == "preference_preview"
+                    and self._preference_window is not None
+                ):
+                    self._preference_window.status.set(text)
                 continue
-            if isinstance(result, dict) and "next_cursor" in result:
+            if isinstance(result, dict) and result.get("_conflict_operation") \
+                    == "preference_preview":
+                if self._preference_window is not None:
+                    self._preference_window.display_preview(result["payload"])
+            elif isinstance(result, dict) and "next_cursor" in result:
                 self._display_page(result)
             else:
                 self._display_versions(result)
-        self._workers = [
-            worker for worker in self._workers
-            if worker.thread is not None and worker.thread.is_alive()
-        ]
-        if self._workers:
+        self._launch_pending()
+        if self._workers or self._pending_worker is not None:
             self._schedule_poll()
 
     def _request_page(self, *, reset: bool) -> None:
@@ -891,11 +1736,13 @@ class ConflictReviewWindow:
             self._cursor = None
             self._cursor_history.clear()
             self.page_status.set("Page 1")
+        self._page_loading = True
         self.status.set("Loading a bounded SQLite page…")
         self._start_worker("page", {
             "limit": self.page_size,
             "after": self._cursor,
             "search": self.search.get(),
+            "release": self.release.get().strip(),
             "evidence": self.evidence.get(),
             "review_state": self.review_state.get(),
             "sort": self.sort.get(),
@@ -903,6 +1750,7 @@ class ConflictReviewWindow:
         })
 
     def _display_page(self, page: dict[str, Any]) -> None:
+        self._page_loading = False
         self.rows = page["rows"]
         self._has_more = page["has_more"]
         for item in self.table.get_children():
@@ -923,7 +1771,9 @@ class ConflictReviewWindow:
                 ),
             )
             row["_tree_id"] = row_id
-        self.status.set(f"Showing {len(self.rows)} conflict groups on this page.")
+        self.status.set(
+            f"Showing {len(self.rows)} of {page['total_count']} conflict groups."
+        )
         self.save_button.configure(state="disabled")
         self._clear_versions()
 
@@ -936,8 +1786,16 @@ class ConflictReviewWindow:
         return [row for row in self.rows if row["_tree_id"] in selected]
 
     def _selected_group(self, _event: Any = None) -> None:
+        if self._page_loading:
+            return
         row = self._selected_row()
         if row is None:
+            if ((self._pending_worker and self._pending_worker[0] == "versions")
+                    or any(worker.operation == "versions" for worker in self._workers)):
+                self._generation += 1
+                self._pending_worker = None
+                for worker in self._workers:
+                    worker.stop()
             self._clear_versions()
             self._update_decision_button()
             return
@@ -954,6 +1812,8 @@ class ConflictReviewWindow:
 
     def _clear_versions(self) -> None:
         self.versions = []
+        self._version_cursor = ""
+        self._version_has_more = False
         for item in self.version_table.get_children():
             self.version_table.delete(item)
         self.more_versions.configure(state="disabled")
@@ -1000,6 +1860,15 @@ class ConflictReviewWindow:
 
     def _version_selected(self, _event: Any = None) -> None:
         self._update_decision_button()
+
+    def _open_preferences(self) -> None:
+        if self._preference_window is not None:
+            try:
+                self._preference_window.window.lift()
+                return
+            except tk.TclError:
+                self._preference_window = None
+        self._preference_window = ConflictPreferenceWindow(self)
 
     def compare_selected(self) -> None:
         selected = self.version_table.selection()
@@ -1097,20 +1966,20 @@ class ConflictReviewWindow:
     def close(self) -> None:
         if self._closed:
             return
+        preference_window = getattr(self, "_preference_window", None)
+        if preference_window is not None:
+            preference_window.close()
         self._closed = True
         self._generation += 1
+        self._pending_worker = None
         for worker in self._workers:
-            worker.cancel.set()
+            worker.stop()
         if self._poll_after is not None:
             try:
                 self.window.after_cancel(self._poll_after)
             except tk.TclError:
                 pass
             self._poll_after = None
-        current = threading.current_thread()
-        for worker in self._workers:
-            if worker.thread is not None and worker.thread is not current:
-                worker.thread.join(timeout=2.0)
         for comparison in self._comparisons:
             if not getattr(comparison, "_closed", True):
                 comparison.close()
