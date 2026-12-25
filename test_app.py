@@ -1597,21 +1597,18 @@ class BackgroundScanTests(unittest.TestCase):
         self.window.scan_progress.start.assert_called_once_with(12)
 
 
-@unittest.skipIf(app.tk is None, "Tkinter is unavailable")
 class ReviewCenterCountTests(unittest.TestCase):
     def test_review_counts_use_existing_bounded_sqlite_queries(self):
         catalog = Mock()
         catalog.query_page.side_effect = [([], 18), ([], 3)]
         catalog.catalog_correction_page.return_value = ([], 5)
         window = TextureDatabaseApp.__new__(TextureDatabaseApp)
-        window._active_sqlite_catalog = Mock(return_value=catalog)
-        window._review_center_count_vars = {
-            key: Mock() for key in ("documentation", "unconfirmed", "corrections")
-        }
         window._folder_classification_rules = [{"name": "Dump", "source_kind": "dump"}]
-        window.status = Mock()
 
-        window._refresh_review_center_counts()
+        self.assertEqual(
+            window._review_center_fetch_counts(catalog),
+            {"documentation": 18, "unconfirmed": 3, "corrections": 5},
+        )
 
         self.assertEqual(
             [call.kwargs["review_missing"] for call in catalog.query_page.call_args_list],
@@ -1626,11 +1623,6 @@ class ReviewCenterCountTests(unittest.TestCase):
         catalog.catalog_correction_page.assert_called_once_with(
             query="", correction_filter="all",
             folder_rules=window._folder_classification_rules, limit=1, offset=0,
-        )
-        self.assertEqual(
-            [window._review_center_count_vars[key].set.call_args.args[0]
-             for key in ("documentation", "unconfirmed", "corrections")],
-            ["18", "3", "5"],
         )
 
     def test_review_counts_are_unavailable_without_sqlite_catalog(self):
@@ -1648,21 +1640,298 @@ class ReviewCenterCountTests(unittest.TestCase):
         self.assertIn("open a SQLite catalog", window.status.set.call_args.args[0])
 
     def test_review_counts_are_discarded_after_catalog_switch(self):
-        catalog = Mock()
-        catalog.query_page.side_effect = [([], 18), ([], 3)]
-        catalog.catalog_correction_page.return_value = ([], 5)
         window = TextureDatabaseApp.__new__(TextureDatabaseApp)
-        window._active_sqlite_catalog = Mock(side_effect=[catalog, object()])
-        window._review_center_count_vars = {
-            key: Mock() for key in ("documentation", "unconfirmed", "corrections")
+        database = Mock()
+        database.filename = "catalog.sqlite"
+        database.connection.total_changes = 5
+        database.connection.execute.return_value.fetchone.return_value = (2,)
+        reader = Mock()
+        window._active_sqlite_catalog = Mock(return_value=object())
+        window._sqlite_background_tasks = []
+        window._review_center_count_task = None
+        window._review_center_catalog_marker = (
+            TextureDatabaseApp._review_center_catalog_marker
+        )
+        window.root = object()
+        callbacks = []
+        finished = Mock()
+
+        with (
+            patch.object(app.SQLiteCatalog, "open_reader", return_value=nullcontext(reader)),
+            patch(
+                "app._schedule_owned_callback",
+                side_effect=lambda _owner, _delay, callback: callbacks.append(callback),
+            ),
+        ):
+            window._review_center_run_reader(
+                "review_center_counts", database, Mock(return_value="counts"), finished,
+            )
+            task = window._review_center_count_task
+            task["thread"].join(timeout=3)
+            self.assertFalse(task["thread"].is_alive())
+            callbacks.pop(0)()
+
+        self.assertIsNone(finished.call_args.args[0])
+        self.assertIn("active catalog changed", str(finished.call_args.args[1]))
+
+
+class ReviewCenterQueueTests(unittest.TestCase):
+    class Catalog:
+        def __init__(self):
+            self.calls = []
+            self.rows = {
+                "documentation": [
+                    {"id": "doc-1", "game": "A", "game_serial": "S1",
+                     "file_name": "a.png", "path": "/local/a.png"},
+                    {"id": "doc-2", "game": "B", "game_serial": "S2",
+                     "file_name": "b.png", "path": "/local/b.png"},
+                ],
+                "unconfirmed": [
+                    {"id": "unc-1", "game": "C", "game_serial": "S3",
+                     "file_name": "c.png", "path": "/local/c.png"},
+                ],
+                "corrections": [
+                    {"id": "cor-1", "game": "D", "game_serial": "S4",
+                     "pcsx2_filename": "d.png", "folder": "Dump",
+                     "generated_description_match": True},
+                    {"id": "cor-2", "game": "E", "game_serial": "S5",
+                     "pcsx2_filename": "e.png", "folder": "Replacement",
+                     "suggested_source_kind": "replacement"},
+                ],
+            }
+
+        def query_page(self, *, review_missing, query, limit, offset, **_kwargs):
+            source = "unconfirmed" if review_missing == ("confirmation",) else "documentation"
+            self.calls.append((source, query, limit, offset))
+            rows = self.rows[source]
+            return rows[offset:offset + limit], len(rows)
+
+        def catalog_correction_page(self, *, query, correction_filter, folder_rules,
+                                    limit, offset):
+            self.calls.append(("corrections", query, limit, offset, correction_filter))
+            rows = self.rows["corrections"]
+            return rows[offset:offset + limit], len(rows)
+
+    def setUp(self):
+        self.window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        self.window._folder_classification_rules = [{"name": "Dump"}]
+
+    def test_all_review_types_are_source_ordered_and_page_bounded(self):
+        catalog = self.Catalog()
+
+        rows, total = self.window._review_center_page(
+            catalog, "all", "needle", limit=3, offset=1,
+        )
+
+        self.assertEqual(total, 5)
+        self.assertEqual(
+            [(row["review_source"], row["id"]) for row in rows],
+            [
+                ("documentation", "doc-2"),
+                ("unconfirmed", "unc-1"),
+                ("corrections", "cor-1"),
+            ],
+        )
+        self.assertTrue(all(call[1] == "needle" for call in catalog.calls))
+        self.assertTrue(all(call[2] <= 3 for call in catalog.calls))
+        self.assertEqual(
+            [call[0] for call in catalog.calls[:3]],
+            ["documentation", "unconfirmed", "corrections"],
+        )
+
+    def test_source_filter_uses_the_matching_paged_review_model(self):
+        catalog = self.Catalog()
+
+        rows, total = self.window._review_center_page(
+            catalog, "corrections", "find me", limit=1, offset=1,
+        )
+
+        self.assertEqual(total, 2)
+        self.assertEqual([row["id"] for row in rows], ["cor-2"])
+        self.assertEqual(
+            catalog.calls,
+            [("corrections", "find me", 1, 1, "all")],
+        )
+
+    def test_correction_decision_uses_catalog_capture_for_existing_undo(self):
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        catalog = Mock()
+        catalog.create_catalog_undo_capture.return_value = "capture"
+        catalog.apply_catalog_corrections.return_value = 1
+        window._active_sqlite_catalog = Mock(return_value=catalog)
+        window._review_center_selected_row = Mock(return_value={
+            "id": "correction-1", "review_source": "corrections",
+            "generated_description_match": True,
+        })
+        window.root = object()
+        window._push_sqlite_catalog_capture = Mock(return_value=True)
+        window.refresh = Mock()
+        window._review_center_load_page = Mock()
+        window._review_center_queue_status = Mock()
+
+        with patch("app.messagebox") as dialogs:
+            dialogs.askyesno.return_value = True
+            window._review_center_apply_correction("description")
+
+        catalog.apply_catalog_corrections.assert_called_once_with([{
+            "texture_id": "correction-1", "mark_generated_description": True,
+        }])
+        window._push_sqlite_catalog_capture.assert_called_once_with(
+            "Review catalog correction", "capture",
+        )
+        window._review_center_load_page.assert_called_once_with()
+
+    def test_undo_action_routes_through_existing_catalog_undo_history(self):
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        window._sqlite_undo_history = [("sqlite catalog", "review", {}, {})]
+        window.undo_catalog_change = Mock()
+        window._review_center_reset_page = Mock()
+
+        window._review_center_undo()
+
+        window.undo_catalog_change.assert_called_once_with()
+        window._review_center_reset_page.assert_called_once_with()
+
+    def test_folder_suggestion_confirm_and_reject_use_persistent_undo_capture(self):
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        catalog = Mock()
+        catalog.create_catalog_undo_capture.return_value = "capture"
+        catalog.accept_semantic_folder_suggestions.return_value = 1
+        catalog.reject_semantic_folder_suggestions.return_value = 1
+        suggestion = {
+            "id": "texture-a", "review_source": "semantic",
+            "texture_id": "texture-a", "version_id": "version-a",
+            "category_id": "builtin:objects", "path_key": "local-key",
+            "folder_component": "Objects",
         }
-        window.status = Mock()
+        window._active_sqlite_catalog = Mock(return_value=catalog)
+        window._review_center_database = catalog
+        window._review_center_selected_rows = Mock(return_value=[suggestion])
+        window._push_sqlite_catalog_capture = Mock(return_value=True)
+        window._review_center_load_page = Mock()
+        window._review_center_semantic_cursor_stack = [None]
+        window._review_center_semantic_next_cursor = None
+        window._review_center_queue_status = Mock()
+        window.refresh = Mock()
+        window.root = object()
 
-        window._refresh_review_center_counts()
+        with patch("app.messagebox") as dialogs:
+            dialogs.askyesno.return_value = True
+            for decision, method in (
+                ("confirm", catalog.accept_semantic_folder_suggestions),
+                ("reject", catalog.reject_semantic_folder_suggestions),
+            ):
+                window._review_center_apply_semantic_decision(decision)
+                method.assert_called_once_with([suggestion])
+                window._push_sqlite_catalog_capture.assert_called_with(
+                    f"{decision.title()} folder category suggestions", "capture",
+                )
+                catalog.create_catalog_undo_capture.assert_called()
 
-        for value in window._review_center_count_vars.values():
-            value.set.assert_called_once_with("Not calculated")
-        self.assertIn("catalog changed", window.status.set.call_args.args[0])
+    def test_file_backed_review_reader_runs_off_thread_and_returns_on_poll(self):
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        database = Mock()
+        database.filename = "catalog.sqlite"
+        database.connection.total_changes = 5
+        database.connection.execute.return_value.fetchone.return_value = (2,)
+        reader = Mock()
+        window._active_sqlite_catalog = Mock(return_value=database)
+        window._sqlite_background_tasks = []
+        window._review_center_query_task = None
+        window._review_center_catalog_marker = (
+            TextureDatabaseApp._review_center_catalog_marker
+        )
+        window.root = object()
+        main_thread = threading.current_thread()
+        worker_thread = []
+        callback_holder = []
+        finished = Mock()
+        operation = Mock(side_effect=lambda _reader: (
+            worker_thread.append(threading.current_thread()) or "page"
+        ))
+
+        def schedule(_owner, _delay, callback):
+            callback_holder.append(callback)
+            return "after"
+
+        with (
+            patch.object(app.SQLiteCatalog, "open_reader", return_value=nullcontext(reader)),
+            patch("app._schedule_owned_callback", side_effect=schedule),
+        ):
+            window._review_center_run_reader(
+                "review_center_queue", database, operation, finished,
+            )
+            task = window._review_center_query_task
+            task["thread"].join(timeout=3)
+            self.assertFalse(task["thread"].is_alive())
+            callback_holder.pop(0)()
+
+        self.assertIsNot(worker_thread[0], main_thread)
+        self.assertEqual(finished.call_args.args[0], "page")
+        self.assertIsNone(finished.call_args.args[1])
+        operation.assert_called_once()
+
+    def test_in_memory_review_reader_refuses_to_query_on_ui_thread(self):
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        database = Mock()
+        database.filename = ":memory:"
+        database.connection.total_changes = 0
+        database.connection.execute.return_value.fetchone.return_value = (0,)
+        window._review_center_query_task = None
+        operation = Mock()
+        finished = Mock()
+
+        window._review_center_run_reader(
+            "review_center_queue", database, operation, finished,
+        )
+
+        operation.assert_not_called()
+        self.assertIn("file-backed SQLite", str(finished.call_args.args[1]))
+
+
+class DuplicateTargetMergeActionTests(unittest.TestCase):
+    def test_merge_uses_undo_capture_and_refreshes_existing_history(self):
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        database = Mock()
+        database.create_catalog_undo_capture.return_value = "merge-capture"
+        database.consolidate_duplicate_target_records.return_value = {
+            "keeper_id": "keeper", "merged_records": 1, "moved_versions": 2,
+            "preserved_revisions": 3,
+        }
+        window._active_sqlite_catalog = Mock(return_value=database)
+        window._push_sqlite_catalog_capture = Mock(return_value=True)
+        window.refresh = Mock()
+
+        summary = window._apply_duplicate_target_merge(
+            database, "keeper", ["source"], {"description": "source"},
+        )
+
+        self.assertEqual(summary["merged_records"], 1)
+        database.consolidate_duplicate_target_records.assert_called_once_with(
+            "keeper", ["source"], conflict_choices={"description": "source"},
+        )
+        window._push_sqlite_catalog_capture.assert_called_once_with(
+            "Consolidate duplicate replacement targets", "merge-capture",
+        )
+        window.refresh.assert_called_once_with()
+
+    def test_failed_duplicate_merge_discards_capture_without_history(self):
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        database = Mock()
+        database.create_catalog_undo_capture.return_value = "merge-capture"
+        database.consolidate_duplicate_target_records.side_effect = ValueError("stale")
+        window._active_sqlite_catalog = Mock(return_value=database)
+        window._push_sqlite_catalog_capture = Mock()
+        window.refresh = Mock()
+
+        with self.assertRaisesRegex(ValueError, "stale"):
+            window._apply_duplicate_target_merge(
+                database, "keeper", ["source"], {},
+            )
+
+        database.discard_catalog_undo_capture.assert_called_once_with("merge-capture")
+        window._push_sqlite_catalog_capture.assert_not_called()
+        window.refresh.assert_not_called()
 
 
 class DuplicateTargetReviewGuardTests(unittest.TestCase):

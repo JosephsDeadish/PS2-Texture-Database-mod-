@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -180,6 +181,332 @@ class TextureCoverageTests(unittest.TestCase):
         rows, total = reader.duplicate_target_page()
         self.assertEqual(total, 1)
         self.assertEqual(reader.duplicate_target_members(rows[0]["representative_id"])[1], 2)
+
+    def test_duplicate_target_consolidation_preserves_related_records_and_undo(self):
+        keep_file = self.local_file("keeper/target.png", b"original dump")
+        source_file = self.local_file("source/target.png", b"replacement")
+        keeper = self.record(
+            "keeper", filename="00000000ABCDEF01.png",
+            description="Keeper description", tags=("shared", "keeper"),
+            metadata={"display_name": "Keeper name", "manual": "keep"},
+        )
+        source = self.record(
+            "source", filename="00000000ABCDEF01.DDS",
+            description="Source description", tags=("shared", "source"),
+            metadata={"display_name": "Source name", "extra": "preserved"},
+        )
+        source["pcsx2_identifier"] = keeper["pcsx2_identifier"].lower()
+        self.catalog.import_records([keeper, source])
+        other = self.record(
+            "external", filename="external.png", description="external",
+        )
+        self.catalog.import_records([other])
+
+        role = self.catalog.add_texture_role("LOD member")
+        family = self.catalog.create_entity("Stone arch LODs", "LOD family")
+        object_entity = self.catalog.create_entity("Stone arch", "Object")
+        category_a = self.catalog.add_category("Architecture")
+        category_b = self.catalog.add_category("Ruins")
+        with self.catalog.transaction() as connection:
+            for texture_id, path, file_hash, usage, entity_id, category in (
+                ("keeper", keep_file, "a" * 64, "LOD 0", family, category_a),
+                ("source", source_file, "b" * 64, "LOD 1", family, category_b),
+            ):
+                path_key = str(path).replace("\\", "/").casefold()
+                connection.execute(
+                    """INSERT INTO texture_file_versions(
+                           id,texture_id,local_path,local_path_key,file_sha256,
+                           source_kind,classification,classification_status,workflow_status,
+                           available
+                       ) VALUES(?,?,?,?,?,'dump','original','confirmed','confirmed',1)""",
+                    (f"version-{texture_id}", texture_id, str(path), path_key, file_hash),
+                )
+                connection.execute(
+                    """INSERT INTO texture_entity_associations(
+                           id,texture_id,entity_id,role_id,usage_context,
+                           confirmation_status,metadata_json
+                       ) VALUES(?,?,?,?,?,'confirmed','{}')""",
+                    (f"family-{texture_id}", texture_id, family, role, usage),
+                )
+                connection.execute(
+                    """INSERT INTO texture_categories(
+                           texture_id,category_id,confirmation_status
+                       ) VALUES(?,?,'confirmed')""",
+                    (texture_id, category),
+                )
+                connection.execute(
+                    "INSERT INTO search_terms(texture_id,term) VALUES(?,?)",
+                    (texture_id, f"term-{texture_id}"),
+                )
+                connection.execute(
+                    "INSERT INTO texture_hashes(texture_id,kind,value) VALUES(?,?,?)",
+                    (texture_id, "test", f"hash-{texture_id}"),
+                )
+                connection.execute(
+                    """INSERT INTO record_revisions(
+                           texture_id,contributor_id,revision,created_at,payload_json,
+                           moderation_status
+                       ) VALUES(?,NULL,1,?,?,?)""",
+                    (texture_id, f"2026-01-0{1 if texture_id == 'keeper' else 2}T00:00:00Z",
+                     f'{{"history":"{texture_id}"}}', "accepted"),
+                )
+            connection.execute(
+                """INSERT INTO texture_entity_associations(
+                       id,texture_id,entity_id,role_id,usage_context,
+                       confirmation_status,metadata_json
+                   ) VALUES('source-object','source',?,?,'surface','suggested','{}')""",
+                (object_entity, role),
+            )
+            connection.execute(
+                """INSERT INTO texture_entity_associations(
+                       id,texture_id,entity_id,role_id,usage_context,
+                       confirmation_status,metadata_json
+                   ) VALUES('keeper-object','keeper',?,?,'surface','confirmed',
+                       '{"material":"stone"}')""",
+                (object_entity, role),
+            )
+            connection.execute(
+                """UPDATE texture_entity_associations SET metadata_json='{"material":"wood"}'
+                   WHERE id='source-object'"""
+            )
+            connection.execute(
+                """INSERT INTO image_fingerprints(
+                       id,texture_id,file_version_id,image_role,algorithm,algorithm_version,
+                       digest,source_file_sha256,width,height,characteristics_json
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    "source-fingerprint", "source", "version-source", "original",
+                    "phash64", 1, "abcdef0123456789", "b" * 64, 64, 64, "{}",
+                ),
+            )
+            connection.execute(
+                """INSERT INTO atlas_regions(
+                       id,texture_id,file_version_id,reference_width,reference_height,
+                       x_norm,y_norm,width_norm,height_norm,pixel_x,pixel_y,pixel_width,
+                       pixel_height,name
+                   ) VALUES('source-atlas','source','version-source',64,64,
+                       0,0,0.5,0.5,0,0,32,32,'Atlas part')"""
+            )
+            connection.execute(
+                """INSERT INTO atlas_region_search_terms(region_id,texture_id,term)
+                   VALUES('source-atlas','source','atlas-query')"""
+            )
+            connection.execute(
+                """INSERT INTO texture_relationships(
+                       source_texture_id,target_texture_id,relation_type
+                   ) VALUES('source','external','related')"""
+            )
+            connection.execute(
+                """INSERT INTO visual_assets(id,decoded_pixel_hash,metadata_json)
+                   VALUES('asset-source','unique-pixels','{}')"""
+            )
+            connection.execute(
+                """INSERT INTO visual_asset_textures(visual_asset_id,texture_id)
+                   VALUES('asset-source','source')"""
+            )
+            connection.execute(
+                """INSERT INTO atlas_region_revisions(region_id,revision,created_at,payload_json)
+                   VALUES('source-atlas',1,'2026-01-02T00:00:00Z','{}')"""
+            )
+
+        conflicts = self.catalog.duplicate_target_merge_conflicts("keeper", ["source"])
+        self.assertEqual(
+            {item["texture_id"] for item in conflicts["description"]},
+            {"keeper", "source"},
+        )
+        self.assertEqual(
+            {item["texture_id"] for item in conflicts["metadata:display_name"]},
+            {"keeper", "source"},
+        )
+        association_conflict = next(
+            field for field in conflicts if field.startswith("association_metadata:")
+        )
+        self.assertEqual(
+            {item["texture_id"] for item in conflicts[association_conflict]},
+            {"keeper", "source"},
+        )
+        before_count = self.catalog.connection.execute(
+            "SELECT COUNT(*) FROM textures"
+        ).fetchone()[0]
+        with self.assertRaisesRegex(ValueError, "Choose which record"):
+            self.catalog.consolidate_duplicate_target_records("keeper", ["source"])
+        self.assertEqual(
+            self.catalog.connection.execute("SELECT COUNT(*) FROM textures").fetchone()[0],
+            before_count,
+        )
+
+        undo_token = self.catalog.create_catalog_undo_capture()
+        outcome = self.catalog.consolidate_duplicate_target_records(
+            "keeper", ["source"],
+            conflict_choices={
+                "description": "source", "metadata:display_name": "keeper",
+                association_conflict: "source",
+            },
+        )
+        self.assertEqual(outcome["merged_records"], 1)
+        self.assertEqual(outcome["moved_versions"], 1)
+        self.assertEqual(outcome["preserved_revisions"], 1)
+        self.assertGreater(self.catalog.finalize_catalog_undo_capture(undo_token), 0)
+        self.assertIsNone(self.catalog.get_texture("source"))
+        merged = self.catalog.get_texture("keeper")
+        self.assertEqual(merged["description"], "Source description")
+        self.assertEqual(merged["tags"], ["shared", "keeper", "source"])
+        self.assertEqual(merged["metadata"]["display_name"], "Keeper name")
+        self.assertEqual(merged["metadata"]["extra"], "preserved")
+        self.assertEqual(len(self.catalog.file_versions("keeper")), 2)
+        self.assertEqual(
+            self.catalog.connection.execute(
+                "SELECT file_version_id FROM image_fingerprints WHERE id='source-fingerprint'"
+            ).fetchone()[0],
+            "version-source",
+        )
+        self.assertEqual(
+            self.catalog.connection.execute(
+                "SELECT texture_id,file_version_id FROM atlas_regions WHERE id='source-atlas'"
+            ).fetchone()[:],
+            ("keeper", "version-source"),
+        )
+        self.assertEqual(
+            self.catalog.connection.execute(
+                "SELECT texture_id FROM atlas_region_search_terms WHERE region_id='source-atlas'"
+            ).fetchone()[0],
+            "keeper",
+        )
+        self.assertEqual(
+            self.catalog.connection.execute(
+                "SELECT COUNT(*) FROM atlas_region_revisions WHERE region_id='source-atlas'"
+            ).fetchone()[0],
+            1,
+        )
+        self.assertEqual(
+            self.catalog.connection.execute(
+                "SELECT COUNT(*) FROM texture_entity_associations WHERE texture_id='keeper'"
+            ).fetchone()[0],
+            3,
+        )
+        self.assertEqual(
+            json.loads(self.catalog.connection.execute(
+                """SELECT metadata_json FROM texture_entity_associations
+                   WHERE id='keeper-object'"""
+            ).fetchone()[0])["material"],
+            "wood",
+        )
+        self.assertEqual(
+            self.catalog.connection.execute(
+                "SELECT COUNT(*) FROM texture_categories WHERE texture_id='keeper'"
+            ).fetchone()[0],
+            2,
+        )
+        search_terms = {row[0] for row in self.catalog.connection.execute(
+            "SELECT term FROM search_terms WHERE texture_id='keeper'"
+        )}
+        self.assertTrue({"term-keeper", "term-source"} <= search_terms)
+        self.assertEqual(
+            {row[0] for row in self.catalog.connection.execute(
+                "SELECT value FROM texture_hashes WHERE texture_id='keeper'"
+            )},
+            {"hash-keeper", "hash-source"},
+        )
+        self.assertEqual(
+            self.catalog.connection.execute(
+                "SELECT COUNT(*) FROM visual_asset_textures "
+                "WHERE visual_asset_id='asset-source' AND texture_id='keeper'"
+            ).fetchone()[0],
+            1,
+        )
+        self.assertEqual(
+            self.catalog.connection.execute(
+                "SELECT COUNT(*) FROM texture_relationships "
+                "WHERE source_texture_id='keeper' AND target_texture_id='external'"
+            ).fetchone()[0],
+            1,
+        )
+        revisions = list(self.catalog.connection.execute(
+            "SELECT revision,payload_json FROM record_revisions "
+            "WHERE texture_id='keeper' ORDER BY revision"
+        ))
+        self.assertEqual({row["payload_json"] for row in revisions},
+                         {'{"history":"keeper"}', '{"history":"source"}'})
+
+        self.catalog.apply_catalog_undo_capture(undo_token, undo=True)
+        self.assertIsNotNone(self.catalog.get_texture("source"))
+        self.assertEqual(len(self.catalog.file_versions("keeper")), 1)
+        self.assertEqual(len(self.catalog.file_versions("source")), 1)
+        self.assertEqual(
+            self.catalog.connection.execute(
+                "SELECT COUNT(*) FROM image_fingerprints WHERE texture_id='source'"
+            ).fetchone()[0],
+            1,
+        )
+        self.catalog.apply_catalog_undo_capture(undo_token, undo=False)
+        self.assertIsNone(self.catalog.get_texture("source"))
+        self.assertEqual(len(self.catalog.file_versions("keeper")), 2)
+
+        self.assertEqual(keep_file.read_bytes(), b"original dump")
+        self.assertEqual(source_file.read_bytes(), b"replacement")
+
+    def test_duplicate_target_consolidation_rejects_identity_and_metadata_conflicts(self):
+        different_release = self.record(
+            "same-target", serial="SLUS-12345", filename="00000000ABCDEF01.DDS",
+        )
+        different_release["revision"] = "2.00"
+        self.catalog.import_records([
+            self.record("one", serial="SLUS-12345"),
+            self.record("two", serial="SLUS-54321"),
+            self.record("other-release", serial="SLUS-12345", filename="other-target.png"),
+            different_release,
+        ])
+        self.catalog.connection.execute(
+            """UPDATE textures SET pcsx2_identifier='00000000abcdef01'
+               WHERE id='same-target'"""
+        )
+        self.catalog.connection.execute(
+            """UPDATE textures SET pcsx2_identifier='00000000ABCDEF01'
+               WHERE id='one'"""
+        )
+        self.catalog.connection.execute(
+            """UPDATE textures SET pcsx2_identifier='00000000abcdef01'
+               WHERE id='two'"""
+        )
+        for keeper, sources in (
+            ("one", ["two"]), ("one", ["other-release"]),
+            ("one", ["same-target"]),
+        ):
+            with self.subTest(keeper=keeper, sources=sources), self.assertRaises(ValueError):
+                self.catalog.consolidate_duplicate_target_records(keeper, sources)
+        with self.assertRaises(ValueError):
+            self.catalog.consolidate_duplicate_target_records("one", ["one"])
+        with self.assertRaises(ValueError):
+            self.catalog.duplicate_target_merge_conflicts("one", "two")
+
+    def test_duplicate_target_consolidation_rolls_back_conflicting_local_versions(self):
+        self.catalog.import_records([
+            self.record("keep", filename="target.png"),
+            self.record("source", filename="target.dds"),
+        ])
+        self.catalog.connection.execute(
+            """UPDATE textures SET pcsx2_identifier='target' WHERE id IN ('keep','source')"""
+        )
+        with self.catalog.transaction() as connection:
+            for texture_id, version_id, classification, status in (
+                ("keep", "version-keep", "original", "confirmed"),
+                ("source", "version-source", "replacement", "suggested"),
+            ):
+                connection.execute(
+                    """INSERT INTO texture_file_versions(
+                           id,texture_id,local_path,local_path_key,file_sha256,classification,
+                           classification_status,workflow_status
+                       ) VALUES(?,?,?,?,?,?,?,'unverified')""",
+                    (
+                        version_id, texture_id, "/shared/texture.png", "/shared/texture.png",
+                        "c" * 64, classification, status,
+                    ),
+                )
+        with self.assertRaisesRegex(ValueError, "conflicting evidence or classification"):
+            self.catalog.consolidate_duplicate_target_records("keep", ["source"])
+        self.assertIsNotNone(self.catalog.get_texture("source"))
+        self.assertEqual(len(self.catalog.file_versions("keep")), 1)
+        self.assertEqual(len(self.catalog.file_versions("source")), 1)
 
     def test_nested_entity_and_category_filters_deduplicate_a_target(self):
         self.catalog.import_records([

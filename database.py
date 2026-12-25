@@ -3910,6 +3910,514 @@ class SQLiteCatalog:
         )
         return [dict(row) for row in rows], count
 
+    def duplicate_target_merge_conflicts(
+        self, keeper_id: str, source_ids: Iterable[str],
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Return explicit record-level metadata choices required for consolidation."""
+        records = self._duplicate_target_merge_records(keeper_id, source_ids)
+        scalar_fields = (
+            "description", "source_kind", "folder", "alpha_behavior", "alpha_notes",
+        )
+        conflicts: dict[str, list[dict[str, Any]]] = {}
+
+        def differing(values: list[tuple[str, Any]]) -> list[dict[str, Any]]:
+            distinct: dict[str, tuple[str, Any]] = {}
+            for texture_id, value in values:
+                if value is None or value == "" or value == [] or value == {}:
+                    continue
+                distinct.setdefault(_json(value), (texture_id, value))
+            if len(distinct) <= 1:
+                return []
+            return [
+                {"texture_id": texture_id, "value": value}
+                for texture_id, value in distinct.values()
+            ]
+
+        for field in scalar_fields:
+            conflicts[field] = differing([
+                (record["id"], record[field]) for record in records
+            ])
+        metadata_keys = set().union(*(record["metadata"] for record in records))
+        for key in sorted(metadata_keys):
+            conflicts[f"metadata:{key}"] = differing([
+                (record["id"], record["metadata"].get(key)) for record in records
+            ])
+        ids = [record["id"] for record in records]
+        association_groups: dict[
+            tuple[str, str, str], list[tuple[str, dict[str, Any]]]
+        ] = {}
+        for texture_id in ids:
+            for row in self.connection.execute(
+                """SELECT entity_id,role_id,usage_context,metadata_json
+                   FROM texture_entity_associations WHERE texture_id=?""",
+                (texture_id,),
+            ):
+                key = (row["entity_id"], row["role_id"], row["usage_context"])
+                association_groups.setdefault(key, []).append((
+                    texture_id, json.loads(row["metadata_json"]),
+                ))
+        for (entity_id, role_id, usage_context), group in association_groups.items():
+            metadata_keys = set().union(*(item for _, item in group))
+            for key in sorted(metadata_keys):
+                field = "association_metadata:" + _json(
+                    [entity_id, role_id, usage_context, key]
+                )
+                conflicts[field] = differing([
+                    (texture_id, metadata.get(key)) for texture_id, metadata in group
+                ])
+        return {field: choices for field, choices in conflicts.items() if choices}
+
+    def _duplicate_target_merge_records(
+        self, keeper_id: str, source_ids: Iterable[str],
+    ) -> list[dict[str, Any]]:
+        if isinstance(source_ids, (str, bytes)):
+            raise ValueError("Source texture IDs must be supplied as a collection.")
+        ids = [keeper_id, *list(source_ids)]
+        if not isinstance(keeper_id, str) or not keeper_id or any(
+            not isinstance(value, str) or not value for value in ids
+        ):
+            raise ValueError("Select a surviving texture and at least one source record.")
+        if len(ids) > 5000 or len(set(ids)) != len(ids):
+            raise ValueError("Texture records must be unique; select at most 4,999 sources.")
+        rows = []
+        for texture_id in ids:
+            row = self.connection.execute(
+                """SELECT t.*,g.disc_serial,g.executable_crc,g.region,g.revision
+                   FROM textures t JOIN games g ON g.id=t.game_id WHERE t.id=?""",
+                (texture_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError("A selected texture no longer exists; refresh review.")
+            rows.append(self._row_to_record(row))
+        identity = rows[0]
+        target_key = (
+            identity["game_id"], identity["pcsx2_identifier"].casefold(),
+            _pcsx2_filename_key(identity["file_name"]),
+        )
+        if not target_key[1] or not target_key[2]:
+            raise ValueError("A complete replacement target identity is required.")
+        if any((
+            row["game_id"], row["pcsx2_identifier"].casefold(),
+            _pcsx2_filename_key(row["file_name"]),
+        ) != target_key for row in rows[1:]):
+            raise ValueError(
+                "Records must have the same release, replacement identifier, and target filename."
+            )
+        return rows
+
+    @staticmethod
+    def _merge_review_status(left: str, right: str) -> str:
+        order = {"unverified": 0, "suggested": 1, "confirmed": 2}
+        if left not in order or right not in order:
+            raise ValueError("A file version has an unsupported review status.")
+        return left if order[left] >= order[right] else right
+
+    def consolidate_duplicate_target_records(
+        self, keeper_id: str, source_ids: Iterable[str], *,
+        conflict_choices: dict[str, str] | None = None,
+    ) -> dict[str, int | str]:
+        """Consolidate exact same-release replacement records without hash matching.
+
+        `conflict_choices` maps a field name (or `metadata:<key>`) to the texture
+        ID whose non-empty value should survive. Callers should wrap this in a
+        catalog undo capture so every reparent/delete can be undone atomically.
+        """
+        if isinstance(source_ids, (str, bytes)):
+            raise ValueError("Source texture IDs must be supplied as a collection.")
+        ids = [keeper_id, *list(source_ids)]
+        choices = conflict_choices or {}
+        if not isinstance(choices, dict) or any(
+            not isinstance(key, str) or not isinstance(value, str)
+            for key, value in choices.items()
+        ):
+            raise ValueError("Metadata conflict choices must map fields to texture IDs.")
+        moved_versions = 0
+        copied_revisions = 0
+        with self.transaction() as connection:
+            records = self._duplicate_target_merge_records(keeper_id, ids[1:])
+            conflicts = self.duplicate_target_merge_conflicts(keeper_id, ids[1:])
+            unresolved = set(conflicts) - set(choices)
+            if unresolved:
+                raise ValueError(
+                    "Choose which record's value to keep for: "
+                    + ", ".join(sorted(unresolved))
+                )
+            for field, candidates in conflicts.items():
+                selected = choices[field]
+                if selected not in {item["texture_id"] for item in candidates}:
+                    raise ValueError(f"Invalid record choice for metadata conflict: {field}")
+            if set(choices) - set(conflicts):
+                raise ValueError("A conflict choice no longer matches the selected records.")
+
+            by_id = {record["id"]: record for record in records}
+            keeper = by_id[keeper_id]
+            source_records = [by_id[item] for item in ids[1:]]
+            merged_metadata = dict(keeper["metadata"])
+            for key in sorted(set().union(*(record["metadata"] for record in records))):
+                conflict_key = f"metadata:{key}"
+                candidates = [
+                    record for record in records
+                    if key in record["metadata"] and record["metadata"][key] not in (
+                        None, "", [], {},
+                    )
+                ]
+                if conflict_key in choices:
+                    chosen_record = by_id[choices[conflict_key]]
+                    merged_metadata[key] = chosen_record["metadata"][key]
+                elif key not in merged_metadata and candidates:
+                    merged_metadata[key] = candidates[0]["metadata"][key]
+
+            updates: dict[str, Any] = {
+                "metadata_json": _json(merged_metadata),
+                "tags_json": _json(list(dict.fromkeys(
+                    tag for record in records for tag in record["tags"]
+                ))),
+                "pcsx2_identifier_explicit": int(any(
+                    record["pcsx2_identifier_explicit"] for record in records
+                )),
+            }
+            for field in ("description", "source_kind", "folder",
+                          "alpha_behavior", "alpha_notes"):
+                candidates = [record for record in records if record[field]]
+                if field in choices:
+                    chosen = by_id[choices[field]][field]
+                else:
+                    chosen = candidates[0][field] if candidates else ""
+                updates[field] = chosen
+
+            # Keep the survivor's preferred local file when possible. If it has
+            # none, point its summary fields at one of the preserved local versions.
+            primary = keeper if keeper["path"] else next(
+                (record for record in source_records if record["path"]), keeper,
+            )
+            primary_fields = (
+                "path", "file_sha256", "decoded_pixel_hash", "rgb_hash", "alpha_hash",
+                "perceptual_hash", "width", "height", "image_format", "alpha",
+                "transparency", "palette", "mipmap_count", "file_size",
+            )
+            for field in primary_fields:
+                if field != "path" or primary[field]:
+                    updates["local_path" if field == "path" else (
+                        f"{field}_json" if field in ("transparency", "palette")
+                        else field
+                    )] = (
+                        _json(primary[field]) if field in ("transparency", "palette")
+                        and primary[field] is not None else primary[field]
+                    )
+            if primary["path"]:
+                updates["local_path_key"] = _path_key(primary["path"])
+
+            # Preserve merge lineage without retaining any private local paths.
+            history = merged_metadata.get("duplicate_target_consolidations", [])
+            if not isinstance(history, list):
+                raise ValueError(
+                    "The duplicate_target_consolidations metadata key must be a list."
+                )
+
+            for source in source_records:
+                source_revisions = list(connection.execute(
+                    """SELECT contributor_id,revision,created_at,payload_json,moderation_status
+                       FROM record_revisions WHERE texture_id=? ORDER BY revision,id""",
+                    (source["id"],),
+                ))
+                next_revision = int(connection.execute(
+                    "SELECT COALESCE(MAX(revision),0) FROM record_revisions WHERE texture_id=?",
+                    (keeper_id,),
+                ).fetchone()[0])
+                moved_revision_map = []
+                for revision in source_revisions:
+                    next_revision += 1
+                    connection.execute(
+                        """INSERT INTO record_revisions(
+                               texture_id,contributor_id,revision,created_at,payload_json,
+                               moderation_status
+                           ) VALUES(?,?,?,?,?,?)""",
+                        (
+                            keeper_id, revision["contributor_id"], next_revision,
+                            revision["created_at"], revision["payload_json"],
+                            revision["moderation_status"],
+                        ),
+                    )
+                    moved_revision_map.append({
+                        "revision": revision["revision"], "kept_as": next_revision,
+                    })
+                    copied_revisions += 1
+                history.append({
+                    "source_texture_id": source["id"],
+                    "record_revisions": moved_revision_map,
+                })
+
+            updates["metadata_json"] = _json({
+                **json.loads(updates["metadata_json"]),
+                "duplicate_target_consolidations": history,
+            })
+            assignments = ",".join(f'"{key}"=?' for key in updates)
+            connection.execute(
+                f"UPDATE textures SET {assignments} WHERE id=?",
+                [*updates.values(), keeper_id],
+            )
+
+            # Move versions first, retaining version IDs for fingerprints and
+            # atlas references. Equivalent version rows can share a single
+            # version only when every stored classification/evidence field agrees.
+            version_columns = [
+                row["name"] for row in connection.execute(
+                    "PRAGMA table_info(texture_file_versions)"
+                ) if row["name"] not in ("id", "texture_id")
+            ]
+            version_map: dict[str, str] = {}
+            for source in source_records:
+                versions = list(connection.execute(
+                    "SELECT * FROM texture_file_versions WHERE texture_id=? ORDER BY id",
+                    (source["id"],),
+                ))
+                for version in versions:
+                    duplicate = connection.execute(
+                        """SELECT * FROM texture_file_versions WHERE texture_id=?
+                           AND local_path_key=? AND file_sha256=?""",
+                        (keeper_id, version["local_path_key"], version["file_sha256"]),
+                    ).fetchone()
+                    if duplicate is None:
+                        connection.execute(
+                            "UPDATE texture_file_versions SET texture_id=? WHERE id=?",
+                            (keeper_id, version["id"]),
+                        )
+                        version_map[version["id"]] = version["id"]
+                        moved_versions += 1
+                        continue
+                    differs = [
+                        name for name in version_columns
+                        if version[name] != duplicate[name]
+                        and name not in (
+                            "available", "classification_status", "workflow_status",
+                            "classification_revision",
+                        )
+                    ]
+                    if differs:
+                        raise ValueError(
+                            "Equivalent local-version keys have conflicting evidence or "
+                            "classification; review those versions before consolidation."
+                        )
+                    keep_version_id = duplicate["id"]
+                    version_map[version["id"]] = keep_version_id
+                    connection.execute(
+                        """UPDATE texture_file_versions SET
+                               available=?,classification_status=?,workflow_status=?,
+                               classification_revision=MAX(classification_revision,?)
+                           WHERE id=?""",
+                        (
+                            int(bool(version["available"] or duplicate["available"])),
+                            self._merge_review_status(
+                                duplicate["classification_status"],
+                                version["classification_status"],
+                            ),
+                            self._merge_review_status(
+                                duplicate["workflow_status"], version["workflow_status"],
+                            ),
+                            version["classification_revision"], keep_version_id,
+                        ),
+                    )
+                    connection.execute(
+                        "UPDATE image_fingerprints SET file_version_id=? WHERE file_version_id=?",
+                        (keep_version_id, version["id"]),
+                    )
+                    connection.execute(
+                        "UPDATE atlas_regions SET file_version_id=? WHERE file_version_id=?",
+                        (keep_version_id, version["id"]),
+                    )
+                    rejections = list(connection.execute(
+                        "SELECT * FROM semantic_folder_rejections WHERE version_id=?",
+                        (version["id"],),
+                    ))
+                    for rejection in rejections:
+                        connection.execute(
+                            """INSERT OR IGNORE INTO semantic_folder_rejections(
+                                   texture_id,version_id,category_id,folder_component,path_key
+                               ) VALUES(?,?,?,?,?)""",
+                            (
+                                keeper_id, keep_version_id, rejection["category_id"],
+                                rejection["folder_component"], rejection["path_key"],
+                            ),
+                        )
+                    connection.execute(
+                        "DELETE FROM texture_file_versions WHERE id=?", (version["id"],)
+                    )
+
+            # Reparent version-scoped and direct-texture records, preserving IDs
+            # wherever possible so external documentation references remain valid.
+            for table, columns in (
+                ("texture_hashes", ("kind", "value")),
+                ("search_terms", ("term",)),
+                ("visual_asset_textures", ("visual_asset_id",)),
+            ):
+                for source in source_records:
+                    rows = list(connection.execute(
+                        f"SELECT * FROM {table} WHERE texture_id=?", (source["id"],)
+                    ))
+                    for row in rows:
+                        values = [row[column] for column in columns]
+                        names = ",".join(("texture_id", *columns))
+                        placeholders = ",".join("?" for _ in range(len(columns) + 1))
+                        connection.execute(
+                            f"INSERT OR IGNORE INTO {table}({names}) VALUES({placeholders})",
+                            (keeper_id, *values),
+                        )
+                    connection.execute(
+                        f"DELETE FROM {table} WHERE texture_id=?", (source["id"],)
+                    )
+
+            for source in source_records:
+                connection.execute(
+                    "UPDATE image_fingerprints SET texture_id=? WHERE texture_id=?",
+                    (keeper_id, source["id"]),
+                )
+                connection.execute(
+                    "UPDATE atlas_regions SET texture_id=? WHERE texture_id=?",
+                    (keeper_id, source["id"]),
+                )
+                connection.execute(
+                    "UPDATE atlas_region_search_terms SET texture_id=? WHERE texture_id=?",
+                    (keeper_id, source["id"]),
+                )
+
+                for row in list(connection.execute(
+                    "SELECT * FROM texture_categories WHERE texture_id=?", (source["id"],)
+                )):
+                    existing = connection.execute(
+                        """SELECT confirmation_status,contributor_id FROM texture_categories
+                           WHERE texture_id=? AND category_id=?""",
+                        (keeper_id, row["category_id"]),
+                    ).fetchone()
+                    if existing is None:
+                        connection.execute(
+                            "UPDATE texture_categories SET texture_id=? WHERE texture_id=? "
+                            "AND category_id=?", (keeper_id, source["id"], row["category_id"]),
+                        )
+                    else:
+                        status = self._merge_review_status(
+                            existing["confirmation_status"], row["confirmation_status"],
+                        )
+                        connection.execute(
+                            """UPDATE texture_categories SET confirmation_status=?,
+                                   contributor_id=COALESCE(contributor_id,?)
+                               WHERE texture_id=? AND category_id=?""",
+                            (status, row["contributor_id"], keeper_id, row["category_id"]),
+                        )
+                        connection.execute(
+                            "DELETE FROM texture_categories WHERE texture_id=? AND category_id=?",
+                            (source["id"], row["category_id"]),
+                        )
+
+                for row in list(connection.execute(
+                    "SELECT * FROM texture_entity_associations WHERE texture_id=?",
+                    (source["id"],),
+                )):
+                    existing = connection.execute(
+                        """SELECT * FROM texture_entity_associations
+                           WHERE texture_id=? AND entity_id=? AND role_id=? AND usage_context=?""",
+                        (keeper_id, row["entity_id"], row["role_id"], row["usage_context"]),
+                    ).fetchone()
+                    if existing is None:
+                        connection.execute(
+                            "UPDATE texture_entity_associations SET texture_id=? WHERE id=?",
+                            (keeper_id, row["id"]),
+                        )
+                    else:
+                        merged = json.loads(existing["metadata_json"])
+                        incoming = json.loads(row["metadata_json"])
+                        for key, value in incoming.items():
+                            conflict_key = "association_metadata:" + _json([
+                                row["entity_id"], row["role_id"], row["usage_context"], key,
+                            ])
+                            if conflict_key in choices:
+                                selected_texture = choices[conflict_key]
+                                merged[key] = (
+                                    value if selected_texture == source["id"]
+                                    else merged[key]
+                                )
+                            elif key not in merged or merged[key] in (None, "", [], {}):
+                                merged[key] = value
+                        connection.execute(
+                            """UPDATE texture_entity_associations SET
+                                   confirmation_status=?,metadata_json=?,
+                                   contributor_id=COALESCE(contributor_id,?)
+                               WHERE id=?""",
+                            (
+                                self._merge_review_status(
+                                    existing["confirmation_status"],
+                                    row["confirmation_status"],
+                                ),
+                                _json(merged), row["contributor_id"], existing["id"],
+                            ),
+                        )
+                        connection.execute(
+                            "DELETE FROM texture_entity_associations WHERE id=?", (row["id"],)
+                        )
+
+                # Preserve rejected semantic-folder evidence unless an exact
+                # duplicate decision already exists at the survivor.
+                for row in list(connection.execute(
+                    "SELECT * FROM semantic_folder_rejections WHERE texture_id=?",
+                    (source["id"],),
+                )):
+                    version_id = version_map.get(row["version_id"], row["version_id"])
+                    connection.execute(
+                        """INSERT OR IGNORE INTO semantic_folder_rejections(
+                               texture_id,version_id,category_id,folder_component,path_key
+                           ) VALUES(?,?,?,?,?)""",
+                        (
+                            keeper_id, version_id, row["category_id"],
+                            row["folder_component"], row["path_key"],
+                        ),
+                    )
+                    connection.execute(
+                        """DELETE FROM semantic_folder_rejections WHERE texture_id=?
+                           AND version_id=? AND category_id=? AND folder_component=? AND path_key=?""",
+                        (
+                            source["id"], row["version_id"], row["category_id"],
+                            row["folder_component"], row["path_key"],
+                        ),
+                    )
+
+            # Merge directed relationships without creating self-links when two
+            # duplicate records already referred to each other.
+            for source in source_records:
+                relationships = list(connection.execute(
+                    """SELECT source_texture_id,target_texture_id,relation_type
+                       FROM texture_relationships WHERE source_texture_id=?
+                          OR target_texture_id=?""",
+                    (source["id"], source["id"]),
+                ))
+                for relation in relationships:
+                    old_source, old_target = relation["source_texture_id"], relation["target_texture_id"]
+                    new_source = keeper_id if old_source in ids[1:] else old_source
+                    new_target = keeper_id if old_target in ids[1:] else old_target
+                    if new_source != new_target:
+                        connection.execute(
+                            """INSERT OR IGNORE INTO texture_relationships(
+                                   source_texture_id,target_texture_id,relation_type
+                               ) VALUES(?,?,?)""",
+                            (new_source, new_target, relation["relation_type"]),
+                        )
+                connection.execute(
+                    """DELETE FROM texture_relationships WHERE source_texture_id=?
+                       OR target_texture_id=?""",
+                    (source["id"], source["id"]),
+                )
+
+            for source in source_records:
+                connection.execute("DELETE FROM textures WHERE id=?", (source["id"],))
+            connection.execute(
+                """DELETE FROM visual_assets WHERE id NOT IN
+                   (SELECT visual_asset_id FROM visual_asset_textures)"""
+            )
+        return {
+            "keeper_id": keeper_id,
+            "merged_records": len(ids) - 1,
+            "moved_versions": moved_versions,
+            "preserved_revisions": copied_revisions,
+        }
+
     @staticmethod
     def _coverage_cte() -> str:
         return """WITH target_coverage AS (
@@ -5527,6 +6035,10 @@ class SQLiteCatalog:
             reference_characteristics = reference_info.get("characteristics", {})
             reference_alpha = reference_characteristics.get("alpha_phash64", "")
             candidate_alpha = characteristics.get("alpha_phash64", "")
+            raw_alpha_distance = (
+                hamming_distance(reference_alpha, candidate_alpha)
+                if reference_alpha and candidate_alpha else None
+            )
             alpha_distance = None
             if reference_alpha and candidate_alpha:
                 reference_alpha_evidence = alpha_fingerprint_is_informative({
@@ -5596,8 +6108,8 @@ class SQLiteCatalog:
             )
             warnings = []
             if (
-                perceptual_distance <= 1 and alpha_distance is not None
-                and alpha_distance <= 1 and normalized_pixel_delta is not None
+                perceptual_distance <= 1 and raw_alpha_distance is not None
+                and raw_alpha_distance <= 1 and normalized_pixel_delta is not None
                 and normalized_pixel_delta <= 0.015
             ):
                 score -= 25

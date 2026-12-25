@@ -793,7 +793,7 @@ class SQLiteImageFingerprintTests(unittest.TestCase):
 
         self.assertFalse(any(item["texture_id"] == "opaque-unrelated" for item in matches))
 
-    def test_similarity_excludes_sparse_alpha_perceptual_evidence(self):
+    def test_similarity_keeps_sparse_alpha_perceptual_evidence(self):
         for name, color, dense in (
             ("sparse-a", "red", False), ("sparse-b", "blue", False),
             ("dense-a", "green", True), ("dense-b", "yellow", True),

@@ -1914,7 +1914,7 @@ class TextureDatabaseApp:
         self._gallery_visibility_after: dict[str, str] = {}
         self._thumbnail_generations = {
             "main": 0, "entity": 0, "coverage": 0,
-            "main-detail": 0, "entity-detail": 0,
+            "main-detail": 0, "entity-detail": 0, "review-center": 0,
         }
         self._semantic_review_preview_targets: dict[str, dict[str, Any]] = {}
         self._thumbnail_tasks: queue.Queue[tuple[Any, ...] | None] = queue.Queue(
@@ -1929,7 +1929,7 @@ class TextureDatabaseApp:
         self._thumbnail_poll_after: str | None = None
         self._thumbnail_pending: dict[str, set[str]] = {
             "main": set(), "entity": set(), "coverage": set(),
-            "main-detail": set(), "entity-detail": set(),
+            "main-detail": set(), "entity-detail": set(), "review-center": set(),
         }
         self._preview_messages: dict[str, str] = {}
         self._gallery_entries: dict[str, dict[str, dict[str, Any]]] = {
@@ -2699,6 +2699,47 @@ class TextureDatabaseApp:
                 )
                 target["image"] = image
                 continue
+            if context == "review-center":
+                selected = self._review_center_table.selection()
+                if (
+                    not selected or selected[0] not in self._review_center_rows
+                    or self._review_center_rows[selected[0]]["id"] != texture_id
+                    or self._active_sqlite_catalog()
+                    is not getattr(self, "_review_center_database", None)
+                    or not self._review_center_preview.winfo_exists()
+                ):
+                    continue
+                if error:
+                    self._set_preview_canvas_text(self._review_center_preview, error)
+                    continue
+                image = self._thumbnail_cache.get(cache_key)
+                if image is None:
+                    if encoded is None:
+                        self._set_preview_canvas_text(
+                            self._review_center_preview, "Preview could not be decoded."
+                        )
+                        continue
+                    try:
+                        image = tk.PhotoImage(data=encoded)
+                    except (OSError, tk.TclError):
+                        self._set_preview_canvas_text(
+                            self._review_center_preview, "Preview could not be decoded."
+                        )
+                        continue
+                    self._thumbnail_cache[cache_key] = image
+                    while len(self._thumbnail_cache) > MAX_THUMBNAIL_CACHE:
+                        self._thumbnail_cache.popitem(last=False)
+                else:
+                    self._thumbnail_cache.move_to_end(cache_key)
+                canvas = self._review_center_preview
+                canvas.delete("preview-content")
+                canvas.create_image(
+                    max(1, canvas.winfo_width()) // 2,
+                    max(1, canvas.winfo_height()) // 2,
+                    image=image, tags=("preview-content",),
+                )
+                self._review_center_preview_image = image
+                continue
             if context in ("main-detail", "entity-detail"):
                 expected_id = (
                     getattr(self, "_detail_id", None)
@@ -2882,11 +2923,11 @@ class TextureDatabaseApp:
             )
 
     def _preview_canvas_for_context(self, context: str) -> Any:
-        return (
-            getattr(self, "_detail_preview_canvas", None)
-            if context == "main-detail"
-            else getattr(self, "_encyclopedia_preview", None)
-        )
+        if context == "main-detail":
+            return getattr(self, "_detail_preview_canvas", None)
+        if context == "review-center":
+            return getattr(self, "_review_center_preview", None)
+        return getattr(self, "_encyclopedia_preview", None)
 
     def _draw_preview_checkerboard(self, canvas: Any) -> None:
         width, height = max(1, canvas.winfo_width()), max(1, canvas.winfo_height())
@@ -2907,10 +2948,12 @@ class TextureDatabaseApp:
         canvas.tag_lower("checkerboard")
 
     def _set_preview_canvas_text(self, canvas: Any, text: str) -> None:
-        context = (
-            "main-detail" if canvas is getattr(self, "_detail_preview_canvas", None)
-            else "entity-detail"
-        )
+        if canvas is getattr(self, "_detail_preview_canvas", None):
+            context = "main-detail"
+        elif canvas is getattr(self, "_review_center_preview", None):
+            context = "review-center"
+        else:
+            context = "entity-detail"
         self._preview_messages[context] = text
         self._draw_preview_checkerboard(canvas)
         canvas.delete("preview-content")
@@ -2926,16 +2969,19 @@ class TextureDatabaseApp:
         canvas = self._preview_canvas_for_context(context)
         self._draw_preview_checkerboard(canvas)
         canvas.delete("preview-content")
-        texture_id = (
-            getattr(self, "_detail_id", None)
-            if context == "main-detail"
-            else next(iter(self._encyclopedia_collection.selection()), None)
-        )
-        image = (
-            getattr(self, "_detail_preview_image", None)
-            if context == "main-detail"
-            else getattr(self, "_encyclopedia_preview_image", None)
-        )
+        if context == "main-detail":
+            texture_id = getattr(self, "_detail_id", None)
+        elif context == "review-center":
+            selected = self._review_center_table.selection()
+            row = self._review_center_rows.get(selected[0]) if selected else None
+            texture_id = row.get("id") if row else None
+        else:
+            texture_id = next(iter(self._encyclopedia_collection.selection()), None)
+        image = {
+            "main-detail": getattr(self, "_detail_preview_image", None),
+            "review-center": getattr(self, "_review_center_preview_image", None),
+            "entity-detail": getattr(self, "_encyclopedia_preview_image", None),
+        }[context]
         if image is not None and texture_id:
             canvas.create_image(
                 max(1, event.width) // 2, max(1, event.height) // 2,
@@ -5316,8 +5362,8 @@ class TextureDatabaseApp:
         ttk.Label(
             self._review_center_frame,
             text=(
-                "Choose an existing review workflow. Lists stay paginated and actions remain "
-                "specific to each workflow; there is no global bulk approval or undo."
+                "Search one paginated queue across documentation gaps, unconfirmed "
+                "classifications, and catalog corrections. Decisions stay explicit and reversible."
             ),
             style="Hint.TLabel", wraplength=900, justify="left",
         ).pack(anchor="w", pady=(0, 14))
@@ -5361,101 +5407,261 @@ class TextureDatabaseApp:
                 wraplength=260, justify="left",
             ).pack(anchor="w")
 
-        review_workflows = ttk.Frame(self._review_center_frame)
-        review_workflows.pack(fill="both", expand=True)
-        review_workflows.columnconfigure((0, 1, 2), weight=1, uniform="review-center")
-
-        recognition_card = ttk.Frame(
-            review_workflows, style="Card.TFrame", padding=16,
+        review_queue = ttk.Frame(
+            self._review_center_frame, style="Card.TFrame", padding=12,
         )
-        recognition_card.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        review_queue.pack(fill="both", expand=True, pady=(0, 12))
         ttk.Label(
-            recognition_card, text="Recognition & documentation",
+            review_queue, text="Unified review queue",
             font=("TkDefaultFont", 13, "bold"), style="Card.TLabel",
-        ).pack(anchor="w", pady=(0, 6))
-        ttk.Label(
-            recognition_card,
-            text=(
-                "Scan review keeps uncertain identity decisions in the scan workflow. "
-                "Use the paginated documentation queue to continue classifying catalog records."
+        ).pack(anchor="w", pady=(0, 7))
+        queue_filters = ttk.Frame(review_queue)
+        queue_filters.pack(fill="x", pady=(0, 7))
+        self._review_center_filter = tk.StringVar(value="All indexed queues")
+        self._review_center_filter_picker = ttk.Combobox(
+            queue_filters, textvariable=self._review_center_filter,
+            values=(
+                "All indexed queues", "Documentation gaps",
+                "Unconfirmed classifications", "Catalog corrections",
+                "Folder category suggestions",
             ),
-            style="CardHint.TLabel", wraplength=320, justify="left",
-        ).pack(anchor="w", pady=(0, 10))
-        self._review_center_scan_button = ttk.Button(
-            recognition_card, text="Scan a folder…", command=self.scan_folder,
+            state="readonly", width=27,
         )
-        self._review_center_scan_button.pack(fill="x", pady=2)
+        self._review_center_filter_picker.pack(side="left", padx=(0, 7))
+        self._review_center_semantic_root = tk.StringVar()
+        self._review_center_choose_root_button = ttk.Button(
+            queue_filters, text="Choose folder…",
+            command=self._review_center_choose_semantic_root,
+            state="disabled",
+        )
+        self._review_center_choose_root_button.pack(side="left", padx=(0, 7))
+        self._review_center_search = tk.StringVar()
+        self._review_center_search_entry = ttk.Entry(
+            queue_filters, textvariable=self._review_center_search,
+        )
+        self._review_center_search_entry.pack(side="left", fill="x", expand=True, padx=(0, 7))
+        ttk.Button(
+            queue_filters, text="Search", command=self._review_center_reset_page,
+        ).pack(side="left", padx=(0, 7))
+        ttk.Button(
+            queue_filters, text="Refresh queue", command=self._review_center_reset_page,
+        ).pack(side="left")
+
+        queue_body = ttk.Frame(review_queue)
+        queue_body.pack(fill="both", expand=True)
+        queue_body.columnconfigure(0, weight=3)
+        queue_body.columnconfigure(1, weight=2)
+        queue_body.rowconfigure(0, weight=1)
+        queue_tree_frame = ttk.Frame(queue_body)
+        queue_tree_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        queue_tree_frame.columnconfigure(0, weight=1)
+        queue_tree_frame.rowconfigure(0, weight=1)
+        queue_columns = ("kind", "game", "file", "folder", "reason")
+        self._review_center_table = ttk.Treeview(
+            queue_tree_frame, columns=queue_columns, show="headings",
+            selectmode="extended", height=8,
+        )
+        for column, title, width in (
+            ("kind", "Review type", 145), ("game", "Game / serial", 190),
+            ("file", "Texture", 180), ("folder", "Folder", 130),
+            ("reason", "Review hint", 180),
+        ):
+            self._review_center_table.heading(column, text=title)
+            self._review_center_table.column(
+                column, width=width, minwidth=75, stretch=column in ("game", "reason"),
+            )
+        queue_scroll = ttk.Scrollbar(
+            queue_tree_frame, orient="vertical",
+            command=self._review_center_table.yview,
+        )
+        self._review_center_table.configure(yscrollcommand=queue_scroll.set)
+        self._review_center_table.grid(row=0, column=0, sticky="nsew")
+        queue_scroll.grid(row=0, column=1, sticky="ns")
+
+        queue_details = ttk.Frame(queue_body)
+        queue_details.grid(row=0, column=1, sticky="nsew")
+        queue_details.columnconfigure(0, weight=1)
+        ttk.Label(
+            queue_details, text="Selected item",
+            font=("TkDefaultFont", 11, "bold"), style="Card.TLabel",
+        ).grid(row=0, column=0, sticky="w")
+        self._review_center_preview = tk.Canvas(
+            queue_details, height=135, highlightthickness=0, borderwidth=0,
+        )
+        self._review_center_preview.grid(row=1, column=0, sticky="ew", pady=(5, 5))
+        self._review_center_preview.bind(
+            "<Configure>",
+            lambda event: self._preview_canvas_resized(event, "review-center"),
+        )
+        self._review_center_preview_image = None
+        self._review_center_detail = tk.StringVar(
+            value="Select an item to inspect its evidence and local preview."
+        )
+        ttk.Label(
+            queue_details, textvariable=self._review_center_detail,
+            style="CardHint.TLabel", wraplength=360, justify="left",
+        ).grid(row=2, column=0, sticky="ew", pady=(0, 6))
+        queue_item_actions = ttk.Frame(queue_details)
+        queue_item_actions.grid(row=3, column=0, sticky="ew")
+        self._review_center_open_button = ttk.Button(
+            queue_item_actions, text="Open selected texture…",
+            command=self._review_center_open_selected,
+        )
+        self._review_center_open_button.pack(side="left")
+        self._review_center_decision_buttons = ttk.Frame(queue_details)
+        self._review_center_decision_buttons.grid(
+            row=4, column=0, sticky="ew", pady=(5, 0),
+        )
+        self._review_center_mark_suggestion_button = ttk.Button(
+            self._review_center_decision_buttons,
+            text="Mark text as suggestion",
+            command=lambda: self._review_center_apply_correction("description"),
+        )
+        self._review_center_mark_suggestion_button.pack(side="left", padx=(0, 4))
+        self._review_center_use_folder_source_button = ttk.Button(
+            self._review_center_decision_buttons,
+            text="Use folder source",
+            command=lambda: self._review_center_apply_correction("source"),
+        )
+        self._review_center_use_folder_source_button.pack(side="left", padx=4)
+        self._review_center_semantic_buttons = ttk.Frame(queue_details)
+        self._review_center_semantic_buttons.grid(
+            row=5, column=0, sticky="ew", pady=(4, 0),
+        )
+        self._review_center_confirm_button = ttk.Button(
+            self._review_center_semantic_buttons, text="Confirm selected suggestions",
+            command=lambda: self._review_center_apply_semantic_decision("confirm"),
+            state="disabled",
+        )
+        self._review_center_confirm_button.pack(side="left", padx=(8, 4))
+        self._review_center_reject_button = ttk.Button(
+            self._review_center_semantic_buttons, text="Reject selected suggestions",
+            command=lambda: self._review_center_apply_semantic_decision("reject"),
+            state="disabled",
+        )
+        self._review_center_reject_button.pack(side="left", padx=4)
+        self._review_center_mark_suggestion_button.configure(state="disabled")
+        self._review_center_use_folder_source_button.configure(state="disabled")
+        self._review_center_open_button.configure(state="disabled")
+
+        queue_footer = ttk.Frame(review_queue)
+        queue_footer.pack(fill="x", pady=(7, 0))
+        self._review_center_queue_status = tk.StringVar(
+            value="Choose a review type and select Refresh queue to load a page."
+        )
+        ttk.Label(
+            queue_footer, textvariable=self._review_center_queue_status,
+            style="Hint.TLabel",
+        ).pack(side="left", fill="x", expand=True)
+        self._review_center_page_size = tk.StringVar(value="50")
+        ttk.Label(queue_footer, text="Rows:").pack(side="left", padx=(8, 3))
+        self._review_center_page_size_picker = ttk.Combobox(
+            queue_footer, textvariable=self._review_center_page_size,
+            values=("25", "50", "100"), state="readonly", width=5,
+        )
+        self._review_center_page_size_picker.pack(side="left", padx=(0, 8))
+        self._review_center_previous_button = ttk.Button(
+            queue_footer, text="← Previous", command=self._review_center_previous_page,
+            state="disabled",
+        )
+        self._review_center_previous_button.pack(side="left", padx=(0, 4))
+        self._review_center_next_button = ttk.Button(
+            queue_footer, text="Next →", command=self._review_center_next_page,
+            state="disabled",
+        )
+        self._review_center_next_button.pack(side="left")
+        self._review_center_undo_button = ttk.Button(
+            queue_footer, text="Undo last catalog change",
+            command=self._review_center_undo,
+            state="disabled",
+        )
+        self._review_center_undo_button.pack(side="left", padx=(8, 0))
+        self._review_center_redo_button = ttk.Button(
+            queue_footer, text="Redo last catalog change",
+            command=self._review_center_redo,
+            state="disabled",
+        )
+        self._review_center_redo_button.pack(side="left", padx=(4, 0))
+        self._review_center_offset = 0
+        self._review_center_total = 0
+        self._review_center_rows: dict[str, dict[str, Any]] = {}
+        self._review_center_database: SQLiteCatalog | None = None
+        self._review_center_query_task: dict[str, Any] | None = None
+        self._review_center_count_task: dict[str, Any] | None = None
+        self._review_center_query_generation = 0
+        self._review_center_semantic_cursor_stack: list[tuple[str, str] | None] = [None]
+        self._review_center_semantic_next_cursor: tuple[str, str] | None = None
+        self._review_center_semantic_category_names: dict[str, str] = {}
+        self._review_center_filter_picker.bind(
+            "<<ComboboxSelected>>", self._review_center_filter_changed,
+        )
+        self._review_center_search_entry.bind(
+            "<Return>", self._review_center_reset_page,
+        )
+        self._review_center_page_size_picker.bind(
+            "<<ComboboxSelected>>", self._review_center_reset_page,
+        )
+        self._review_center_table.bind(
+            "<<TreeviewSelect>>", self._review_center_selection_changed,
+        )
+
+        review_workflows = ttk.Frame(self._review_center_frame)
+        review_workflows.pack(fill="x")
+        review_workflows.columnconfigure((0, 1, 2), weight=1, uniform="review-center")
+        self._review_center_scan_button = ttk.Button(
+            review_workflows, text="Scan a folder…", command=self.scan_folder,
+        )
+        self._review_center_scan_button.grid(row=0, column=0, sticky="ew", padx=3, pady=2)
         self._review_center_unconfirmed_button = ttk.Button(
-            recognition_card, text="Review unconfirmed classifications",
+            review_workflows, text="Review unconfirmed classifications",
             command=lambda: self.open_unclassified(review_missing=("confirmation",)),
         )
-        self._review_center_unconfirmed_button.pack(fill="x", pady=2)
+        self._review_center_unconfirmed_button.grid(
+            row=0, column=1, sticky="ew", padx=3, pady=2,
+        )
         self._review_center_documentation_button = ttk.Button(
-            recognition_card, text="Review documentation gaps",
+            review_workflows, text="Review documentation gaps",
             command=self.open_unclassified,
         )
-        self._review_center_documentation_button.pack(fill="x", pady=2)
-
-        corrections_card = ttk.Frame(
-            review_workflows, style="Card.TFrame", padding=16,
+        self._review_center_documentation_button.grid(
+            row=0, column=2, sticky="ew", padx=3, pady=2,
         )
-        corrections_card.grid(row=0, column=1, sticky="nsew", padx=4)
-        ttk.Label(
-            corrections_card, text="Descriptions, sources & folders",
-            font=("TkDefaultFont", 13, "bold"), style="Card.TLabel",
-        ).pack(anchor="w", pady=(0, 6))
-        ttk.Label(
-            corrections_card,
-            text=(
-                "Inspect generated-description matches and folder-based source proposals, "
-                "or review local folder category suggestions."
-            ),
-            style="CardHint.TLabel", wraplength=320, justify="left",
-        ).pack(anchor="w", pady=(0, 10))
         self._review_center_corrections_button = ttk.Button(
-            corrections_card, text="Review catalog corrections…",
+            review_workflows, text="Review catalog corrections…",
             command=self.open_catalog_corrections,
         )
-        self._review_center_corrections_button.pack(fill="x", pady=2)
+        self._review_center_corrections_button.grid(
+            row=1, column=0, sticky="ew", padx=3, pady=2,
+        )
         self._review_center_folder_categories_button = ttk.Button(
-            corrections_card, text="Review folder categories…",
+            review_workflows, text="Review folder categories…",
             command=self._review_semantic_folder_categories,
         )
-        self._review_center_folder_categories_button.pack(fill="x", pady=2)
-
-        advanced_card = ttk.Frame(
-            review_workflows, style="Card.TFrame", padding=16,
+        self._review_center_folder_categories_button.grid(
+            row=1, column=1, sticky="ew", padx=3, pady=2,
         )
-        advanced_card.grid(row=0, column=2, sticky="nsew", padx=(8, 0))
-        ttk.Label(
-            advanced_card, text="LOD & file conflicts",
-            font=("TkDefaultFont", 13, "bold"), style="Card.TLabel",
-        ).pack(anchor="w", pady=(0, 6))
-        ttk.Label(
-            advanced_card,
-            text=(
-                "Review possible repeated replacement targets within a game release. "
-                "These are candidates only; nothing is merged or confirmed. LOD comparison "
-                "and local file conflicts remain separate review workflows. The candidate "
-                "search may take time on large catalogs."
-            ),
-            style="CardHint.TLabel", wraplength=320, justify="left",
-        ).pack(anchor="w", pady=(0, 10))
         self._review_center_duplicate_targets_button = ttk.Button(
-            advanced_card, text="Review duplicate-target candidates…",
+            review_workflows, text="Review duplicate-target candidates…",
             command=self.open_duplicate_target_review,
         )
-        self._review_center_duplicate_targets_button.pack(fill="x", pady=2)
+        self._review_center_duplicate_targets_button.grid(
+            row=1, column=2, sticky="ew", padx=3, pady=2,
+        )
         self._review_center_lod_button = ttk.Button(
-            advanced_card, text="Select texture for LOD review",
+            review_workflows, text="Select texture for LOD review",
             command=self._review_center_open_lod,
         )
-        self._review_center_lod_button.pack(fill="x", pady=2)
+        self._review_center_lod_button.grid(
+            row=2, column=0, sticky="ew", padx=3, pady=2,
+        )
         self._review_center_conflict_button = ttk.Button(
-            advanced_card, text="Review local file conflicts…",
+            review_workflows, text="Review local file conflicts…",
             command=self._open_conflict_review_workspace,
         )
-        self._review_center_conflict_button.pack(fill="x", pady=2)
+        self._review_center_conflict_button.grid(
+            row=2, column=1, sticky="ew", padx=3, pady=2,
+        )
+        self._bind_responsive_toolbar(review_workflows, minimum_cell_width=230)
 
         self._apply_theme()
         self.workspace_title.set("Gallery")
@@ -6326,7 +6532,11 @@ class TextureDatabaseApp:
                 return
             self.refresh()
             load_page()
-            status.set(f"Confirmed {count} categories; existing classifications were preserved.")
+            status.set(
+                "Confirmed selected folder suggestions, including supported categories "
+                "and exact-release entity/role/context associations. Existing association "
+                "metadata and unrelated links were preserved."
+            )
 
         def next_page() -> None:
             nonlocal cursor
@@ -6984,51 +7194,751 @@ class TextureDatabaseApp:
     def _refresh_review_center_counts(self) -> None:
         database = self._active_sqlite_catalog()
         if database is None:
+            self._review_center_cancel_task("_review_center_count_task")
             for value in self._review_center_count_vars.values():
                 value.set("—")
             self.status.set("Review Center · open a SQLite catalog to see available counts")
             return
-        try:
-            fields = (
-                "name", "description", "category", "entity", "role",
-                "local_image", "confirmation",
-            )
-            _records, documentation_count = database.query_page(
-                review_missing=fields, limit=1,
-            )
-            _records, unconfirmed_count = database.query_page(
-                review_missing=("confirmation",), limit=1,
-            )
-            _records, correction_count = database.catalog_correction_page(
-                query="", correction_filter="all",
-                folder_rules=getattr(self, "_folder_classification_rules", ()),
-                limit=1, offset=0,
-            )
-        except (sqlite3.DatabaseError, ValueError) as error:
-            for value in self._review_center_count_vars.values():
-                value.set("Unavailable")
-            self.status.set(f"Review Center · counts unavailable: {error}")
-            return
-        if self._active_sqlite_catalog() is not database:
-            for value in self._review_center_count_vars.values():
-                value.set("Not calculated")
+        for value in self._review_center_count_vars.values():
+            value.set("Counting…")
+
+        def finished(result: Any, error: Exception | None) -> None:
+            if error is not None:
+                for value in self._review_center_count_vars.values():
+                    value.set("Unavailable")
+                self.status.set(f"Review Center · counts unavailable: {error}")
+                return
+            for key, value in result.items():
+                self._review_center_count_vars[key].set(f"{value:,}")
             self.status.set(
-                "Review Center · catalog changed; calculate counts again for the active catalog"
+                f"Review Center · {result['documentation']:,} documentation candidates · "
+                f"{result['corrections']:,} catalog correction candidates"
+            )
+
+        self._review_center_run_reader(
+            "review_center_counts", database,
+            self._review_center_fetch_counts, finished,
+        )
+
+    def _review_center_fetch_counts(self, reader: SQLiteCatalog) -> dict[str, int]:
+        fields = (
+            "name", "description", "category", "entity", "role",
+            "local_image", "confirmation",
+        )
+        _records, documentation_count = reader.query_page(
+            review_missing=fields, limit=1,
+        )
+        _records, unconfirmed_count = reader.query_page(
+            review_missing=("confirmation",), limit=1,
+        )
+        _records, correction_count = reader.catalog_correction_page(
+            query="", correction_filter="all",
+            folder_rules=getattr(self, "_folder_classification_rules", ()),
+            limit=1, offset=0,
+        )
+        return {
+            "documentation": documentation_count,
+            "unconfirmed": unconfirmed_count,
+            "corrections": correction_count,
+        }
+
+    @staticmethod
+    def _review_center_catalog_marker(database: SQLiteCatalog) -> tuple[int, int]:
+        return (
+            database.connection.total_changes,
+            database.connection.execute("PRAGMA data_version").fetchone()[0],
+        )
+
+    def _review_center_run_reader(
+        self, kind: str, database: SQLiteCatalog,
+        operation: Callable[[SQLiteCatalog], Any],
+        finished: Callable[[Any, Exception | None], None],
+    ) -> None:
+        attribute = (
+            "_review_center_count_task"
+            if kind == "review_center_counts" else "_review_center_query_task"
+        )
+        self._review_center_cancel_task(attribute)
+        try:
+            marker = self._review_center_catalog_marker(database)
+        except sqlite3.Error as error:
+            finished(None, error)
+            return
+        filename = str(database.filename)
+        if (
+            filename == ":memory:" or "mode=memory" in filename.casefold()
+            or filename.casefold().startswith("file::memory:")
+        ):
+            finished(None, ValueError(
+                "Scalable review queries require a file-backed SQLite catalog; "
+                "no query was run on the UI thread."
+            ))
+            return
+
+        results: queue.Queue[tuple[Any, Exception | None]] = queue.Queue(maxsize=1)
+        task: dict[str, Any] = {
+            "kind": kind, "filename": filename, "closed": False,
+            "connection": None, "thread": None, "results": results,
+        }
+        setattr(self, attribute, task)
+        background_tasks = getattr(self, "_sqlite_background_tasks", None)
+        if background_tasks is None:
+            background_tasks = self._sqlite_background_tasks = []
+        background_tasks.append(task)
+
+        def worker() -> None:
+            result: Any = None
+            error: Exception | None = None
+            try:
+                with SQLiteCatalog.open_reader(filename) as reader:
+                    task["connection"] = reader.connection
+                    reader.connection.set_progress_handler(
+                        lambda: int(bool(task["closed"])), 1000,
+                    )
+                    try:
+                        if not task["closed"]:
+                            result = operation(reader)
+                    finally:
+                        reader.connection.set_progress_handler(None, 0)
+            except Exception as caught:
+                error = caught
+            finally:
+                task["connection"] = None
+                try:
+                    background_tasks.remove(task)
+                except ValueError:
+                    pass
+            if not task["closed"]:
+                try:
+                    results.put_nowait((result, error))
+                except queue.Full:
+                    pass
+
+        thread = threading.Thread(
+            target=worker, name=kind.replace("_", "-"), daemon=True,
+        )
+        task["thread"] = thread
+        thread.start()
+
+        def poll() -> None:
+            if getattr(self, attribute, None) is not task or task["closed"]:
+                return
+            try:
+                result, error = results.get_nowait()
+            except queue.Empty:
+                _schedule_owned_callback(self.root, 40, poll)
+                return
+            setattr(self, attribute, None)
+            if self._active_sqlite_catalog() is not database:
+                finished(None, ValueError(
+                    "The active catalog changed while this query was running."
+                ))
+                return
+            try:
+                unchanged = self._review_center_catalog_marker(database) == marker
+            except sqlite3.Error:
+                unchanged = False
+            if not unchanged:
+                finished(None, ValueError(
+                    "The catalog changed during review; refresh to load current results."
+                ))
+                return
+            finished(result, error)
+
+        _schedule_owned_callback(self.root, 40, poll)
+
+    def _review_center_cancel_task(self, attribute: str) -> None:
+        task = getattr(self, attribute, None)
+        if task is None:
+            return
+        task["closed"] = True
+        connection = task.get("connection")
+        if connection is not None:
+            try:
+                connection.interrupt()
+            except sqlite3.Error:
+                pass
+        setattr(self, attribute, None)
+
+    @staticmethod
+    def _review_center_source_key(label: str) -> str:
+        return {
+            "Documentation gaps": "documentation",
+            "Unconfirmed classifications": "unconfirmed",
+            "Catalog corrections": "corrections",
+            "Folder category suggestions": "semantic",
+        }.get(label, "all")
+
+    def _review_center_fetch_source(
+        self, database: SQLiteCatalog, source: str, query: str,
+        limit: int, offset: int,
+    ) -> tuple[list[dict[str, Any]], int]:
+        if source == "corrections":
+            return database.catalog_correction_page(
+                query=query, correction_filter="all",
+                folder_rules=getattr(self, "_folder_classification_rules", ()),
+                limit=limit, offset=offset,
+            )
+        missing = (
+            ("name", "description", "category", "entity", "role", "local_image")
+            if source == "documentation" else ("confirmation",)
+        )
+        return database.query_page(
+            query=query, review_missing=missing, sort_column="game",
+            limit=limit, offset=offset,
+        )
+
+    def _review_center_page(
+        self, database: SQLiteCatalog, source: str, query: str,
+        limit: int, offset: int,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Build a bounded, source-ordered page over existing SQLite review models."""
+        sources = (
+            ("documentation", "Documentation gap"),
+            ("unconfirmed", "Unconfirmed classification"),
+            ("corrections", "Catalog correction"),
+        )
+        if source != "all":
+            rows, total = self._review_center_fetch_source(
+                database, source, query, limit, offset,
+            )
+            source_label = dict(sources)[source]
+            return [
+                dict(row, review_kind=source_label, review_source=source)
+                for row in rows
+            ], total
+
+        counts: dict[str, int] = {}
+        for key, _label in sources:
+            _one_row, counts[key] = self._review_center_fetch_source(
+                database, key, query, 1, 0,
+            )
+        total = sum(counts.values())
+        if offset >= total and offset:
+            return [], total
+        remaining_skip = offset
+        remaining_rows = limit
+        result: list[dict[str, Any]] = []
+        for key, label in sources:
+            source_count = counts[key]
+            if remaining_skip >= source_count:
+                remaining_skip -= source_count
+                continue
+            source_offset = remaining_skip
+            source_limit = min(remaining_rows, source_count - source_offset)
+            rows, _source_total = self._review_center_fetch_source(
+                database, key, query, source_limit, source_offset,
+            )
+            result.extend(
+                dict(row, review_kind=label, review_source=key) for row in rows
+            )
+            remaining_rows -= len(rows)
+            remaining_skip = 0
+            if remaining_rows <= 0:
+                break
+        return result, total
+
+    def _review_center_reset_page(self, _event: Any = None) -> None:
+        self._review_center_offset = 0
+        self._review_center_semantic_cursor_stack = [None]
+        self._review_center_semantic_next_cursor = None
+        self._review_center_load_page()
+
+    def _review_center_filter_changed(self, _event: Any = None) -> None:
+        source = self._review_center_source_key(self._review_center_filter.get())
+        self._review_center_choose_root_button.configure(
+            state="normal" if source == "semantic" else "disabled",
+        )
+        self._review_center_reset_page()
+
+    def _review_center_choose_semantic_root(self) -> None:
+        root = filedialog.askdirectory(title="Choose a scanned folder to review")
+        if root:
+            self._review_center_semantic_root.set(root)
+            self._review_center_filter.set("Folder category suggestions")
+            self._review_center_filter_changed()
+
+    def _review_center_load_page(self) -> None:
+        self._review_center_cancel_task("_review_center_query_task")
+        database = self._active_sqlite_catalog()
+        self._review_center_rows.clear()
+        self._review_center_table.delete(*self._review_center_table.get_children())
+        self._review_center_detail.set(
+            "Select an item to inspect its evidence and local preview."
+        )
+        self._review_center_mark_suggestion_button.configure(state="disabled")
+        self._review_center_use_folder_source_button.configure(state="disabled")
+        self._review_center_confirm_button.configure(state="disabled")
+        self._review_center_reject_button.configure(state="disabled")
+        self._review_center_open_button.configure(state="disabled")
+        self._cancel_thumbnail_requests("review-center")
+        self._review_center_preview_image = None
+        self._set_preview_canvas_text(
+            self._review_center_preview, "Select an item for a local preview."
+        )
+        self._review_center_previous_button.configure(state="disabled")
+        self._review_center_next_button.configure(state="disabled")
+        self._review_center_queue_status.set("Loading a paginated review page…")
+        if database is None:
+            self._review_center_database = None
+            self._review_center_total = 0
+            self._review_center_queue_status.set(
+                "Open a SQLite catalog to load review items."
+            )
+            self._review_center_previous_button.configure(state="disabled")
+            self._review_center_next_button.configure(state="disabled")
+            return
+        source = self._review_center_source_key(self._review_center_filter.get())
+        try:
+            page_size = int(self._review_center_page_size.get())
+        except ValueError as error:
+            self._review_center_queue_status.set(f"Review queue unavailable: {error}")
+            return
+        query = self._review_center_search.get().strip()
+        offset = self._review_center_offset
+
+        if source == "semantic":
+            root = self._review_center_semantic_root.get().strip()
+            if not root:
+                self._review_center_queue_status.set(
+                    "Choose a scanned folder to review its semantic suggestions."
+                )
+                return
+            cursor = self._review_center_semantic_cursor_stack[-1]
+            rules = tuple(getattr(self, "_semantic_folder_rules", ()))
+
+            def fetch_semantic(
+                reader: SQLiteCatalog,
+            ) -> tuple[list[dict[str, Any]], tuple[str, str] | None, dict[str, str]]:
+                suggestions, next_cursor = reader.semantic_folder_suggestions_page(
+                    root, cursor=cursor, limit=page_size, rules=rules,
+                )
+                category_names = {
+                    str(row["id"]): str(row["name"]) for row in reader.categories()
+                }
+                return suggestions, next_cursor, category_names
+
+            def display_semantic(
+                result: Any, error: Exception | None,
+            ) -> None:
+                if error is not None:
+                    self._review_center_queue_status.set(
+                        f"Folder suggestions unavailable: {error}"
+                    )
+                    return
+                if self._active_sqlite_catalog() is not database:
+                    self._review_center_queue_status.set(
+                        "The active catalog changed; refresh the review queue."
+                    )
+                    return
+                suggestions, next_cursor, category_names = result
+                self._review_center_display_semantic_page(
+                    database, suggestions, next_cursor, category_names, query,
+                )
+
+            self._review_center_run_reader(
+                "review_center_queue", database, fetch_semantic, display_semantic,
             )
             return
-        self._review_center_count_vars["documentation"].set(
-            f"{documentation_count:,}"
+
+        def fetch(reader: SQLiteCatalog) -> tuple[list[dict[str, Any]], int]:
+            return self._review_center_page(reader, source, query, page_size, offset)
+
+        def display(
+            result: Any, error: Exception | None,
+        ) -> None:
+            if error is not None:
+                self._review_center_queue_status.set(f"Review queue unavailable: {error}")
+                return
+            if self._active_sqlite_catalog() is not database:
+                self._review_center_queue_status.set(
+                    "The active catalog changed; refresh the review queue."
+                )
+                return
+            rows, total = result
+            self._review_center_display_page(database, rows, total, page_size)
+
+        self._review_center_run_reader(
+            "review_center_queue", database, fetch, display,
         )
-        self._review_center_count_vars["unconfirmed"].set(
-            f"{unconfirmed_count:,}"
+
+    def _review_center_display_page(
+        self, database: SQLiteCatalog, rows: list[dict[str, Any]],
+        total: int, page_size: int,
+    ) -> None:
+        self._review_center_database = database
+        self._review_center_total = total
+        if self._review_center_offset >= total and self._review_center_offset:
+            self._review_center_offset = ((total - 1) // page_size) * page_size if total else 0
+            return self._review_center_load_page()
+        for index, row in enumerate(rows):
+            texture_id = str(row.get("id") or "")
+            iid = f"{row['review_source']}:{texture_id}:{index}"
+            normalized = dict(row)
+            normalized["id"] = texture_id
+            self._review_center_rows[iid] = normalized
+            game_label = str(row.get("game") or "Unknown game")
+            serial = str(row.get("game_serial") or "")
+            if serial:
+                game_label = f"{game_label} · {serial}"
+            hint = ""
+            if row["review_source"] == "corrections":
+                if row.get("generated_description_match"):
+                    hint = "Generated description"
+                if row.get("suggested_source_kind"):
+                    hint = f"{hint}; " if hint else ""
+                    hint += f"Source → {row['suggested_source_kind']}"
+                hint = hint or "Review correction"
+            elif row["review_source"] == "unconfirmed":
+                hint = "Confirm suggested classification"
+            else:
+                hint = "One or more documentation fields are missing"
+            self._review_center_table.insert(
+                "", "end", iid=iid,
+                values=(
+                    row["review_kind"], game_label,
+                    row.get("file_name") or row.get("pcsx2_filename") or "",
+                    row.get("folder") or "(root)", hint,
+                ),
+            )
+        start = self._review_center_offset + 1 if total else 0
+        end = self._review_center_offset + len(rows)
+        self._review_center_queue_status.set(
+            f"{total:,} review items · showing {start:,}–{end:,}"
+            if total else "No review items match this filter."
         )
-        self._review_center_count_vars["corrections"].set(
-            f"{correction_count:,}"
+        self._review_center_previous_button.configure(
+            state="normal" if self._review_center_offset else "disabled",
         )
-        self.status.set(
-            f"Review Center · {documentation_count:,} documentation candidates · "
-            f"{correction_count:,} catalog correction candidates"
+        self._review_center_next_button.configure(
+            state=(
+                "normal" if self._review_center_offset + len(rows) < total
+                else "disabled"
+            ),
         )
+        self._review_center_refresh_history_buttons()
+
+    def _review_center_refresh_history_buttons(self) -> None:
+        if not hasattr(self, "_review_center_undo_button"):
+            return
+        self._review_center_undo_button.configure(
+            state="normal" if getattr(self, "_sqlite_undo_history", ()) else "disabled",
+        )
+        self._review_center_redo_button.configure(
+            state="normal" if getattr(self, "_sqlite_redo_history", ()) else "disabled",
+        )
+
+    def _review_center_display_semantic_page(
+        self, database: SQLiteCatalog, suggestions: list[dict[str, Any]],
+        next_cursor: tuple[str, str] | None, category_names: dict[str, str],
+        query: str,
+    ) -> None:
+        self._review_center_database = database
+        self._review_center_total = 0
+        self._review_center_semantic_next_cursor = next_cursor
+        self._review_center_semantic_category_names = category_names
+        needle = query.casefold()
+        visible: list[dict[str, Any]] = []
+        for suggestion in suggestions:
+            category_label = category_names.get(
+                str(suggestion.get("category_id")), str(suggestion.get("category_id")),
+            )
+            search_text = " ".join(str(suggestion.get(key, "")) for key in (
+                "file_name", "relative_folder", "evidence", "entity_name",
+                "entity_type", "usage_context", "role",
+            ))
+            search_text += " " + category_label
+            if needle and needle not in search_text.casefold():
+                continue
+            visible.append({
+                **suggestion,
+                "id": str(suggestion["texture_id"]),
+                "review_source": "semantic",
+                "review_kind": "Folder category suggestion",
+                "category_label": category_label,
+            })
+        for index, row in enumerate(visible):
+            iid = f"semantic:{row['version_id']}:{row['category_id']}:{index}"
+            self._review_center_rows[iid] = row
+            self._review_center_table.insert(
+                "", "end", iid=iid,
+                values=(
+                    row["review_kind"], row.get("disc_serial") or "Release suggestion",
+                    row.get("file_name") or "", row.get("relative_folder") or ".",
+                    f"{row['category_label']} · {row.get('confidence', 'hint')}",
+                ),
+            )
+        page_number = len(self._review_center_semantic_cursor_stack)
+        query_note = (
+            f" · {len(visible):,} match this page; search applies as you page"
+            if needle else ""
+        )
+        self._review_center_queue_status.set(
+            f"Folder suggestions · page {page_number} · {len(visible):,} shown"
+            f"{query_note}"
+            if visible else (
+                f"No folder suggestions match on page {page_number}; "
+                "continue to another page or change the filter."
+            )
+        )
+        self._review_center_previous_button.configure(
+            state="normal" if page_number > 1 else "disabled",
+        )
+        self._review_center_next_button.configure(
+            state="normal" if next_cursor else "disabled",
+        )
+        self._review_center_refresh_history_buttons()
+
+    def _review_center_previous_page(self) -> None:
+        if self._review_center_source_key(self._review_center_filter.get()) == "semantic":
+            if len(self._review_center_semantic_cursor_stack) > 1:
+                self._review_center_semantic_cursor_stack.pop()
+                self._review_center_load_page()
+            return
+        self._review_center_offset = max(
+            0, self._review_center_offset - int(self._review_center_page_size.get()),
+        )
+        self._review_center_load_page()
+
+    def _review_center_next_page(self) -> None:
+        if self._review_center_source_key(self._review_center_filter.get()) == "semantic":
+            if self._review_center_semantic_next_cursor is not None:
+                self._review_center_semantic_cursor_stack.append(
+                    self._review_center_semantic_next_cursor,
+                )
+                self._review_center_load_page()
+            return
+        self._review_center_offset += int(self._review_center_page_size.get())
+        self._review_center_load_page()
+
+    def _review_center_selected_row(self) -> dict[str, Any] | None:
+        selection = self._review_center_table.selection()
+        if not selection:
+            return None
+        return self._review_center_rows.get(selection[0])
+
+    def _review_center_selected_rows(self) -> list[dict[str, Any]]:
+        return [
+            self._review_center_rows[item]
+            for item in self._review_center_table.selection()
+            if item in self._review_center_rows
+        ]
+
+    def _review_center_selection_changed(self, _event: Any = None) -> None:
+        selected_rows = self._review_center_selected_rows()
+        row = self._review_center_selected_row()
+        semantic_batch = (
+            bool(selected_rows)
+            and all(item["review_source"] == "semantic" for item in selected_rows)
+        )
+        self._review_center_confirm_button.configure(
+            state="normal" if semantic_batch else "disabled",
+        )
+        self._review_center_reject_button.configure(
+            state="normal" if semantic_batch else "disabled",
+        )
+        self._review_center_mark_suggestion_button.configure(state="disabled")
+        self._review_center_use_folder_source_button.configure(state="disabled")
+        self._cancel_thumbnail_requests("review-center")
+        self._review_center_preview_image = None
+        if row is None:
+            self._set_preview_canvas_text(
+                self._review_center_preview, "Select an item for a local preview.",
+            )
+            return
+        database = self._active_sqlite_catalog()
+        if database is None:
+            return
+        self._review_center_open_button.configure(state="normal")
+        detail = (
+            f"{row['review_kind']} · {row.get('game', 'Unknown game')} "
+            f"({row.get('game_serial') or row.get('disc_serial') or 'no serial'})\n"
+            f"{row.get('file_name') or row.get('pcsx2_filename') or 'Unknown texture'}\n"
+            f"Folder: {row.get('folder') or '(root)'}\n"
+            f"Description: {row.get('description') or '(none)'}"
+        )
+        if row["review_source"] == "semantic":
+            detail += (
+                f"\nSuggested category: {row.get('category_label') or row.get('category_id')}"
+                f"\nConfidence: {row.get('confidence') or '—'}"
+                f"\nEvidence: {row.get('evidence') or '—'}"
+            )
+            for label, key in (
+                ("Entity", "entity_name"), ("Role", "role"),
+                ("Usage", "usage_context"),
+            ):
+                if row.get(key):
+                    detail += f"\nSuggested {label.lower()}: {row[key]}"
+        elif row["review_source"] == "corrections":
+            detail += (
+                f"\nSuggested source: {row.get('suggested_source_kind') or '—'}"
+                f"\nGenerated description match: "
+                f"{'yes' if row.get('generated_description_match') else 'no'}"
+            )
+            self._review_center_mark_suggestion_button.configure(
+                state=(
+                    "normal" if len(selected_rows) == 1
+                    and row.get("generated_description_match") else "disabled"
+                ),
+            )
+            self._review_center_use_folder_source_button.configure(
+                state=(
+                    "normal" if len(selected_rows) == 1
+                    and row.get("suggested_source_kind")
+                    and row.get("suggested_source_kind") != row.get("source_kind")
+                    else "disabled"
+                ),
+            )
+        self._review_center_detail.set(detail)
+        record = row
+        if row["review_source"] == "corrections":
+            try:
+                record = database.get_texture(row["id"]) or row
+            except sqlite3.DatabaseError:
+                record = row
+        path = record.get("path") or record.get("local_path")
+        if path:
+            self._thumbnail_generations["review-center"] = (
+                self._thumbnail_generations.get("review-center", 0) + 1
+            )
+            self._thumbnail_pending.setdefault("review-center", set())
+            self._queue_local_preview(
+                "review-center", row["id"], Path(path), 240,
+            )
+        else:
+            self._set_preview_canvas_text(
+                self._review_center_preview, "No local image is available for preview.",
+            )
+
+    def _review_center_apply_semantic_decision(self, decision: str) -> None:
+        if decision not in ("confirm", "reject"):
+            return
+        suggestions = self._review_center_selected_rows()
+        database = self._active_sqlite_catalog()
+        if (
+            database is None or database is not self._review_center_database
+            or not suggestions
+            or any(item["review_source"] != "semantic" for item in suggestions)
+        ):
+            return
+        verb = "confirm" if decision == "confirm" else "reject"
+        if not messagebox.askyesno(
+            f"{verb.title()} folder suggestions",
+            f"{verb.title()} {len(suggestions):,} selected folder suggestion(s)? "
+            "This decision is saved in the catalog and can be undone.",
+            parent=self.root,
+        ):
+            return
+        token = database.create_catalog_undo_capture()
+        try:
+            changed = (
+                database.accept_semantic_folder_suggestions(suggestions)
+                if decision == "confirm"
+                else database.reject_semantic_folder_suggestions(suggestions)
+            )
+        except (ValueError, sqlite3.DatabaseError) as error:
+            database.discard_catalog_undo_capture(token)
+            messagebox.showerror(
+                "Folder review decision failed", str(error), parent=self.root,
+            )
+            self._review_center_load_page()
+            return
+        if not changed:
+            database.discard_catalog_undo_capture(token)
+            self._review_center_queue_status.set(
+                "No new decision was recorded; refresh the folder suggestions."
+            )
+            return
+        self._push_sqlite_catalog_capture(
+            f"{verb.title()} folder category suggestions", token,
+        )
+        self.refresh()
+        self._review_center_semantic_cursor_stack = [None]
+        self._review_center_semantic_next_cursor = None
+        self._review_center_load_page()
+        if decision == "confirm":
+            status = (
+                f"Confirmed {len(suggestions):,} selected folder suggestion(s), "
+                "including supported categories and exact-release entity/role/context "
+                "associations. Association metadata and unrelated links were preserved."
+            )
+        else:
+            status = (
+                f"Rejected {len(suggestions):,} selected folder suggestion(s); "
+                "the evidence-specific decisions are saved."
+            )
+        self._review_center_queue_status.set(
+            status + " Use Undo or Redo to reverse or restore this decision."
+        )
+
+    def _review_center_open_selected(self) -> None:
+        row = self._review_center_selected_row()
+        if row is not None:
+            self.open_texture_by_id(row["id"])
+
+    def _review_center_undo(self) -> None:
+        if not getattr(self, "_sqlite_undo_history", ()):
+            return
+        self.undo_catalog_change()
+        self._review_center_reset_page()
+
+    def _review_center_redo(self) -> None:
+        if not getattr(self, "_sqlite_redo_history", ()):
+            return
+        self.redo_catalog_change()
+        self._review_center_reset_page()
+
+    def _review_center_apply_correction(self, action: str) -> None:
+        row = self._review_center_selected_row()
+        database = self._active_sqlite_catalog()
+        if (
+            row is None or database is None or row["review_source"] != "corrections"
+            or action not in ("description", "source")
+        ):
+            return
+        if action == "description":
+            if not row.get("generated_description_match"):
+                return
+            decision = {
+                "texture_id": row["id"], "mark_generated_description": True,
+            }
+            label = "mark generated text as a suggestion"
+        else:
+            source_kind = row.get("suggested_source_kind")
+            if not source_kind or source_kind == row.get("source_kind"):
+                return
+            decision = {
+                "texture_id": row["id"], "source_kind": source_kind,
+                "expected_source_kind": row.get("source_kind") or "",
+            }
+            label = f"apply the {source_kind} source suggestion"
+        if not messagebox.askyesno(
+            "Confirm review decision",
+            f"Do you want to {label} for this texture? This change can be undone.",
+            parent=self.root,
+        ):
+            return
+        token = database.create_catalog_undo_capture()
+        try:
+            changed = database.apply_catalog_corrections([decision])
+        except (ValueError, sqlite3.DatabaseError) as error:
+            database.discard_catalog_undo_capture(token)
+            messagebox.showerror(
+                "Review decision not applied", str(error), parent=self.root,
+            )
+            self._review_center_load_page()
+            return
+        if changed:
+            self._push_sqlite_catalog_capture(
+                "Review catalog correction", token,
+            )
+            self.refresh()
+            self._review_center_load_page()
+            self._review_center_queue_status.set(
+                f"Applied review decision. Use Edit → Undo to revert."
+            )
+        else:
+            database.discard_catalog_undo_capture(token)
 
     def _open_review_center(self) -> None:
         self._workspace_overview.pack_forget()
@@ -7067,6 +7977,27 @@ class TextureDatabaseApp:
             )
             return
         self.open_lod_review(selected[0])
+
+    def _apply_duplicate_target_merge(
+        self, database: SQLiteCatalog, keeper_id: str,
+        source_ids: list[str], conflict_choices: dict[str, str],
+    ) -> dict[str, int | str]:
+        if self._active_sqlite_catalog() is not database:
+            raise ValueError("The active catalog changed; reopen duplicate-target review.")
+        token = database.create_catalog_undo_capture()
+        try:
+            summary = database.consolidate_duplicate_target_records(
+                keeper_id, source_ids, conflict_choices=conflict_choices,
+            )
+        except BaseException:
+            database.discard_catalog_undo_capture(token)
+            raise
+        self._push_sqlite_catalog_capture(
+            "Consolidate duplicate replacement targets", token,
+        )
+        self._review_center_refresh_history_buttons()
+        self.refresh()
+        return summary
 
     def open_duplicate_target_review(self) -> None:
         database = self._active_sqlite_catalog()
@@ -7120,7 +8051,8 @@ class TextureDatabaseApp:
             dialog, text=(
                 "Candidates share a replacement identifier and filename within one release. "
                 "Searching can take time on large catalogs. Review records manually; this view "
-                "does not merge, edit, or confirm them."
+                "never merges automatically. Explicitly select a survivor and resolve every "
+                "metadata conflict before consolidating records."
             ),
             wraplength=1060, justify="left", padding=(12, 10),
         ).grid(row=0, column=0, sticky="ew")
@@ -7180,7 +8112,7 @@ class TextureDatabaseApp:
         member_frame.rowconfigure(0, weight=1)
         member_columns = ("id", "filename", "identifier", "description", "versions", "entities")
         member_table = ttk.Treeview(
-            member_frame, columns=member_columns, show="headings", selectmode="browse",
+            member_frame, columns=member_columns, show="headings", selectmode="extended",
         )
         for column, label, width in (
             ("id", "Texture ID", 180),
@@ -7393,6 +8325,226 @@ class TextureDatabaseApp:
             dialog.destroy()
             self.open_texture_by_id(texture_id)
 
+        def merge_selected_records() -> None:
+            selected_ids = list(member_table.selection())
+            if len(selected_ids) < 2:
+                messagebox.showinfo(
+                    "Select duplicate records",
+                    "Select at least two records from the current candidate group.",
+                    parent=dialog,
+                )
+                return
+            if self._active_sqlite_catalog() is not database:
+                status_var.set("Catalog changed; close this review and reopen it.")
+                return
+            labels_by_id = {}
+            for texture_id in selected_ids:
+                values = member_table.item(texture_id, "values")
+                filename_value = values[1] if len(values) > 1 else ""
+                labels_by_id[texture_id] = (
+                    f"{texture_id} · {filename_value or 'unnamed target'}"
+                )
+
+            merge_dialog = tk.Toplevel(dialog)
+            merge_dialog.title("Consolidate duplicate-target records")
+            merge_dialog.transient(dialog)
+            merge_dialog.geometry("780x560")
+            merge_dialog.minsize(620, 420)
+            merge_dialog.columnconfigure(0, weight=1)
+            merge_dialog.rowconfigure(2, weight=1)
+            ttk.Label(
+                merge_dialog,
+                text=(
+                    "Choose the surviving record. For every conflicting non-empty "
+                    "metadata value, explicitly choose which selected record supplies "
+                    "the value. Local files are never moved or deleted."
+                ),
+                wraplength=740, justify="left", padding=12,
+            ).grid(row=0, column=0, sticky="ew")
+            keeper_var = tk.StringVar()
+            keeper_picker = ttk.Combobox(
+                merge_dialog, textvariable=keeper_var,
+                values=[labels_by_id[item] for item in selected_ids],
+                state="readonly",
+            )
+            keeper_picker.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 8))
+            conflicts_canvas = tk.Canvas(merge_dialog, highlightthickness=0)
+            conflicts_scroll = ttk.Scrollbar(
+                merge_dialog, orient="vertical", command=conflicts_canvas.yview,
+            )
+            conflicts_canvas.configure(yscrollcommand=conflicts_scroll.set)
+            conflicts_canvas.grid(row=2, column=0, sticky="nsew", padx=(12, 0))
+            conflicts_scroll.grid(row=2, column=1, sticky="ns", padx=(0, 12))
+            conflict_rows = ttk.Frame(conflicts_canvas)
+            conflict_window = conflicts_canvas.create_window(
+                (0, 0), window=conflict_rows, anchor="nw",
+            )
+            conflict_rows.bind(
+                "<Configure>",
+                lambda _event: conflicts_canvas.configure(
+                    scrollregion=conflicts_canvas.bbox("all"),
+                ),
+            )
+            conflicts_canvas.bind(
+                "<Configure>",
+                lambda event: conflicts_canvas.itemconfigure(
+                    conflict_window, width=event.width,
+                ),
+            )
+            merge_status = tk.StringVar(value="Choose a survivor to inspect conflicts.")
+            ttk.Label(
+                merge_dialog, textvariable=merge_status, wraplength=740,
+                justify="left", padding=(12, 6),
+            ).grid(row=3, column=0, sticky="ew")
+            conflict_vars: dict[str, tuple[tk.StringVar, dict[str, str]]] = {}
+
+            def update_merge_state(*_args: Any) -> None:
+                keeper_id = next(
+                    (key for key, label in labels_by_id.items()
+                     if label == keeper_var.get()),
+                    None,
+                )
+                ready = keeper_id is not None and all(
+                    variable.get() in options
+                    for variable, options in conflict_vars.values()
+                )
+                merge_button.configure(state="normal" if ready else "disabled")
+
+            def load_conflicts(_event: Any = None) -> None:
+                for child in conflict_rows.winfo_children():
+                    child.destroy()
+                conflict_vars.clear()
+                keeper_id = next(
+                    (key for key, label in labels_by_id.items()
+                     if label == keeper_var.get()),
+                    None,
+                )
+                if keeper_id is None:
+                    merge_status.set("Choose a survivor to inspect conflicts.")
+                    update_merge_state()
+                    return
+                source_ids = [item for item in selected_ids if item != keeper_id]
+                if self._active_sqlite_catalog() is not database:
+                    merge_status.set("The active catalog changed; close this review.")
+                    return
+                try:
+                    conflicts = database.duplicate_target_merge_conflicts(
+                        keeper_id, source_ids,
+                    )
+                except (ValueError, sqlite3.DatabaseError) as error:
+                    merge_status.set(f"Could not inspect metadata conflicts: {error}")
+                    return
+                if not conflicts:
+                    ttk.Label(
+                        conflict_rows,
+                        text=(
+                            "No conflicting non-empty metadata values were found. "
+                            "The selected records' versions, associations, tags and "
+                            "compatible metadata will be consolidated."
+                        ),
+                        wraplength=700, justify="left",
+                    ).grid(row=0, column=0, sticky="ew", pady=8)
+                    merge_status.set(
+                        f"{len(source_ids)} source record(s) will be merged into the selected survivor."
+                    )
+                else:
+                    conflict_rows.columnconfigure(0, weight=1)
+                    for index, (field, candidates) in enumerate(sorted(conflicts.items())):
+                        ttk.Label(
+                            conflict_rows, text=f"{field} · Keep value from:",
+                            wraplength=680, justify="left",
+                        ).grid(row=index, column=0, sticky="w", pady=(6, 2))
+                        option_map: dict[str, str] = {}
+                        for candidate in candidates:
+                            candidate_id = str(candidate["texture_id"])
+                            try:
+                                value_label = json.dumps(
+                                    candidate.get("value"), ensure_ascii=False,
+                                    sort_keys=True, default=str,
+                                )
+                            except (TypeError, ValueError):
+                                value_label = str(candidate.get("value"))
+                            option = f"{labels_by_id.get(candidate_id, candidate_id)} — {value_label}"
+                            option_map[option] = candidate_id
+                        variable = tk.StringVar()
+                        picker = ttk.Combobox(
+                            conflict_rows, textvariable=variable,
+                            values=list(option_map), state="readonly",
+                        )
+                        picker.grid(row=index, column=1, sticky="ew", padx=(8, 0), pady=2)
+                        conflict_rows.columnconfigure(1, weight=1)
+                        picker.bind("<<ComboboxSelected>>", update_merge_state)
+                        conflict_vars[field] = (variable, option_map)
+                    merge_status.set(
+                        f"{len(conflicts)} conflict field(s) require an explicit value choice."
+                    )
+                update_merge_state()
+
+            keeper_picker.bind("<<ComboboxSelected>>", load_conflicts)
+
+            def apply_merge() -> None:
+                keeper_id = next(
+                    (key for key, label in labels_by_id.items()
+                     if label == keeper_var.get()),
+                    None,
+                )
+                if keeper_id is None:
+                    return
+                source_ids = [item for item in selected_ids if item != keeper_id]
+                choices = {
+                    field: options[variable.get()]
+                    for field, (variable, options) in conflict_vars.items()
+                    if variable.get() in options
+                }
+                if len(choices) != len(conflict_vars):
+                    return
+                if not messagebox.askyesno(
+                    "Confirm duplicate-target consolidation",
+                    f"Merge {len(source_ids)} selected record(s) into "
+                    f"{labels_by_id[keeper_id]}? This removes source catalog records, "
+                    "but the complete database change can be undone.",
+                    parent=merge_dialog,
+                ):
+                    return
+                if self._active_sqlite_catalog() is not database:
+                    merge_status.set("The active catalog changed; no merge was applied.")
+                    return
+                try:
+                    result = self._apply_duplicate_target_merge(
+                        database, keeper_id, source_ids, choices,
+                    )
+                except (ValueError, sqlite3.DatabaseError) as error:
+                    messagebox.showerror(
+                        "Duplicate-target merge failed", str(error), parent=merge_dialog,
+                    )
+                    return
+                merge_dialog.destroy()
+                query_marker["value"] = (
+                    database.connection.total_changes,
+                    database.connection.execute("PRAGMA data_version").fetchone()[0],
+                )
+                member_offset["value"] = 0
+                load_group_page()
+                status_var.set(
+                    f"Merged {result['merged_records']} record(s) into {keeper_id}; "
+                    f"moved {result['moved_versions']} local version(s), preserved "
+                    f"{result['preserved_revisions']} revision(s). Use Undo to revert."
+                )
+
+            merge_buttons = ttk.Frame(merge_dialog, padding=12)
+            merge_buttons.grid(row=4, column=0, sticky="ew")
+            merge_button = ttk.Button(
+                merge_buttons, text="Consolidate selected records",
+                command=apply_merge, state="disabled",
+            )
+            merge_button.pack(side="left")
+            ttk.Button(
+                merge_buttons, text="Cancel", command=merge_dialog.destroy,
+            ).pack(side="right")
+            merge_dialog.bind("<Escape>", lambda _event: merge_dialog.destroy())
+            merge_dialog.protocol("WM_DELETE_WINDOW", merge_dialog.destroy)
+            merge_dialog.grab_set()
+
         def poll_queries() -> None:
             if not query_alive.is_set() or not dialog.winfo_exists():
                 return
@@ -7445,6 +8597,9 @@ class TextureDatabaseApp:
         ttk.Button(
             buttons, text="Open selected texture…", command=open_selected_texture,
         ).pack(side="left")
+        ttk.Button(
+            buttons, text="Merge selected records…", command=merge_selected_records,
+        ).pack(side="left", padx=(8, 0))
         ttk.Button(buttons, text="Close", command=dialog.destroy).pack(side="right")
         dialog.bind("<Escape>", lambda _event: dialog.destroy())
         dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
