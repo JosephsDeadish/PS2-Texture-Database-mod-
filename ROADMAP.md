@@ -96,6 +96,14 @@ separately.
   sparse variable alpha remains usable evidence. LOD scoring uses alpha only
   when informative and retains the separate resize/mipmap warnings.
   `python -m unittest -v test_image_fingerprints` passed 25 tests.
+- Encyclopedia collection browsing now exposes **Review versions…** and
+  **Compare LODs…** for the selected linked texture. These actions reuse the
+  existing per-version classification review and review-only LOD comparison,
+  so users can inspect local originals/replacements and likely variants
+  without first locating the same texture in another workspace. The toolbar
+  reflows at narrower widths. A rendered Linux/Xvfb regression verifies both
+  actions target the selected collection record; native Windows and real-catalog
+  review remain pending.
 - Integrated recognition work now records per-local-version role and workflow
   state, with explicit confirmation in version review and conservative folder
   suggestions. Reverse search ignores uniform-alpha evidence and uses the
@@ -575,11 +583,14 @@ separately.
   batch-edit persistence, and screenshots at 1280×720 and 1920×1080 in light
   and dark themes. The populated journey also passes on native Windows;
   Windows screenshot review and 100%, 125%, and 150% display scaling remain
-  unvalidated. Encyclopedia search can now switch to a lazy, expandable entity
+  unvalidated. Encyclopedia search can switch to a lazy, expandable entity
   hierarchy: SQLite child counts and bounded pages follow only relationships
   marked hierarchical, while preserving search and game/release/category scope.
-  The hierarchy starts from the current entity-search results; a complete
-  game/release/category tree and in-place evidence/review panels remain open.
+  Selecting a linked texture now opens its local-version classification review
+  or LOD comparison directly from the collection toolbar. The hierarchy still
+  starts from entity-search results rather than a complete game/release/category
+  tree; inline folder/image evidence panels, real-catalog review, and native
+  Windows layout acceptance remain open.
 - UI layout, light/dark themes, and saved preferences are implemented.
   Populated screens were reviewed at 1280×720 and 1920×1080 using Linux/Xvfb.
   Navigation, selection, bulk-edit, and inspector-gesture guidance was added.
