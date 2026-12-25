@@ -540,6 +540,100 @@ class TextureCoverageTests(unittest.TestCase):
                              ["target-with-associations"], filters)
             self.assertIn("Temple", rows[0]["usage_associations"])
 
+    def test_accept_folder_hints_creates_release_entities_and_preserves_contexts(self):
+        first_path = self.local_file(
+            "Sly3/Characters/Sly/Head/Hair/face.png", b"local texture",
+        )
+        second_path = self.local_file(
+            "Sly3/Characters/Sly/Head/body.png", b"another release texture",
+        )
+        first = self.record(
+            "sly-release-one", serial="SCUS-97464", game="Sly 3",
+            path=first_path, filename="face.png",
+        )
+        second = self.record(
+            "sly-release-two", serial="SCUS-97464", game="Sly 3",
+            path=second_path, filename="body.png",
+        )
+        second["revision"] = "2.00"
+        self.catalog.import_records([first, second])
+
+        root = self.root / "Sly3"
+        page, cursor = self.catalog.semantic_folder_suggestions_page(root)
+        self.assertIsNone(cursor)
+        candidates = {
+            item["texture_id"]: item for item in page
+            if item["category_id"] == "builtin:characters"
+            and item.get("entity_name") == "Sly"
+        }
+        self.assertEqual(set(candidates), {"sly-release-one", "sly-release-two"})
+        first_suggestion = candidates["sly-release-one"]
+        self.assertEqual(first_suggestion["role"], "Head")
+        self.assertEqual(first_suggestion["usage_context"], "head; hair")
+        matching, _ = self.catalog.semantic_folder_suggestions_page(
+            root, query=" hair ",
+        )
+        self.assertEqual([item["texture_id"] for item in matching], ["sly-release-one"])
+        self.assertEqual(
+            self.catalog.semantic_folder_suggestion_count(root), len(page),
+        )
+        self.assertEqual(
+            self.catalog.semantic_folder_suggestion_count(root, query="hair"), 1,
+        )
+
+        first_entity_id = self.catalog.create_entity(
+            "Sly", "Character", game_id=first_suggestion["game_id"],
+            confirmation_status="suggested",
+        )
+        association_id = self.catalog.associate_texture(
+            "sly-release-one", first_entity_id, role="Head",
+            usage_context="head", confirmation_status="suggested",
+            metadata={"review_note": "Keep this association note."},
+        )
+        self.assertEqual(
+            self.catalog.accept_semantic_folder_suggestions(list(candidates.values())), 2,
+        )
+
+        associations = self.catalog.texture_entities("sly-release-one")
+        self.assertEqual(
+            {(row["role"], row["usage_context"]) for row in associations},
+            {("Head", "head"), ("Head", "hair")},
+        )
+        preserved = self.catalog.connection.execute(
+            """SELECT confirmation_status,metadata_json
+               FROM texture_entity_associations WHERE id=?""",
+            (association_id,),
+        ).fetchone()
+        self.assertEqual(preserved["confirmation_status"], "confirmed")
+        self.assertEqual(json.loads(preserved["metadata_json"]), {
+            "review_note": "Keep this association note.",
+        })
+        entities = list(self.catalog.connection.execute(
+            """SELECT e.id,e.confirmation_status,eg.game_id
+               FROM entities e
+               JOIN entity_types et ON et.id=e.entity_type_id
+               JOIN entity_games eg ON eg.entity_id=e.id
+               WHERE e.name='Sly' COLLATE NOCASE AND et.name='Character' COLLATE NOCASE
+               ORDER BY eg.game_id"""
+        ))
+        self.assertEqual(len(entities), 2)
+        self.assertEqual(
+            {row["game_id"] for row in entities},
+            {candidates["sly-release-one"]["game_id"],
+             candidates["sly-release-two"]["game_id"]},
+        )
+        self.assertEqual({row["confirmation_status"] for row in entities}, {"confirmed"})
+        self.assertEqual(
+            self.catalog.connection.execute(
+                "SELECT COUNT(*) FROM entity_categories WHERE entity_id=?",
+                (first_entity_id,),
+            ).fetchone()[0],
+            1,
+        )
+        self.assertEqual(
+            self.catalog.accept_semantic_folder_suggestions([first_suggestion]), 0,
+        )
+
     def test_folder_filename_suggestion_is_not_documentation(self):
         self.catalog.import_records([
             self.record(

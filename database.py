@@ -4792,15 +4792,19 @@ class SQLiteCatalog:
 
     def semantic_folder_suggestions_page(
         self, root: str | Path, *, cursor: tuple[str, str] | None = None,
-        limit: int = 100, rules: Iterable[dict[str, str]] = (),
+        limit: int = 100, rules: Iterable[dict[str, str]] = (), query: str = "",
     ) -> tuple[list[dict[str, str]], tuple[str, str] | None]:
         """Review at most one page of local versions under a root.
 
         The cursor is local-only; evidence contains only the matched component.
-        A page may be empty even when more versions remain to review.
+        Search is applied within each bounded version page, so a page can be
+        empty even when matching suggestions remain later in the catalog.
         """
         if not 1 <= limit <= 200:
             raise ValueError("Folder review pages must contain 1–200 versions.")
+        if not isinstance(query, str) or len(query) > 256:
+            raise ValueError("Folder suggestion search must be at most 256 characters.")
+        needle = query.strip().casefold()
         root_path = posixpath.normpath(
             str(Path(root).expanduser().resolve()).replace("\\", "/")
         )
@@ -4858,51 +4862,230 @@ class SQLiteCatalog:
                     "game_id": row["game_id"],
                     **({
                         key: suggestion[key]
-                        for key in ("entity_name", "entity_type", "usage_context")
+                        for key in ("entity_name", "entity_type", "usage_context", "role")
                         if key in suggestion
                     }),
                 })
+        if needle and suggestions:
+            category_names = {
+                row["id"]: row["name"] for row in self.connection.execute(
+                    "SELECT id,name FROM categories"
+                )
+            }
+            suggestions = [
+                suggestion for suggestion in suggestions
+                if any(
+                    needle in str(value).casefold()
+                    for value in (
+                        *(suggestion.get(key, "") for key in (
+                            "file_name", "relative_folder", "evidence",
+                            "folder_component", "entity_name", "entity_type",
+                            "usage_context", "role",
+                        )),
+                        category_names.get(suggestion["category_id"], ""),
+                    )
+                )
+            ]
         next_cursor = (rows[-1]["local_path_key"], rows[-1]["id"]) if more else None
         return suggestions, next_cursor
 
+    def semantic_folder_suggestion_count(
+        self, root: str | Path, *, rules: Iterable[dict[str, str]] = (),
+        query: str = "", cancel_event: Any | None = None,
+    ) -> int:
+        """Count semantic suggestions with bounded memory by walking keyset pages."""
+        rules = tuple(rules)
+        count = 0
+        cursor: tuple[str, str] | None = None
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Folder suggestion counting was cancelled.")
+            page, cursor = self.semantic_folder_suggestions_page(
+                root, cursor=cursor, limit=200, rules=rules, query=query,
+            )
+            count += len(page)
+            if cursor is None:
+                return count
+
     def accept_semantic_folder_suggestions(self, suggestions: Iterable[dict[str, str]]) -> int:
-        """Confirm reviewed categories without modifying any existing category links."""
+        """Confirm selected folder evidence and its release-scoped entity associations."""
         selected = list(suggestions)
         if len(selected) > 5000:
             raise ValueError("Select at most 5,000 folder suggestions at a time.")
         categories: set[tuple[str, str]] = set()
+        entity_suggestions: list[dict[str, Any]] = []
         with self.transaction() as connection:
             for item in selected:
-                texture_id, category_id = item["texture_id"], item["category_id"]
+                if not isinstance(item, dict):
+                    raise ValueError("A selected folder suggestion is malformed.")
+                texture_id = item.get("texture_id")
+                category_id = item.get("category_id")
+                version_id = item.get("version_id")
+                path_key = item.get("path_key")
+                component = item.get("folder_component")
+                if any(not isinstance(value, str) or not value for value in (
+                    texture_id, category_id, version_id, path_key, component,
+                )):
+                    raise ValueError("A selected folder suggestion is malformed.")
                 categories.add((texture_id, category_id))
-                if not connection.execute(
-                    """SELECT 1 FROM texture_file_versions
-                       WHERE id=? AND texture_id=? AND local_path_key=?""",
-                    (item["version_id"], texture_id, item["path_key"]),
-                ).fetchone():
+                version = connection.execute(
+                    """SELECT t.game_id FROM texture_file_versions v
+                       JOIN textures t ON t.id=v.texture_id
+                       WHERE v.id=? AND v.texture_id=? AND v.local_path_key=?""",
+                    (version_id, texture_id, path_key),
+                ).fetchone()
+                if version is None:
                     raise ValueError("A selected local version changed; refresh the review.")
                 if not connection.execute(
                     "SELECT 1 FROM categories WHERE id=?", (category_id,)
                 ).fetchone():
                     raise ValueError("A selected category no longer exists.")
+                name = item.get("entity_name", "")
+                entity_type = item.get("entity_type", "")
+                if bool(name) != bool(entity_type):
+                    raise ValueError("A folder entity suggestion is incomplete.")
+                if name:
+                    game_id = item.get("game_id")
+                    role = item.get("role") or "Unspecified"
+                    usage_context = item.get("usage_context") or ""
+                    if (
+                        not isinstance(name, str) or len(name) > 120 or "\x00" in name
+                        or not isinstance(entity_type, str) or len(entity_type) > 80
+                        or not entity_type.strip() or "\x00" in entity_type
+                        or not isinstance(game_id, str) or game_id != version["game_id"]
+                        or not isinstance(role, str) or len(role) > 120 or "\x00" in role
+                        or not isinstance(usage_context, str) or len(usage_context) > 1000
+                        or "\x00" in usage_context
+                    ):
+                        raise ValueError("A folder entity suggestion is invalid or stale.")
+                    entity_suggestions.append({
+                        "texture_id": texture_id, "category_id": category_id,
+                        "game_id": game_id, "name": name.strip(),
+                        "entity_type": entity_type.strip(),
+                        "role": role.strip() or "Unspecified",
+                        "usage_context": usage_context,
+                    })
                 connection.execute(
                     """DELETE FROM semantic_folder_rejections
                        WHERE texture_id=? AND version_id=? AND category_id=?
                          AND folder_component=? AND path_key=?""",
-                    (
-                        texture_id, item["version_id"], category_id,
-                        item["folder_component"], item["path_key"],
-                    ),
+                    (texture_id, version_id, category_id, component, path_key),
                 )
             count = 0
+            related_changes = 0
             for texture_id, category_id in categories:
-                count += connection.execute(
+                inserted = connection.execute(
                     """INSERT OR IGNORE INTO texture_categories(
                            texture_id,category_id,confirmation_status
                        ) VALUES (?,?,'confirmed')""",
                     (texture_id, category_id),
                 ).rowcount
-        return count
+                count += inserted
+                if not inserted:
+                    count += connection.execute(
+                        """UPDATE texture_categories SET confirmation_status='confirmed'
+                           WHERE texture_id=? AND category_id=?
+                             AND confirmation_status!='confirmed'""",
+                        (texture_id, category_id),
+                    ).rowcount
+
+            entity_ids: dict[tuple[str, str, str], str] = {}
+            for suggestion in entity_suggestions:
+                entity_key = (
+                    suggestion["game_id"], suggestion["entity_type"].casefold(),
+                    suggestion["name"].casefold(),
+                )
+                entity_id = entity_ids.get(entity_key)
+                if entity_id is None:
+                    matches = list(connection.execute(
+                        """SELECT e.id,e.confirmation_status
+                           FROM entities e
+                           JOIN entity_types et ON et.id=e.entity_type_id
+                           JOIN entity_games eg ON eg.entity_id=e.id
+                           WHERE e.name=? COLLATE NOCASE AND et.name=? COLLATE NOCASE
+                             AND eg.game_id=?
+                           ORDER BY e.id""",
+                        (
+                            suggestion["name"], suggestion["entity_type"],
+                            suggestion["game_id"],
+                        ),
+                    ))
+                    if len(matches) > 1:
+                        raise ValueError(
+                            "Multiple exact-release entities match this folder hint; "
+                            "resolve the entity ambiguity before confirming."
+                        )
+                    if matches:
+                        entity_id = matches[0]["id"]
+                        if matches[0]["confirmation_status"] != "confirmed":
+                            connection.execute(
+                                "UPDATE entities SET confirmation_status='confirmed' WHERE id=?",
+                                (entity_id,),
+                            )
+                            related_changes += 1
+                            self._record_entity_revision(
+                                connection, entity_id,
+                                {"confirmation_status": "confirmed",
+                                 "review_evidence": "semantic_folder"},
+                                None, "confirmed",
+                            )
+                    else:
+                        entity_id = self.create_entity(
+                            suggestion["name"], suggestion["entity_type"],
+                            game_id=suggestion["game_id"],
+                            confirmation_status="confirmed",
+                        )
+                        related_changes += 1
+                    entity_ids[entity_key] = entity_id
+
+                category_link = connection.execute(
+                    """INSERT OR IGNORE INTO entity_categories(entity_id,category_id)
+                       VALUES(?,?)""",
+                    (entity_id, suggestion["category_id"]),
+                )
+                if category_link.rowcount:
+                    related_changes += 1
+                    self._refresh_entity_search(connection, entity_id)
+
+                role = suggestion["role"]
+                role_row = connection.execute(
+                    "SELECT id FROM texture_roles WHERE name=? COLLATE NOCASE", (role,),
+                ).fetchone()
+                role_id = (
+                    role_row["id"] if role_row else self.add_texture_role(role)
+                )
+                contexts = list(dict.fromkeys(
+                    part.strip() for part in suggestion["usage_context"].split(";")
+                    if part.strip()
+                )) or [""]
+                for usage_context in contexts:
+                    existing = connection.execute(
+                        """SELECT id,confirmation_status
+                           FROM texture_entity_associations
+                           WHERE texture_id=? AND entity_id=? AND role_id=?
+                             AND usage_context=?""",
+                        (
+                            suggestion["texture_id"], entity_id, role_id,
+                            usage_context,
+                        ),
+                    ).fetchone()
+                    if existing:
+                        if existing["confirmation_status"] != "confirmed":
+                            related_changes += connection.execute(
+                                """UPDATE texture_entity_associations
+                                   SET confirmation_status='confirmed' WHERE id=?""",
+                                (existing["id"],),
+                            ).rowcount
+                    else:
+                        self.associate_texture(
+                            suggestion["texture_id"], entity_id, role=role,
+                            usage_context=usage_context,
+                            confirmation_status="confirmed",
+                            metadata={"evidence_source": "semantic_folder_review"},
+                            preserve_existing=True,
+                        )
+                        related_changes += 1
+        return count or int(bool(related_changes))
 
     def reject_semantic_folder_suggestions(
         self, suggestions: Iterable[dict[str, str]],
