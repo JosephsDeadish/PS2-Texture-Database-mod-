@@ -100,10 +100,17 @@ separately.
   exercise detection, resized/mipmap cautions, release scoping, rejection,
   persistence, merge, metadata sharing, and undo/redo. Focused validation:
   `xvfb-run -a python -m unittest -v test_image_fingerprints test_reverse_image_search_gui`
-  passed 20 tests. The full repository suite then passed 571 tests under Xvfb;
-  Python compilation and `git diff --check` also passed. Native Windows
-  acceptance and the requested Windows packaged executable are still pending
-  this manual build run.
+  passed 20 tests. After release-isolation hardening, the full repository suite
+  passed all 571 tests under Xvfb. Windows native tests, standalone packaging,
+  and packaged startup/shutdown smoke tests passed in
+  [manual run 51740521231](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51740521231);
+  its downloadable
+  [Windows executable](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51740521231/artifacts/17830683071)
+  was built from `4cc24fc`. That run predates the final release-isolation
+  hardening commit `0a6b457`, so the latest commit has not had a native
+  Windows rebuild. The LOD workflow is functionally tested, but heuristic
+  separation of true LODs from resizes, mipmaps, and similar textures still
+  requires human review.
 - The game library has cover cards and table view, configurable cover size,
   favorites, recent games, sorting, local PCSX2 cover discovery, and
   user-initiated cover downloads. Regional/revision distinctions must still be
@@ -133,6 +140,10 @@ separately.
   broader nested semantic classification suggestions and their review remain
   incomplete. Existing cross-extension target matching and visual search
   provide pieces of conflict review, not a complete conflict-review workflow.
+  The local file-version table exposes paths, dimensions, format, role, and
+  hashes, but does not yet provide a complete cross-target visual conflict
+  queue or explicit resolution actions. No files are automatically renamed,
+  deleted, or overwritten.
 - Cover downloads have cancellable background work and image validation. The
   bulk workflow still needs populated-catalog responsiveness, cancellation,
   and no-overwrite checks on supported platforms; downloads remain optional
