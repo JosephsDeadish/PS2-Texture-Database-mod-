@@ -60,9 +60,11 @@ separately.
   labels (for example, `Head`, `Wall`, or `Lightmap`) and show them alongside
   category/entity evidence. Creating a suggested entity or associating an
   existing exact-release entity carries a selected role and usage context as
-  suggested documentation; it does not promote the association to confirmed
-  or replace an existing association. Catalog-correction, semantic-folder, and
-  fingerprint-settings action toolbars share a narrow-window reflow helper.
+  suggested documentation, and only rows with compatible entity evidence are
+  associated; category-only selections are excluded. This does not promote the
+  association to confirmed or replace an existing association.
+  Catalog-correction, semantic-folder, and fingerprint-settings action
+  toolbars share a narrow-window reflow helper.
   `xvfb-run -a python -m unittest -v test_semantic_folder_review` ran 25 tests:
   21 passed and 4 Tk-dependent GUI tests were skipped because Tkinter is
   unavailable in this runtime. The non-GUI role inference regression passed,
@@ -371,7 +373,8 @@ separately.
   usage-context hints; creation still requires an explicit review action and
   remains suggested. Exact recognized role-folder labels are displayed as
   role suggestions and flow into suggested entity associations without
-  changing existing links. The current semantic suite ran 25 tests (21 passed,
+  changing existing links; entity actions exclude selected category-only rows.
+  The current semantic suite ran 25 tests (21 passed,
   4 Tk-dependent skips); its role-inference regression passed. The role-
   association GUI path and toolbar-reflow test were skipped because Tkinter is
   unavailable in this runtime, and native Windows acceptance remains pending.
