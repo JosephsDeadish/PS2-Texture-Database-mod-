@@ -3122,6 +3122,8 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             backup.unlink(missing_ok=True)
 
     def test_conflict_dialog_applies_per_field_and_combine_tags(self):
+        if os.environ.get("PS2TDB_ACCEPTANCE_GEOMETRY"):
+            self.root.geometry(os.environ["PS2TDB_ACCEPTANCE_GEOMETRY"] + "+0+0")
         result = {
             "details_truncated": False, "ambiguous_count": 0,
             "differences": [{
@@ -3152,6 +3154,14 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             chooser = next(widget for widget in widgets if isinstance(widget, app.ttk.Combobox))
             buttons = {widget.cget("text"): widget for widget in widgets
                        if isinstance(widget, app.ttk.Button)}
+            if os.environ.get("PS2TDB_ACCEPTANCE_SCREENSHOTS"):
+                self.root.update()
+                self._acceptance_screenshot("community-merge-review-light")
+                self.window.toggle_theme()
+                self.root.update()
+                self._acceptance_screenshot("community-merge-review-dark")
+                self.window.toggle_theme()
+                self.root.update()
             for iid, decision in (
                 ("conflict-0-0", "incoming"),
                 ("conflict-0-1", "combine"),
