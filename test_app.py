@@ -1755,6 +1755,69 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             "Games: 1 · Showing 1–1 in each category",
         )
 
+    def test_bulk_cover_download_skips_existing_art_and_cancels_active_request(self):
+        cover_directory = Path(self.temporary.name) / "pcsx2-covers"
+        cover_directory.mkdir()
+        existing_cover = cover_directory / "SLUS-30000.jpg"
+        with Image.new("RGB", (32, 48), (90, 130, 170)) as cover:
+            cover.save(existing_cover, format="JPEG")
+        original_cover = existing_cover.read_bytes()
+        games = [
+            {
+                "id": "covered-release",
+                "title": "Covered Game",
+                "disc_serial": "SLUS-30000",
+                "executable_crc": "",
+            },
+            {
+                "id": "missing-release",
+                "title": "Missing Game",
+                "disc_serial": "SLUS-30001",
+                "executable_crc": "",
+            },
+        ]
+        self.window._pcsx2_cover_directory = cover_directory
+        request_started = threading.Event()
+
+        def wait_for_cancellation(_cover_dir, _serial, *, cancel_event, **_kwargs):
+            request_started.set()
+            if not cancel_event.wait(timeout=3):
+                raise TimeoutError("the GUI did not cancel the active cover request")
+            raise InterruptedError("Cover download canceled.")
+
+        with (
+            patch.object(
+                app.messagebox, "askyesno",
+                side_effect=(False, False, True),
+            ),
+            patch.object(
+                app, "download_cover", side_effect=wait_for_cancellation,
+            ) as download,
+        ):
+            self.window._start_cover_downloads(games)
+            self.assertTrue(
+                request_started.wait(timeout=3),
+                f"cover worker ended early: alive="
+                f"{self.window._cover_download_thread.is_alive()}, "
+                f"results={list(self.window._cover_download_results.queue)}",
+            )
+            dialog = self.window._cover_download_dialog
+            cancel_button = next(
+                widget for widget in dialog.winfo_children()[0].winfo_children()
+                if isinstance(widget, app.ttk.Button)
+                and widget.cget("text") == "Cancel"
+            )
+            cancel_button.invoke()
+            self._pump_until(
+                lambda: (
+                    not self.window._cover_download_thread.is_alive()
+                    and self.window._cover_download_widgets[0].get() == "Cancelled"
+                ),
+            )
+            download.assert_called_once()
+            self.assertEqual(download.call_args.args, (cover_directory, "SLUS-30001"))
+        self.assertEqual(existing_cover.read_bytes(), original_cover)
+
     def test_game_overview_is_distinct_and_opens_release_scoped_views(self):
         self.window.sqlite_catalog.import_records([
             self.record(id="overview-release-texture", related=[]),
@@ -4231,10 +4294,28 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
                 for item in database.texture_entities("Tor's House-Roof")
             },
         )
-        self.assertGreaterEqual(len(database.revision_history("Spyro-Body")), 1)
+        self.assertIn(
+            {
+                "entity_id": entities["Tor's Farm"],
+                "relation_type": "located within",
+            },
+            [
+                {
+                    "entity_id": item["entity_id"],
+                    "relation_type": item["relation_type"],
+                }
+                for item in database.get_entity(community_entity)["relationships"]
+            ],
+        )
+        revision = database.revision_history("Spyro-Body")[-1]
+        self.assertEqual(revision["contributor_id"], "community-curator")
+        self.assertEqual(
+            revision["payload"], {"note": "Community variant comparison"},
+        )
         self.addCleanup(self.window._last_merge_backup.unlink, missing_ok=True)
-        self.assertTrue(self.window._save_working_database(catalog_path))
-        with app.SQLiteCatalog(catalog_path) as reopened_after_merge:
+        post_merge_path = Path(self.temporary.name) / "merged.ps2tdb"
+        self.assertTrue(self.window._save_working_database(post_merge_path))
+        with app.SQLiteCatalog(post_merge_path) as reopened_after_merge:
             self.assertIsNotNone(reopened_after_merge.get_entity(community_entity))
             self.assertIn(
                 community_entity,
@@ -4244,6 +4325,22 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
                         "Tor's House-Roof"
                     )
                 },
+            )
+            self.assertEqual(
+                reopened_after_merge.get_entity(community_entity)["contributor_id"],
+                "community-curator",
+            )
+            self.assertEqual(
+                reopened_after_merge.get_entity(community_entity)["relationships"][0][
+                    "relation_type"
+                ],
+                "located within",
+            )
+            self.assertEqual(
+                reopened_after_merge.revision_history("Spyro-Body")[-1][
+                    "contributor_id"
+                ],
+                "community-curator",
             )
 
     def test_encyclopedia_texture_navigation_respects_cancelled_edits(self):
