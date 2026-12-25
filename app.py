@@ -4696,30 +4696,34 @@ class TextureDatabaseApp:
         ).pack(anchor="w", pady=(12, 0))
         overview_actions = ttk.Frame(overview_details, style="Card.TFrame")
         overview_actions.pack(fill="x", pady=(14, 0))
+        overview_primary_actions = ttk.Frame(overview_actions, style="Card.TFrame")
+        overview_primary_actions.pack(fill="x")
+        overview_secondary_actions = ttk.Frame(overview_actions, style="Card.TFrame")
+        overview_secondary_actions.pack(fill="x", pady=(4, 0))
         ttk.Button(
-            overview_actions, text="All textures",
+            overview_primary_actions, text="All textures",
             command=self._overview_open_textures,
         ).pack(side="left", padx=(0, 5))
         ttk.Button(
-            overview_actions, text="Encyclopedia",
+            overview_primary_actions, text="Encyclopedia",
             command=self._overview_open_encyclopedia,
         ).pack(side="left", padx=5)
         ttk.Button(
-            overview_actions, text="Coverage…",
+            overview_primary_actions, text="Coverage…",
             command=lambda: self.open_texture_coverage(
                 release_id=self._game_overview_release_id
             ),
         ).pack(side="left", padx=5)
         ttk.Button(
-            overview_actions, text="Add / scan textures…",
+            overview_secondary_actions, text="Add / scan textures…",
             command=self._overview_scan_game,
         ).pack(side="left", padx=5)
         ttk.Button(
-            overview_actions, text="Import / share…",
+            overview_secondary_actions, text="Import / share…",
             command=self.open_community_databases,
         ).pack(side="left", padx=5)
         ttk.Button(
-            overview_actions, text="Download cover…",
+            overview_primary_actions, text="Download cover…",
             command=self._download_selected_game_cover,
         ).pack(side="right")
         overview_navigation = ttk.Frame(self._game_overview_frame)
