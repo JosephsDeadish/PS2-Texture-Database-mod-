@@ -369,6 +369,14 @@ separately.
   those bounds. A 1280×720 GUI regression checks the list-width target. Native
   Windows scaling at 100%, 125%, and 150% remains unverified, and narrower
   windows may still require hiding the inspector.
+- Native Windows run [51782846529](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51782846529)
+  ran 639 tests after the adaptive splitter change. The new workspace sizing
+  regression and populated GUI acceptance passed; one separate scan-streaming
+  test errored with `StopIteration` while looking up the original replacement
+  path after a move. The Windows executable built and its packaged
+  startup/shutdown smoke test passed:
+  [Windows executable](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51782846529/artifacts/17847217484).
+  The workflow remains failed because of that scan-streaming test error.
 - Linux packaged launch and catalog persistence passed the populated-fixture
   smoke test above. Windows packaged acceptance also passed; macOS native
   packaged validation is deferred until release preparation.
