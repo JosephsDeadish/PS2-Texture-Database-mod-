@@ -227,7 +227,7 @@ separately.
   favorites, recent games, sorting, local PCSX2 cover discovery, and
   user-initiated cover downloads. GUI regressions verify exact regional /
   revision browsing; Windows packaged startup/shutdown and offline smoke
-  verification passed in run 51800713810.
+  verification passed in run 51803216931.
 - Dedicated game overviews and entity browsing, related texture galleries,
   local image inspection, navigation history, and shared workspace inspector
   are implemented. Existing GUI coverage exercises location/building/entity
@@ -238,7 +238,7 @@ separately.
   populated-catalog GUI acceptance described above now connects those
   cross-workspace paths with persistence, missing-image review, batch edits,
   replacement rescan preservation, and portable export/import/merge. The
-  populated journey passed on native Windows in run 51800713810; validation
+  populated journey passed on native Windows in run 51803216931; validation
   against real user catalogs remains outstanding.
 - Portable manifest v1 is now documented as the offline exchange contract
   for PS2 Texture Database integrations. It documents release/target identity,
@@ -391,7 +391,7 @@ separately.
   or the application, then keeps that guard through the local scan/save smoke.
   A GUI regression injects a socket attempt from the application constructor
   and confirms startup fails closed. Native Windows build, packaged
-  startup/shutdown smoke, and offline smoke checks passed in run 51800713810.
+  startup/shutdown smoke, and offline smoke checks passed in run 51803216931.
 - New populated screenshots were captured with explicit virtual-display sizes;
   each PNG's pixel dimensions were checked and the screens were visually
   reviewed. They use a synthetic catalog and Linux/Xvfb, not native Windows
@@ -423,19 +423,20 @@ separately.
   and [51800713810](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51800713810)
   both passed that regression, confirming this was a fixture spelling issue,
   not a file-version tracking defect; confirmed documentation remains covered
-  across move, delete, and restore.
+  across move, delete, and restore. The latest native Windows run
+  [51803216931](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51803216931)
+  passed it again.
 - The latest local Linux/Xvfb full run passed **641 tests in 71.313 seconds**.
-  Native Windows run [51800713810](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51800713810)
-  ran 641 tests (one filesystem-timestamp skip) and passed the populated GUI
-  and move-path regressions, but failed the separate atlas GUI test
-  `test_atlas_gui_draw_resize_move_visibility_search_and_layout_review` while
-  waiting for its preview image worker. The same timeout occurred in runs
-  51799541853, 51800713810, and 51802059961. Windows application builds and
-  packaged smoke succeeded despite those test failures; the
-  [latest executable artifact](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51802059961/artifacts/17854866915)
-  predates the final removal of the duplicate game-opening action and will be
-  regenerated. Linux packaged launch and catalog persistence passed; macOS
-  native packaged validation remains deferred until release preparation.
+  The latest native Windows run
+  [51803216931](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51803216931)
+  also passed **641 tests** (one filesystem-timestamp skip), including the
+  populated GUI and move/delete/restore regressions. Three earlier Windows
+  runs encountered an atlas GUI preview-worker timeout; that timeout did not
+  recur in the latest run. The Windows executable build, packaged
+  startup/shutdown, and offline smoke all succeeded; download the
+  [latest executable artifact](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51803216931/artifacts/17855751986).
+  Linux packaged launch and catalog persistence passed; macOS native packaged
+  validation remains deferred until release preparation.
 
 ## Not started
 
