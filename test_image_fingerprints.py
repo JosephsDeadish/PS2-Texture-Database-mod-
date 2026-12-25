@@ -373,9 +373,11 @@ class SQLiteImageFingerprintTests(unittest.TestCase):
             )
 
         token = self.catalog.create_catalog_undo_capture()
+        family_category = self.catalog.add_category("Architecture")
         family_id = self.catalog.save_lod_family(
             ("surface-hi", "surface-low"), "Stone arch LODs",
             "Shared notes about the arch surface.",
+            category_ids=(family_category,), tags=("stone arch", "exterior"),
         )
         with self.assertRaisesRegex(ValueError, "same game release"):
             self.catalog.save_lod_family(
@@ -385,6 +387,9 @@ class SQLiteImageFingerprintTests(unittest.TestCase):
         self.assertGreater(self.catalog.finalize_catalog_undo_capture(token), 0)
         family = self.catalog.get_entity(family_id)
         self.assertEqual(family["description"], "Shared notes about the arch surface.")
+        self.assertEqual([item["id"] for item in family["categories"]], [family_category])
+        self.assertEqual(family["metadata"]["tags"], ["stone arch", "exterior"])
+        self.assertEqual(self.catalog.search_entities("exterior")[1], 1)
         self.assertEqual(
             {item["id"] for item in self.catalog.lod_family_members(family_id)},
             {"surface-hi", "surface-low"},
@@ -427,11 +432,23 @@ class SQLiteImageFingerprintTests(unittest.TestCase):
                 recipient.get_entity(family_id)["description"],
                 "Shared notes about the arch surface.",
             )
+            self.assertEqual(
+                [item["name"] for item in recipient.get_entity(family_id)["categories"]],
+                ["Architecture"],
+            )
+            self.assertEqual(
+                recipient.get_entity(family_id)["metadata"]["tags"],
+                ["stone arch", "exterior"],
+            )
         with SQLiteCatalog(self.root / "lod-merged.ps2tdb") as merged:
             merged.merge_from(self.catalog)
             self.assertEqual(
                 {item["id"] for item in merged.lod_family_members(family_id)},
                 {"surface-hi", "surface-low"},
+            )
+            self.assertEqual(
+                merged.get_entity(family_id)["metadata"]["tags"],
+                ["stone arch", "exterior"],
             )
 
     def test_search_filters_by_game_release_role_and_paginates(self):

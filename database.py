@@ -379,6 +379,9 @@ def _clean_record(raw: dict[str, Any]) -> dict[str, Any]:
     width = _optional_nonnegative_int(raw.get("width"), "width")
     height = _optional_nonnegative_int(raw.get("height"), "height")
     file_size = _optional_nonnegative_int(raw.get("file_size"), "file_size")
+    file_mtime_ns = _optional_nonnegative_int(raw.get("file_mtime_ns"), "file_mtime_ns")
+    file_ctime_ns = _optional_nonnegative_int(raw.get("file_ctime_ns"), "file_ctime_ns")
+    file_inode = _optional_nonnegative_int(raw.get("file_inode"), "file_inode")
     alpha = _optional_bool(raw.get("alpha"))
     tags = raw.get("tags", [])
     if isinstance(tags, str):
@@ -451,6 +454,9 @@ def _clean_record(raw: dict[str, Any]) -> dict[str, Any]:
         "alpha_behavior": str(raw.get("alpha_behavior") or "").strip(),
         "alpha_notes": str(raw.get("alpha_notes") or "").strip(),
         "file_size": file_size,
+        "file_mtime_ns": file_mtime_ns,
+        "file_ctime_ns": file_ctime_ns,
+        "file_inode": file_inode,
         "variant_of": str(raw.get("variant_of") or "").strip(),
         "related": raw.get("related", []),
         "metadata": metadata,
@@ -569,6 +575,9 @@ class SQLiteCatalog:
         )
         instance.connection.row_factory = sqlite3.Row
         instance.connection.create_function(
+            "catalog_path_key", 1, _path_key, deterministic=True,
+        )
+        instance.connection.create_function(
             "catalog_file_available", 1, cls._file_available,
         )
         instance.connection.execute("PRAGMA busy_timeout = 5000")
@@ -577,6 +586,48 @@ class SQLiteCatalog:
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='texture_search'"
         ).fetchone())
         return instance
+
+    def scan_cache_entry(self, path: str | Path, stat: os.stat_result) -> dict[str, Any] | None:
+        """Return stored image metadata only when a strong local stat signature matches."""
+        signature = (
+            getattr(stat, "st_size", None),
+            getattr(stat, "st_mtime_ns", None),
+            getattr(stat, "st_ctime_ns", None),
+            getattr(stat, "st_ino", None),
+        )
+        if (
+            any(type(value) is not int or value <= 0 for value in signature)
+            or signature[1] % 1_000_000_000 == 0
+            or signature[2] % 1_000_000_000 == 0
+        ):
+            return None
+        rows = self.connection.execute(
+            """SELECT DISTINCT file_sha256,decoded_pixel_hash,rgb_hash,alpha_hash,
+                      perceptual_hash,width,height,image_format,alpha,transparency_json,
+                      palette_json,mipmap_count,file_size,file_mtime_ns,file_ctime_ns,
+                      file_inode
+               FROM texture_file_versions
+               WHERE local_path_key=catalog_path_key(?)
+                 AND file_size=? AND file_mtime_ns=? AND file_ctime_ns=?
+                 AND file_inode=? AND file_sha256!=''
+               LIMIT 2""",
+            (str(path), *signature),
+        ).fetchall()
+        if len(rows) != 1:
+            return None
+        result = dict(rows[0])
+        try:
+            result["transparency"] = (
+                json.loads(result.pop("transparency_json"))
+                if result.get("transparency_json") else None
+            )
+            result["palette"] = (
+                json.loads(result.pop("palette_json"))
+                if result.get("palette_json") else None
+            )
+        except (TypeError, ValueError):
+            return None
+        return result
 
     def close(self) -> None:
         self.connection.close()
@@ -3256,16 +3307,28 @@ class SQLiteCatalog:
             _json(record["transparency"]) if record["transparency"] is not None else None,
             _json(record["palette"]) if record["palette"] is not None else None,
             record["mipmap_count"], source_kind, classification, record["file_size"],
-            current_available,
+            current_available, record.get("file_mtime_ns"), record.get("file_ctime_ns"),
+            record.get("file_inode"),
         )
         cursor = connection.execute(
             """INSERT OR IGNORE INTO texture_file_versions(
                    id,texture_id,local_path,local_path_key,file_sha256,
                    decoded_pixel_hash,rgb_hash,alpha_hash,perceptual_hash,
                    width,height,image_format,alpha,transparency_json,palette_json,
-                   mipmap_count,source_kind,classification,file_size,available
+                   mipmap_count,source_kind,classification,file_size,available,
+                   file_mtime_ns,file_ctime_ns,file_inode
                ) VALUES(""" + ",".join("?" for _ in values) + ")",
             values,
+        )
+        connection.execute(
+            """UPDATE texture_file_versions
+               SET file_size=?,file_mtime_ns=?,file_ctime_ns=?,file_inode=?
+               WHERE id=? AND texture_id=?""",
+            (
+                record["file_size"], record.get("file_mtime_ns"),
+                record.get("file_ctime_ns"), record.get("file_inode"),
+                version_id, texture_id,
+            ),
         )
         if cursor.rowcount and action_id:
             connection.execute(
@@ -5013,6 +5076,8 @@ class SQLiteCatalog:
     def save_lod_family(
         self, texture_ids: Iterable[str], name: str, description: str = "",
         *, family_id: str | None = None,
+        category_ids: Iterable[str] | None = None,
+        tags: Iterable[str] | None = None,
     ) -> str:
         identifiers = list(dict.fromkeys(str(item) for item in texture_ids))
         if len(identifiers) < 2:
@@ -5025,6 +5090,54 @@ class SQLiteCatalog:
         clean_name = str(name).strip()
         if not clean_name:
             raise ValueError("LOD family names must not be blank.")
+        existing_family = self.get_entity(family_id) if family_id else None
+        if family_id and (
+            existing_family is None
+            or existing_family["entity_type"].casefold() != "lod family"
+        ):
+            raise ValueError("The selected LOD family no longer exists.")
+        if category_ids is None:
+            clean_categories = [
+                item["id"] for item in (existing_family or {}).get("categories", [])
+            ]
+        elif isinstance(category_ids, str):
+            clean_categories = [category_ids]
+        else:
+            clean_categories = list(dict.fromkeys(str(item) for item in category_ids))
+        if clean_categories:
+            placeholders = ",".join("?" for _ in clean_categories)
+            found_categories = {
+                row["id"] for row in self.connection.execute(
+                    f"SELECT id FROM categories WHERE id IN ({placeholders})",
+                    clean_categories,
+                )
+            }
+            if found_categories != set(clean_categories):
+                raise ValueError("A selected LOD family category no longer exists.")
+        current_metadata = (existing_family or {}).get("metadata", {})
+        if tags is None:
+            raw_tags = current_metadata.get("tags", [])
+        elif isinstance(tags, str):
+            raw_tags = [tags]
+        else:
+            raw_tags = list(tags)
+        if not isinstance(raw_tags, (list, tuple)):
+            raise ValueError("LOD family tags must be a list of strings.")
+        clean_tags: list[str] = []
+        tag_keys: set[str] = set()
+        if len(raw_tags) > 100:
+            raise ValueError("LOD families support at most 100 tags.")
+        for raw_tag in raw_tags:
+            if not isinstance(raw_tag, str):
+                raise ValueError("LOD family tags must be strings.")
+            tag = raw_tag.strip()
+            if not tag:
+                continue
+            if len(tag) > 120 or "\x00" in tag:
+                raise ValueError("LOD family tags must be at most 120 characters.")
+            if tag.casefold() not in tag_keys:
+                tag_keys.add(tag.casefold())
+                clean_tags.append(tag)
         with self.transaction():
             if family_id is None:
                 family_id = self.create_entity(
@@ -5035,7 +5148,10 @@ class SQLiteCatalog:
                         else ("name", records[0]["game"])
                     ),
                     confirmation_status="confirmed",
-                    metadata={"lod_release_game_id": records[0]["game_id"]},
+                    metadata={
+                        "lod_release_game_id": records[0]["game_id"],
+                        "tags": clean_tags,
+                    },
                 )
             else:
                 family = self.get_entity(family_id)
@@ -5054,6 +5170,15 @@ class SQLiteCatalog:
                 self.update_entity(
                     family_id, name=clean_name, description=description,
                     confirmation_status="confirmed",
+                    metadata={**family["metadata"], "tags": clean_tags},
+                )
+            if category_ids is not None or existing_family is None:
+                self.connection.execute(
+                    "DELETE FROM entity_categories WHERE entity_id=?", (family_id,)
+                )
+                self.connection.executemany(
+                    "INSERT INTO entity_categories(entity_id,category_id) VALUES(?,?)",
+                    ((family_id, category_id) for category_id in clean_categories),
                 )
             role = "LOD family member"
             for member in self.lod_family_members(family_id):
@@ -5753,7 +5878,7 @@ class SQLiteCatalog:
 
     def _refresh_entity_search(self, connection: sqlite3.Connection, entity_id: str) -> None:
         entity = connection.execute(
-            """SELECT e.name,e.description,t.name AS type_name
+            """SELECT e.name,e.description,e.metadata_json,t.name AS type_name
                FROM entities e JOIN entity_types t ON t.id=e.entity_type_id
                WHERE e.id=?""",
             (entity_id,),
@@ -5773,10 +5898,18 @@ class SQLiteCatalog:
                 (entity_id,),
             )
         ]
+        try:
+            metadata = json.loads(entity["metadata_json"])
+        except (TypeError, ValueError):
+            metadata = {}
+        tags = metadata.get("tags", []) if isinstance(metadata, dict) else []
+        tag_terms = [
+            tag for tag in tags if isinstance(tag, str)
+        ] if isinstance(tags, list) else []
         terms = {
             term.casefold() for term in TOKEN_RE.findall(
                 " ".join((entity["name"], entity["description"], entity["type_name"],
-                          *aliases, *game_terms))
+                          *aliases, *game_terms, *tag_terms))
             )
         }
         connection.execute("DELETE FROM entity_search_terms WHERE entity_id=?", (entity_id,))
@@ -5888,6 +6021,7 @@ class SQLiteCatalog:
         description: str | None = None, aliases: Iterable[str] | None = None,
         entity_type: str | None = None, confirmation_status: str | None = None,
         contributor_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> bool:
         current = self.get_entity(entity_id)
         if current is None:
@@ -5912,6 +6046,14 @@ class SQLiteCatalog:
             "SELECT 1 FROM contributors WHERE id=?", (contributor_id,)
         ).fetchone():
             raise ValueError("Register the contributor before editing an entity.")
+        if metadata is not None and not isinstance(metadata, dict):
+            raise ValueError("Entity metadata must be an object.")
+        updated_metadata = (
+            current["metadata"] if metadata is None else _portable(metadata)
+        )
+        if not isinstance(updated_metadata, dict):
+            raise ValueError("Entity metadata must be an object.")
+        updated["metadata"] = updated_metadata
         if all(updated[key] == current[key] for key in updated):
             return False
         type_row = self.connection.execute(
@@ -5925,9 +6067,9 @@ class SQLiteCatalog:
         with self.transaction() as connection:
             connection.execute(
                 """UPDATE entities SET name=?,description=?,entity_type_id=?,
-                       confirmation_status=? WHERE id=?""",
+                       confirmation_status=?,metadata_json=? WHERE id=?""",
                 (updated["name"], updated["description"], type_id,
-                 updated["confirmation_status"], entity_id),
+                 updated["confirmation_status"], _json(updated_metadata), entity_id),
             )
             connection.execute("DELETE FROM entity_aliases WHERE entity_id=?", (entity_id,))
             connection.executemany(

@@ -288,8 +288,12 @@ class SemanticFolderReviewTests(unittest.TestCase):
                 "builtin:characters", "builtin:character.npc",
             },
         )
-        entity_suggestion = next(item for item in selected if item.get("entity_name"))
-        self.assertEqual(entity_suggestion["entity_name"], "Ada")
+        entity_suggestions = {
+            (item["entity_type"], item["entity_name"])
+            for item in selected if item.get("entity_name")
+        }
+        self.assertIn(("Location", "Valley"), entity_suggestions)
+        self.assertIn(("Character", "Ada"), entity_suggestions)
 
     def test_large_review_uses_bounded_keyset_pages(self):
         texture_id = self.scan("Characters/first.png", "red")
@@ -500,6 +504,8 @@ class SemanticFolderReviewTests(unittest.TestCase):
             entries[(1, 3)].insert(0, "Building")
             entries[(2, 1)].insert(0, "World,Region")
             entries[(2, 3)].insert(0, "World/**/Building/*/Arena")
+            entries[(3, 1)].insert(0, "slus_123.45")
+            entries[(3, 3)].insert(0, "serial:SLUS-12345|crc|usa|rev1")
             picker.set(picker["values"][0])
             buttons["Add rule"].invoke()
             self.assertEqual(listing.size(), 1)
@@ -510,6 +516,10 @@ class SemanticFolderReviewTests(unittest.TestCase):
             self.assertEqual(
                 saved_rule["path_pattern"],
                 ["World", "**", "Building", "*", "Arena"],
+            )
+            self.assertEqual(saved_rule["game_serial"], "SLUS-12345")
+            self.assertEqual(
+                saved_rule["release_id"], "serial:SLUS-12345|crc|usa|rev1",
             )
 
             listing.selection_set(0)

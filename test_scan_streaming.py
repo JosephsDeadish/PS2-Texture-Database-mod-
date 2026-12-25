@@ -2,11 +2,15 @@ import tempfile
 import threading
 import time
 import unittest
+import os
+from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import patch
 
 import app
 from app import TextureCatalog
+from database import SQLiteCatalog
+from PIL import Image
 
 
 class StreamingScanTests(unittest.TestCase):
@@ -55,6 +59,96 @@ class StreamingScanTests(unittest.TestCase):
             cancelled.set()
             records = list(TextureCatalog.scan_entries(root, "SLUS-12345", cancel_event=cancelled))
         self.assertEqual(records, [])
+
+    def test_unchanged_file_reuses_cached_metadata_and_hashes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / "Characters" / "Spyro.png"
+            path.parent.mkdir()
+            Image.new("RGBA", (8, 8), (255, 0, 0, 128)).save(path)
+            catalog = SQLiteCatalog(root / "catalog.sqlite")
+            self.addCleanup(catalog.close)
+            original = TextureCatalog.scan_path_entry(path, root, "SLUS-12345")
+            catalog.integrate_scanned_records([original])
+
+            reader = SQLiteCatalog.open_reader(catalog.filename)
+            self.addCleanup(reader.close)
+            cached = reader.scan_cache_entry(path, path.stat())
+            if cached is None:
+                self.skipTest("Filesystem timestamps do not support safe cache reuse.")
+            with patch("app.image_metadata", side_effect=AssertionError("decoded")), \
+                    patch("app._file_sha256", side_effect=AssertionError("hashed")):
+                rescanned = TextureCatalog.scan_path_entry(
+                    path, root, "SLUS-12345",
+                    scan_cache_lookup=reader.scan_cache_entry,
+                )
+
+            self.assertEqual(rescanned["sha256"], original["sha256"])
+            self.assertEqual(rescanned["width"], original["width"])
+            self.assertEqual(rescanned["height"], original["height"])
+            self.assertEqual(rescanned["file_mtime_ns"], path.stat().st_mtime_ns)
+            persisted = catalog.connection.execute(
+                """SELECT file_mtime_ns,file_ctime_ns,file_inode
+                   FROM texture_file_versions"""
+            ).fetchone()
+            self.assertEqual(
+                tuple(persisted),
+                (
+                    path.stat().st_mtime_ns, path.stat().st_ctime_ns,
+                    path.stat().st_ino,
+                ),
+            )
+            coarse_signature = SimpleNamespace(
+                st_size=path.stat().st_size,
+                st_mtime_ns=path.stat().st_mtime_ns // 1_000_000_000 * 1_000_000_000,
+                st_ctime_ns=path.stat().st_ctime_ns,
+                st_ino=path.stat().st_ino,
+            )
+            self.assertIsNone(reader.scan_cache_entry(path, coarse_signature))
+
+    def test_changed_same_size_file_misses_cache_and_force_bypasses_lookup(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / "target.png"
+            Image.new("RGB", (8, 8), "red").save(path, compress_level=0)
+            catalog = SQLiteCatalog(":memory:")
+            self.addCleanup(catalog.close)
+            original = TextureCatalog.scan_path_entry(path, root, "SLUS-12345")
+            catalog.integrate_scanned_records([original])
+            old_stat = path.stat()
+
+            Image.new("RGB", (8, 8), "blue").save(path, compress_level=0)
+            self.assertEqual(path.stat().st_size, old_stat.st_size)
+            os.utime(path, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns + 3_000_000_000))
+            lookup = patch.object(catalog, "scan_cache_entry", wraps=catalog.scan_cache_entry)
+            with lookup as cache_lookup:
+                changed = TextureCatalog.scan_path_entry(
+                    path, root, "SLUS-12345", scan_cache_lookup=cache_lookup,
+                )
+            self.assertEqual(cache_lookup.call_count, 1)
+            self.assertNotEqual(changed["sha256"], original["sha256"])
+            integrated = catalog.integrate_scanned_records([changed])
+            self.assertEqual(integrated.recognized, 1)
+            texture_id = integrated.decisions[0].texture_id
+            versions = catalog.file_versions(texture_id)
+            self.assertEqual(
+                {version["file_sha256"] for version in versions},
+                {original["file_sha256"], changed["file_sha256"]},
+            )
+            self.assertEqual(
+                {version["available"] for version in versions},
+                {False, True},
+            )
+
+            forced_lookup = patch.object(
+                catalog, "scan_cache_entry", side_effect=AssertionError("cache used")
+            )
+            with forced_lookup:
+                forced = TextureCatalog.scan_path_entry(
+                    path, root, "SLUS-12345",
+                    scan_cache_lookup=catalog.scan_cache_entry, force_rescan=True,
+                )
+            self.assertEqual(forced["sha256"], changed["sha256"])
 
 
 @unittest.skipIf(app.tk is None, "Tkinter is unavailable")

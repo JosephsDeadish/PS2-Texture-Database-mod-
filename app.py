@@ -1233,6 +1233,8 @@ class TextureCatalog:
         title_suggestions: dict[str, str] | None = None,
         source_kind: str | None = None,
         folder_rules: tuple[dict[str, str], ...] | list[dict[str, str]] = (),
+        scan_cache_lookup: Callable[[Path, os.stat_result], dict[str, Any] | None] | None = None,
+        force_rescan: bool = False,
     ) -> dict[str, Any]:
         """Create one scan record for a stable local texture file."""
         root_path = Path(root).expanduser().resolve()
@@ -1248,8 +1250,22 @@ class TextureCatalog:
             raise ValueError("Symbolic-link texture files are not scanned.")
         catalog_titles = dict(title_suggestions or {})
         before = path.stat()
-        metadata = image_metadata(path)
-        digest = _file_sha256(path)
+        cached = None
+        if scan_cache_lookup is not None and not force_rescan:
+            try:
+                cached = scan_cache_lookup(path, before)
+            except (OSError, sqlite3.Error, ValueError):
+                cached = None
+        if cached is not None:
+            metadata = {
+                "width": cached.get("width"),
+                "height": cached.get("height"),
+                "alpha": None if cached.get("alpha") is None else bool(cached["alpha"]),
+            }
+            digest = str(cached.get("file_sha256") or "")
+        else:
+            metadata = image_metadata(path)
+            digest = _file_sha256(path)
         stat = path.stat()
         if (
             before.st_size, before.st_mtime_ns, before.st_ctime_ns,
@@ -1284,6 +1300,23 @@ class TextureCatalog:
             **metadata,
             "file_size": stat.st_size,
             "sha256": digest,
+            "file_sha256": digest,
+            "decoded_pixel_hash": cached.get("decoded_pixel_hash", "") if cached else "",
+            "rgb_hash": cached.get("rgb_hash", "") if cached else "",
+            "alpha_hash": cached.get("alpha_hash", "") if cached else "",
+            "perceptual_hash": cached.get("perceptual_hash", "") if cached else "",
+            "image_format": (
+                cached.get("image_format") or path.suffix.lstrip(".")
+                if cached else path.suffix.lstrip(".")
+            ),
+            "transparency": cached.get("transparency") if cached else None,
+            "palette": cached.get("palette") if cached else None,
+            "mipmap_count": cached.get("mipmap_count") if cached else None,
+        })
+        entry.update({
+            "file_mtime_ns": stat.st_mtime_ns,
+            "file_ctime_ns": stat.st_ctime_ns,
+            "file_inode": getattr(stat, "st_ino", None),
         })
         entry["scan_identity_conflict"] = identity_conflict
         return entry
@@ -1295,6 +1328,8 @@ class TextureCatalog:
         dumps_only: bool = False, progress_callback: Any | None = None,
         cancel_event: Any | None = None, skipped: list[int] | None = None,
         folder_rules: tuple[dict[str, str], ...] | list[dict[str, str]] = (),
+        scan_cache_lookup: Callable[[Path, os.stat_result], dict[str, Any] | None] | None = None,
+        force_rescan: bool = False,
     ) -> Iterator[dict[str, Any]]:
         root_path = Path(root).expanduser().resolve()
         if not root_path.is_dir():
@@ -1319,6 +1354,8 @@ class TextureCatalog:
                 yield TextureCatalog.scan_path_entry(
                     path, root_path, game, title_suggestions=catalog_titles,
                     source_kind=source_kind, folder_rules=folder_rules,
+                    scan_cache_lookup=scan_cache_lookup,
+                    force_rescan=force_rescan,
                 )
             except (OSError, ValueError):
                 skipped[0] += 1
@@ -1330,6 +1367,8 @@ class TextureCatalog:
         progress_callback: Any | None = None,
         cancel_event: Any | None = None,
         folder_rules: tuple[dict[str, str], ...] | list[dict[str, str]] = (),
+        scan_cache_lookup: Callable[[Path, os.stat_result], dict[str, Any] | None] | None = None,
+        force_rescan: bool = False,
     ) -> tuple[int, int]:
         catalog_titles = (self.serial_title_suggestions() if title_suggestions is None
                           else title_suggestions)
@@ -1338,6 +1377,7 @@ class TextureCatalog:
         for entry in self.scan_entries(
             root, game, include_replacements, catalog_titles, dumps_only,
             progress_callback, cancel_event, skipped, folder_rules,
+            scan_cache_lookup, force_rescan,
         ):
             _, was_added = self.add(entry)
             added += int(was_added)
@@ -3698,6 +3738,15 @@ class TextureDatabaseApp:
         self._attach_tooltip(
             dumps_only,
             "Scan only recognized dump/organized folders. Overrides Include replacements.",
+        )
+        self.force_rescan = tk.BooleanVar(value=False)
+        force_rescan = ttk.Checkbutton(
+            self._texture_actions_options, text="Force rescan", variable=self.force_rescan,
+        )
+        force_rescan.pack(side="left", padx=(2, 2))
+        self._attach_tooltip(
+            force_rescan,
+            "Ignore cached file metadata and recompute image metadata and hashes.",
         )
         folder_rules_button = ttk.Button(
             self._texture_actions_options, text="Folder rules…",
@@ -11247,6 +11296,31 @@ class TextureDatabaseApp:
         ttk.Label(family_panel, text="Members").grid(row=2, column=0, sticky="nw", pady=(6, 0))
         member_list = tk.Listbox(family_panel, height=3, exportselection=False)
         member_list.grid(row=2, column=1, columnspan=2, sticky="ew", pady=(6, 0))
+        ttk.Label(family_panel, text="Shared categories").grid(
+            row=3, column=0, sticky="nw", pady=(6, 0),
+        )
+        category_rows = database.categories()
+        category_labels = {
+            f"{item['name']} ({item['id']})": item["id"] for item in category_rows
+        }
+        category_label_to_id = {
+            identifier: label for label, identifier in category_labels.items()
+        }
+        family_category_list = tk.Listbox(
+            family_panel, height=3, selectmode="extended", exportselection=False,
+        )
+        family_category_list.grid(
+            row=3, column=1, columnspan=2, sticky="ew", pady=(6, 0),
+        )
+        for label in category_labels:
+            family_category_list.insert("end", label)
+        ttk.Label(family_panel, text="Shared tags").grid(
+            row=4, column=0, sticky="w", pady=(6, 0),
+        )
+        tags_var = tk.StringVar(value="")
+        ttk.Entry(family_panel, textvariable=tags_var).grid(
+            row=4, column=1, columnspan=2, sticky="ew", pady=(6, 0),
+        )
         family_members: list[str] = list(manual_members)
 
         def display_members() -> None:
@@ -11265,6 +11339,8 @@ class TextureDatabaseApp:
                 family_members.extend(manual_members)
                 name_var.set(f"{Path(reference['file_name']).stem} LOD family")
                 description_var.set("")
+                family_category_list.selection_clear(0, "end")
+                tags_var.set("")
             else:
                 family = database.get_entity(family_id)
                 if family:
@@ -11273,6 +11349,18 @@ class TextureDatabaseApp:
                     )
                     name_var.set(family["name"])
                     description_var.set(family["description"])
+                    family_category_list.selection_clear(0, "end")
+                    selected_categories = {
+                        item["id"] for item in family["categories"]
+                    }
+                    for index, label in enumerate(category_labels):
+                        if category_labels[label] in selected_categories:
+                            family_category_list.selection_set(index)
+                    tags = family["metadata"].get("tags", [])
+                    tags_var.set(
+                        ", ".join(tag for tag in tags if isinstance(tag, str))
+                        if isinstance(tags, list) else ""
+                    )
             display_members()
 
         def refresh_families(select_id: str | None = None) -> None:
@@ -11312,6 +11400,14 @@ class TextureDatabaseApp:
                 saved_id = database.save_lod_family(
                     family_members, name_var.get(), description_var.get(),
                     family_id=family_id,
+                    category_ids=[
+                        category_labels[family_category_list.get(index)]
+                        for index in family_category_list.curselection()
+                    ],
+                    tags=[
+                        item.strip() for item in tags_var.get().split(",")
+                        if item.strip()
+                    ],
                 )
                 if not self._push_sqlite_catalog_capture("LOD family edit", token):
                     status_var.set("No family changes to save.")
@@ -11328,6 +11424,17 @@ class TextureDatabaseApp:
             )
             status_var.set("Confirmed family saved. Individual texture documentation was preserved.")
             refresh_families(saved_id)
+
+        def open_family_documentation() -> None:
+            family_id = family_label_to_id.get(family_var.get())
+            if family_id is None:
+                status_var.set("Save the family before editing its encyclopedia documentation.")
+                return
+            if database.get_entity(family_id) is None:
+                status_var.set("The selected LOD family no longer exists.")
+                return
+            self.open_encyclopedia()
+            self._encyclopedia_open_entity(family_id)
 
         def reject_selected() -> None:
             selected_candidates = list(candidate_table.selection())
@@ -11354,16 +11461,20 @@ class TextureDatabaseApp:
         ttk.Button(
             family_panel, text="Add selected catalog textures / suggestions",
             command=add_selected_members,
-        ).grid(row=3, column=1, sticky="w", pady=(6, 0))
+        ).grid(row=5, column=1, sticky="w", pady=(6, 0))
         ttk.Button(
             family_panel, text="Remove selected member", command=remove_selected_members,
-        ).grid(row=3, column=1, sticky="e", pady=(6, 0))
+        ).grid(row=5, column=1, sticky="e", pady=(6, 0))
         ttk.Button(family_panel, text="Save family", command=save_family).grid(
-            row=3, column=2, sticky="e", pady=(6, 0),
+            row=5, column=2, sticky="e", pady=(6, 0),
         )
         ttk.Button(
             family_panel, text="Reject selected suggestion(s)", command=reject_selected,
-        ).grid(row=3, column=0, sticky="w", pady=(6, 0))
+        ).grid(row=5, column=0, sticky="w", pady=(6, 0))
+        ttk.Button(
+            family_panel, text="Open family documentation in Encyclopedia",
+            command=open_family_documentation,
+        ).grid(row=6, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
         candidate_table.bind("<<TreeviewSelect>>", lambda _event: show_candidate())
         family_picker.bind("<<ComboboxSelected>>", load_family_members)
@@ -17990,7 +18101,16 @@ class TextureDatabaseApp:
             dict(rule) for rule in getattr(self, "_folder_classification_rules", ())
         )
         self._scan_folder_suggestions = []
-        self._scan_use_sqlite = self._active_sqlite_catalog() is not None
+        scan_catalog = self._active_sqlite_catalog()
+        self._scan_use_sqlite = scan_catalog is not None
+        self._scan_cache_filename = (
+            scan_catalog.filename
+            if scan_catalog is not None and scan_catalog.filename != ":memory:"
+            else None
+        )
+        self._scan_force_rescan = (
+            self.force_rescan.get() if hasattr(self, "force_rescan") else False
+        )
         self._scan_include_replacements = (
             self.include_replacements.get() if hasattr(self, "include_replacements") else False
         )
@@ -18050,6 +18170,7 @@ class TextureDatabaseApp:
                 pass
 
         spool = None
+        scan_cache_reader = None
         folder_suggestions: Counter[tuple[str, str]] = Counter()
         suggestion_labels: dict[tuple[str, str], str] = {}
         known_folder_names = {
@@ -18058,6 +18179,16 @@ class TextureDatabaseApp:
         }
         try:
             if getattr(self, "_scan_use_sqlite", False):
+                if (
+                    not getattr(self, "_scan_force_rescan", False)
+                    and getattr(self, "_scan_cache_filename", None)
+                ):
+                    try:
+                        scan_cache_reader = SQLiteCatalog.open_reader(
+                            self._scan_cache_filename
+                        )
+                    except (OSError, sqlite3.Error):
+                        scan_cache_reader = None
                 spool = tempfile.TemporaryFile(mode="w+t", encoding="utf-8")
                 skipped = [0]
                 for entry in TextureCatalog.scan_entries(
@@ -18068,6 +18199,11 @@ class TextureDatabaseApp:
                     progress_callback=progress,
                     cancel_event=self._scan_cancel_event, skipped=skipped,
                     folder_rules=getattr(self, "_scan_folder_rules", ()),
+                    scan_cache_lookup=(
+                        scan_cache_reader.scan_cache_entry
+                        if scan_cache_reader is not None else None
+                    ),
+                    force_rescan=getattr(self, "_scan_force_rescan", False),
                 ):
                     for suggestion in suggest_folder_classifications(
                         [entry.get("folder", "")],
@@ -18108,6 +18244,9 @@ class TextureDatabaseApp:
                 spool.close()
             self._scan_results.put((None, 0, error))
             return
+        finally:
+            if scan_cache_reader is not None:
+                scan_cache_reader.close()
         self._scan_results.put((scanned, skipped, None))
 
     def _show_scan_integration_progress(self) -> None:

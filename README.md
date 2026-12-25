@@ -236,8 +236,10 @@ Select one or more suggestions to compare their bounded local previews
 side-by-side, change preview zoom and choose a checkerboard, black, or white
 transparency background. Create a family from the reference and selected
 candidates, or select an existing family to add/remove members, rename it, and
-edit its shared description. This does not overwrite each texture's own
-description or replacement identifier. LOD families are stored as ordinary
+edit its shared description, categories, and tags. Use **Open family
+documentation in Encyclopedia** to continue editing the saved family and
+related entities. This does not overwrite each texture's own description or
+replacement identifier. LOD families are stored as ordinary
 release-scoped encyclopedia entities with confirmed texture associations, so
 their shared metadata follows the existing metadata-only manifest import,
 export, and merge workflow. Rejected suggestion pairs are persisted as typed
@@ -432,13 +434,25 @@ because their historical normalization cannot be established.
   and save reviewed labels as reusable local category rules. Rules can include
   comma-separated aliases, a required immediate parent, required ancestors,
   and a slash-delimited hierarchy pattern (`*` matches one folder and `**`
-  matches zero or more). All configured context conditions must match before
-  a suggestion appears. Rules remain local workspace preferences. Rejections are
-  stored per file version and folder evidence; acceptance adds confirmed links
-  without replacing existing classifications. The review can create an entity
-  or associate an existing entity from the exact game release as suggested
-  documentation. Source-type folder rules above are separate. Accepted
-  classifications are portable; local paths and rejection evidence are not.
+  matches zero or more). Optional normalized game serial and exact release ID
+  conditions further scope rules; every configured condition must match.
+  Nested location, building, room, character, creature, equipment and object
+  folders can suggest typed entities and usage contexts such as interior,
+  exterior, portrait, or image purpose. These remain review hints. Rules remain
+  local workspace preferences. Rejections are stored per file version and
+  folder evidence; acceptance adds confirmed category links without replacing
+  existing classifications. Entity creation and association require a user
+  action and remain suggested documentation. Source-type folder rules above are
+  separate. Accepted classifications are portable; local paths and rejection
+  evidence are not.
+- SQLite scans reuse stored file hashes and image metadata only when the exact
+  local path has a matching file size, nanosecond modification/change times,
+  and file identity. Missing or whole-second timestamps, absent signatures,
+  ambiguous cached versions, and moved or renamed files fall back to reading
+  and hashing the image. **Force rescan** bypasses this cache. Stat signatures
+  are a conservative optimization, not proof against filesystems that report
+  unreliable timestamps; use Force rescan when source files or filesystem
+  metadata may have changed without a detectable stat change.
 - **Add texture file** adds one file when it is outside the folder you want to
   scan. It records a serial from the entered game name or parent folders (and
   falls back to the file path), and the source kind from its parent folders.

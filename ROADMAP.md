@@ -60,7 +60,10 @@ separately.
   shutdown smoke acceptance. Its downloadable
   [Windows executable](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51759736025/artifacts/17837923873)
   and [smoke logs](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51759736025/artifacts/17838252761)
-  include the current changes.
+  include the changes through that run. The semantic game/release scoping,
+  contextual entity hints, scan metadata cache, and LOD-to-encyclopedia
+  navigation described below were added afterward and are awaiting a new
+  Windows native test and packaged build.
 - Scan recognition now skips the bundled serial-title lookup when the scanned
   title already matches the catalog title. This avoids unnecessary bundled
   database loading in the background worker while preserving title-conflict
@@ -119,8 +122,10 @@ separately.
   color histograms, dimensions/aspect ratios, source folders, and available
   mipmap/filename metadata. The UI shows confidence, reasons and warnings,
   bounded side-by-side previews, adjustable zoom/background, persistent
-  rejection, manual family membership editing, and shared family names and
-  descriptions. Confirmed family membership uses existing encyclopedia
+  rejection, manual family membership editing, and shared family names,
+  descriptions, categories, and tags. A saved-family action opens its
+  encyclopedia entity for related-entity editing/navigation. Confirmed family
+  membership uses existing encyclopedia
   entities and associations; rejection uses typed texture relationships.
   Existing manifest import/export/merge and catalog undo/redo capture those
   records without embedding local paths. Synthetic database and GUI regressions
@@ -197,11 +202,19 @@ separately.
   multiple required ancestors, and a reusable segment-based hierarchy pattern
   (`*` and `**`); all configured conditions must match. Legacy exact-name rules
   still work, while per-version rejections remain explicit local exceptions and
-  accepted suggestions remain review-gated/additive. New focused matcher and
-  preference round-trip tests pass. The GUI rule-editor acceptance test covers
-  the advanced fields and passed in the latest native Windows suite; Tk is
-  unavailable in this local container. Broader entity inference and
-  game/release-dependent rules remain future work.
+  accepted suggestions remain review-gated/additive. Rules now optionally
+  constrain normalized game serial and exact release ID, passed through the
+  paginated queue's game context. Nested location, building, room, character,
+  creature, equipment and object folder patterns yield typed entity and
+  usage-context hints; creation still requires an explicit review action and
+  remains suggested. Focused matcher, queue, and preference round-trip tests
+  pass. The new GUI editor fields and typed entity-create flow have not yet
+  received native Windows acceptance; Tk is unavailable locally.
+- The next local regression pass ran 73 focused scan, semantic, identity,
+  fingerprint/LOD, and GUI tests; all runnable tests passed and 10 Tk-dependent
+  tests were skipped. The full 620-test suite had no assertion failures but
+  could not complete because Tkinter is absent: seven GUI test import/runtime
+  errors and 141 skips. Native Windows CI remains required for GUI acceptance.
 - Local version review compares selected linked files, including two competing
   replacements, using existing bounded side-by-side/overlay inspection.
   It shows target and release identity, source paths, dimensions, formats,
@@ -225,9 +238,10 @@ separately.
   cleanup to a helper thread. The focused conflict suite passed all 25 tests
   under Xvfb. After fixing the table-paging test setup and the semantic-root
   path mismatch, the complete Xvfb suite passes all 619 tests. Native Windows
-  tests and packaged smoke testing passed for the preceding build; a new
-  Windows executable containing the latest changes is still pending. No source
-  files are automatically renamed, deleted, or overwritten.
+  tests and packaged smoke testing passed for the preceding build; the latest
+  semantic, scan-cache and LOD-navigation changes still need native Windows
+  tests and packaged smoke acceptance. No source files are automatically
+  renamed, deleted, or overwritten.
 - Cover downloads have cancellable background work and image validation. The
   bulk workflow still needs populated-catalog responsiveness, cancellation,
   and no-overwrite checks on supported platforms; downloads remain optional
@@ -258,9 +272,16 @@ separately.
 - The game-library coverage filters now apply across the full matching
   catalog through SQL counts and bounded page retrieval; the source suite and
   Linux workflow verify this behavior.
+- SQLite rescans now reuse stored image hashes and metadata when path, size,
+  fractional nanosecond modification/change times, and file identity all match.
+  Missing/coarse signatures and ambiguous cache rows fall back to reading the
+  source; **Force rescan** bypasses caching. Focused tests verify reuse,
+  persistence, same-size content changes, and forced rescans. This is a
+  stat-signature optimization, not a content-proof guarantee on filesystems
+  with unreliable timestamps; replacement-directory end-to-end acceptance,
+  moves/renames, and broad native-platform verification remain outstanding.
 - README documents remaining scaling limits: legacy JSON import materializes
-  its input, some legacy export/comparison paths materialize data, and
-  incremental scan caching remains future work.
+  its input and some legacy export/comparison paths materialize data.
 - Linux packaged builds require compatible system display libraries; packaged
   builds are unsigned and may trigger operating-system first-run warnings.
 - A passing source test suite does not establish successful cross-platform

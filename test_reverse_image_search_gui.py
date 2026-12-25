@@ -49,6 +49,7 @@ class ReverseImageSearchGuiTests(unittest.TestCase):
                 },
             ])
             window.sqlite_catalog.generate_missing_fingerprints()
+            window.sqlite_catalog.add_category("Architecture")
             window.open_lod_review("surface-hi")
             dialog = next(
                 child for child in root.winfo_children()
@@ -72,25 +73,52 @@ class ReverseImageSearchGuiTests(unittest.TestCase):
                 item for item in controls if isinstance(item, app.ttk.Button)
                 and item.cget("text") == "Add selected catalog textures / suggestions"
             ).invoke()
-            entries = [item for item in controls if isinstance(item, app.ttk.Entry)]
-            entries[-2].delete(0, "end")
-            entries[-2].insert(0, "Stone arch family")
-            entries[-1].delete(0, "end")
-            entries[-1].insert(0, "Shared arch surface documentation")
+            entries = {
+                (int(item.grid_info()["row"]), int(item.grid_info()["column"])): item
+                for item in controls if isinstance(item, app.ttk.Entry)
+                and item.master.winfo_class() == "TLabelframe"
+            }
+            entries[(0, 2)].delete(0, "end")
+            entries[(0, 2)].insert(0, "Stone arch family")
+            entries[(1, 2)].delete(0, "end")
+            entries[(1, 2)].insert(0, "Shared arch surface documentation")
+            entries[(4, 1)].insert(0, "stone arch, exterior")
+            category_list = next(
+                item for item in controls if isinstance(item, app.tk.Listbox)
+                and item.master.winfo_class() == "TLabelframe"
+                and int(item.grid_info()["row"]) == 3
+            )
+            architecture_index = next(
+                index for index in range(category_list.size())
+                if category_list.get(index).startswith("Architecture (")
+            )
+            category_list.selection_set(architecture_index)
             next(
                 item for item in controls if isinstance(item, app.ttk.Button)
                 and item.cget("text") == "Save family"
             ).invoke()
             family = window.sqlite_catalog.lod_families_for_texture("surface-hi")
             self.assertEqual(len(family), 1)
+            family_id = family[0]["id"]
             self.assertEqual(
-                window.sqlite_catalog.get_entity(family[0]["id"])["description"],
+                window.sqlite_catalog.get_entity(family_id)["description"],
                 "Shared arch surface documentation",
             )
+            family_doc = window.sqlite_catalog.get_entity(family_id)
+            self.assertEqual(family_doc["metadata"]["tags"], ["stone arch", "exterior"])
+            self.assertEqual([item["name"] for item in family_doc["categories"]], ["Architecture"])
             self.assertEqual(
                 window.sqlite_catalog.get_texture("surface-hi")["description"],
                 "Individual high-resolution notes",
             )
+            with patch.object(window, "open_encyclopedia") as open_workspace, \
+                    patch.object(window, "_encyclopedia_open_entity") as open_entity:
+                next(
+                    item for item in controls if isinstance(item, app.ttk.Button)
+                    and item.cget("text") == "Open family documentation in Encyclopedia"
+                ).invoke()
+            open_workspace.assert_called_once_with()
+            open_entity.assert_called_once_with(family_id)
 
             window.undo_catalog_change()
             self.assertEqual(window.sqlite_catalog.lod_families_for_texture("surface-hi"), [])
