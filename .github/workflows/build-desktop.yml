@@ -59,8 +59,13 @@ jobs:
         if: runner.os == 'Linux'
         run: xvfb-run -a python -m unittest -v
 
+      - name: Run targeted Windows regressions
+        if: runner.os == 'Windows'
+        id: windows-regressions
+        run: python -m unittest -v test_app.UnsavedChangesTests test_app.SQLiteWorkingGuiIntegrationTests.test_synthetic_entity_gallery_roles_contexts_and_nested_associations
+
       - name: Run tests on native platforms
-        if: runner.os != 'Linux'
+        if: ${{ !cancelled() && runner.os != 'Linux' && (success() || (failure() && steps.windows-regressions.outcome == 'failure')) }}
         run: python -m unittest -v
 
       - name: Build standalone Windows application
@@ -70,41 +75,70 @@ jobs:
 
       - name: Smoke test standalone Windows startup and shutdown
         if: always() && !cancelled() && runner.os == 'Windows' && steps.build-windows.outcome == 'success'
+        id: smoke-windows
         shell: pwsh
         run: |
-          $log = Join-Path $env:RUNNER_TEMP "ps2tdb-packaged-smoke.log"
-          Remove-Item $log -ErrorAction SilentlyContinue
+          $directory = Join-Path $env:RUNNER_TEMP "ps2tdb-smoke-logs"
+          New-Item -ItemType Directory -Force -Path $directory | Out-Null
+          $log = Join-Path $directory "stages.log"
+          $diagnostics = Join-Path $directory "diagnostics.log"
+          $runnerLog = Join-Path $directory "runner.log"
+          Set-Content $log "Runner: starting packaged smoke."
+          Set-Content $diagnostics "Runner: waiting for application diagnostics."
+          Set-Content $runnerLog "Runner: launching packaged smoke."
           $env:PS2TDB_PACKAGED_SMOKE_LOG = $log
-          $app = Start-Process -FilePath "dist/PS2TextureDatabase.exe" `
-            -ArgumentList "--packaged-smoke-test" -PassThru
+          $env:PS2TDB_PACKAGED_SMOKE_DIAGNOSTICS = $diagnostics
+          $app = $null
           try {
+            $app = Start-Process -FilePath "dist/PS2TextureDatabase.exe" `
+              -ArgumentList "--packaged-smoke-test" -PassThru
+            Add-Content $runnerLog "Runner: launched process $($app.Id)."
             $deadline = (Get-Date).AddMinutes(3)
             while (-not $app.HasExited -and (Get-Date) -lt $deadline) {
               $app.Refresh()
               Start-Sleep -Milliseconds 250
             }
             if (-not $app.HasExited) {
-              if (Test-Path $log) { Get-Content $log }
               throw "The packaged application smoke test exceeded three minutes."
             }
             if ($app.ExitCode -ne 0) {
-              if (Test-Path $log) { Get-Content $log }
               throw "The packaged application smoke test exited with code $($app.ExitCode)."
             }
             if (-not (Test-Path $log)) {
               throw "The packaged application did not produce its smoke-test report."
             }
-            Get-Content $log
             if ((Get-Content $log -Raw) -notmatch "PASS: clean application shutdown") {
               throw "The packaged application smoke test did not complete all checks."
             }
+            Add-Content $runnerLog "Runner: packaged smoke passed."
+          }
+          catch {
+            Add-Content $runnerLog "Runner: $($_ | Out-String)"
+            throw
           }
           finally {
             Remove-Item Env:PS2TDB_PACKAGED_SMOKE_LOG -ErrorAction SilentlyContinue
-            if (-not $app.HasExited) {
-              Stop-Process -Id $app.Id -Force
+            Remove-Item Env:PS2TDB_PACKAGED_SMOKE_DIAGNOSTICS -ErrorAction SilentlyContinue
+            if ($null -ne $app -and -not $app.HasExited) {
+              & taskkill.exe /PID $app.Id /T /F
+              if (-not $app.WaitForExit(5000)) {
+                Write-Warning "The packaged smoke process did not exit after termination."
+              }
+            }
+            Get-ChildItem $directory -File | ForEach-Object {
+              Write-Host "=== $($_.Name) ==="
+              Get-Content $_.FullName
             }
           }
+
+      - name: Upload Windows packaged smoke logs
+        if: always() && runner.os == 'Windows' && steps.smoke-windows.outcome != 'skipped'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ps2-texture-database-windows-smoke-logs
+          path: ${{ runner.temp }}/ps2tdb-smoke-logs/
+          if-no-files-found: error
+          retention-days: 90
 
       - name: Build standalone macOS application
         if: always() && !cancelled() && runner.os == 'macOS'

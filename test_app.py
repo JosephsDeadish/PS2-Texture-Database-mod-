@@ -1,4 +1,5 @@
 import copy
+import gc
 from contextlib import closing
 import errno
 import hashlib
@@ -6,10 +7,12 @@ import json
 import os
 import sqlite3
 import struct
+import sys
 import tempfile
 import threading
 import time
 import unittest
+import weakref
 import zlib
 from pathlib import Path
 from types import SimpleNamespace
@@ -947,6 +950,8 @@ class UnsavedChangesTests(unittest.TestCase):
         self.window.root = Mock()
         self.window._scan_active = False
         self.window.save_database = Mock(return_value=True)
+        # This fixture has no Tk widgets or initialized worker/database state.
+        self.window._cleanup_working_database = Mock()
 
     def test_save_choice_must_succeed_before_replacing_catalog(self):
         dialog = SimpleNamespace(askyesnocancel=Mock(return_value=True))
@@ -970,6 +975,7 @@ class UnsavedChangesTests(unittest.TestCase):
         with patch.object(app, "messagebox", dialog):
             self.window.close()
         self.window.root.destroy.assert_called_once_with()
+        self.window._cleanup_working_database.assert_called_once_with()
         self.window.save_database.assert_not_called()
 
     def test_replacing_catalog_requires_confirmation_to_discard_undo_history(self):
@@ -1489,19 +1495,25 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             self.root = app.tk.Tk()
         except app.tk.TclError as error:
             self.skipTest(f"Tk display is unavailable: {error}")
-        self.addCleanup(self.root.destroy)
+        self.addCleanup(self._cleanup_gui)
         self.window = TextureDatabaseApp(self.root)
         self.window.view_mode = "table"
         self.window._gallery_entity_view = False
         self.window.gallery_button.configure(text="Gallery view")
         self.window.refresh()
 
-        def cleanup_working_database():
-            self.window._stop_thumbnail_workers()
-            self.window.sqlite_catalog.close()
-            self.window._sqlite_working_directory.cleanup()
-
-        self.addCleanup(cleanup_working_database)
+    def _cleanup_gui(self):
+        if hasattr(self, "window"):
+            self.window._cleanup_working_database()
+        if hasattr(self, "root"):
+            self.root.destroy()
+        if hasattr(self, "window"):
+            del self.window
+        if hasattr(self, "root"):
+            del self.root
+        # Tk variables/widgets form cycles; finalize them on the Tk thread,
+        # before the next test starts allocating objects in a worker.
+        gc.collect()
 
     def record(self, **overrides):
         record = {
@@ -1534,6 +1546,22 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
                 return
             time.sleep(0.005)
         self.fail("Timed out waiting for the SQLite refresh worker.")
+
+    def _entity_split_diagnostics(self):
+        panes = self.window._encyclopedia_panes
+        pane_widgets = [self.root.nametowidget(name) for name in panes.panes()]
+        return (
+            f"Entity split diagnostics: root={self.root.geometry()}, "
+            f"panes_width={panes.winfo_width()}, mapped={panes.winfo_ismapped()}, "
+            f"requested_panes_width={panes.winfo_reqwidth()}, "
+            f"sash={panes.sashpos(0)}, "
+            f"requested_sash_preference={self.window._encyclopedia_results_width}, "
+            f"pane_widths={[widget.winfo_width() for widget in pane_widgets]}, "
+            f"requested_pane_widths={[widget.winfo_reqwidth() for widget in pane_widgets]}, "
+            f"pane_mapping={[widget.winfo_ismapped() for widget in pane_widgets]}, "
+            f"inspector_width={self.window.detail_tabs.winfo_width()}, "
+            f"requested_inspector_width={self.window.detail_tabs.winfo_reqwidth()}"
+        )
 
     def _acceptance_screenshot(self, name):
         destination = os.environ.get("PS2TDB_ACCEPTANCE_SCREENSHOTS")
@@ -1569,6 +1597,45 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.root.wait_variable(finished)
         self.assertEqual(callbacks_run, [])
         self.assertEqual(callback_errors, [])
+
+    def test_gui_cleanup_finalizes_tk_cycles_before_later_worker_collection(self):
+        finalized_on = []
+        unraisable = []
+        original_del = app.tk.Variable.__del__
+
+        def record_finalizer(variable):
+            finalized_on.append(threading.current_thread())
+            original_del(variable)
+
+        application = weakref.ref(self.window)
+        root = weakref.ref(self.root)
+        variable = app.tk.StringVar(master=self.root, value="cyclic variable")
+        variable.cycle = variable
+        variable_ref = weakref.ref(variable)
+        del variable
+        with patch.object(app.tk.Variable, "__del__", record_finalizer), \
+                patch.object(sys, "unraisablehook", unraisable.append):
+            self._cleanup_gui()
+            worker = threading.Thread(target=gc.collect)
+            worker.start()
+            worker.join()
+        self.assertIsNone(variable_ref())
+        self.assertIsNone(application())
+        self.assertIsNone(root())
+        self.assertTrue(finalized_on)
+        self.assertTrue(all(thread is threading.main_thread() for thread in finalized_on))
+        self.assertEqual(unraisable, [])
+
+    def test_destroyed_dialog_releases_variable_trace_callback(self):
+        dialog = app.tk.Toplevel(self.root)
+        variable = app.tk.StringVar(master=self.root)
+        changes = []
+        app._trace_owned_variable(dialog, variable, "write", lambda *_: changes.append(variable.get()))
+        variable.set("open")
+        dialog.destroy()
+        variable.set("closed")
+        self.assertEqual(changes, ["open"])
+        self.assertEqual(variable.trace_info(), [])
 
     def test_new_catalog_uses_sqlite_working_database(self):
         self.assertIsInstance(self.window.sqlite_catalog, app.SQLiteCatalog)
@@ -2297,6 +2364,25 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
                 SimpleNamespace(widget=self.root)
             )
         self.assertFalse(thread.is_alive())
+        self.assertIsNone(self.window._sqlite_query_task)
+        self.assertIsNone(self.window._sqlite_query_pending)
+        self.assertIsNone(self.window._sqlite_query_poll_after)
+        self.assertTrue(self.window._sqlite_query_results.empty())
+        self.window._cleanup_working_database()
+
+    def test_shutdown_joins_thumbnail_workers_and_prevents_restart(self):
+        self.window._ensure_thumbnail_workers()
+        self.window._ensure_game_cover_workers()
+        workers = [
+            *self.window._thumbnail_threads, *self.window._cover_thumbnail_workers,
+        ]
+        self.assertTrue(workers)
+        self.window._cleanup_working_database()
+        self.assertTrue(all(not worker.is_alive() for worker in workers))
+        self.window._ensure_thumbnail_workers()
+        self.window._ensure_game_cover_workers()
+        self.assertEqual(self.window._thumbnail_threads, [])
+        self.assertEqual(self.window._cover_thumbnail_workers, [])
 
     def test_organization_workspace_previews_cataloged_file_and_folder_tree(self):
         source = Path(self.temporary.name) / "textures" / "00000000ABCDEF01.png"
@@ -3677,10 +3763,13 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             self.window._encyclopedia_toggle_gallery()
         self.root.update_idletasks()
         self.window._restore_entity_results_split()
-        self._pump_until(
-            lambda: self.window._encyclopedia_panes.sashpos(0) >= 240,
-            timeout=10.0,
-        )
+        try:
+            self._pump_until(
+                lambda: self.window._encyclopedia_panes.sashpos(0) >= 240,
+                timeout=10.0,
+            )
+        except AssertionError as error:
+            self.fail(f"{error} {self._entity_split_diagnostics()}")
         self.window._gallery_cards[("entity", "Spyro-Body")]["canvas"].event_generate(
             "<Button-1>"
         )
@@ -3690,6 +3779,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self._acceptance_screenshot("spyro-gallery-inspector")
         self.assertGreaterEqual(
             self.window._encyclopedia_panes.sashpos(0), 240,
+            self._entity_split_diagnostics(),
         )
         collection = self.window._encyclopedia_collection
         self.assertEqual(len(collection.get_children()), 6)

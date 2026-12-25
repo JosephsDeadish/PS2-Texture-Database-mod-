@@ -80,6 +80,18 @@ if tk is not None:
     from texture_inspector import AtlasAnnotationWindow, TextureInspectorWindow
 
 
+def _trace_owned_variable(owner: Any, variable: Any, mode: str,
+                          callback: Callable[..., None]) -> None:
+    """Release Tcl's Python callback reference when its owning UI is destroyed."""
+    trace_id = variable.trace_add(mode, callback)
+
+    def remove_trace(event: Any) -> None:
+        if event.widget is owner:
+            variable.trace_remove(mode, trace_id)
+
+    owner.bind("<Destroy>", remove_trace, add="+")
+
+
 def _schedule_owned_callback(owner: Any, delay_ms: int, callback: Callable[[], None]) -> str:
     """Schedule a Tk callback and cancel it when its owning widget is destroyed."""
     callback_ids = getattr(owner, "_owned_after_ids", None)
@@ -1858,7 +1870,6 @@ class TextureDatabaseApp:
             and _same_report_path(Path(task["filename"]).parent, directory_path)
         ):
             self._sqlite_retired_working_directories.append((task["thread"], directory))
-            task.setdefault("cleanup_directories", []).append(directory)
         else:
             directory.cleanup()
 
@@ -1975,6 +1986,7 @@ class TextureDatabaseApp:
             "connection": None,
         }
         self._sqlite_query_task = task
+        results = self._sqlite_query_results
 
         def worker() -> None:
             result = None
@@ -2080,12 +2092,9 @@ class TextureDatabaseApp:
                 if reader is not None:
                     reader.close()
                 task["connection"] = None
-                if self._sqlite_query_shutting_down:
-                    for directory in task.get("cleanup_directories", ()):
-                        directory.cleanup()
                 try:
                     task["result_ready_at"] = time.perf_counter()
-                    self._sqlite_query_results.put_nowait((task, result, error))
+                    results.put_nowait((task, result, error))
                 except queue.Full:
                     pass
                 task["complete"].set()
@@ -2108,6 +2117,8 @@ class TextureDatabaseApp:
         else:
             task["result_polled_at"] = time.perf_counter()
             if task is self._sqlite_query_task:
+                # A published result is not proof that the worker has exited.
+                task["thread"].join()
                 self._sqlite_query_task = None
                 database = self._active_sqlite_catalog()
                 current_marker = (
@@ -2185,6 +2196,12 @@ class TextureDatabaseApp:
         query_thread = query_task.get("thread") if query_task is not None else None
         if query_thread is not None and query_thread.is_alive():
             query_thread.join()
+        self._sqlite_query_task = None
+        while True:
+            try:
+                self._sqlite_query_results.get_nowait()
+            except queue.Empty:
+                break
         if self._monitor_poll_after:
             try:
                 self.root.after_cancel(self._monitor_poll_after)
@@ -2245,6 +2262,7 @@ class TextureDatabaseApp:
         if capture_thread is not None and capture_thread.is_alive():
             capture_thread.join()
         self._stop_sqlite_background_tasks(wait=True)
+        self._sqlite_background_tasks.clear()
         try:
             pending_capture = self._monitor_capture_results.get_nowait()
             if pending_capture[0] is not None:
@@ -2299,7 +2317,11 @@ class TextureDatabaseApp:
             return
         self._thumbnail_threads = [
             threading.Thread(
-                target=self._thumbnail_worker,
+                target=TextureDatabaseApp._thumbnail_worker,
+                args=(
+                    self._thumbnail_stop, self._thumbnail_tasks,
+                    self._thumbnail_results, self._thumbnail_generations,
+                ),
                 name=f"texture-thumbnail-{index}",
                 daemon=True,
             )
@@ -2311,16 +2333,18 @@ class TextureDatabaseApp:
             self.root, 60, self._poll_thumbnail_results
         )
 
-    def _thumbnail_worker(self) -> None:
-        while not self._thumbnail_stop.is_set():
+    @staticmethod
+    def _thumbnail_worker(stop: threading.Event, tasks: queue.Queue,
+                          results: queue.Queue, generations: dict[str, int]) -> None:
+        while not stop.is_set():
             try:
-                task = self._thumbnail_tasks.get(timeout=0.1)
+                task = tasks.get(timeout=0.1)
             except queue.Empty:
                 continue
             if task is None:
                 return
             context, generation, texture_id, path_text, size = task
-            if generation != self._thumbnail_generations.get(context):
+            if generation != generations.get(context):
                 continue
             result: tuple[Any, ...]
             try:
@@ -2333,7 +2357,7 @@ class TextureDatabaseApp:
                 if len(data) > MAX_THUMBNAIL_BYTES:
                     raise ValueError("Preview skipped (image exceeds 8 MiB).")
                 encoded, metadata = _decode_preview_bytes(data, size)
-                if generation != self._thumbnail_generations.get(context):
+                if generation != generations.get(context):
                     continue
                 cache_key = (str(path.resolve()), stat.st_mtime_ns, size)
                 result = (
@@ -2345,11 +2369,11 @@ class TextureDatabaseApp:
                 result = (context, generation, texture_id, None, None, None,
                           f"Preview unavailable: {error}")
             while (
-                not self._thumbnail_stop.is_set()
-                and generation == self._thumbnail_generations.get(context)
+                not stop.is_set()
+                and generation == generations.get(context)
             ):
                 try:
-                    self._thumbnail_results.put(result, timeout=0.1)
+                    results.put(result, timeout=0.1)
                     break
                 except queue.Full:
                     continue
@@ -3461,7 +3485,7 @@ class TextureDatabaseApp:
         search.pack(side="left", fill="x", expand=True, padx=(8, 0))
         self._attach_tooltip(search, "Search game names, filenames, hashes, tags, and descriptions.")
         self._bind_copy_menu(search, editable=True)
-        self.search_var.trace_add("write", self._search_changed)
+        _trace_owned_variable(self.root, self.search_var, "write", self._search_changed)
         self.missing_serial_only = tk.BooleanVar(value=False)
         self.missing_serial_button = ttk.Checkbutton(
             searchbar, text="Missing serial only", variable=self.missing_serial_only,
@@ -3795,8 +3819,8 @@ class TextureDatabaseApp:
         self._detail_saved_role = "Unspecified"
         self._detail_saved_usage = ""
         for name in ("category", "entity", "role", "usage_context"):
-            self.detail_vars[name].trace_add(
-                "write", self._detail_classification_changed,
+            _trace_owned_variable(
+                self.root, self.detail_vars[name], "write", self._detail_classification_changed,
             )
         self.reference_vars = {
             name: tk.StringVar()
@@ -5336,17 +5360,20 @@ class TextureDatabaseApp:
         self._schedule_game_library_artwork_refresh()
 
     def _ensure_game_cover_workers(self) -> None:
-        if self._cover_thumbnail_workers:
+        if self._cover_thumbnail_workers or self._cover_thumbnail_stop.is_set():
             return
+        stop = self._cover_thumbnail_stop
+        requests = self._cover_thumbnail_requests
+        results = self._cover_thumbnail_results
 
         def worker() -> None:
-            while not self._cover_thumbnail_stop.is_set():
+            while not stop.is_set():
                 try:
-                    task = self._cover_thumbnail_requests.get(timeout=0.2)
+                    task = requests.get(timeout=0.2)
                 except queue.Empty:
                     continue
                 if task is None:
-                    self._cover_thumbnail_requests.task_done()
+                    requests.task_done()
                     break
                 generation, game_id, title, serial, crc, cover_dir, size = task
                 try:
@@ -5372,13 +5399,12 @@ class TextureDatabaseApp:
                 except (OSError, ValueError, Image.DecompressionBombError):
                     result = (generation, game_id, None, None, None)
                 try:
-                    self._cover_thumbnail_results.put_nowait(result)
+                    results.put_nowait(result)
                 except queue.Full:
                     pass
                 finally:
-                    self._cover_thumbnail_requests.task_done()
+                    requests.task_done()
 
-        self._cover_thumbnail_stop.clear()
         self._cover_thumbnail_workers = [
             threading.Thread(
                 target=worker, name=f"game-cover-thumbnail-{index}", daemon=True,
@@ -8511,7 +8537,7 @@ class TextureDatabaseApp:
         ).grid(row=1, column=2, sticky="e", pady=(7, 0))
         filter_picker.bind("<<ComboboxSelected>>", refresh_filter_values)
         game_picker.bind("<<ComboboxSelected>>", lambda _event: refresh_page(reset=True))
-        search_var.trace_add("write", lambda *_args: None)
+        _trace_owned_variable(dialog, search_var, "write", lambda *_args: None)
         def close_coverage() -> None:
             page["closed"] = True
             connection = page.get("connection")
@@ -10079,8 +10105,8 @@ class TextureDatabaseApp:
             path_var.set(path)
             state["reference_id"] = texture_id
 
-        path_var.trace_add(
-            "write",
+        _trace_owned_variable(
+            dialog, path_var, "write",
             lambda *_args: state.update(reference_id=None)
             if path_var.get() != state["selected_path"] else None,
         )
@@ -17081,7 +17107,7 @@ class TextureDatabaseApp:
 
         attach.configure(command=attach_selected)
         table.bind("<<TreeviewSelect>>", show_selection)
-        search_var.trace_add("write", lambda *_args: reset_search_page())
+        _trace_owned_variable(dialog, search_var, "write", lambda *_args: reset_search_page())
 
         def reset_search_page() -> None:
             page_state["page"] = 0

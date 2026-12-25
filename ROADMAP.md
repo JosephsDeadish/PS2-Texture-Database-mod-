@@ -137,6 +137,16 @@ separately.
   gallery splitter position timed out, and a close test encountered a missing
   `_sqlite_query_poll_after` attribute on its partially initialized app.
   The logs also report Tk variable cleanup errors on a background thread.
+- [Windows diagnostic run 51706040725](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51706040725)
+  also ran 554 tests with one failure and one error. The packaged smoke test
+  reported startup and bundled resources, then timed out before confirming
+  scanning. Its exact blocking point was not captured.
+- Targeted Linux Xvfb regressions passed after changes to Tk trace ownership,
+  worker cleanup, and the packaged smoke harness. Windows has not yet verified
+  those changes; the gallery splitter failure remains unexplained. The
+  acceptance harness now records stage and thread diagnostics, handles the
+  expected scan dialogs, and uploads its logs. Its socket checks begin after
+  application construction and do not prove offline startup.
 - The same run built and uploaded a
   [Windows executable](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51705038155/artifacts/17817386460),
   but its packaged acceptance test timed out after three minutes without
