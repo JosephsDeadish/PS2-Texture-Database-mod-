@@ -145,9 +145,11 @@ separately.
   associate suggested entities within an exact release. Semantic rules are
   local workspace preferences; accepted classifications are shareable without
   local paths. Broader context-aware entity inference and a complete rules
-  management interface remain future work. The current semantic review regression run
-  passed 14 tests; its two Tk GUI tests were skipped because Tkinter is
-  unavailable in this environment, so GUI acceptance remains pending.
+  management interface remain future work. The semantic review regression run
+  passed all 16 tests under Xvfb, including the actual local image preview,
+  entity creation and encyclopedia association, reusable-rule management,
+  rejection/undo, bulk review, and preservation of an existing confirmed
+  category.
 - Local version review compares selected linked files, including two competing
   replacements, using existing bounded side-by-side/overlay inspection.
   It shows target and release identity, source paths, dimensions, formats,
@@ -164,12 +166,17 @@ separately.
   and alpha; they provide paginated previews and apply decisions only to
   undecided groups, preserving individual exceptions with undo/redo support.
   Preferences are review metadata only: they never deploy replacements or
-  change files. The focused conflict suite passed 18 tests; its GUI test was
-  skipped locally because Tkinter is unavailable. Semantic review tests passed
-  14 tests, with two GUI tests similarly skipped. Native Windows GUI
-  interaction, full-suite regressions, and the next Windows executable build
-  are still pending. No source files are automatically renamed, deleted, or
-  overwritten.
+  change files. Conflict-review requests coalesce per window; canceled work
+  from a closed window is allowed to finish before a reopened workspace starts
+  another query for the same catalog. Catalog shutdown interrupts conflict
+  workers without joining them on the Tk thread and defers working-directory
+  cleanup to a helper thread. The focused conflict suite passed all 25 tests
+  under Xvfb. The full Xvfb suite ran 616 tests: 614 passed, with two failures
+  in the unrelated table-paging GUI tests
+  `test_button_clears_all_filters_in_one_refresh_and_resets_page` and
+  `test_selection_and_unsaved_details_survive_when_still_on_first_page`.
+  Native Windows interaction and the next Windows executable build remain
+  pending. No source files are automatically renamed, deleted, or overwritten.
 - Cover downloads have cancellable background work and image validation. The
   bulk workflow still needs populated-catalog responsiveness, cancellation,
   and no-overwrite checks on supported platforms; downloads remain optional

@@ -2380,12 +2380,16 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
 
         task = {
             "filename": str(self.window.sqlite_catalog.filename),
+            "kind": "conflict_review",
             "thread": UnjoinableThread(),
             "connection": None,
         }
         self.window._sqlite_background_tasks.append(task)
-        self.window._stop_sqlite_background_tasks(self.window.sqlite_catalog.filename)
+        self.window._stop_sqlite_background_tasks(
+            self.window.sqlite_catalog.filename, wait=True,
+        )
         self.assertTrue(task["closed"])
+        self.window._sqlite_background_tasks.remove(task)
 
     def test_shutdown_joins_thumbnail_workers_and_prevents_restart(self):
         self.window._ensure_thumbnail_workers()

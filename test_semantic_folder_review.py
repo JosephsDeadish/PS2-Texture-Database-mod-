@@ -2,6 +2,7 @@ import json
 import queue
 import threading
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -360,7 +361,6 @@ class SemanticFolderReviewTests(unittest.TestCase):
         window._thumbnail_threads = []
         window._thumbnail_stop = threading.Event()
         window._thumbnail_cache = {}
-        window._ensure_thumbnail_workers = lambda: None
         catalog_capture_tokens = []
         window._push_sqlite_catalog_capture = (
             lambda _label, token: (
@@ -377,8 +377,16 @@ class SemanticFolderReviewTests(unittest.TestCase):
         frame = dialog.winfo_children()[0]
         tree = next(child for child in frame.winfo_children() if isinstance(child, ttk.Treeview))
         controls = next(child for child in frame.winfo_children() if isinstance(child, ttk.Frame))
+        navigation = next(
+            child for child in frame.winfo_children()
+            if isinstance(child, ttk.Frame) and child is not controls
+        )
         buttons = {child.cget("text"): child for child in controls.winfo_children()
                    if isinstance(child, ttk.Button)}
+        refresh_button = next(
+            child for child in navigation.winfo_children()
+            if isinstance(child, ttk.Button) and child.cget("text") == "Refresh from start"
+        )
         children = tree.get_children()
         self.assertEqual(len(children), 2)
         self.assertEqual(tree.item(children[0], "values")[1], "characters/npc/Ada")
@@ -386,11 +394,16 @@ class SemanticFolderReviewTests(unittest.TestCase):
             iid for iid in children if tree.item(iid, "values")[4] == "Ada"
         )
         tree.selection_set(entity_suggestion)
-        root.update()
-        preview_request = window._thumbnail_tasks.get_nowait()
-        self.assertEqual(preview_request[2:], (
-            texture_id, str(self.root / "characters/npc/Ada/a.png"), 240,
-        ))
+        window._ensure_thumbnail_workers()
+        self.addCleanup(window._stop_thumbnail_workers)
+        preview = next(iter(window._semantic_review_preview_targets.values()))["label"]
+        deadline = time.monotonic() + 5
+        expected_preview = "2 × 2 · local preview"
+        while time.monotonic() < deadline and expected_preview not in preview.cget("text"):
+            root.update()
+            time.sleep(0.01)
+        self.assertIn(expected_preview, preview.cget("text"))
+        self.assertTrue(preview.cget("image"))
 
         with patch.object(app.simpledialog, "askstring", return_value="Ada"):
             buttons["Create entity…"].invoke()
@@ -419,7 +432,7 @@ class SemanticFolderReviewTests(unittest.TestCase):
         buttons["Reject selected"].invoke()
         self.assertEqual(len(tree.get_children()), 1)
         self.catalog.apply_catalog_undo_capture(catalog_capture_tokens[-1], undo=True)
-        buttons["Refresh from start"].invoke()
+        refresh_button.invoke()
         self.assertEqual(len(tree.get_children()), 2)
         tree.selection_set(tree.get_children())
         combo = next(child for child in controls.winfo_children() if isinstance(child, ttk.Combobox))
@@ -436,10 +449,20 @@ class SemanticFolderReviewTests(unittest.TestCase):
         )
         accepted_token = catalog_capture_tokens[-1]
         self.catalog.apply_catalog_undo_capture(accepted_token, undo=True)
-        self.assertEqual(self.catalog.connection.execute(
-            "SELECT COUNT(*) FROM texture_categories WHERE texture_id=?", (texture_id,)
-        ).fetchone()[0], 0)
+        categories = self.catalog.connection.execute(
+            "SELECT category_id,confirmation_status FROM texture_categories WHERE texture_id=?",
+            (texture_id,),
+        ).fetchall()
+        self.assertEqual([tuple(row) for row in categories], [("builtin:objects", "confirmed")])
         self.catalog.apply_catalog_undo_capture(accepted_token, undo=False)
+        categories = self.catalog.connection.execute(
+            "SELECT category_id,confirmation_status FROM texture_categories WHERE texture_id=?",
+            (texture_id,),
+        ).fetchall()
+        self.assertEqual(
+            {tuple(row) for row in categories},
+            {("builtin:objects", "confirmed"), ("builtin:effects", "confirmed")},
+        )
         dialog.destroy()
 
     @unittest.skipIf(tk is None, "Tk is unavailable")

@@ -783,7 +783,7 @@ class ConflictReviewWindowTests(unittest.TestCase):
         deadline = time.monotonic() + 5
         while (
             time.monotonic() < deadline
-            and "matching conflict groups" not in preferences.status.get()
+            and "currently undecided" not in preferences.status.get()
         ):
             root.update()
             time.sleep(0.01)
@@ -830,6 +830,7 @@ class ConflictReviewLifecycleTests(unittest.TestCase):
         window._workers = []
         window._pending_worker = ("page", {"search": "latest"}, 3)
         window.catalog = SimpleNamespace(filename=filename)
+        window._results = queue.Queue()
         window.background_tasks = [{
             "kind": "conflict_review", "filename": filename, "thread": old_thread,
         }]
