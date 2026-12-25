@@ -90,6 +90,60 @@ class SemanticFolderReviewTests(unittest.TestCase):
         self.assertNotIn("custom:house-interiors", {item["category_id"] for item in wrong_parent})
         self.assertNotIn("custom:house-interiors", {item["category_id"] for item in missing_ancestor})
 
+    def test_game_and_release_conditions_gate_only_matching_custom_rules(self):
+        rules = [{
+            "name": "Rooms",
+            "aliases": ["Interior"],
+            "category_id": "custom:release-rooms",
+            "game_serial": "slus_123.45",
+            "release_id": "serial:SLUS-12345|crc|usa|rev1",
+        }]
+        components = ["Buildings", "Tor's House", "Interior"]
+        exact = suggest_semantic_folder_categories(
+            components, rules, game_context={
+                "game_serial": "SLUS-12345",
+                "release_id": "serial:SLUS-12345|crc|usa|rev1",
+            },
+        )
+        wrong_release = suggest_semantic_folder_categories(
+            components, rules, game_context={
+                "game_serial": "SLUS-12345",
+                "release_id": "serial:SLUS-12345|other|usa|rev1",
+            },
+        )
+        missing_context = suggest_semantic_folder_categories(components, rules)
+        self.assertIn("custom:release-rooms", {item["category_id"] for item in exact})
+        self.assertNotIn("custom:release-rooms", {item["category_id"] for item in wrong_release})
+        self.assertNotIn("custom:release-rooms", {item["category_id"] for item in missing_context})
+        self.assertIn("builtin:buildings", {item["category_id"] for item in wrong_release})
+
+    def test_nested_entity_hints_include_type_and_reviewable_usage_context(self):
+        suggestions = suggest_semantic_folder_categories([
+            "Locations", "Dragon Shores", "Buildings", "Tor's House",
+            "Rooms", "Kitchen", "Interior", "Diffuse",
+        ])
+        by_component = {item["folder_component"]: item for item in suggestions}
+        self.assertEqual(
+            (by_component["Locations"]["entity_name"],
+             by_component["Locations"]["entity_type"]),
+            ("Dragon Shores", "Location"),
+        )
+        self.assertEqual(
+            (by_component["Buildings"]["entity_name"],
+             by_component["Buildings"]["entity_type"]),
+            ("Tor's House", "Building"),
+        )
+        self.assertEqual(
+            (by_component["Rooms"]["entity_name"],
+             by_component["Rooms"]["entity_type"],
+             by_component["Rooms"]["usage_context"]),
+            ("Kitchen", "Room", "interior"),
+        )
+        creature = suggest_semantic_folder_categories(
+            ["Creatures", "Gnorc", "Portrait"]
+        )
+        self.assertEqual(creature[0]["entity_type"], "Creature")
+
     def test_scan_review_accept_additive_and_portable(self):
         texture_id = self.scan("Characters/NPC/one.png", "red")
         self.catalog.set_texture_category(
@@ -122,6 +176,27 @@ class SemanticFolderReviewTests(unittest.TestCase):
         self.assertNotIn("Exact folder label:", exported)
         self.assertIn("builtin:character.npc", exported)
         json.loads(exported)
+
+    def test_review_queue_applies_release_scoped_rules(self):
+        texture_id = self.scan("Rooms/Kitchen/wall.png", "red")
+        category_id = self.catalog.add_category("Release rooms")
+        release_id = self.catalog.connection.execute(
+            "SELECT game_id FROM textures WHERE id=?", (texture_id,)
+        ).fetchone()["game_id"]
+        page, _ = self.catalog.semantic_folder_suggestions_page(
+            self.root, rules=[{
+                "name": "Rooms", "category_id": category_id,
+                "release_id": release_id,
+            }],
+        )
+        self.assertIn(category_id, {item["category_id"] for item in page})
+        page, _ = self.catalog.semantic_folder_suggestions_page(
+            self.root, rules=[{
+                "name": "Rooms", "category_id": category_id,
+                "release_id": "another-release",
+            }],
+        )
+        self.assertNotIn(category_id, {item["category_id"] for item in page})
 
     def test_keyset_pages_continue_after_accept(self):
         first = self.scan("characters/a.png", "red")
@@ -358,6 +433,28 @@ class SemanticFolderReviewTests(unittest.TestCase):
         self.assertEqual(rules[0], expected)
         self.assertEqual(len(rules), 2)
         self.assertEqual(rules[1]["aliases"], ["Interior"])
+
+    def test_semantic_rule_game_release_scope_round_trip_and_validation(self):
+        path = Path(self.directory.name) / "scoped-workspace.json"
+        expected = {
+            "name": "Room", "category_id": "custom:room",
+            "game_serial": "slus_123.45",
+            "release_id": "serial:SLUS-12345|crc|usa|rev1",
+        }
+        with patch("app._workspace_preferences_path", return_value=path):
+            app._write_workspace_preferences({
+                "semantic_folder_rules": [
+                    expected,
+                    {"name": "Room", "category_id": "custom:bad",
+                     "game_serial": "not-a-serial"},
+                    {"name": "Room", "category_id": "custom:bad-release",
+                     "release_id": " "},
+                ],
+            })
+            rules = app._read_workspace_preferences()["semantic_folder_rules"]
+        self.assertEqual(rules, [{
+            **expected, "game_serial": "SLUS-12345",
+        }])
 
     @unittest.skipIf(tk is None, "Tk is unavailable")
     def test_semantic_rule_manager_adds_removes_and_persists_rules(self):

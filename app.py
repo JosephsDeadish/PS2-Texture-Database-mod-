@@ -704,6 +704,19 @@ def _read_workspace_preferences() -> dict[str, Any]:
                 clean_pattern.append(
                     part if part in ("*", "**") else part.strip()
                 )
+            game_serial = rule.get("game_serial")
+            if "game_serial" in rule:
+                if not isinstance(game_serial, str):
+                    continue
+                game_serial = normalize_serial(game_serial)
+                if game_serial is None:
+                    continue
+            release_id = rule.get("release_id")
+            if "release_id" in rule and (
+                not isinstance(release_id, str) or not release_id.strip()
+                or len(release_id) > 512 or "\x00" in release_id
+            ):
+                continue
             signature = (
                 normalized, category_id,
                 tuple(normalize_folder_component(item) for item in clean_aliases),
@@ -713,6 +726,8 @@ def _read_workspace_preferences() -> dict[str, Any]:
                     part if part in ("*", "**") else normalize_folder_component(part)
                     for part in clean_pattern
                 ),
+                game_serial or "",
+                release_id.strip() if isinstance(release_id, str) else "",
             )
             if signature in seen:
                 continue
@@ -723,6 +738,8 @@ def _read_workspace_preferences() -> dict[str, Any]:
                 **({"parent": parent.strip()} if parent else {}),
                 **({"ancestors": clean_ancestors} if clean_ancestors else {}),
                 **({"path_pattern": clean_pattern} if clean_pattern else {}),
+                **({"game_serial": game_serial} if game_serial else {}),
+                **({"release_id": release_id.strip()} if isinstance(release_id, str) else {}),
             })
         preferences["semantic_folder_rules"] = rules
     return preferences
@@ -5169,10 +5186,15 @@ class TextureDatabaseApp:
             for index, item in enumerate(page):
                 iid = str(index)
                 rows[iid] = item
+                entity_hint = item.get("entity_name", "")
+                if item.get("entity_type"):
+                    entity_hint = f"{entity_hint} · {item['entity_type']}"
+                if item.get("usage_context"):
+                    entity_hint = f"{entity_hint} · {item['usage_context']}"
                 table.insert("", "end", iid=iid, values=(
                     item["file_name"], item["relative_folder"],
                     names.get(item["category_id"], item["category_id"]),
-                    item["confidence"], item.get("entity_name", ""), item["evidence"],
+                    item["confidence"], entity_hint, item["evidence"],
                 ))
             next_button.configure(state="normal" if next_cursor else "disabled")
             status.set(f"{len(page)} suggestions in this page of up to 100 local versions.")
@@ -5330,16 +5352,30 @@ class TextureDatabaseApp:
                 str(item.get("entity_name", "")).strip()
                 for item in selected if item.get("entity_name")
             }
+            entity_types = {
+                str(item.get("entity_type", "")).strip()
+                for item in selected if item.get("entity_name")
+            }
+            usage_contexts = {
+                str(item.get("usage_context", "")).strip()
+                for item in selected if item.get("entity_name")
+            }
             game_ids = {str(item["game_id"]) for item in selected}
             texture_ids = list(dict.fromkeys(str(item["texture_id"]) for item in selected))
-            if not selected or len(entity_names) != 1 or len(game_ids) != 1:
+            if (
+                not selected or len(entity_names) != 1 or len(entity_types) != 1
+                or len(usage_contexts) > 1 or len(game_ids) != 1
+            ):
                 messagebox.showinfo(
                     "Select entity suggestions",
-                    "Select rows for one entity suggestion and one exact game release.",
+                    "Select rows for one entity suggestion and exact game release; "
+                    "usage contexts must also agree.",
                     parent=dialog,
                 )
                 return
             suggested_name = next(iter(entity_names))
+            suggested_type = next(iter(entity_types))
+            usage_context = next(iter(usage_contexts), "")
             name = simpledialog.askstring(
                 "Create entity", "Review entity name:", initialvalue=suggested_name,
                 parent=dialog,
@@ -5349,13 +5385,19 @@ class TextureDatabaseApp:
             token = database.create_catalog_undo_capture()
             try:
                 with database.transaction():
+                    if not any(
+                        item["name"].casefold() == suggested_type.casefold()
+                        for item in database.entity_types()
+                    ):
+                        database.add_entity_type(suggested_type)
                     entity_id = database.create_entity(
-                        name.strip(), "Other", game_id=next(iter(game_ids)),
+                        name.strip(), suggested_type, game_id=next(iter(game_ids)),
                         confirmation_status="suggested",
                     )
                     for texture_id in texture_ids:
                         database.associate_texture(
                             texture_id, entity_id, role="Unspecified",
+                            usage_context=usage_context,
                             confirmation_status="suggested", preserve_existing=True,
                         )
                 self._push_sqlite_catalog_capture("Create entity from folder", token)
@@ -5617,6 +5659,20 @@ class TextureDatabaseApp:
         ttk.Entry(fields, textvariable=path_pattern, width=24).grid(
             row=2, column=3, sticky="ew", padx=5, pady=(5, 0),
         )
+        game_serial = tk.StringVar()
+        ttk.Label(fields, text="Game serial").grid(
+            row=3, column=0, sticky="w", pady=(5, 0),
+        )
+        ttk.Entry(fields, textvariable=game_serial, width=20).grid(
+            row=3, column=1, sticky="ew", padx=5, pady=(5, 0),
+        )
+        release_id = tk.StringVar()
+        ttk.Label(fields, text="Exact release ID").grid(
+            row=3, column=2, sticky="w", pady=(5, 0),
+        )
+        ttk.Entry(fields, textvariable=release_id, width=24).grid(
+            row=3, column=3, sticky="ew", padx=5, pady=(5, 0),
+        )
         fields.columnconfigure(1, weight=1)
         fields.columnconfigure(3, weight=1)
         status = tk.StringVar()
@@ -5632,7 +5688,11 @@ class TextureDatabaseApp:
                     + (f" · aliases: {', '.join(rule['aliases'])}"
                        if rule.get("aliases") else "")
                     + (f" · path: {'/'.join(rule['path_pattern'])}"
-                       if rule.get("path_pattern") else ""),
+                       if rule.get("path_pattern") else "")
+                    + (f" · serial: {rule['game_serial']}"
+                       if rule.get("game_serial") else "")
+                    + (f" · release: {rule['release_id']}"
+                       if rule.get("release_id") else ""),
                 )
             if selected is not None and selected < listing.size():
                 listing.selection_set(selected)
@@ -5654,6 +5714,9 @@ class TextureDatabaseApp:
                 value.strip() for value in path_pattern.get().split("/")
                 if value.strip()
             ]
+            serial_value = game_serial.get().strip()
+            normalized_game_serial = normalize_serial(serial_value) if serial_value else None
+            release_value = release_id.get().strip()
             if (
                 not normalized or len(folder_name) > 120
                 or any(char in folder_name for char in "/\\\x00")
@@ -5674,8 +5737,10 @@ class TextureDatabaseApp:
                 or any(part not in ("*", "**") and (
                     len(part) > 120 or any(char in part for char in "\\\x00")
                 ) for part in pattern_parts)
+                or (serial_value and normalized_game_serial is None)
+                or len(release_value) > 512 or "\x00" in release_value
             ):
-                status.set("Aliases or path pattern contain an invalid folder component.")
+                status.set("Rule conditions contain an invalid value.")
                 return
             rules = self._semantic_folder_rules
             new_rule = {"name": folder_name, "category_id": category_id}
@@ -5687,6 +5752,10 @@ class TextureDatabaseApp:
                 new_rule["ancestors"] = list(dict.fromkeys(ancestor_values))
             if pattern_parts:
                 new_rule["path_pattern"] = pattern_parts
+            if normalized_game_serial:
+                new_rule["game_serial"] = normalized_game_serial
+            if release_value:
+                new_rule["release_id"] = release_value
             if new_rule in rules:
                 status.set("That semantic folder rule already exists.")
                 return
@@ -5700,6 +5769,8 @@ class TextureDatabaseApp:
             parent.set("")
             ancestors.set("")
             path_pattern.set("")
+            game_serial.set("")
+            release_id.set("")
             refresh(len(rules) - 1)
             status.set("Saved semantic folder rule.")
 

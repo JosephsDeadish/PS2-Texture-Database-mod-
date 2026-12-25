@@ -3686,9 +3686,11 @@ class SQLiteCatalog:
         prefix = _path_key(root_path).rstrip("/") + "/"
         after = cursor or ("", "")
         rows = list(self.connection.execute(
-            """SELECT v.id,v.texture_id,v.local_path,v.local_path_key,t.game_id
+            """SELECT v.id,v.texture_id,v.local_path,v.local_path_key,
+                      t.game_id,g.disc_serial
                FROM texture_file_versions v
                JOIN textures t ON t.id=v.texture_id
+               JOIN games g ON g.id=t.game_id
                WHERE v.local_path_key>=? AND v.local_path_key<?
                  AND (v.local_path_key>? OR (v.local_path_key=? AND v.id>?))
                ORDER BY v.local_path_key,v.id LIMIT ?""",
@@ -3704,7 +3706,13 @@ class SQLiteCatalog:
                 row["local_path"].replace("\\", "/")
             ).split("/") if part]
             components = ([root_parts[-1]] if root_parts else []) + parts[len(root_parts):-1]
-            for suggestion in suggest_semantic_folder_categories(components, semantic_rules):
+            for suggestion in suggest_semantic_folder_categories(
+                components, semantic_rules,
+                game_context={
+                    "game_serial": row["disc_serial"],
+                    "release_id": row["game_id"],
+                },
+            ):
                 if self.connection.execute(
                     """SELECT 1 FROM semantic_folder_rejections
                        WHERE texture_id=? AND version_id=? AND category_id=?
@@ -3728,6 +3736,11 @@ class SQLiteCatalog:
                     "relative_folder": "/".join(parts[len(root_parts):-1]) or ".",
                     "local_path": row["local_path"],
                     "game_id": row["game_id"],
+                    **({
+                        key: suggestion[key]
+                        for key in ("entity_name", "entity_type", "usage_context")
+                        if key in suggestion
+                    }),
                 })
         next_cursor = (rows[-1]["local_path_key"], rows[-1]["id"]) if more else None
         return suggestions, next_cursor

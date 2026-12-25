@@ -86,6 +86,7 @@ _SEMANTIC_FOLDER_CATEGORIES = {
     "characters": "characters", "character": "characters",
     "npcs": "character.npc", "npc": "character.npc",
     "enemies": "character.enemies", "enemy": "character.enemies",
+    "creatures": "character.creatures", "creature": "character.creatures",
     "playable characters": "character.playable",
     "locations": "locations", "location": "locations",
     "regions": "location.regions", "region": "location.regions",
@@ -101,17 +102,59 @@ _SEMANTIC_FOLDER_CATEGORIES = {
     "environment": "environment", "terrain": "environment.terrain",
     "vegetation": "environment.vegetation", "objects": "objects", "object": "objects",
     "props": "objects", "prop": "objects", "equipment": "equipment",
+    "weapons": "equipment", "weapon": "equipment",
+    "armor": "equipment", "armour": "equipment",
     "effects": "effects", "effect": "effects",
     "interface": "interface", "ui": "interface", "lighting": "lighting",
     "animation": "animation",
+}
+
+_SEMANTIC_ENTITY_FOLDERS = {
+    "characters": "Character", "character": "Character",
+    "npcs": "Character", "npc": "Character",
+    "playable characters": "Character",
+    "enemies": "Creature", "enemy": "Creature",
+    "creatures": "Creature", "creature": "Creature",
+    "locations": "Location", "location": "Location",
+    "regions": "Location", "region": "Location",
+    "worlds": "Location", "world": "Location",
+    "levels": "Location", "level": "Location",
+    "towns": "Location", "town": "Location",
+    "buildings": "Building", "building": "Building",
+    "houses": "Building", "house": "Building",
+    "rooms": "Room", "room": "Room",
+    "interiors": "Room", "interior": "Room",
+    "equipment": "Equipment", "weapons": "Equipment", "weapon": "Equipment",
+    "armor": "Equipment", "armour": "Equipment",
+    "objects": "Object", "object": "Object", "props": "Object", "prop": "Object",
+}
+
+_SEMANTIC_USAGE_CONTEXTS = {
+    "interiors": "interior", "interior": "interior", "inside": "interior",
+    "exteriors": "exterior", "exterior": "exterior", "outside": "exterior",
+    "portraits": "portrait", "portrait": "portrait",
+    "heads": "head", "head": "head", "faces": "face", "face": "face",
+    "eyes": "eyes", "icons": "icon", "icon": "icon",
+    "inventory": "inventory", "menus": "menu", "menu": "menu",
+    "cutscenes": "cutscene", "cutscene": "cutscene",
+    "gameplay": "gameplay", "diffuse": "diffuse", "albedo": "diffuse",
+    "normal": "normal map", "normals": "normal map", "normal map": "normal map",
+    "specular": "specular", "emissive": "emissive", "collision": "collision",
+}
+
+_NON_ENTITY_FOLDER_LABELS = {
+    "texture", "textures", "image", "images", "files", "assets",
+    "dump", "dumps", "replacement", "replacements",
 }
 
 
 def suggest_semantic_folder_categories(
     components: list[str],
     rules: tuple[dict[str, Any], ...] | list[dict[str, Any]] = (),
+    *,
+    game_context: dict[str, str] | None = None,
 ) -> list[dict[str, str]]:
-    """Suggest categories from exact labels and contextual local hierarchy rules."""
+    """Suggest reviewable categories and entity context from local folder evidence."""
     def path_matches(pattern: list[str], candidate: list[str]) -> bool:
         normalized_pattern = [
             part if part in ("*", "**") else normalize_folder_component(part)
@@ -151,6 +194,8 @@ def suggest_semantic_folder_categories(
             parent = rule.get("parent")
             ancestors = rule.get("ancestors", ())
             pattern = rule.get("path_pattern", ())
+            game_serial = rule.get("game_serial")
+            release_id = rule.get("release_id")
             if (
                 ("parent" in rule and (
                     not isinstance(parent, str) or not parent.strip()
@@ -170,6 +215,15 @@ def suggest_semantic_folder_categories(
                         for part in pattern
                     )
                 ))
+                or ("game_serial" in rule and (
+                    not isinstance(game_serial, str)
+                    or normalize_serial(game_serial) is None
+                ))
+                or ("release_id" in rule and (
+                    not isinstance(release_id, str)
+                    or not release_id.strip() or len(release_id) > 512
+                    or "\x00" in release_id
+                ))
             ):
                 continue
             labels = [rule["name"]]
@@ -184,6 +238,7 @@ def suggest_semantic_folder_categories(
                 custom.append((rule, normalized_labels))
     suggestions = []
     seen = set()
+    context = game_context or {}
     for component_index, component in enumerate(components):
         normalized = normalize_folder_component(component)
         categories = []
@@ -191,6 +246,16 @@ def suggest_semantic_folder_categories(
             categories.append(("builtin:" + _SEMANTIC_FOLDER_CATEGORIES[normalized], "medium"))
         for rule, labels in custom:
             if normalized not in labels:
+                continue
+            required_serial = rule.get("game_serial")
+            if required_serial and normalize_serial(
+                str(context.get("game_serial") or "")
+            ) != normalize_serial(required_serial):
+                continue
+            required_release = rule.get("release_id")
+            if required_release and context.get(
+                "release_id", context.get("game_id", "")
+            ) != required_release:
                 continue
             parent = rule.get("parent")
             if isinstance(parent, str) and (
@@ -218,29 +283,37 @@ def suggest_semantic_folder_categories(
         for category, confidence in categories:
             if category not in seen:
                 seen.add(category)
-                suggestions.append({
+                suggestion = {
                     "category_id": category,
                     "confidence": confidence,
                     "evidence": f"Exact folder label: {component}",
                     "folder_component": component,
-                })
-    character_indexes = [
-        index for index, component in enumerate(components)
-        if _SEMANTIC_FOLDER_CATEGORIES.get(normalize_folder_component(component), "")
-        .startswith("character")
-    ]
-    if character_indexes:
-        candidate_index = character_indexes[-1] + 1
-        if candidate_index < len(components):
-            candidate = components[candidate_index].strip()
-            normalized = normalize_folder_component(candidate)
-            if (
-                candidate and len(candidate) <= 120
-                and normalized not in _SEMANTIC_FOLDER_CATEGORIES
-                and not any(char in "/\\\x00" for char in candidate)
-                and suggestions
-            ):
-                suggestions[-1]["entity_name"] = candidate
+                }
+                entity_type = _SEMANTIC_ENTITY_FOLDERS.get(normalized)
+                candidate_index = component_index + 1
+                if entity_type and candidate_index < len(components):
+                    candidate = components[candidate_index].strip()
+                    candidate_normalized = normalize_folder_component(candidate)
+                    if (
+                        candidate and len(candidate) <= 120
+                        and candidate_normalized not in _SEMANTIC_FOLDER_CATEGORIES
+                        and candidate_normalized not in _NON_ENTITY_FOLDER_LABELS
+                        and not any(char in "/\\\x00" for char in candidate)
+                    ):
+                        suggestion["entity_name"] = candidate
+                        suggestion["entity_type"] = entity_type
+                        usage_context = next(
+                            (
+                                _SEMANTIC_USAGE_CONTEXTS[normalize_folder_component(part)]
+                                for part in components[candidate_index + 1:]
+                                if normalize_folder_component(part)
+                                in _SEMANTIC_USAGE_CONTEXTS
+                            ),
+                            None,
+                        )
+                        if usage_context:
+                            suggestion["usage_context"] = usage_context
+                suggestions.append(suggestion)
     return suggestions
 
 
