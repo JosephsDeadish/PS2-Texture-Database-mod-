@@ -236,9 +236,9 @@ separately.
   traversal passed its native Windows test in run 51768915407. The consolidated
   populated-catalog GUI acceptance described above now connects those
   cross-workspace paths with persistence, missing-image review, batch edits,
-  replacement rescan preservation, and portable export/import/merge. It has
-  only been run in the Linux/Xvfb environment; native Windows acceptance of
-  this integrated journey and real user catalogs remains outstanding.
+  replacement rescan preservation, and portable export/import/merge. The
+  populated journey passed on native Windows in run 51800713810; validation
+  against real user catalogs remains outstanding.
 - Portable manifest v1 is now documented as the offline exchange contract
   for PS2 Texture Database integrations. It documents release/target identity,
   path redaction, optional metadata arrays, unsupported-version rejection,
@@ -371,62 +371,71 @@ separately.
   windows may still require hiding the inspector.
 - The latest populated UI pass made the game-library cards more compact,
   separated filters from cover actions, clarified unavailable-cover and
-  documentation states, and split game-overview actions so **Download cover**
-  remains fully visible at 1280×720. Encyclopedia collection context, role,
-  pagination and actions use a more compact toolbar. Entity conflict review
-  now compares field values side by side, filters review states, reports
-  resolved/unresolved totals, supports guarded bulk Keep Existing/Skip, and
-  hides internal IDs behind an advanced-details disclosure. A final prompt
-  summarizes merge choices before applying them; ambiguous entities still
-  require explicit per-record handling.
+  documentation states, and expanded both cover-download toolbar labels so
+  **Download missing covers** and **Download selected covers** remain fully
+  readable at 1280×720. Game-overview actions keep **Download cover**
+  accessible. Direct entry into the game library now also synchronizes its
+  breadcrumb and active Games navigation state. Encyclopedia collection
+  context, role, pagination and actions use a more compact toolbar. Entity
+  conflict review compares field values
+  side by side, filters review states, reports resolved/unresolved totals,
+  supports guarded bulk Keep Existing/Skip, and hides internal IDs behind an
+  advanced-details disclosure. A final prompt summarizes merge choices before
+  applying them; ambiguous entities still require explicit per-record
+  handling.
 - Packaged smoke mode now blocks socket and DNS calls before constructing Tk
   or the application, then keeps that guard through the local scan/save smoke.
   A GUI regression injects a socket attempt from the application constructor
-  and confirms startup fails closed. Native Windows packaged verification is
-  pending the next Windows workflow run.
-- Fresh screenshots of the persisted synthetic catalog were captured and
-  visually inspected with Linux/Xvfb at both requested resolutions. These are
-  virtual-display captures, not native Windows scaling validation:
-  - Game overview: [1280×720 light](https://github.com/user-attachments/assets/097b61a8-5a2d-47e0-8a7d-a79d8b9d9850),
-    [1280×720 dark](https://github.com/user-attachments/assets/7e47c1dd-716e-4b89-be0d-2cd5e1f1ff44),
-    [1920×1080 light](https://github.com/user-attachments/assets/594f70b8-c974-40c4-ad05-f15e8eaa6d84),
-    [1920×1080 dark](https://github.com/user-attachments/assets/e3ee411b-a8a7-4364-940c-e1498522fa8e).
-  - Spyro gallery and inspector: [1280×720 light](https://github.com/user-attachments/assets/2e404ffc-68d8-48e3-9330-17be9c48151a),
-    [1280×720 dark](https://github.com/user-attachments/assets/118111a6-361d-4d61-9d09-3b401f61e14f),
-    [1920×1080 light](https://github.com/user-attachments/assets/295b3353-9914-47e9-929e-6f32b1ccbaec),
-    [1920×1080 dark](https://github.com/user-attachments/assets/baaf6b78-5654-4363-92c7-c3ce6ea06da5).
-  - Community merge review: [1280×720](https://github.com/user-attachments/assets/3303f24e-4711-45bb-9b4d-02d1acb4d2f5),
-    [1920×1080](https://github.com/user-attachments/assets/77ca6d9c-bfe4-4b48-b97e-06a585966db1).
-  The 1280×720 merge-review capture confirmed that the final controls remain
-  visible and that candidate IDs are absent until advanced details are opened.
-- Native Windows run [51782846529](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51782846529)
-  ran 639 tests after the adaptive splitter change. The new workspace sizing
-  regression and populated GUI acceptance passed; one separate scan-streaming
-  test errored with `StopIteration` while looking up the original replacement
-  path after a move. The Windows executable built and its packaged
-  startup/shutdown smoke test passed:
-  [Windows executable](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51782846529/artifacts/17847217484).
-  The workflow remains failed because of that scan-streaming test error.
-- The `StopIteration` is consistent with a fixture path-spelling mismatch:
-  the test derived expected paths from the unresolved temporary directory,
-  while scanning resolves its root and file paths. The fixture now resolves
-  the root before creating paths; move assertions still require exactly one
-  unavailable original version and one available moved version, with stored
-  paths included in any failure message. The focused Linux/Xvfb regression
-  passes. The Windows workflow must rerun to confirm the cause on the affected
-  native filesystem; the earlier log did not include stored path spellings.
-- The latest complete Linux/Xvfb source run passed all 641 tests in 63 seconds,
-  including the populated GUI flows, merge dialog, streaming legacy import,
-  offline-startup guard, and move/delete/restore regression. The updated
-  Windows-only workflow has not yet run on this code revision.
-- Linux packaged launch and catalog persistence passed the populated-fixture
-  smoke test above. Windows packaged acceptance also passed; macOS native
-  packaged validation is deferred until release preparation.
+  and confirms startup fails closed. Native Windows build, packaged
+  startup/shutdown smoke, and offline smoke checks passed in run 51800713810.
+- New populated screenshots were captured with explicit virtual-display sizes;
+  each PNG's pixel dimensions were checked and the screens were visually
+  reviewed. They use a synthetic catalog and Linux/Xvfb, not native Windows
+  scaling or a production catalog:
+  - Game library: [1280×720 light](https://github.com/user-attachments/assets/f9da0d18-b4e7-4e64-8f20-d4712c24e630),
+    [1280×720 dark](https://github.com/user-attachments/assets/60e8a260-8178-4414-bdda-b3391ac47f7b),
+    [1920×1080 light](https://github.com/user-attachments/assets/932ddd74-acdb-4fa4-8cc1-30c44a8794b2),
+    [1920×1080 dark](https://github.com/user-attachments/assets/e07a54ef-addb-46fb-9583-15f59af95344).
+  - Game overview: [1280×720 light](https://github.com/user-attachments/assets/44d089e3-9bca-4716-a740-866da9413353),
+    [1280×720 dark](https://github.com/user-attachments/assets/028c57ea-afdf-4899-83a6-b0d893fb62bc),
+    [1920×1080 light](https://github.com/user-attachments/assets/19a63b18-ba8b-4175-83b8-b7449adef7cd),
+    [1920×1080 dark](https://github.com/user-attachments/assets/18dc7a82-cfee-4763-9f98-54e5ffa79820).
+  - Encyclopedia gallery and inspector: [1280×720 light](https://github.com/user-attachments/assets/096ae24d-7bc1-4177-bc46-c15a1ae8de15),
+    [1280×720 dark](https://github.com/user-attachments/assets/ade4fece-354d-4f5b-83e4-2e19a2884213),
+    [1920×1080 light](https://github.com/user-attachments/assets/2a51f293-06df-43dd-8844-7d7482771551),
+    [1920×1080 dark](https://github.com/user-attachments/assets/3ca3ac50-04d0-43c7-a08e-6d1937c10e27).
+  - Community merge review: [1280×720 light](https://github.com/user-attachments/assets/5d60d744-4d5c-49e3-ad5d-7f78067c4a21),
+    [1280×720 dark](https://github.com/user-attachments/assets/cf707344-a344-46f4-9d88-2aafec6bfe2e),
+    [1920×1080 light](https://github.com/user-attachments/assets/6e1fd298-387f-4fe3-abf0-7510d737a045),
+    [1920×1080 dark](https://github.com/user-attachments/assets/4b9225b2-652e-4667-aa7b-e4dc28c6ca8f).
+  At 1280×720, the pagination and save actions remain visible; the encyclopedia
+  inspector uses its own scrollbar for lower documentation fields.
+- Windows run [51782846529](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51782846529)
+  failed the move/delete/restore test with `StopIteration` because its fixture
+  constructed expected paths from an unresolved temporary root while scanning
+  canonicalizes paths. The fixture now resolves the root and retains strict
+  assertions for the unavailable original and available moved file versions.
+  Native Windows runs [51799541853](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51799541853)
+  and [51800713810](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51800713810)
+  both passed that regression, confirming this was a fixture spelling issue,
+  not a file-version tracking defect; confirmed documentation remains covered
+  across move, delete, and restore.
+- The latest local Linux/Xvfb full run passed **641 tests in 70.955 seconds**.
+  Native Windows run [51800713810](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51800713810)
+  ran 641 tests (one filesystem-timestamp skip) and passed the populated GUI
+  and move-path regressions, but failed the separate atlas GUI test
+  `test_atlas_gui_draw_resize_move_visibility_search_and_layout_review` while
+  waiting for its preview image worker. The same timeout occurred in run
+  51799541853. Windows application build and packaged smoke succeeded despite
+  that test failure; the [executable artifact](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51800713810/artifacts/17853844288)
+  was built before the latest cover-button label change and must be regenerated.
+  Linux packaged launch and catalog persistence passed; macOS native packaged
+  validation remains deferred until release preparation.
 
 ## Not started
 
-- Native Windows GUI acceptance of the consolidated populated-catalog journey
-  and display scaling at 100%, 125%, and 150%.
+- Native Windows display-scaling verification at 100%, 125%, and 150%, review
+  against real user catalogs, and macOS native packaged validation.
 
 ## Known bugs and limitations
 
