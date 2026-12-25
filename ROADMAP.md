@@ -40,9 +40,7 @@ separately.
   [macOS artifact](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51659723237/artifacts/17798486037),
   [Linux artifact](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51659723237/artifacts/17797991926).
 - Native Windows run [51681939533](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51681939533)
-  ran 554 tests with one failure in the gallery splitter timing test. That
-  test was subsequently adjusted, but the adjustment has not yet been
-  verified by a completed Windows run.
+  ran 554 tests with one failure in the gallery splitter timing test.
 - A screenshot of the reopened, populated Linux packaged catalog is available:
   [Linux packaged catalog](https://github.com/user-attachments/assets/f76a90a1-d27d-4260-9f58-4225bfc5352f).
 - Populated Linux screenshots have been captured and uploaded for the game
@@ -134,12 +132,16 @@ separately.
   Linux host because bundled Tcl required GLIBC_2.42. Linux packaging is now
   pinned to Ubuntu 22.04 and the README records the glibc 2.35 baseline; the
   Ubuntu 22.04 artifact now passes the Linux packaged catalog smoke test.
-- Windows packaged create/open/browse/edit/save/reopen validation remains
-  required; no release-readiness claim is supported. A packaged acceptance
-  test now exists and is being run in
-  [Windows workflow 51705038155](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51705038155)
-  at commit `913e950`. Its network-blocking check covers scanning, not
-  application startup. The run also builds and uploads the Windows executable.
+- [Windows workflow 51705038155](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51705038155)
+  at commit `913e950` ran 554 tests with one failure and one error: the
+  gallery splitter position timed out, and a close test encountered a missing
+  `_sqlite_query_poll_after` attribute on its partially initialized app.
+  The logs also report Tk variable cleanup errors on a background thread.
+- The same run built and uploaded a
+  [Windows executable](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51705038155/artifacts/17817386460),
+  but its packaged acceptance test timed out after three minutes without
+  reporting which checks completed. It is not verified release-ready.
+  The test's network-blocking check covers scanning, not application startup.
 - The latest local compilation passed. A local Linux test attempt could not
   validate the suite because the environment lacked Pillow and Tkinter.
 

@@ -84,6 +84,7 @@ jobs:
               Start-Sleep -Milliseconds 250
             }
             if (-not $app.HasExited) {
+              if (Test-Path $log) { Get-Content $log }
               throw "The packaged application smoke test exceeded three minutes."
             }
             if ($app.ExitCode -ne 0) {
