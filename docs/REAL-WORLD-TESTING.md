@@ -32,7 +32,7 @@ user-authored documentation.
 | Area | Requirement / acceptance evidence | Status |
 | --- | --- | --- |
 | 1. UI overhaul | Responsive, readable layouts and synchronized light/dark styling in every workspace and dialog; verify populated Windows layouts at 1280×720 and 1920×1080. | **Open.** Prior Linux/Xvfb screenshots at both sizes and themes are linked in `ROADMAP.md`; they are synthetic, are not native Windows/DPI evidence, and do not validate every dialog. |
-| 2. Navigation and usability | Correct active-workspace state; directly accessible Encyclopedia; categorized settings, onboarding/contextual help, and consistent copy/context menus. | **Partial.** Encyclopedia is now a primary sidebar destination; settings are grouped by review/identification, appearance/layout, and data safety. The correction review supports paging, search, and copying selected rows/cells. Systematic all-workspace usability and copy-menu coverage remain open. |
+| 2. Navigation and usability | Correct active-workspace state; directly accessible Encyclopedia; categorized settings, onboarding/contextual help, and consistent copy/context menus. | **Partial.** Encyclopedia is now a primary sidebar destination; settings are grouped by review/identification, appearance/layout, and data safety. All application tables now support cell/row copying by context menu and selected-row copying with Ctrl+C/Cmd+C; specialized texture and correction tables retain their existing menus. Copy actions have focused regression coverage, but native Windows layout, text clipping, and systematic all-workspace usability remain open. |
 | 3. Folder recognition | Recognize common dump/replacement spellings and nesting; distinguish backup/WIP and active/inactive locations; reclassify without full rescans. | **Partial.** Exact component rules remain conservative. `dumps not organized`, spelling variants, `unorganized dumps`, and `sorted dumps` classify as dumps. SQLite now offers an explicit paginated source-correction review for exact folder evidence and updates the current file version without a rescan. Backups/WIP/active state and real folder-tree acceptance remain open. |
 | 4. Intelligent classification | Turn nested folders into reviewable semantic category/entity/role/usage suggestions with reusable rules and persistent rejection. | **Partial.** Existing semantic category suggestion/review and rejection mechanisms have synthetic coverage. Reliable entity/role/usage inference, typo-heavy real paths, and the reported hierarchy have not been validated on the user's catalog. |
 | 5. Texture identity | Group local file versions by release-scoped PCSX2 target; retain original/replacement/backup versions and surface conflicts without hash-only merging. | **Partial.** Existing scan integration tracks versions and protects release/target identity in tests. Real database duplicate reconciliation, backup roles, explicit-identifier usability, and conflict review remain open. |
@@ -52,10 +52,13 @@ user-authored documentation.
 Record results here only after actually running the tests; retain the exact
 command, outcome, and platform. The regressions added for this report cover
 folder-generated descriptions not counting as documented, editing such a
-description, common dump-folder spellings, and CRC-suffixed cover candidates.
-They do not establish complete acceptance for the broader requirements above.
+description, common dump-folder spellings, CRC-suffixed cover candidates, and
+copying table cells, rows, and multi-row selections. They do not establish
+complete acceptance for the broader requirements above.
 
 - `python -m unittest test_app test_texture_coverage test_game_identity test_scan_streaming test_pcsx2_covers test_database test_semantic_folder_review test_image_fingerprints test_workspace_preferences test_ui_features` — **388 tests passed, 92 skipped**. Tk-dependent tests were skipped because this Python runtime has no `tkinter`.
+- `python -m unittest -v test_ui_features` — **25 tests passed**.
+- `python -m unittest -v test_app test_ui_features test_semantic_folder_review test_workspace_preferences test_table_paging` — **222 tests run, 95 Tk-dependent skips** because this Python runtime has no `tkinter`; no failures.
 - `xvfb-run -a python -m unittest` — **not a valid full-suite result in this environment**: GUI imports and packaged-smoke tests error because Python has no `tkinter`; Xvfb alone cannot provide the missing Python Tk bindings.
 - Native Windows build / populated real-catalog acceptance: pending.
 - New screenshots / native Windows scaling: pending.

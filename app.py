@@ -13288,7 +13288,8 @@ class TextureDatabaseApp:
         column = self.table.identify_column(event.x)
         if not row or not column or column == "#0":
             return "break"
-        self.table.selection_set(row)
+        if row not in self.table.selection():
+            self.table.selection_set(row)
         self.table.focus(row)
         menu = self.copy_menu
         menu.delete(0, "end")
@@ -13300,7 +13301,21 @@ class TextureDatabaseApp:
             label="Copy row",
             command=lambda: self._copy_table_row(row),
         )
-        entry = self._selected_entry()
+        selected = tuple(self.table.selection())
+        if len(selected) > 1:
+            selected_text = self._table_selection_text(selected)
+            menu.add_command(
+                label="Copy selected rows",
+                command=lambda value=selected_text: self._copy_to_clipboard(value),
+            )
+        database = self._active_sqlite_catalog()
+        entry = (
+            database.get_texture(row) if database is not None
+            else next(
+                (item for item in self.catalog.textures if item["id"] == row),
+                None,
+            )
+        )
         if entry:
             menu.add_command(label="Copy hash / filename stem",
                              command=lambda: self._copy_to_clipboard(Path(entry["file_name"]).stem))
@@ -13312,10 +13327,18 @@ class TextureDatabaseApp:
     def _copy_table_row(self, row: str) -> None:
         self._copy_to_clipboard("\t".join(map(str, self.table.item(row, "values"))))
 
+    def _table_selection_text(self, rows: Iterable[str]) -> str:
+        return "\n".join(
+            "\t".join(map(str, self.table.item(row, "values"))) for row in rows
+        )
+
     def _copy_selected_table_row(self, _event: Any) -> str:
         selected = self._current_main_selection()
         if selected:
-            self._copy_table_row(selected[0])
+            if getattr(self, "_encyclopedia_inspector_active", False):
+                self._copy_treeview_selection(self._encyclopedia_collection)
+            else:
+                self._copy_to_clipboard(self._table_selection_text(selected))
         return "break"
 
     def _copy_to_clipboard(self, value: str) -> None:

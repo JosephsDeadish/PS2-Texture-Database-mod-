@@ -280,6 +280,22 @@ class TextureReferenceFieldTests(unittest.TestCase):
             self.assertEqual(shortcut(SimpleNamespace(widget=selected_tree)), "break")
         self.window.root.clipboard_append.assert_called_once_with("copied")
 
+    def test_main_table_copy_shortcut_copies_the_full_selection(self):
+        self.window.root = Mock()
+        self.window.table = Mock()
+        self.window.table.item.side_effect = [
+            ("Game A", "first.png"),
+            ("Game B", "second.png"),
+        ]
+        self.window._current_main_selection = Mock(return_value=["first", "second"])
+        self.window._encyclopedia_inspector_active = False
+
+        self.assertEqual(self.window._copy_selected_table_row(None), "break")
+
+        self.window.root.clipboard_append.assert_called_once_with(
+            "Game A\tfirst.png\nGame B\tsecond.png"
+        )
+
     def test_right_click_copies_current_label_textvariable(self):
         self.window.root = Mock()
         self.window.copy_menu = Mock()

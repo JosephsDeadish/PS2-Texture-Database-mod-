@@ -405,7 +405,13 @@ separately.
   space permits; resizing the window reapplies the saved inspector width within
   those bounds. A 1280×720 GUI regression checks the list-width target. Native
   Windows scaling at 100%, 125%, and 150% remains unverified, and narrower
-  windows may still require hiding the inspector.
+  windows may still require hiding the inspector. Treeview tables throughout
+  the app now share cell/row/multi-row copy menus and Ctrl+C/Cmd+C behavior;
+  the main texture table and catalog-correction table retain their specialized
+  context menus. `test_ui_features` passes all 25 tests, including the new
+  copy regressions. The focused five-suite run passed without failures
+  (222 tests run, 95 Tk-dependent skips); this runtime lacks Tk, so native
+  GUI interactions still require Windows/Xvfb acceptance.
 - The latest populated UI pass made the game-library cards more compact,
   separated filters from cover actions, clarified unavailable-cover and
   documentation states, and expanded both cover-download toolbar labels so
