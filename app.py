@@ -11243,6 +11243,16 @@ class TextureDatabaseApp:
             listing_heading, textvariable=self._encyclopedia_results_count,
             style="Hint.TLabel",
         ).pack(side="right")
+        self._encyclopedia_browse_mode = "search"
+        self._encyclopedia_browse_mode_button = ttk.Button(
+            listing_heading, text="Hierarchy",
+            command=self._encyclopedia_toggle_hierarchy,
+        )
+        self._encyclopedia_browse_mode_button.pack(side="right", padx=(0, 8))
+        self._attach_tooltip(
+            self._encyclopedia_browse_mode_button,
+            "Browse the current search page as expandable parent/child relationships.",
+        )
         panes.bind("<ButtonRelease-1>", self._encyclopedia_results_resized, add="+")
         panes.bind(
             "<Configure>", self._encyclopedia_results_configured, add="+",
@@ -11266,6 +11276,7 @@ class TextureDatabaseApp:
             "Select an entity to edit it and browse its linked texture collection.",
         )
         entity_paging = ttk.Frame(listing)
+        self._encyclopedia_entity_paging = entity_paging
         entity_paging.pack(fill="x", before=self._encyclopedia_list, pady=(4, 0))
         ttk.Button(
             entity_paging, text="←", command=lambda: self._encyclopedia_search(page_delta=-1)
@@ -11277,6 +11288,42 @@ class TextureDatabaseApp:
         ttk.Button(
             entity_paging, text="→", command=lambda: self._encyclopedia_search(page_delta=1)
         ).pack(side="right")
+        self._encyclopedia_hierarchy_frame = ttk.Frame(listing)
+        self._encyclopedia_hierarchy_tree = ttk.Treeview(
+            self._encyclopedia_hierarchy_frame,
+            columns=("type", "textures", "relationship"),
+            show="tree headings",
+            selectmode="browse",
+        )
+        self._encyclopedia_hierarchy_tree.heading("#0", text="Entity hierarchy")
+        self._encyclopedia_hierarchy_tree.heading("type", text="Type")
+        self._encyclopedia_hierarchy_tree.heading("textures", text="Textures")
+        self._encyclopedia_hierarchy_tree.heading("relationship", text="Relationship")
+        self._encyclopedia_hierarchy_tree.column("#0", width=190, minwidth=80, stretch=True)
+        self._encyclopedia_hierarchy_tree.column("type", width=92, minwidth=60)
+        self._encyclopedia_hierarchy_tree.column(
+            "textures", width=70, minwidth=55, anchor="e",
+        )
+        self._encyclopedia_hierarchy_tree.column(
+            "relationship", width=120, minwidth=70, stretch=True,
+        )
+        hierarchy_scroll = ttk.Scrollbar(
+            self._encyclopedia_hierarchy_frame,
+            orient="vertical", command=self._encyclopedia_hierarchy_tree.yview,
+        )
+        self._encyclopedia_hierarchy_tree.configure(yscrollcommand=hierarchy_scroll.set)
+        self._encyclopedia_hierarchy_tree.pack(side="left", fill="both", expand=True)
+        hierarchy_scroll.pack(side="right", fill="y")
+        self._encyclopedia_hierarchy_tree.bind(
+            "<<TreeviewOpen>>", self._encyclopedia_hierarchy_open,
+        )
+        self._encyclopedia_hierarchy_tree.bind(
+            "<<TreeviewSelect>>", self._encyclopedia_hierarchy_select,
+        )
+        self._encyclopedia_hierarchy_iids: dict[str, str] = {}
+        self._encyclopedia_hierarchy_more: dict[str, tuple[str, int]] = {}
+        self._encyclopedia_hierarchy_loaded: set[str] = set()
+        self._encyclopedia_hierarchy_counter = 0
 
         summary = ttk.Frame(right)
         summary.pack(fill="x")
@@ -11897,7 +11944,141 @@ class TextureDatabaseApp:
             f"{self._encyclopedia_entity_offset + 1 if total else 0}–"
             f"{min(self._encyclopedia_entity_offset + len(rows), total)} of {total:,}"
         )
+        self._encyclopedia_refresh_hierarchy_roots(rows)
         self._encyclopedia_update_related_choices()
+
+    def _encyclopedia_toggle_hierarchy(self) -> None:
+        if getattr(self, "_encyclopedia_browse_mode", "search") == "search":
+            self._encyclopedia_entity_paging.pack_forget()
+            self._encyclopedia_list.pack_forget()
+            self._encyclopedia_hierarchy_frame.pack(fill="both", expand=True)
+            self._encyclopedia_browse_mode = "hierarchy"
+            self._encyclopedia_browse_mode_button.configure(text="Search results")
+        else:
+            self._encyclopedia_hierarchy_frame.pack_forget()
+            self._encyclopedia_list.pack(fill="both", expand=True)
+            self._encyclopedia_entity_paging.pack(
+                fill="x", before=self._encyclopedia_list, pady=(4, 0),
+            )
+            self._encyclopedia_browse_mode = "search"
+            self._encyclopedia_browse_mode_button.configure(text="Hierarchy")
+
+    def _encyclopedia_refresh_hierarchy_roots(
+        self, entities: list[dict[str, Any]],
+    ) -> None:
+        tree = getattr(self, "_encyclopedia_hierarchy_tree", None)
+        database = self._active_sqlite_catalog()
+        if tree is None or database is None:
+            return
+        tree.delete(*tree.get_children())
+        self._encyclopedia_hierarchy_iids.clear()
+        self._encyclopedia_hierarchy_more.clear()
+        self._encyclopedia_hierarchy_loaded.clear()
+        counts = database.entity_hierarchy_child_counts(
+            [item["id"] for item in entities],
+        )
+        for entity in entities:
+            item_iid = self._encyclopedia_hierarchy_new_iid()
+            tree.insert(
+                "", "end", iid=item_iid, text=entity["name"],
+                values=(
+                    entity["entity_type"], f"{entity['texture_count']:,}", "",
+                ),
+            )
+            self._encyclopedia_hierarchy_iids[item_iid] = entity["id"]
+            if counts.get(entity["id"], 0):
+                self._encyclopedia_hierarchy_add_placeholder(item_iid)
+
+    def _encyclopedia_hierarchy_new_iid(self) -> str:
+        self._encyclopedia_hierarchy_counter += 1
+        return f"encyclopedia-hierarchy-{self._encyclopedia_hierarchy_counter}"
+
+    def _encyclopedia_hierarchy_add_placeholder(self, parent_iid: str) -> None:
+        tree = self._encyclopedia_hierarchy_tree
+        placeholder_iid = self._encyclopedia_hierarchy_new_iid()
+        tree.insert(
+            parent_iid, "end", iid=placeholder_iid,
+            text="Expand to load children", values=("", "", ""),
+        )
+
+    def _encyclopedia_hierarchy_open(self, event: Any) -> None:
+        item_iid = event.widget.focus()
+        if item_iid in self._encyclopedia_hierarchy_iids:
+            self._encyclopedia_hierarchy_load_children(item_iid, 0)
+
+    def _encyclopedia_hierarchy_load_children(
+        self, parent_iid: str, offset: int,
+    ) -> None:
+        if offset == 0 and parent_iid in self._encyclopedia_hierarchy_loaded:
+            return
+        database = self._active_sqlite_catalog()
+        entity_id = self._encyclopedia_hierarchy_iids.get(parent_iid)
+        tree = self._encyclopedia_hierarchy_tree
+        if database is None or entity_id is None or not tree.exists(parent_iid):
+            return
+        if offset == 0:
+            children = tree.get_children(parent_iid)
+            if children:
+                tree.delete(*children)
+        try:
+            rows, total = database.entity_hierarchy_children_page(
+                entity_id, limit=50, offset=offset,
+                game_identity=self._encyclopedia_game_filter_ids.get(
+                    self._encyclopedia_game_filter.get()
+                ),
+                release_id=self._encyclopedia_release_filter_ids.get(
+                    self._encyclopedia_release_filter.get()
+                ),
+                category_id=self._encyclopedia_category_filter_ids.get(
+                    self._encyclopedia_category_filter.get()
+                ),
+            )
+        except (sqlite3.Error, ValueError) as error:
+            self.status.set(f"Could not load encyclopedia hierarchy: {error}")
+            return
+        if offset == 0:
+            self._encyclopedia_hierarchy_loaded.add(parent_iid)
+        for child in rows:
+            child_iid = self._encyclopedia_hierarchy_new_iid()
+            tree.insert(
+                parent_iid, "end", iid=child_iid, text=child["name"],
+                values=(
+                    child["entity_type"], f"{child['texture_count']:,}",
+                    child["relationships"] or "",
+                ),
+            )
+            self._encyclopedia_hierarchy_iids[child_iid] = child["id"]
+            if child["child_count"]:
+                self._encyclopedia_hierarchy_add_placeholder(child_iid)
+        next_offset = offset + len(rows)
+        if next_offset < total:
+            more_iid = self._encyclopedia_hierarchy_new_iid()
+            tree.insert(
+                parent_iid, "end", iid=more_iid,
+                text=f"Load next 50 of {total:,} children…",
+                values=("", "", ""),
+            )
+            self._encyclopedia_hierarchy_more[more_iid] = (
+                parent_iid, next_offset,
+            )
+
+    def _encyclopedia_hierarchy_select(self, _event: Any = None) -> None:
+        selected = self._encyclopedia_hierarchy_tree.selection()
+        if not selected:
+            return
+        item_iid = selected[0]
+        more = self._encyclopedia_hierarchy_more.pop(item_iid, None)
+        if more is not None:
+            self._encyclopedia_hierarchy_tree.delete(item_iid)
+            parent_iid, offset = more
+            self._encyclopedia_hierarchy_load_children(parent_iid, offset)
+            self._encyclopedia_hierarchy_tree.selection_remove(item_iid)
+            return
+        entity_id = self._encyclopedia_hierarchy_iids.get(item_iid)
+        if entity_id is not None:
+            self._encyclopedia_open_entity(
+                entity_id, search_if_missing=False,
+            )
 
     def _encyclopedia_update_related_choices(self) -> None:
         if not hasattr(self, "_encyclopedia_related_picker"):
@@ -11960,6 +12141,7 @@ class TextureDatabaseApp:
     def _encyclopedia_open_entity(
         self, entity_id: str, *, remember: bool = True,
         confirm_editor_changes: bool = True,
+        search_if_missing: bool = True,
     ) -> None:
         database = self._active_sqlite_catalog()
         if database is None:
@@ -11984,7 +12166,7 @@ class TextureDatabaseApp:
             self._encyclopedia_navigation_queries.append(previous_query)
             del self._encyclopedia_navigation[:-100]
             del self._encyclopedia_navigation_queries[:-100]
-        if remember:
+        if remember and search_if_missing:
             rows = getattr(self, "_encyclopedia_entities", [])
             if not any(row["id"] == entity_id for row in rows):
                 self._encyclopedia_search_var.set(entity["name"])

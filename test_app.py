@@ -4704,6 +4704,33 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             self.window._encyclopedia_collection.get_children(), ("encyclopedia-gui",)
         )
 
+    def test_encyclopedia_hierarchy_expands_without_losing_search_context(self):
+        database = self.window.sqlite_catalog
+        database.import_records([self.record(id="hierarchy-texture", related=[])])
+        parent = database.create_entity("Old Mill", "Building")
+        child = database.create_entity("Boiler Room", "Room")
+        database.add_entity_relationship(child, parent, "part of")
+        self.window.open_encyclopedia()
+        self.window._encyclopedia_search_var.set("Old Mill")
+        self.window._encyclopedia_search(reset=True)
+        self.window._encyclopedia_toggle_hierarchy()
+        self.root.update()
+
+        tree = self.window._encyclopedia_hierarchy_tree
+        roots = tree.get_children()
+        self.assertEqual(len(roots), 1)
+        root_iid = roots[0]
+        tree.focus(root_iid)
+        self.window._encyclopedia_hierarchy_open(SimpleNamespace(widget=tree))
+        child_iid = tree.get_children(root_iid)[0]
+        self.assertEqual(tree.item(child_iid, "text"), "Boiler Room")
+
+        tree.selection_set(child_iid)
+        self.window._encyclopedia_hierarchy_select()
+        self.assertEqual(self.window._encyclopedia_entity_id, child)
+        self.assertEqual(self.window._encyclopedia_search_var.get(), "Old Mill")
+        self.assertTrue(tree.exists(root_iid))
+
     def test_encyclopedia_location_navigation_contexts_and_off_page_edit(self):
         database = self.window.sqlite_catalog
         database.import_records([

@@ -489,6 +489,69 @@ class CommunityEncyclopediaMergeTests(unittest.TestCase):
         self.assertEqual(self.logical_snapshot(self.incoming), source_before)
 
 
+class EncyclopediaHierarchyQueryTests(unittest.TestCase):
+    def setUp(self):
+        self.catalog = SQLiteCatalog(":memory:")
+        self.addCleanup(self.catalog.close)
+
+    def test_hierarchy_pages_only_follow_hierarchical_edges_and_apply_scope(self):
+        self.catalog.import_records([
+            {
+                "id": "hierarchy-game-one", "game": "Game One",
+                "game_serial": "SLUS-12345", "file_name": "one.png",
+                "pcsx2_identifier": "one", "related": [],
+            },
+            {
+                "id": "hierarchy-game-two", "game": "Game Two",
+                "game_serial": "SLUS-54321", "file_name": "two.png",
+                "pcsx2_identifier": "two", "related": [],
+            },
+        ])
+        parent = self.catalog.create_entity(
+            "Old Mill", "Building", game_identity=("serial", "SLUS-12345"),
+        )
+        room = self.catalog.create_entity(
+            "Boiler Room", "Room", game_identity=("serial", "SLUS-12345"),
+        )
+        exterior = self.catalog.create_entity(
+            "Mill Yard", "Location", game_identity=("serial", "SLUS-54321"),
+        )
+        unrelated = self.catalog.create_entity("River Bend", "Location")
+        self.catalog.add_entity_relationship(room, parent, "part of")
+        self.catalog.add_entity_relationship(room, parent, "located within")
+        self.catalog.add_entity_relationship(exterior, parent, "part of")
+        self.catalog.add_entity_relationship(parent, unrelated, "near")
+        category = self.catalog.add_category("Buildings")
+        self.catalog.assign_entity_category(room, category)
+        self.catalog.assign_entity_category(exterior, category)
+
+        self.assertEqual(
+            self.catalog.entity_hierarchy_child_counts([parent, room, unrelated]),
+            {parent: 2, room: 0, unrelated: 0},
+        )
+        children, total = self.catalog.entity_hierarchy_children_page(
+            parent, limit=1, game_identity=("serial", "SLUS-12345"),
+        )
+        self.assertEqual(total, 1)
+        self.assertEqual(children[0]["id"], room)
+        self.assertEqual(children[0]["relationships"], "located within,part of")
+        self.assertEqual(children[0]["child_count"], 0)
+        filtered, filtered_total = self.catalog.entity_hierarchy_children_page(
+            parent, category_id=category, limit=10,
+        )
+        self.assertEqual(filtered_total, 2)
+        self.assertEqual({row["id"] for row in filtered}, {room, exterior})
+        self.assertEqual(
+            self.catalog.entity_hierarchy_children_page(
+                parent, game_identity=("serial", "SLUS-00000"),
+            )[1],
+            0,
+        )
+        for kwargs in ({"limit": 0}, {"limit": 101}, {"offset": -1}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                self.catalog.entity_hierarchy_children_page(parent, **kwargs)
+
+
 class EncyclopediaMergeDialogTests(unittest.TestCase):
     def test_real_tk_dialog_returns_explicit_keep_and_add_decisions(self):
         if app.tk is None:

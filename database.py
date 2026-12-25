@@ -8437,6 +8437,98 @@ class SQLiteCatalog:
         )
         return [dict(row) for row in rows], total
 
+    def entity_hierarchy_child_counts(
+        self, entity_ids: Iterable[str],
+    ) -> dict[str, int]:
+        """Count direct hierarchical children for a bounded set of entities."""
+        identifiers = list(dict.fromkeys(entity_ids))
+        if len(identifiers) > 500 or any(
+            not isinstance(identifier, str) or not identifier
+            for identifier in identifiers
+        ):
+            raise ValueError("Entity hierarchy counts accept at most 500 valid IDs.")
+        counts = {identifier: 0 for identifier in identifiers}
+        if not identifiers:
+            return counts
+        placeholders = ",".join("?" for _ in identifiers)
+        for row in self.connection.execute(
+            f"""SELECT r.target_entity_id AS entity_id,
+                       COUNT(DISTINCT r.source_entity_id) AS child_count
+                FROM entity_relationships r
+                JOIN entity_relation_types rt ON rt.name=r.relation_type
+                WHERE rt.hierarchical=1
+                  AND r.target_entity_id IN ({placeholders})
+                GROUP BY r.target_entity_id""",
+            identifiers,
+        ):
+            counts[row["entity_id"]] = int(row["child_count"])
+        return counts
+
+    def entity_hierarchy_children_page(
+        self, entity_id: str, *, limit: int = 50, offset: int = 0,
+        game_identity: tuple[str, str] | None = None,
+        release_id: str | None = None,
+        category_id: str | None = None,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Page direct child entities using only explicitly hierarchical relationships."""
+        if not 1 <= limit <= 100 or offset < 0:
+            raise ValueError("Hierarchy pages must contain 1–100 rows.")
+        clauses = ["r.target_entity_id=?","rt.hierarchical=1"]
+        parameters: list[Any] = [entity_id]
+        if game_identity:
+            game_clause, game_parameters = self._game_identity_where(game_identity)
+            clauses.append(
+                f"""EXISTS(SELECT 1 FROM entity_games eg JOIN games g ON g.id=eg.game_id
+                           WHERE eg.entity_id=e.id AND {game_clause})"""
+            )
+            parameters.extend(game_parameters)
+        if release_id:
+            clauses.append(
+                "EXISTS(SELECT 1 FROM entity_games eg "
+                "WHERE eg.entity_id=e.id AND eg.game_id=?)"
+            )
+            parameters.append(release_id)
+        if category_id:
+            clauses.append(
+                """EXISTS(SELECT 1 FROM entity_categories ec
+                   WHERE ec.entity_id=e.id AND ec.category_id IN (
+                     WITH RECURSIVE descendants(id) AS (
+                       SELECT ? UNION SELECT c.id FROM categories c
+                       JOIN descendants d ON c.parent_id=d.id
+                     ) SELECT id FROM descendants
+                   ))"""
+            )
+            parameters.append(category_id)
+        where = " AND ".join(clauses)
+        children = f"""SELECT e.id,e.name,e.description,e.confirmation_status,
+                              et.name AS entity_type,
+                              GROUP_CONCAT(DISTINCT r.relation_type) AS relationships
+                       FROM entity_relationships r
+                       JOIN entity_relation_types rt ON rt.name=r.relation_type
+                       JOIN entities e ON e.id=r.source_entity_id
+                       JOIN entity_types et ON et.id=e.entity_type_id
+                       WHERE {where}
+                       GROUP BY e.id"""
+        total = int(self.connection.execute(
+            f"SELECT COUNT(*) FROM ({children})", parameters,
+        ).fetchone()[0])
+        rows = self.connection.execute(
+            f"""SELECT child.*,
+                       (SELECT COUNT(DISTINCT a.texture_id)
+                        FROM texture_entity_associations a
+                        WHERE a.entity_id=child.id) AS texture_count,
+                       (SELECT COUNT(DISTINCT r.source_entity_id)
+                        FROM entity_relationships r
+                        JOIN entity_relation_types rt ON rt.name=r.relation_type
+                        WHERE r.target_entity_id=child.id AND rt.hierarchical=1)
+                           AS child_count
+                FROM ({children}) child
+                ORDER BY child.name COLLATE NOCASE,child.id
+                LIMIT ? OFFSET ?""",
+            [*parameters, limit, offset],
+        )
+        return [dict(row) for row in rows], total
+
     def entity_texture_contexts(
         self, entity_id: str, *, include_nested: bool = False, limit: int = 100,
     ) -> list[str]:
