@@ -56,10 +56,10 @@ separately.
   covers directory. It refuses replacement and keeps artwork outside SQLite.
   Synthetic UI/core checks pass; actual Windows PCSX2 installation discovery
   and artwork refresh remain to be tested on the reported installation.
-- Linux/Xvfb `xvfb-run -a python -m unittest` passed **708 tests** after these
-  connected changes. A Tk teardown `invalid command name ... update` message
-  appeared during the run, but no test failed; native Windows validation and
-  the downloadable build are still pending.
+- An earlier Linux/Xvfb `xvfb-run -a python -m unittest` passed **708 tests**
+  after the preceding connected changes. The current Tk-enabled snapshot's
+  full-suite attempt is recorded below; the earlier result is not claimed for
+  this snapshot.
 - [ ] Recheck the Sly 3 scan's skipped-file reasons, folder and documentation
   counts, and recognition suggestions against a copy of the real catalog.
 - [ ] Recheck the reported real catalogs and verify native Windows cover,
@@ -232,6 +232,13 @@ separately.
 - The user's reported catalog has not been independently retested. Native
   Windows layouts/DPI, real cover-directory discovery, 217,000-file scanning,
   UI-wide usability, and an updated Windows executable remain unverified.
+- Tk-enabled Linux/Xvfb validation is now available in this environment. The
+  26 focused encyclopedia/version-review tests and the three regressions
+  previously reported by Windows workflow 51847730273 pass locally. A verbose
+  full-suite run remained at `test_monitoring_and_coverage_workspaces_open`
+  with Tk variable/image destructor warnings and was stopped after more than
+  four minutes; that test passes in isolation, so no full-suite result is
+  claimed for this snapshot. A native Windows rerun is still required.
 
 ## Completed and verified
 

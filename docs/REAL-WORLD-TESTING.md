@@ -118,6 +118,25 @@ complete acceptance for the broader requirements above.
   both new collection-toolbar actions against its selected linked texture.
   This is synthetic Linux/Xvfb evidence, not native Windows or real-catalog
   acceptance.
+- Linux/Xvfb, Python 3.12.3:
+  `PYTHONPATH="/tmp/ps2tdb-test-deps:$PWD" xvfb-run -a python -m unittest -v
+  test_game_identity.FolderTests.test_local_file_paths_split_windows_and_posix_separators
+  test_semantic_folder_review.SemanticFolderReviewTests.test_responsive_toolbar_reflows_and_restores_controls
+  test_workspace_preferences.ResponsiveWindowGuiTests.test_oversized_dialog_is_clamped_and_centered_on_its_owner`
+  — **3 tests passed**. These are the three regressions reported in Windows
+  workflow 51847730273; this Linux result does not replace the still-pending
+  native Windows rerun.
+- Linux/Xvfb, Python 3.12.3, Tk 8.6, Pillow 13.0.0:
+  `timeout 360s env PYTHONPATH="/tmp/ps2tdb-test-deps:$PWD" xvfb-run -a
+  python -m unittest -v` — **not completed**. The run remained in
+  `test_monitor_gui.MonitoringGuiTests.test_monitoring_and_coverage_workspaces_open`
+  with Tk variable/image destructor warnings; it was stopped after more than
+  four minutes without a suite summary. The same test passed by itself:
+  `timeout 90s env PYTHONPATH="/tmp/ps2tdb-test-deps:$PWD" xvfb-run -a
+  python -m unittest -v
+  test_monitor_gui.MonitoringGuiTests.test_monitoring_and_coverage_workspaces_open`
+  — **1 test passed**. The populated encyclopedia tests ran earlier in the
+  full-suite attempt, but this run is not a complete-suite acceptance result.
 
 - Linux, Python 3.12, with Pillow from an isolated test environment:
   `PYTHONPATH="/tmp/ps2tdb-image-content-deps:$PWD" python -m unittest -q
