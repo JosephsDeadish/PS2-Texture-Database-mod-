@@ -124,24 +124,40 @@ class DefaultGalleryGuiTests(unittest.TestCase):
         root.update_idletasks()
         self.assertFalse(window._texture_filters_frame.winfo_ismapped())
         self.assertFalse(window._texture_actions_options.winfo_ismapped())
+        with patch("app._write_workspace_preferences") as write_preferences:
+            window._toggle_texture_filters()
+            window._toggle_toolbar_options()
+            root.update_idletasks()
+            self.assertTrue(window._texture_filters_frame.winfo_ismapped())
+            self.assertTrue(window._texture_actions_options.winfo_ismapped())
+            self.assertIsNotNone(write_preferences.call_args)
+            saved = write_preferences.call_args.args[0]
+            self.assertTrue(saved["texture_filters_visible"])
+            self.assertTrue(saved["toolbar_options_visible"])
+
+            window._toggle_texture_filters()
+            window._toggle_toolbar_options()
+            root.update_idletasks()
+            self.assertFalse(window._texture_filters_frame.winfo_ismapped())
+            self.assertFalse(window._texture_actions_options.winfo_ismapped())
 
 
 @unittest.skipIf(app.tk is None, "Tkinter is unavailable")
 class ResponsiveWindowGuiTests(unittest.TestCase):
     def setUp(self):
         try:
-        self.root = app.tk.Tk()
+            self.root = app.tk.Tk()
         except app.tk.TclError as error:
-        self.skipTest(f"Tk display is unavailable: {error}")
+            self.skipTest(f"Tk display is unavailable: {error}")
         self.addCleanup(self.root.destroy)
         self.root.geometry("1000x700+20+20")
         with patch("app._read_workspace_preferences", return_value={}):
-        self.window = app.TextureDatabaseApp(self.root)
+            self.window = app.TextureDatabaseApp(self.root)
 
         def cleanup_window():
-        self.window._stop_thumbnail_workers()
-        self.window.sqlite_catalog.close()
-        self.window._sqlite_working_directory.cleanup()
+            self.window._stop_thumbnail_workers()
+            self.window.sqlite_catalog.close()
+            self.window._sqlite_working_directory.cleanup()
 
         self.addCleanup(cleanup_window)
         self.root.update()
@@ -162,21 +178,21 @@ class ResponsiveWindowGuiTests(unittest.TestCase):
         self.root.update()
 
         with patch("app._save_dark_mode"):
-        self.window.toggle_theme()
-        self.root.update_idletasks()
-        self.assertEqual(secondary.cget("background"), "#171c24")
-        self.assertEqual(classic_label.cget("background"), "#171c24")
-        self.assertEqual(classic_label.cget("foreground"), "#e8edf5")
-        self.assertEqual(classic_text.cget("background"), "#252e3a")
-        self.assertEqual(classic_entry.cget("insertbackground"), "#e8edf5")
-        self.assertEqual(classic_list.cget("selectbackground"), "#314a66")
+            self.window.toggle_theme()
+            self.root.update_idletasks()
+            self.assertEqual(secondary.cget("background"), "#171c24")
+            self.assertEqual(classic_label.cget("background"), "#171c24")
+            self.assertEqual(classic_label.cget("foreground"), "#e8edf5")
+            self.assertEqual(classic_text.cget("background"), "#252e3a")
+            self.assertEqual(classic_entry.cget("insertbackground"), "#e8edf5")
+            self.assertEqual(classic_list.cget("selectbackground"), "#314a66")
 
-        self.window.toggle_theme()
-        self.root.update_idletasks()
-        self.assertEqual(secondary.cget("background"), "#f4f6fa")
-        self.assertEqual(classic_label.cget("foreground"), "#1c2430")
-        self.assertEqual(classic_text.cget("background"), "#ffffff")
-        self.assertEqual(classic_list.cget("selectbackground"), "#dce9fa")
+            self.window.toggle_theme()
+            self.root.update_idletasks()
+            self.assertEqual(secondary.cget("background"), "#f4f6fa")
+            self.assertEqual(classic_label.cget("foreground"), "#1c2430")
+            self.assertEqual(classic_text.cget("background"), "#ffffff")
+            self.assertEqual(classic_list.cget("selectbackground"), "#dce9fa")
 
     def test_oversized_dialog_is_clamped_and_centered_on_its_owner(self):
         dialog = app.tk.Toplevel(self.root)
@@ -194,26 +210,19 @@ class ResponsiveWindowGuiTests(unittest.TestCase):
         self.assertGreaterEqual(dialog.winfo_rooty(), 0)
         self.assertLessEqual(dialog.winfo_rootx() + dialog.winfo_width(), screen_width)
         self.assertLessEqual(dialog.winfo_rooty() + dialog.winfo_height(), screen_height)
-        self.assertLessEqual(
-        abs(
-            (dialog.winfo_rootx() + dialog.winfo_width() // 2)
-            - (self.root.winfo_rootx() + self.root.winfo_width() // 2)
-        ),
-        2,
+        expected_y = max(
+            0,
+            min(
+                self.root.winfo_rooty()
+                + (self.root.winfo_height() - dialog.winfo_height()) // 2,
+                screen_height - dialog.winfo_height(),
+            ),
         )
-        with patch("app._write_workspace_preferences") as write_preferences:
-            window._toggle_texture_filters()
-            window._toggle_toolbar_options()
-            root.update_idletasks()
-            self.assertTrue(window._texture_filters_frame.winfo_ismapped())
-            self.assertTrue(window._texture_actions_options.winfo_ismapped())
-            self.assertIsNotNone(write_preferences.call_args)
-            saved = write_preferences.call_args.args[0]
-            self.assertTrue(saved["texture_filters_visible"])
-            self.assertTrue(saved["toolbar_options_visible"])
-
-            window._toggle_texture_filters()
-            window._toggle_toolbar_options()
-            root.update_idletasks()
-            self.assertFalse(window._texture_filters_frame.winfo_ismapped())
-            self.assertFalse(window._texture_actions_options.winfo_ismapped())
+        self.assertEqual(dialog.winfo_rooty(), expected_y)
+        self.assertLessEqual(
+            abs(
+                (dialog.winfo_rootx() + dialog.winfo_width() // 2)
+                - (self.root.winfo_rootx() + self.root.winfo_width() // 2)
+            ),
+            2,
+        )

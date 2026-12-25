@@ -412,6 +412,16 @@ separately.
   copy regressions. The focused five-suite run passed without failures
   (222 tests run, 95 Tk-dependent skips); this runtime lacks Tk, so native
   GUI interactions still require Windows/Xvfb acceptance.
+- Newly mapped secondary windows are centered on their owner and clamped to
+  screen bounds; tooltips keep their anchored placement. Theme changes now
+  update open secondary windows and classic Tk Canvas, Text, Listbox, Entry,
+  and Label controls as well as the ttk style. With Tk, Pillow, and Xvfb
+  available, `xvfb-run -a python -m unittest -v test_workspace_preferences
+  test_appearance_persistence test_ui_features test_detail_scrolling` passed
+  all 62 tests, including oversized-dialog bounds, owner positioning, and
+  light/dark synchronization across open windows. This Linux/Xvfb evidence
+  does not establish native Windows DPI behavior or complete populated-layout
+  acceptance.
 - The latest populated UI pass made the game-library cards more compact,
   separated filters from cover actions, clarified unavailable-cover and
   documentation states, and expanded both cover-download toolbar labels so
