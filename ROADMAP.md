@@ -149,7 +149,7 @@ separately.
   rerunning is safe because completed fingerprints and decisions are preserved.
   `Diffuse` and
   `Albedo` folder labels now suggest a texture role rather than incorrectly
-  becoming a usage context. Linux core validation passed 240 tests with 4
+  becoming a usage context. Linux core validation passed 241 tests with 4
   Tk-dependent skips, including database, semantic-folder, fingerprint,
   scan-recognition, PCSX2 discovery, and headless Review Center regressions.
   Rendered GUI, real-catalog confidence, large-catalog latency, and native

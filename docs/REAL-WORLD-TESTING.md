@@ -105,9 +105,10 @@ complete acceptance for the broader requirements above.
   test_database test_semantic_folder_review test_image_classification_catalog
   test_image_fingerprints test_scan_recognition test_pcsx2_covers
   test_app.AutomaticFingerprintPreferenceTests
-  test_app.ReviewCenterCountTests` — **240 tests passed, 4 Tk-dependent tests
+  test_app.  ReviewCenterCountTests` — **241 tests passed, 4 Tk-dependent tests
   skipped**. Covers fingerprint-only bounded suggestion generation,
-  scan-root-scoped fingerprint and suggestion generation, release-scoped
+  scan-root-scoped fingerprint and suggestion generation, including
+  preferred out-of-root versus in-root version selection, release-scoped
   evidence, persisted review/undo, scan opt-in routing,
   Review Center query forwarding, and synthetic PCSX2 configuration discovery.
   Python compilation also passed for the changed application, catalog,
