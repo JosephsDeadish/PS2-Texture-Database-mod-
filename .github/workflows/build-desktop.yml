@@ -22,17 +22,13 @@ jobs:
   build:
     name: Build (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
-    if: github.event_name != 'workflow_dispatch' || inputs.target_platform == 'all' || matrix.platform == inputs.target_platform
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: windows
-            runner: windows-latest
-          - platform: linux
-            runner: ubuntu-22.04
-          - platform: macos
-            runner: macos-latest
+        include: >-
+          ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.target_platform == 'windows'
+          && '[{"platform":"windows","runner":"windows-latest"}]'
+          || '[{"platform":"windows","runner":"windows-latest"},{"platform":"linux","runner":"ubuntu-22.04"},{"platform":"macos","runner":"macos-latest"}]') }}
 
     steps:
       - name: Check out source
