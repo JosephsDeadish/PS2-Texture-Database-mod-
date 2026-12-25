@@ -1063,7 +1063,8 @@ class _ReviewWorker:
         self.cancel = threading.Event()
         self.background_tasks = background_tasks
         self.task_state: dict[str, Any] = {
-            "filename": filename, "thread": None, "connection": None, "closed": False,
+            "filename": filename, "operation": operation, "kind": "conflict_review",
+            "thread": None, "connection": None, "closed": False,
         }
         self.result: queue.Queue[tuple[int, Any, Exception | None]] | None = None
         self.generation = 0
@@ -1681,6 +1682,14 @@ class ConflictReviewWindow:
             if worker.thread is not None and worker.thread.is_alive()
         ]
         if self._closed or self._workers or self._pending_worker is None:
+            return
+        if self.background_tasks is not None and any(
+            task.get("kind") == "conflict_review"
+            and task.get("filename") == str(self.catalog.filename)
+            and isinstance(task.get("thread"), threading.Thread)
+            and task["thread"].is_alive()
+            for task in self.background_tasks
+        ):
             return
         operation, arguments, generation = self._pending_worker
         self._pending_worker = None

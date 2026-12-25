@@ -1958,11 +1958,8 @@ class TextureDatabaseApp:
         else:
             directory.cleanup()
 
-    def _stop_sqlite_background_tasks(
-        self, filename: str | Path | None = None, *, wait: bool = False,
-    ) -> None:
+    def _stop_sqlite_background_tasks(self, filename: str | Path | None = None) -> None:
         tasks = list(getattr(self, "_sqlite_background_tasks", ()))
-        threads: list[threading.Thread] = []
         for task in tasks:
             task_filename = task.get("filename")
             if filename is not None and (
@@ -1977,12 +1974,6 @@ class TextureDatabaseApp:
                     connection.interrupt()
                 except sqlite3.Error:
                     pass
-            thread = task.get("thread")
-            if isinstance(thread, threading.Thread) and thread.is_alive():
-                threads.append(thread)
-        if wait:
-            for thread in threads:
-                thread.join()
 
     def _schedule_sqlite_query_poll(self) -> None:
         if self._sqlite_query_poll_after is None and not self._sqlite_query_shutting_down:
@@ -2347,8 +2338,7 @@ class TextureDatabaseApp:
         capture_thread = self._monitor_capture_thread
         if capture_thread is not None and capture_thread.is_alive():
             capture_thread.join()
-        self._stop_sqlite_background_tasks(wait=True)
-        self._sqlite_background_tasks.clear()
+        self._stop_sqlite_background_tasks()
         try:
             pending_capture = self._monitor_capture_results.get_nowait()
             if pending_capture[0] is not None:
@@ -3261,7 +3251,7 @@ class TextureDatabaseApp:
         self._close_conflict_review_workspaces()
         self._cancel_sqlite_query()
         if old_catalog is not None:
-            self._stop_sqlite_background_tasks(old_catalog.filename, wait=True)
+            self._stop_sqlite_background_tasks(old_catalog.filename)
         if old_catalog is not None:
             self._discard_sqlite_undo_history(old_catalog)
             old_catalog.close()

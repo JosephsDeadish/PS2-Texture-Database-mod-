@@ -336,7 +336,10 @@ class SemanticFolderReviewTests(unittest.TestCase):
 
     @unittest.skipIf(tk is None, "Tk is unavailable")
     def test_review_dialog_bulk_edit_reject_and_accept(self):
-        texture_id = self.scan("characters/npc/a.png", "red")
+        texture_id = self.scan("characters/npc/Ada/a.png", "red")
+        self.catalog.set_texture_category(
+            texture_id, "builtin:objects", confirmation_status="confirmed",
+        )
         try:
             root = tk.Tk()
         except tk.TclError as error:
@@ -378,7 +381,40 @@ class SemanticFolderReviewTests(unittest.TestCase):
                    if isinstance(child, ttk.Button)}
         children = tree.get_children()
         self.assertEqual(len(children), 2)
-        self.assertEqual(tree.item(children[0], "values")[1], "characters/npc")
+        self.assertEqual(tree.item(children[0], "values")[1], "characters/npc/Ada")
+        entity_suggestion = next(
+            iid for iid in children if tree.item(iid, "values")[4] == "Ada"
+        )
+        tree.selection_set(entity_suggestion)
+        root.update()
+        preview_request = window._thumbnail_tasks.get_nowait()
+        self.assertEqual(preview_request[2:], (
+            texture_id, str(self.root / "characters/npc/Ada/a.png"), 240,
+        ))
+
+        with patch.object(app.simpledialog, "askstring", return_value="Ada"):
+            buttons["Create entity…"].invoke()
+        entity = self.catalog.connection.execute(
+            "SELECT id,confirmation_status FROM entities WHERE name='Ada'"
+        ).fetchone()
+        self.assertIsNotNone(entity)
+        self.assertEqual(entity["confirmation_status"], "suggested")
+        association = self.catalog.connection.execute(
+            "SELECT confirmation_status FROM texture_entity_associations "
+            "WHERE texture_id=? AND entity_id=?",
+            (texture_id, entity["id"]),
+        ).fetchone()
+        self.assertEqual(association["confirmation_status"], "suggested")
+
+        tree.selection_set(tree.get_children()[0])
+        with patch.object(window, "_save_workspace_preferences"):
+            buttons["Save rule"].invoke()
+        self.assertTrue(window._semantic_folder_rules)
+        tree.selection_set(tree.get_children()[0])
+        buttons["Remove rule"].invoke()
+        self.assertFalse(window._semantic_folder_rules)
+
+        children = tree.get_children()
         tree.selection_set(children[0])
         buttons["Reject selected"].invoke()
         self.assertEqual(len(tree.get_children()), 1)
@@ -394,7 +430,10 @@ class SemanticFolderReviewTests(unittest.TestCase):
             "SELECT category_id,confirmation_status FROM texture_categories WHERE texture_id=?",
             (texture_id,),
         ).fetchall()
-        self.assertEqual([tuple(row) for row in categories], [("builtin:effects", "confirmed")])
+        self.assertEqual(
+            {tuple(row) for row in categories},
+            {("builtin:objects", "confirmed"), ("builtin:effects", "confirmed")},
+        )
         accepted_token = catalog_capture_tokens[-1]
         self.catalog.apply_catalog_undo_capture(accepted_token, undo=True)
         self.assertEqual(self.catalog.connection.execute(

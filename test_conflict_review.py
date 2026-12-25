@@ -808,6 +808,41 @@ class ConflictReviewWindowTests(unittest.TestCase):
 
 
 class ConflictReviewLifecycleTests(unittest.TestCase):
+    def test_cancelled_workspace_worker_blocks_reopened_workspace_until_exit(self):
+        created = []
+        filename = str(Path(__file__).with_name("reopened.sqlite"))
+        release_old_worker = threading.Event()
+        old_thread = threading.Thread(target=release_old_worker.wait, daemon=True)
+        old_thread.start()
+        self.addCleanup(release_old_worker.set)
+        self.addCleanup(old_thread.join, 5)
+
+        class FakeWorker:
+            def __init__(self, _filename, operation, arguments, **_kwargs):
+                self.operation, self.arguments = operation, arguments
+                self.thread = None
+                created.append(self)
+            def start(self, _results, generation):
+                self.generation = generation
+
+        window = object.__new__(ConflictReviewWindow)
+        window._closed = False
+        window._workers = []
+        window._pending_worker = ("page", {"search": "latest"}, 3)
+        window.catalog = SimpleNamespace(filename=filename)
+        window.background_tasks = [{
+            "kind": "conflict_review", "filename": filename, "thread": old_thread,
+        }]
+        with patch("conflict_review._ReviewWorker", FakeWorker):
+            window._launch_pending()
+            self.assertEqual(created, [])
+            release_old_worker.set()
+            old_thread.join(5)
+            window._launch_pending()
+
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0].arguments["search"], "latest")
+
     def test_requests_coalesce_and_close_never_joins(self):
         created = []
 
