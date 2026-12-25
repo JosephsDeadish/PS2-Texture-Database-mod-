@@ -81,6 +81,47 @@ def normalize_folder_component(value: str) -> str:
     return " ".join(re.split(r"[\s_-]+", value.strip().casefold()))
 
 
+_SEMANTIC_FOLDER_CATEGORIES = {
+    "characters": "characters", "character": "characters",
+    "npcs": "character.npc", "npc": "character.npc",
+    "enemies": "character.enemies", "enemy": "character.enemies",
+    "playable characters": "character.playable",
+    "locations": "locations", "location": "locations",
+    "regions": "location.regions", "region": "location.regions",
+    "worlds": "location.worlds", "world": "location.worlds",
+    "levels": "location.levels", "level": "location.levels",
+    "towns": "location.towns", "town": "location.towns",
+    "rooms": "location.rooms", "room": "location.rooms",
+    "buildings": "buildings", "building": "buildings",
+    "houses": "building.houses", "house": "building.houses",
+    "interiors": "building.interior", "interior": "building.interior",
+    "exteriors": "building.exterior", "exterior": "building.exterior",
+    "architecture": "architecture",
+    "environment": "environment", "terrain": "environment.terrain",
+    "vegetation": "environment.vegetation", "objects": "objects", "object": "objects",
+    "props": "objects", "prop": "objects", "equipment": "equipment",
+    "effects": "effects", "effect": "effects",
+    "interface": "interface", "ui": "interface", "lighting": "lighting",
+    "animation": "animation",
+}
+
+
+def suggest_semantic_folder_categories(components: list[str]) -> list[dict[str, str]]:
+    """Suggest distinct categories from exact relative directory labels."""
+    suggestions = []
+    seen = set()
+    for component in components:
+        category = _SEMANTIC_FOLDER_CATEGORIES.get(normalize_folder_component(component))
+        if category and category not in seen:
+            seen.add(category)
+            suggestions.append({
+                "category_id": "builtin:" + category,
+                "confidence": "medium",
+                "evidence": f"Exact folder label: {component}",
+            })
+    return suggestions
+
+
 def _format_serial(match: re.Match[str]) -> str:
     return f"{match['prefix'].upper()}-{match['first']}{match['last']}"
 

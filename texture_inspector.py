@@ -25,6 +25,33 @@ def _label(version: dict[str, Any]) -> str:
     return f"{role} · {dimensions} · {Path(version['local_path']).name}"
 
 
+def _texture_documentation(texture: dict[str, Any] | None) -> str:
+    texture = texture or {}
+    fields = (
+        ("Description", texture.get("description")),
+        ("Alpha behavior", texture.get("alpha_behavior")),
+        ("Alpha notes", texture.get("alpha_notes")),
+        ("Folder", texture.get("folder")),
+        ("Tags", ", ".join(str(tag) for tag in texture.get("tags") or [])),
+    )
+    return "\n".join(f"{label}: {value}" for label, value in fields if value)
+
+
+def _show_documentation(parent: tk.Misc, texture: dict[str, Any] | None) -> None:
+    documentation = _texture_documentation(texture)
+    if not documentation:
+        return
+    panel = ttk.LabelFrame(parent, text="Texture documentation", padding=3)
+    panel.pack(fill="x", padx=8, pady=3)
+    text = tk.Text(panel, height=3, wrap="word")
+    scrollbar = ttk.Scrollbar(panel, orient="vertical", command=text.yview)
+    text.configure(yscrollcommand=scrollbar.set)
+    scrollbar.pack(side="right", fill="y")
+    text.pack(fill="both", expand=True)
+    text.insert("1.0", documentation)
+    text.configure(state="disabled")
+
+
 class TextureInspectorWindow:
     """Interactive zoomable inspector with local-only image and pixel inspection."""
 
@@ -356,18 +383,20 @@ class TextureInspectorWindow:
 
 
 class TextureComparisonWindow:
-    """Compare one original and replacement with synchronized view controls."""
+    """Compare two local versions with synchronized view controls."""
 
     def __init__(
         self, parent: tk.Misc, original: dict[str, Any], replacement: dict[str, Any],
+        *, texture: dict[str, Any] | None = None,
     ) -> None:
         self.window = tk.Toplevel(parent)
-        self.window.title("Original and replacement comparison")
+        self.window.title("Local version comparison")
         self.window.geometry("1100x720")
         self.versions = (original, replacement)
         self.images: list[Image.Image | None] = [None, None]
         self.photos: list[ImageTk.PhotoImage | None] = [None, None]
         self.mode = tk.StringVar(value="Side by side")
+        self.background = tk.StringVar(value="Checkerboard")
         self.scale = 1.0
         self.offset = [0.0, 0.0]
         self._closed = False
@@ -375,11 +404,11 @@ class TextureComparisonWindow:
         self._load_results: queue.Queue[tuple[int, Any]] = queue.Queue(maxsize=1)
         toolbar = ttk.Frame(self.window, padding=8)
         toolbar.pack(fill="x")
-        ttk.Label(toolbar, text="Original dump").pack(side="left")
+        ttk.Label(toolbar, text="Left").pack(side="left")
         ttk.Label(toolbar, text=f"SHA-256 {original.get('file_sha256') or 'unavailable'}").pack(
             side="left", padx=(5, 18),
         )
-        ttk.Label(toolbar, text="Replacement").pack(side="left")
+        ttk.Label(toolbar, text="Right").pack(side="left")
         ttk.Label(toolbar, text=f"SHA-256 {replacement.get('file_sha256') or 'unavailable'}").pack(
             side="left", padx=5,
         )
@@ -387,7 +416,13 @@ class TextureComparisonWindow:
             toolbar, textvariable=self.mode, state="readonly", width=15,
             values=("Side by side", "Overlay"),
         ).pack(side="right")
+        ttk.Combobox(
+            toolbar, textvariable=self.background, state="readonly", width=13,
+            values=("Checkerboard", "Black", "White"),
+        ).pack(side="right", padx=5)
         self.mode.trace_add("write", lambda *_args: self._draw())
+        self.background.trace_add("write", lambda *_args: self._draw())
+        _show_documentation(self.window, texture)
         self.status = tk.StringVar(value="Loading local images…")
         self.canvases = []
         panel = ttk.Frame(self.window)
@@ -470,8 +505,8 @@ class TextureComparisonWindow:
             return
         self.images = [image for image, _metadata in decoded]
         self.status.set(
-            f"Original: {self.images[0].width}×{self.images[0].height} · "
-            f"Replacement: {self.images[1].width}×{self.images[1].height} · "
+            f"Left: {self.images[0].width}×{self.images[0].height} · "
+            f"Right: {self.images[1].width}×{self.images[1].height} · "
             f"RGBA fingerprints: {self.versions[0].get('decoded_pixel_hash') or 'unavailable'} / "
             f"{self.versions[1].get('decoded_pixel_hash') or 'unavailable'}"
         )
@@ -495,10 +530,14 @@ class TextureComparisonWindow:
                 self._overlay_canvas = tk.Canvas(
                     self.window, background="#777777", highlightthickness=0,
                 )
-                self._overlay_canvas.pack(fill="both", expand=True, before=self.status_label)
                 self._overlay_canvas.bind("<ButtonPress-2>", self._pan_start)
                 self._overlay_canvas.bind("<B2-Motion>", self._pan_move)
                 self._overlay_canvas.bind("<MouseWheel>", self._wheel_zoom)
+                self._overlay_canvas.bind(
+                    "<Configure>", lambda _event: self._draw_overlay()
+                    if not self._closed and self.mode.get() == "Overlay" else None,
+                )
+            self._overlay_canvas.pack(fill="both", expand=True, before=self.status_label)
             self._draw_overlay()
             return
         overlay_canvas = getattr(self, "_overlay_canvas", None)
@@ -507,7 +546,25 @@ class TextureComparisonWindow:
         for pane in self.labels:
             pane.pack(side="left", fill="both", expand=True)
         for index, (canvas, source) in enumerate(zip(self.canvases, self.images)):
+            self._draw_background(canvas)
             self._draw_on_canvas(canvas, source, index)
+
+    def _draw_background(self, canvas: tk.Canvas) -> None:
+        background = self.background.get()
+        canvas.configure(background={
+            "Black": "#000000", "White": "#ffffff", "Checkerboard": "#d0d0d0",
+        }.get(background, "#d0d0d0"))
+        if background != "Checkerboard":
+            return
+        width, height = max(1, canvas.winfo_width()), max(1, canvas.winfo_height())
+        size = max(16, (width + 99) // 100, (height + 99) // 100)
+        for y in range(0, height, size):
+            for x in range(0, width, size):
+                if (x // size + y // size) % 2:
+                    canvas.create_rectangle(
+                        x, y, x + size, y + size, fill="#eeeeee", outline="",
+                        tags=("background",),
+                    )
 
     def _draw_on_canvas(self, canvas: tk.Canvas, source: Image.Image, slot: int) -> None:
         factor = min(self.scale, (MAX_IMAGE_PIXELS / (source.width * source.height)) ** 0.5)
@@ -522,21 +579,23 @@ class TextureComparisonWindow:
     def _draw_overlay(self) -> None:
         canvas = self._overlay_canvas
         left, right = self.images
+        if canvas.winfo_width() <= 1 or canvas.winfo_height() <= 1:
+            return
         width = max(1, canvas.winfo_width() - 20)
         height = max(1, canvas.winfo_height() - 20)
-        self.scale = min(self.scale, width / max(left.width, right.width),
-                         height / max(left.height, right.height))
+        scale = min(self.scale, width / max(left.width, right.width),
+                    height / max(left.height, right.height))
         size = (
-            max(1, round(max(left.width, right.width) * self.scale)),
-            max(1, round(max(left.height, right.height) * self.scale)),
+            max(1, round(max(left.width, right.width) * scale)),
+            max(1, round(max(left.height, right.height) * scale)),
         )
         # Center both images in one common transparent frame; differing atlas layouts remain visible.
         layer1 = Image.new("RGBA", size, (0, 0, 0, 0))
         layer2 = Image.new("RGBA", size, (0, 0, 0, 0))
         for source, layer in ((left, layer1), (right, layer2)):
             resized = source.resize(
-                (max(1, round(source.width * self.scale)),
-                 max(1, round(source.height * self.scale))),
+                (max(1, round(source.width * scale)),
+                 max(1, round(source.height * scale))),
                 Image.Resampling.LANCZOS,
             )
             layer.alpha_composite(
@@ -549,6 +608,7 @@ class TextureComparisonWindow:
         self.photos[0] = ImageTk.PhotoImage(blended, master=self.window)
         blended.close()
         canvas.delete("all")
+        self._draw_background(canvas)
         canvas.create_image(
             (canvas.winfo_width() - size[0]) / 2 + self.offset[0],
             (canvas.winfo_height() - size[1]) / 2 + self.offset[1],
@@ -580,6 +640,180 @@ class TextureComparisonWindow:
                 image.close()
                 self.images[index] = None
             self.photos[index] = None
+        self.window.destroy()
+
+
+class FileVersionReviewWindow:
+    """Review versions of one texture without changing the catalog or files.
+
+    Construct with ``(parent, database, texture_id)`` where database provides
+    ``get_texture`` and ``file_versions`` as SQLiteCatalog does. The window
+    remains usable with missing versions; comparison requires two available,
+    distinct version records. Refresh reloads catalog evidence.
+    """
+
+    def __init__(self, parent: tk.Misc, database: Any, texture_id: str) -> None:
+        self.database = database
+        self.texture_id = texture_id
+        self.window = tk.Toplevel(parent)
+        self.window.title("Local file-version review")
+        self.window.geometry("1100x700")
+        self.versions: dict[str, dict[str, Any]] = {}
+        self.status = tk.StringVar()
+        self.identity = tk.StringVar()
+        self._closed = False
+        self.comparisons: list[TextureComparisonWindow] = []
+
+        container = ttk.Frame(self.window, padding=8)
+        container.pack(fill="both", expand=True)
+        self.documentation_frame = ttk.Frame(container)
+        ttk.Label(container, textvariable=self.identity, wraplength=1050).pack(
+            fill="x", pady=(0, 5),
+        )
+        ttk.Label(
+            container,
+            text="Select two version records to compare. Recorded hashes and roles are "
+                 "evidence, not proof of identity; files may have changed since scanning.",
+            wraplength=1050,
+        ).pack(fill="x")
+        self.documentation_frame.pack(fill="x")
+        table_frame = ttk.Frame(container)
+        table_frame.pack(fill="both", expand=True, pady=6)
+        self.table = ttk.Treeview(
+            table_frame, columns=("role", "status", "preferred", "path"),
+            show="headings", selectmode="extended", height=7,
+        )
+        for column, title, width in (
+            ("role", "Role", 120), ("status", "Availability", 100),
+            ("preferred", "Preview", 85), ("path", "Local path", 600),
+        ):
+            self.table.heading(column, text=title)
+            self.table.column(column, width=width, stretch=column == "path")
+        scrollbar = ttk.Scrollbar(table_frame, orient="vertical", command=self.table.yview)
+        self.table.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        self.table.pack(fill="both", expand=True)
+        self.table.bind("<<TreeviewSelect>>", self._selection_changed)
+
+        details_frame = ttk.Frame(container)
+        details_frame.pack(fill="both", expand=True)
+        self.details: list[tk.Text] = []
+        for label in ("Left evidence", "Right evidence"):
+            pane = ttk.LabelFrame(details_frame, text=label, padding=4)
+            pane.pack(side="left", fill="both", expand=True, padx=3)
+            text = tk.Text(pane, height=13, wrap="word", state="disabled")
+            text.pack(fill="both", expand=True)
+            self.details.append(text)
+        actions = ttk.Frame(container)
+        actions.pack(fill="x", pady=(6, 0))
+        ttk.Button(actions, text="Refresh", command=self.refresh).pack(side="left")
+        ttk.Button(actions, text="Compare selected", command=self.compare).pack(side="right")
+        ttk.Label(container, textvariable=self.status, wraplength=1050).pack(fill="x")
+        self.window.protocol("WM_DELETE_WINDOW", self.close)
+        self.refresh()
+
+    def refresh(self) -> None:
+        try:
+            texture = self.database.get_texture(self.texture_id)
+            versions = self.database.file_versions(self.texture_id) if texture else []
+        except (sqlite3.Error, OSError, ValueError) as error:
+            self.status.set(f"Could not load catalog evidence: {error}")
+            return
+        self.identity.set(
+            f"Texture ID: {self.texture_id} · Game: {(texture or {}).get('game') or 'unknown'} · "
+            f"Serial: {(texture or {}).get('game_serial') or 'unknown'} · "
+            f"CRC: {(texture or {}).get('executable_crc') or 'unknown'} · "
+            f"Region: {(texture or {}).get('region') or 'unknown'} · "
+            f"Revision: {(texture or {}).get('revision') or 'unknown'} · "
+            f"PCSX2 target: {(texture or {}).get('pcsx2_identifier') or 'unknown'} · "
+            f"Filename: {(texture or {}).get('file_name') or 'unknown'}"
+        )
+        for child in self.documentation_frame.winfo_children():
+            child.destroy()
+        _show_documentation(self.documentation_frame, texture)
+        self.table.delete(*self.table.get_children())
+        self.versions = {str(item["id"]): item for item in versions}
+        for item_id, item in self.versions.items():
+            self.table.insert("", "end", iid=item_id, values=(
+                item.get("classification") or "unknown",
+                "Available" if item.get("available") else "Unavailable",
+                "Preferred" if item.get("is_preferred") else "",
+                item.get("local_path") or "",
+            ))
+        self._selection_changed()
+        self.status.set(
+            "Select exactly two records." if texture else "Texture not found in the catalog."
+        )
+
+    def _selected_ids(self) -> list[str]:
+        selected = set(self.table.selection())
+        return [item_id for item_id in self.table.get_children() if item_id in selected]
+
+    def _selection_changed(self, _event: Any = None) -> None:
+        selected = self._selected_ids()
+        for index, widget in enumerate(self.details):
+            widget.configure(state="normal")
+            widget.delete("1.0", "end")
+            if index < len(selected):
+                widget.insert("1.0", self._evidence(self.versions[selected[index]]))
+            widget.configure(state="disabled")
+        if len(selected) > 2:
+            self.status.set("Select exactly two records.")
+
+    @staticmethod
+    def _evidence(version: dict[str, Any]) -> str:
+        def value(key: str) -> Any:
+            result = version.get(key)
+            return result if result is not None and result != "" else "unknown"
+
+        alpha = version.get("alpha")
+        alpha_text = "unknown" if alpha is None else ("yes" if alpha else "no")
+        return "\n".join((
+            f"Version ID: {value('id')}",
+            f"Role: {value('classification')} · Source: {value('source_kind')}",
+            f"Availability: {'available' if version.get('available') else 'unavailable'}"
+            f" · Preferred preview: {'yes' if version.get('is_preferred') else 'no'}",
+            f"Local path: {value('local_path')}",
+            f"Format: {value('image_format')} · Dimensions: {value('width')} × {value('height')}",
+            f"Alpha: {alpha_text} · Transparency: {value('transparency_json')}",
+            f"File SHA-256: {value('file_sha256')}",
+            f"RGBA fingerprint: {value('decoded_pixel_hash')}",
+            f"RGB hash: {value('rgb_hash')}",
+            f"Alpha hash: {value('alpha_hash')}",
+            f"Perceptual hash: {value('perceptual_hash')}",
+        ))
+
+    def compare(self) -> None:
+        selected = self._selected_ids()
+        if len(selected) != 2:
+            self.status.set("Select exactly two records.")
+            return
+        try:
+            texture = self.database.get_texture(self.texture_id)
+            current = {
+                str(item["id"]): item
+                for item in self.database.file_versions(self.texture_id)
+            }
+        except (sqlite3.Error, OSError, ValueError) as error:
+            self.status.set(f"Could not reload catalog evidence: {error}")
+            return
+        if not texture or any(item_id not in current or not current[item_id].get("available")
+               for item_id in selected):
+            self.status.set("Comparison unavailable: a selected version is missing or unavailable.")
+            return
+        self.comparisons = [item for item in self.comparisons if not item._closed]
+        self.comparisons.append(
+            TextureComparisonWindow(
+                self.window, current[selected[0]], current[selected[1]], texture=texture,
+            )
+        )
+
+    def close(self) -> None:
+        self._closed = True
+        for comparison in self.comparisons:
+            if not comparison._closed:
+                comparison.close()
+        self.comparisons.clear()
         self.window.destroy()
 
 

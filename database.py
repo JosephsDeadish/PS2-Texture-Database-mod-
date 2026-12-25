@@ -23,6 +23,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
+from game_identity import suggest_semantic_folder_categories
+
 
 def _cancellable_fingerprint_search(function: Any) -> Any:
     @wraps(function)
@@ -3629,6 +3631,83 @@ class SQLiteCatalog:
                 item["usage_context"] for item in associations if item["usage_context"]
             ))
         return records, count
+
+    def semantic_folder_suggestions_page(
+        self, root: str | Path, *, cursor: tuple[str, str] | None = None,
+        limit: int = 100,
+    ) -> tuple[list[dict[str, str]], tuple[str, str] | None]:
+        """Review at most one page of local versions under a root.
+
+        The cursor is local-only; evidence contains only the matched component.
+        A page may be empty even when more versions remain to review.
+        """
+        if not 1 <= limit <= 200:
+            raise ValueError("Folder review pages must contain 1–200 versions.")
+        root_path = posixpath.normpath(str(Path(root).expanduser().absolute()).replace("\\", "/"))
+        prefix = _path_key(root_path).rstrip("/") + "/"
+        after = cursor or ("", "")
+        rows = list(self.connection.execute(
+            """SELECT v.id,v.texture_id,v.local_path,v.local_path_key
+               FROM texture_file_versions v
+               WHERE v.local_path_key>=? AND v.local_path_key<?
+                 AND (v.local_path_key>? OR (v.local_path_key=? AND v.id>?))
+               ORDER BY v.local_path_key,v.id LIMIT ?""",
+            (prefix, prefix + chr(0x10ffff), after[0], after[0], after[1], limit + 1),
+        ))
+        more = len(rows) > limit
+        rows = rows[:limit]
+        root_parts = [part for part in root_path.split("/") if part]
+        suggestions = []
+        for row in rows:
+            parts = [part for part in posixpath.normpath(
+                row["local_path"].replace("\\", "/")
+            ).split("/") if part]
+            components = ([root_parts[-1]] if root_parts else []) + parts[len(root_parts):-1]
+            for suggestion in suggest_semantic_folder_categories(components):
+                if not self.connection.execute(
+                    """SELECT 1 FROM categories WHERE id=? AND NOT EXISTS
+                       (SELECT 1 FROM texture_categories WHERE texture_id=? AND category_id=?)""",
+                    (suggestion["category_id"], row["texture_id"], suggestion["category_id"]),
+                ).fetchone():
+                    continue
+                suggestions.append({
+                    **suggestion, "texture_id": row["texture_id"],
+                    "version_id": row["id"], "path_key": row["local_path_key"],
+                    "file_name": parts[-1] if parts else "",
+                    "relative_folder": "/".join(parts[len(root_parts):-1]) or ".",
+                })
+        next_cursor = (rows[-1]["local_path_key"], rows[-1]["id"]) if more else None
+        return suggestions, next_cursor
+
+    def accept_semantic_folder_suggestions(self, suggestions: Iterable[dict[str, str]]) -> int:
+        """Confirm reviewed categories without modifying any existing category links."""
+        selected = list(suggestions)
+        if len(selected) > 5000:
+            raise ValueError("Select at most 5,000 folder suggestions at a time.")
+        categories: set[tuple[str, str]] = set()
+        with self.transaction() as connection:
+            for item in selected:
+                texture_id, category_id = item["texture_id"], item["category_id"]
+                categories.add((texture_id, category_id))
+                if not connection.execute(
+                    """SELECT 1 FROM texture_file_versions
+                       WHERE id=? AND texture_id=? AND local_path_key=?""",
+                    (item["version_id"], texture_id, item["path_key"]),
+                ).fetchone():
+                    raise ValueError("A selected local version changed; refresh the review.")
+                if not connection.execute(
+                    "SELECT 1 FROM categories WHERE id=?", (category_id,)
+                ).fetchone():
+                    raise ValueError("A selected category no longer exists.")
+            count = 0
+            for texture_id, category_id in categories:
+                count += connection.execute(
+                    """INSERT OR IGNORE INTO texture_categories(
+                           texture_id,category_id,confirmation_status
+                       ) VALUES (?,?,'confirmed')""",
+                    (texture_id, category_id),
+                ).rowcount
+        return count
 
     def apply_organization_associations(self, files: Iterable[Any], mode: str) -> int:
         """Register copies or move only the local version associations being organized."""

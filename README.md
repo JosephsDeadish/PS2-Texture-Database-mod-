@@ -217,6 +217,13 @@ reads at most 8 MiB and 4 million pixels per image. Comparison uses the linked
 original dump and replacement versions, keeps zoom and pan synchronized, and
 offers an overlay without changing either source file.
 
+For any selected texture, open **Local file versions…** and choose **Review
+versions…** to select two linked versions, including two replacements. The
+review shows the game/release and target, documentation, recorded hashes,
+dimensions, formats, transparency, and local paths. Comparisons support
+checkerboard, black, and white backgrounds. Hashes describe the recorded scan
+and may be stale; review does not modify files or save a conflict decision.
+
 Use **Atlas regions** to draw, select, move, resize, hide, describe, tag, and
 classify overlapping rectangular regions. Coordinates are top-left-origin
 integer pixel boundaries (`x`, `y`, `width`, `height`) for the recorded
@@ -367,6 +374,16 @@ because their historical normalization cannot be established.
   catalogs or community exports. Scans can suggest source types for nested
   folder names containing unambiguous dump/replacement terms; review and accept
   suggestions explicitly. Accepted suggestions apply to future scans.
+- After scanning into SQLite, **Review folder categories…** reviews local file
+  versions under a selected folder in pages of 100. Exact semantic folder
+  labels at multiple depths suggest encyclopedia categories with confidence and
+  label-only evidence. Select rows to accept, edit their category, or reject
+  them for the current review. Acceptance adds confirmed links without changing
+  existing classifications; rescanning never confirms these suggestions.
+  Suggestions and rejection decisions are not saved, and the review does not
+  provide previews, entity associations, or reusable semantic rules. Source-type
+  folder rules above are separate. Accepted categories are portable, but folder
+  evidence and local paths are not exported with them.
 - **Add texture file** adds one file when it is outside the folder you want to
   scan. It records a serial from the entered game name or parent folders (and
   falls back to the file path), and the source kind from its parent folders.

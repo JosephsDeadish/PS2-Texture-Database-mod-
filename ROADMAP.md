@@ -138,12 +138,22 @@ separately.
   (18 tests). Windows has not been revalidated for this increment.
 - User-defined exact-folder scan rules persist and apply to future scans, but
   broader nested semantic classification suggestions and their review remain
-  incomplete. Existing cross-extension target matching and visual search
-  provide pieces of conflict review, not a complete conflict-review workflow.
-  The local file-version table exposes paths, dimensions, format, role, and
-  hashes, but does not yet provide a complete cross-target visual conflict
-  queue or explicit resolution actions. No files are automatically renamed,
-  deleted, or overwritten.
+  incomplete. A separate folder-category review suggests multiple built-in
+  categories from exact nested folder labels and common aliases. Users can
+  bulk edit, accept, or temporarily reject a page of suggestions; acceptance
+  adds confirmed category links without replacing existing classifications.
+  Relative folder evidence stays local and confirmed links use existing
+  metadata-only sharing. Semantic rules, persistent rejection, previews,
+  entity associations, and broad context-aware interpretation remain missing.
+  A focused Xvfb run covering folder review, scan recognition, and related
+  workflows passed 61 tests.
+- Local version review compares selected linked files, including two competing
+  replacements, using existing bounded side-by-side/overlay inspection.
+  It shows target and release identity, source paths, dimensions, formats,
+  transparency and stored hashes. It is not yet a paginated cross-target
+  conflict queue and does not persist review decisions or provide bulk
+  resolution. Nine focused version-review and inspector tests passed under
+  Xvfb. No files are automatically renamed, deleted, or overwritten.
 - Cover downloads have cancellable background work and image validation. The
   bulk workflow still needs populated-catalog responsiveness, cancellation,
   and no-overwrite checks on supported platforms; downloads remain optional
@@ -231,11 +241,10 @@ separately.
 
 ## Future enhancements
 
-- Folder suggestions currently infer only dump/replacement source type from
-  explicit folder-name terms. Entity, location, object, role, and category
-  inference from arbitrary folder structure remains future work; suggestions
-  are accepted only as rules for future scans and do not reclassify records
-  already imported.
+- Folder source-type rules remain separate from semantic category review.
+  Semantic suggestions use exact labels and aliases, not inference of named
+  entities, arbitrary locations, roles, or user naming conventions. Persistent
+  semantic rules and a complete previewable review queue remain future work.
 - Cross-extension target recognition requires an explicit replacement
   identifier plus matching filename stem, game serial, and compatible release
   evidence. It intentionally does not merge records by hash or filename alone.

@@ -77,7 +77,9 @@ except ModuleNotFoundError as error:
     tk = ttk = filedialog = messagebox = simpledialog = None
 
 if tk is not None:
-    from texture_inspector import AtlasAnnotationWindow, TextureInspectorWindow
+    from texture_inspector import (
+        AtlasAnnotationWindow, FileVersionReviewWindow, TextureInspectorWindow,
+    )
 
 
 def _trace_owned_variable(owner: Any, variable: Any, mode: str,
@@ -3518,6 +3520,10 @@ class TextureDatabaseApp:
             folder_rules_button,
             "Review exact folder-name rules used to classify scanned files.",
         )
+        ttk.Button(
+            self._texture_actions_options, text="Review folder categories…",
+            command=self._review_semantic_folder_categories,
+        ).pack(side="left", padx=(2, 2))
 
         searchbar = ttk.Frame(self.root, padding=(10, 4))
         searchbar.pack(fill="x")
@@ -4888,6 +4894,130 @@ class TextureDatabaseApp:
             self._workspace_preferences = preferences
         except (OSError, tk.TclError, RuntimeError, ValueError):
             return
+
+    def _review_semantic_folder_categories(self) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            messagebox.showinfo(
+                "Folder category review", "Open a SQLite catalog first.", parent=self.root,
+            )
+            return
+        if not self._confirm_detail_draft():
+            return
+        root = filedialog.askdirectory(title="Choose a scanned folder to review")
+        if not root:
+            return
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Review folder category suggestions")
+        dialog.transient(self.root)
+        frame = ttk.Frame(dialog, padding=12)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(
+            frame, wraplength=800,
+            text=("Review local versions under the selected folder. Exact nested "
+                  "folder labels are hints, not proof. Only accepted selections are confirmed; "
+                  "existing categories are never changed. Rejections last until refresh."),
+        ).pack(fill="x")
+        columns = ("file", "folder", "category", "confidence", "evidence")
+        table = ttk.Treeview(frame, columns=columns, show="headings", selectmode="extended")
+        for column, title, width in (
+            ("file", "File", 180), ("folder", "Relative folder (local)", 200),
+            ("category", "Category", 180),
+            ("confidence", "Confidence", 90), ("evidence", "Evidence", 280),
+        ):
+            table.heading(column, text=title)
+            table.column(column, width=width)
+        table.pack(fill="both", expand=True, pady=8)
+        category_rows = database.categories()
+        labels = {
+            f"{item['name']} ({item['id']})": item["id"] for item in category_rows
+        }
+        names = {identifier: label for label, identifier in labels.items()}
+        selected_category = tk.StringVar()
+        controls = ttk.Frame(frame)
+        controls.pack(fill="x")
+        ttk.Combobox(
+            controls, textvariable=selected_category, values=list(labels),
+            state="readonly", width=42,
+        ).pack(side="left")
+        rows: dict[str, dict[str, str]] = {}
+        cursor: tuple[str, str] | None = None
+        next_cursor: tuple[str, str] | None = None
+        status = tk.StringVar()
+
+        def load_page() -> None:
+            nonlocal next_cursor
+            table.delete(*table.get_children())
+            rows.clear()
+            try:
+                page, next_cursor = database.semantic_folder_suggestions_page(root, cursor=cursor)
+            except (ValueError, sqlite3.Error) as error:
+                messagebox.showerror("Folder review failed", str(error), parent=dialog)
+                return
+            for index, item in enumerate(page):
+                iid = str(index)
+                rows[iid] = item
+                table.insert("", "end", iid=iid, values=(
+                    item["file_name"], item["relative_folder"],
+                    names.get(item["category_id"], item["category_id"]),
+                    item["confidence"], item["evidence"],
+                ))
+            next_button.configure(state="normal" if next_cursor else "disabled")
+            status.set(f"{len(page)} suggestions in this page of up to 100 local versions.")
+
+        def edit_selected() -> None:
+            category_id = labels.get(selected_category.get())
+            if not category_id:
+                return
+            for iid in table.selection():
+                rows[iid]["category_id"] = category_id
+                table.set(iid, "category", names[category_id])
+
+        def reject_selected() -> None:
+            for iid in table.selection():
+                rows.pop(iid, None)
+                table.delete(iid)
+
+        def accept_selected() -> None:
+            selected = [rows[iid] for iid in table.selection()]
+            if not selected:
+                return
+            token = None
+            try:
+                token = database.create_documentation_undo_capture(
+                    item["texture_id"] for item in selected
+                )
+                count = database.accept_semantic_folder_suggestions(selected)
+                self._push_sqlite_documentation_delta(token)
+            except (ValueError, KeyError, sqlite3.Error) as error:
+                if token:
+                    database.discard_documentation_undo_capture(token)
+                messagebox.showerror("Could not accept suggestions", str(error), parent=dialog)
+                return
+            self.refresh()
+            load_page()
+            status.set(f"Confirmed {count} categories; existing classifications were preserved.")
+
+        def next_page() -> None:
+            nonlocal cursor
+            cursor = next_cursor
+            load_page()
+
+        def restart() -> None:
+            nonlocal cursor
+            cursor = None
+            load_page()
+
+        ttk.Button(controls, text="Edit selected", command=edit_selected).pack(side="left", padx=4)
+        ttk.Button(controls, text="Accept selected", command=accept_selected).pack(side="left")
+        ttk.Button(controls, text="Reject selected", command=reject_selected).pack(side="left", padx=4)
+        navigation = ttk.Frame(frame)
+        navigation.pack(fill="x", pady=(8, 0))
+        ttk.Label(navigation, textvariable=status).pack(side="left")
+        ttk.Button(navigation, text="Refresh from start", command=restart).pack(side="right")
+        next_button = ttk.Button(navigation, text="Next page", command=next_page)
+        next_button.pack(side="right", padx=4)
+        load_page()
 
     def _manage_folder_classification_rules(self) -> None:
         dialog = tk.Toplevel(self.root)
@@ -18105,6 +18235,11 @@ class TextureDatabaseApp:
                     version["local_path"],
                 ),
             )
+        ttk.Button(
+            container, text="Review versions…",
+            command=lambda: FileVersionReviewWindow(self.root, database, texture_id),
+        ).pack(anchor="e", pady=(8, 0))
+
         def choose_preview() -> None:
             selected = table.selection()
             if not selected:
