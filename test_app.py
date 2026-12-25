@@ -1676,6 +1676,161 @@ class ReviewCenterCountTests(unittest.TestCase):
 
 
 class ReviewCenterQueueTests(unittest.TestCase):
+    def test_lod_review_uses_selected_semantic_texture_before_gallery_selection(self):
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        database = Mock()
+        window._active_sqlite_catalog = Mock(return_value=database)
+        window._review_center_database = database
+        window._review_center_selected_row = Mock(return_value={
+            "id": "semantic-texture", "texture_id": "semantic-texture",
+            "review_source": "semantic",
+        })
+        window._selected_texture_ids = {"gallery-texture"}
+        window.open_lod_review = Mock()
+
+        window._review_center_open_lod()
+
+        window.open_lod_review.assert_called_once_with("semantic-texture")
+
+    def test_lod_review_falls_back_to_gallery_selection_when_queue_is_empty(self):
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        window._review_center_selected_row = Mock(return_value=None)
+        window._selected_texture_ids = set()
+        window._gallery_selection = {"gallery-texture"}
+        window.open_lod_review = Mock()
+
+        window._review_center_open_lod()
+
+        window.open_lod_review.assert_called_once_with("gallery-texture")
+
+    def test_semantic_page_passes_search_to_database_and_keeps_empty_cursor(self):
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        catalog = Mock()
+        window._active_sqlite_catalog = Mock(return_value=catalog)
+        for name in (
+            "_review_center_table", "_review_center_detail",
+            "_review_center_mark_suggestion_button", "_review_center_use_folder_source_button",
+            "_review_center_confirm_button", "_review_center_reject_button",
+            "_review_center_open_button", "_review_center_preview",
+            "_review_center_previous_button", "_review_center_next_button",
+            "_review_center_queue_status",
+        ):
+            setattr(window, name, Mock())
+        window._review_center_rows = {}
+        window._review_center_table.get_children.return_value = ()
+        window._cancel_thumbnail_requests = Mock()
+        window._set_preview_canvas_text = Mock()
+        window._review_center_filter = Mock()
+        window._review_center_filter.get.return_value = "Folder category suggestions"
+        window._review_center_page_size = Mock()
+        window._review_center_page_size.get.return_value = "25"
+        window._review_center_search = Mock()
+        window._review_center_search.get.return_value = "portrait"
+        window._review_center_semantic_root = Mock()
+        window._review_center_semantic_root.get.return_value = "scanned-root"
+        window._review_center_semantic_cursor_stack = [None]
+        window._review_center_offset = 0
+        window._semantic_folder_rules = []
+        window._review_center_display_semantic_page = Mock()
+        reader = Mock()
+        cursor = ("path-key", "version-id")
+        reader.semantic_folder_suggestions_page.return_value = ([], cursor)
+        reader.categories.return_value = []
+        window._review_center_run_reader = Mock(
+            side_effect=lambda _kind, _database, fetch, display:
+                display(fetch(reader), None)
+        )
+
+        window._review_center_load_page()
+
+        reader.semantic_folder_suggestions_page.assert_called_once_with(
+            "scanned-root", cursor=None, limit=25, rules=(), query="portrait",
+        )
+        window._review_center_display_semantic_page.assert_called_once_with(
+            catalog, [], cursor, {}, "portrait",
+        )
+        reader.semantic_folder_suggestion_count.assert_not_called()
+
+    def test_semantic_count_runs_only_through_background_count_operation(self):
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        catalog = Mock()
+        window._active_sqlite_catalog = Mock(return_value=catalog)
+        window._review_center_filter = Mock()
+        window._review_center_filter.get.return_value = "Folder category suggestions"
+        window._review_center_semantic_root = Mock()
+        window._review_center_semantic_root.get.return_value = "scanned-root"
+        window._review_center_search = Mock()
+        window._review_center_search.get.return_value = "portrait"
+        window._semantic_folder_rules = [{"name": "Characters"}]
+        window._review_center_queue_status = Mock()
+        window._review_center_run_reader = Mock()
+
+        window._refresh_review_center_counts()
+
+        catalog.semantic_folder_suggestion_count.assert_not_called()
+        call = window._review_center_run_reader.call_args
+        self.assertEqual(call.args[:2], ("review_center_counts", catalog))
+        reader = Mock()
+        reader.semantic_folder_suggestion_count.return_value = 42
+        self.assertEqual(call.args[2](reader), 42)
+        reader.semantic_folder_suggestion_count.assert_called_once_with(
+            "scanned-root", rules=({"name": "Characters"},), query="portrait",
+            cancel_event=call.kwargs["cancel_event"],
+        )
+        call.args[3](42, None)
+        self.assertIn("42 matching", window._review_center_queue_status.set.call_args.args[0])
+
+    def test_semantic_count_cancellation_signals_event_and_interrupts_reader(self):
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        event = threading.Event()
+        connection = Mock()
+        task = {"closed": False, "cancel_event": event, "connection": connection}
+        window._review_center_count_task = task
+
+        window._review_center_cancel_task("_review_center_count_task")
+
+        self.assertTrue(event.is_set())
+        self.assertTrue(task["closed"])
+        connection.interrupt.assert_called_once_with()
+        self.assertIsNone(window._review_center_count_task)
+
+    def test_catalog_shutdown_cancels_semantic_count_between_keyset_batches(self):
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        event = threading.Event()
+        connection = Mock()
+        task = {
+            "kind": "review_center_counts", "filename": "catalog.sqlite",
+            "closed": False, "cancel_event": event, "connection": connection,
+        }
+        window._sqlite_background_tasks = [task]
+
+        window._stop_sqlite_background_tasks()
+
+        self.assertTrue(event.is_set())
+        self.assertTrue(task["closed"])
+        connection.interrupt.assert_called_once_with()
+
+    def test_empty_semantic_batch_keeps_next_navigation_and_explains_search(self):
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        window._review_center_rows = {}
+        window._review_center_semantic_cursor_stack = [None]
+        window._review_center_queue_status = Mock()
+        window._review_center_previous_button = Mock()
+        window._review_center_next_button = Mock()
+        window._review_center_refresh_history_buttons = Mock()
+        cursor = ("path-key", "version-id")
+
+        window._review_center_display_semantic_page(
+            Mock(), [], cursor, {}, "portrait",
+        )
+
+        window._review_center_next_button.configure.assert_called_once_with(state="normal")
+        self.assertEqual(window._review_center_semantic_next_cursor, cursor)
+        self.assertIn(
+            "later matching rows remain",
+            window._review_center_queue_status.set.call_args.args[0],
+        )
+
     class Catalog:
         def __init__(self):
             self.calls = []

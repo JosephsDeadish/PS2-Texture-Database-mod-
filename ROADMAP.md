@@ -62,42 +62,55 @@ separately.
   the downloadable build are still pending.
 - [ ] Recheck the Sly 3 scan's skipped-file reasons, folder and documentation
   counts, and recognition suggestions against a copy of the real catalog.
-- [ ] Complete unified review, existing-target reconciliation, image-content
-  classification, and native Windows cover and layout acceptance.
+- [ ] Recheck the reported real catalogs and verify native Windows cover,
+  review-center, and layout workflows.
 - Existing-target reconciliation now has read-only, SQLite-paginated candidate
   and member queries scoped to a single release and matching replacement
   identifier and normalized filename. They surface differing descriptions and
-  inferred identifiers in a review-only dialog without changing records or
-  relying on image hashes. Safe consolidation is still needed. Candidate
-  discovery groups the catalog in SQLite and has not been performance-validated
-  at large scale. The dialog uses a cancellable read-only background query;
-  in-memory catalogs cannot use that review.
-  `python -m unittest -v test_texture_coverage` passed 8 tests on Linux.
-- Folder-derived entity suggestions retain multiple distinct exact usage hints
-  such as portrait, head, and hair instead of discarding all but the first.
-  These remain reviewable hints, not confirmed classifications; separate
-  multi-context association editing and real-catalog acceptance remain open.
+  inferred identifiers without relying on image hashes. Consolidation now
+  requires explicit choices for conflicting metadata and preserves local file
+  versions, fingerprints, atlas data, associations, categories, LOD
+  relationships, search terms, hashes, and contribution revisions. The
+  Review Center exposes the transactional merge with undo/redo. Its identity
+  remains strict: exact release, replacement identifier, and normalized target
+  filename; visual similarity alone never merges records. Candidate discovery
+  groups in SQLite but has not been performance-validated on a large catalog.
+- Folder suggestions can be searched across bounded keyset pages and counted
+  in a cancellable background walk. Accepting a selected hint confirms its
+  category and, when present, creates or reuses only an exact-release entity,
+  links it to the category, and confirms separate role/usage associations.
+  Existing association metadata is preserved; multiple contexts such as
+  head and hair remain distinct. Semantic decisions, including rejection, use
+  catalog undo/redo. These are confirmed only after explicit review; real-tree
+  naming accuracy remains unvalidated.
 - Workflow 51847730273's path-flavor, toolbar reflow, and oversized-dialog
   failures have targeted fixes. Native Windows verification remains pending;
-  Tk GUI regressions could not run here because `tkinter` is unavailable, and
   no new Windows build was requested.
 - Similarity review filters near-uniform alpha patterns and fingerprint reads
-  reject files changed during the read. Existing fingerprints without pixel
-  counts keep their earlier behavior; LOD-specific alpha scoring still needs
-  the same conservative treatment without losing resize warnings.
+  reject files changed during the read. Legacy fingerprints without pixel
+  counts and new fingerprints now classify uniform alpha evidence consistently;
+  sparse variable alpha remains usable evidence. LOD scoring uses alpha only
+  when informative and retains the separate resize/mipmap warnings.
+  `python -m unittest -v test_image_fingerprints` passed 25 tests.
 - Integrated recognition work now records per-local-version role and workflow
   state, with explicit confirmation in version review and conservative folder
   suggestions. Reverse search ignores uniform-alpha evidence and uses the
   linked local version's current role. Semantic folder review recognizes
-  additional structural roles and exact material context; a Review Center
-  links the existing specialized workflows. The center is not yet a unified
-  review queue, and bulk workflow-state review, semantic image classification,
-  duplicate reconciliation, and real-catalog acceptance remain outstanding.
-  Linux/Xvfb semantic-folder and identity regressions passed 49 tests; image
-  fingerprint regressions passed 21 tests. After additional scan-undo and
-  migration safeguards, 204 focused database tests and 17 GUI tests passed;
-  the full suite was not rerun after those final safeguards. Older scan-undo
-  actions conservatively refuse undo when confirmed version reviews exist.
+  additional structural roles and exact material context. The Review Center
+  now has a paginated SQLite-backed queue for documentation gaps, unconfirmed
+  classifications, and catalog corrections, plus searchable folder-suggestion
+  pages, local previews, background counts, explicit bulk folder decisions,
+  rejection persistence, and undo/redo. LOD comparison opens for the selected
+  review item. Not every source yet has generalized bulk reject/confirm
+  controls; the real catalog, image-content semantic classification, large
+  catalog latency, and native Windows acceptance remain open. The focused
+  Linux command `python -m unittest -v test_texture_coverage
+  test_image_fingerprints` passed 37 tests. The Review Center agent separately
+  reports `python -m unittest -v test_app.ReviewCenterQueueTests
+  test_app.ReviewCenterCountTests test_app.DuplicateTargetMergeActionTests`
+  passed 19 tests with no skips using headless controllers; no rendered Tk
+  window or native Windows validation was performed. Older scan-undo actions
+  conservatively refuse undo when confirmed version reviews exist.
 - The user-reported Spyro scan exposed that folder/filename suggestions were
   stored in the description field and counted as completed documentation.
   Newly scanned suggestions now carry `description_origin` provenance; the

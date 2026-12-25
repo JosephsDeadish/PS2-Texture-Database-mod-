@@ -2155,6 +2155,9 @@ class TextureDatabaseApp:
             ):
                 continue
             task["closed"] = True
+            cancel_event = task.get("cancel_event")
+            if cancel_event is not None:
+                cancel_event.set()
             connection = task.get("connection")
             if connection is not None:
                 try:
@@ -7199,6 +7202,47 @@ class TextureDatabaseApp:
                 value.set("—")
             self.status.set("Review Center · open a SQLite catalog to see available counts")
             return
+        if self._review_center_source_key(self._review_center_filter.get()) == "semantic":
+            root = self._review_center_semantic_root.get().strip()
+            if not root:
+                self._review_center_cancel_task("_review_center_count_task")
+                self._review_center_queue_status.set(
+                    "Choose a scanned folder before calculating suggestion counts."
+                )
+                return
+            query = self._review_center_search.get().strip()
+            rules = tuple(dict(rule) for rule in getattr(self, "_semantic_folder_rules", ()))
+            cancel_event = threading.Event()
+            self._review_center_queue_status.set("Counting matching folder suggestions…")
+
+            def count_semantic(reader: SQLiteCatalog) -> int:
+                return reader.semantic_folder_suggestion_count(
+                    root, rules=rules, query=query, cancel_event=cancel_event,
+                )
+
+            def display_semantic_count(result: Any, error: Exception | None) -> None:
+                if (
+                    self._review_center_source_key(self._review_center_filter.get())
+                    != "semantic"
+                    or self._review_center_semantic_root.get().strip() != root
+                    or self._review_center_search.get().strip() != query
+                ):
+                    return
+                if error is not None:
+                    self._review_center_queue_status.set(
+                        f"Folder suggestion count unavailable: {error}"
+                    )
+                    return
+                self._review_center_queue_status.set(
+                    f"{result:,} matching folder suggestions across all batches. "
+                    "A searched batch may be empty while later matches remain."
+                )
+
+            self._review_center_run_reader(
+                "review_center_counts", database, count_semantic,
+                display_semantic_count, cancel_event=cancel_event,
+            )
+            return
         for value in self._review_center_count_vars.values():
             value.set("Counting…")
 
@@ -7253,6 +7297,7 @@ class TextureDatabaseApp:
         self, kind: str, database: SQLiteCatalog,
         operation: Callable[[SQLiteCatalog], Any],
         finished: Callable[[Any, Exception | None], None],
+        *, cancel_event: threading.Event | None = None,
     ) -> None:
         attribute = (
             "_review_center_count_task"
@@ -7279,6 +7324,7 @@ class TextureDatabaseApp:
         task: dict[str, Any] = {
             "kind": kind, "filename": filename, "closed": False,
             "connection": None, "thread": None, "results": results,
+            "cancel_event": cancel_event,
         }
         setattr(self, attribute, task)
         background_tasks = getattr(self, "_sqlite_background_tasks", None)
@@ -7293,7 +7339,10 @@ class TextureDatabaseApp:
                 with SQLiteCatalog.open_reader(filename) as reader:
                     task["connection"] = reader.connection
                     reader.connection.set_progress_handler(
-                        lambda: int(bool(task["closed"])), 1000,
+                        lambda: int(
+                            bool(task["closed"])
+                            or (cancel_event is not None and cancel_event.is_set())
+                        ), 1000,
                     )
                     try:
                         if not task["closed"]:
@@ -7352,6 +7401,9 @@ class TextureDatabaseApp:
         if task is None:
             return
         task["closed"] = True
+        cancel_event = task.get("cancel_event")
+        if cancel_event is not None:
+            cancel_event.set()
         connection = task.get("connection")
         if connection is not None:
             try:
@@ -7439,6 +7491,7 @@ class TextureDatabaseApp:
         return result, total
 
     def _review_center_reset_page(self, _event: Any = None) -> None:
+        self._review_center_cancel_task("_review_center_count_task")
         self._review_center_offset = 0
         self._review_center_semantic_cursor_stack = [None]
         self._review_center_semantic_next_cursor = None
@@ -7511,7 +7564,7 @@ class TextureDatabaseApp:
                 reader: SQLiteCatalog,
             ) -> tuple[list[dict[str, Any]], tuple[str, str] | None, dict[str, str]]:
                 suggestions, next_cursor = reader.semantic_folder_suggestions_page(
-                    root, cursor=cursor, limit=page_size, rules=rules,
+                    root, cursor=cursor, limit=page_size, rules=rules, query=query,
                 )
                 category_names = {
                     str(row["id"]): str(row["name"]) for row in reader.categories()
@@ -7643,13 +7696,6 @@ class TextureDatabaseApp:
             category_label = category_names.get(
                 str(suggestion.get("category_id")), str(suggestion.get("category_id")),
             )
-            search_text = " ".join(str(suggestion.get(key, "")) for key in (
-                "file_name", "relative_folder", "evidence", "entity_name",
-                "entity_type", "usage_context", "role",
-            ))
-            search_text += " " + category_label
-            if needle and needle not in search_text.casefold():
-                continue
             visible.append({
                 **suggestion,
                 "id": str(suggestion["texture_id"]),
@@ -7670,7 +7716,7 @@ class TextureDatabaseApp:
             )
         page_number = len(self._review_center_semantic_cursor_stack)
         query_note = (
-            f" · {len(visible):,} match this page; search applies as you page"
+            " · search applies within each fetched batch; later matches may remain"
             if needle else ""
         )
         self._review_center_queue_status.set(
@@ -7678,7 +7724,8 @@ class TextureDatabaseApp:
             f"{query_note}"
             if visible else (
                 f"No folder suggestions match on page {page_number}; "
-                "continue to another page or change the filter."
+                "this searched batch may be empty while later matching rows remain. "
+                "Continue to another page or change the filter."
             )
         )
         self._review_center_previous_button.configure(
@@ -7966,6 +8013,13 @@ class TextureDatabaseApp:
         )
 
     def _review_center_open_lod(self) -> None:
+        row = self._review_center_selected_row()
+        if (
+            row is not None
+            and self._active_sqlite_catalog() is self._review_center_database
+        ):
+            self.open_lod_review(row["id"])
+            return
         selected = list(dict.fromkeys(
             list(getattr(self, "_selected_texture_ids", set()))
             + list(getattr(self, "_gallery_selection", set()))

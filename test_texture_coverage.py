@@ -590,9 +590,11 @@ class TextureCoverageTests(unittest.TestCase):
             usage_context="head", confirmation_status="suggested",
             metadata={"review_note": "Keep this association note."},
         )
+        undo_token = self.catalog.create_catalog_undo_capture()
         self.assertEqual(
             self.catalog.accept_semantic_folder_suggestions(list(candidates.values())), 2,
         )
+        self.assertGreater(self.catalog.finalize_catalog_undo_capture(undo_token), 0)
 
         associations = self.catalog.texture_entities("sly-release-one")
         self.assertEqual(
@@ -629,6 +631,53 @@ class TextureCoverageTests(unittest.TestCase):
                 (first_entity_id,),
             ).fetchone()[0],
             1,
+        )
+        self.catalog.apply_catalog_undo_capture(undo_token, undo=True)
+        self.assertEqual(
+            self.catalog.connection.execute(
+                "SELECT COUNT(*) FROM texture_categories "
+                "WHERE texture_id IN ('sly-release-one','sly-release-two')",
+            ).fetchone()[0],
+            0,
+        )
+        self.assertEqual(
+            self.catalog.connection.execute(
+                "SELECT confirmation_status FROM entities WHERE id=?",
+                (first_entity_id,),
+            ).fetchone()[0],
+            "suggested",
+        )
+        self.assertEqual(
+            self.catalog.connection.execute(
+                "SELECT confirmation_status FROM texture_entity_associations WHERE id=?",
+                (association_id,),
+            ).fetchone()[0],
+            "suggested",
+        )
+        self.assertEqual(
+            self.catalog.connection.execute(
+                "SELECT COUNT(*) FROM texture_entity_associations "
+                "WHERE texture_id='sly-release-one'",
+            ).fetchone()[0],
+            1,
+        )
+        self.assertEqual(
+            self.catalog.connection.execute(
+                """SELECT COUNT(*) FROM entities e
+                   JOIN entity_games eg ON eg.entity_id=e.id
+                   WHERE e.name='Sly' COLLATE NOCASE
+                     AND eg.game_id=?""",
+                (candidates["sly-release-two"]["game_id"],),
+            ).fetchone()[0],
+            0,
+        )
+        self.catalog.apply_catalog_undo_capture(undo_token, undo=False)
+        self.assertEqual(
+            self.catalog.connection.execute(
+                "SELECT COUNT(*) FROM texture_categories "
+                "WHERE texture_id IN ('sly-release-one','sly-release-two')",
+            ).fetchone()[0],
+            2,
         )
         self.assertEqual(
             self.catalog.accept_semantic_folder_suggestions([first_suggestion]), 0,

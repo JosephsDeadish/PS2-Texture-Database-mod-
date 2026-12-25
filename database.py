@@ -4824,7 +4824,7 @@ class SQLiteCatalog:
         more = len(rows) > limit
         rows = rows[:limit]
         root_parts = [part for part in root_path.split("/") if part]
-        suggestions = []
+        candidates = []
         semantic_rules = list(rules)
         for row in rows:
             parts = [part for part in posixpath.normpath(
@@ -4837,23 +4837,7 @@ class SQLiteCatalog:
                     "release_id": row["game_id"],
                 },
             ):
-                if self.connection.execute(
-                    """SELECT 1 FROM semantic_folder_rejections
-                       WHERE texture_id=? AND version_id=? AND category_id=?
-                         AND folder_component=? AND path_key=?""",
-                    (
-                        row["texture_id"], row["id"], suggestion["category_id"],
-                        suggestion["folder_component"], row["local_path_key"],
-                    ),
-                ).fetchone():
-                    continue
-                if not self.connection.execute(
-                    """SELECT 1 FROM categories WHERE id=? AND NOT EXISTS
-                       (SELECT 1 FROM texture_categories WHERE texture_id=? AND category_id=?)""",
-                    (suggestion["category_id"], row["texture_id"], suggestion["category_id"]),
-                ).fetchone():
-                    continue
-                suggestions.append({
+                candidates.append({
                     **suggestion, "texture_id": row["texture_id"],
                     "version_id": row["id"], "path_key": row["local_path_key"],
                     "file_name": parts[-1] if parts else "",
@@ -4866,6 +4850,66 @@ class SQLiteCatalog:
                         if key in suggestion
                     }),
                 })
+        suggestions = []
+        if candidates:
+            category_ids = {item["category_id"] for item in candidates}
+            texture_ids = {item["texture_id"] for item in candidates}
+            version_ids = {item["version_id"] for item in candidates}
+
+            def chunks(values: Iterable[str], size: int = 300) -> Iterator[list[str]]:
+                ordered = sorted(values)
+                for start in range(0, len(ordered), size):
+                    yield ordered[start:start + size]
+
+            valid_categories: set[str] = set()
+            for category_chunk in chunks(category_ids):
+                placeholders = ",".join("?" for _ in category_chunk)
+                valid_categories.update(
+                    row["id"] for row in self.connection.execute(
+                        f"SELECT id FROM categories WHERE id IN ({placeholders})",
+                        category_chunk,
+                    )
+                )
+            existing_links: set[tuple[str, str]] = set()
+            for texture_chunk in chunks(texture_ids):
+                texture_placeholders = ",".join("?" for _ in texture_chunk)
+                for category_chunk in chunks(category_ids):
+                    category_placeholders = ",".join("?" for _ in category_chunk)
+                    existing_links.update(
+                        (row["texture_id"], row["category_id"])
+                        for row in self.connection.execute(
+                            f"""SELECT texture_id,category_id FROM texture_categories
+                                WHERE texture_id IN ({texture_placeholders})
+                                  AND category_id IN ({category_placeholders})""",
+                            (*texture_chunk, *category_chunk),
+                        )
+                    )
+            rejected = set()
+            for version_chunk in chunks(version_ids):
+                placeholders = ",".join("?" for _ in version_chunk)
+                rejected.update(
+                    (
+                        row["texture_id"], row["version_id"], row["category_id"],
+                        row["folder_component"], row["path_key"],
+                    )
+                    for row in self.connection.execute(
+                        f"""SELECT texture_id,version_id,category_id,folder_component,path_key
+                            FROM semantic_folder_rejections
+                            WHERE version_id IN ({placeholders})""",
+                        version_chunk,
+                    )
+                )
+            suggestions = [
+                item for item in candidates
+                if (
+                    item["category_id"] in valid_categories
+                    and (item["texture_id"], item["category_id"]) not in existing_links
+                    and (
+                        item["texture_id"], item["version_id"], item["category_id"],
+                        item["folder_component"], item["path_key"],
+                    ) not in rejected
+                )
+            ]
         if needle and suggestions:
             category_names = {
                 row["id"]: row["name"] for row in self.connection.execute(
