@@ -1945,6 +1945,34 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             ),
             (14, 18),
         )
+        self.window._resize_encyclopedia_collection_filters(
+            SimpleNamespace(width=350),
+        )
+        self.assertEqual(
+            self.window._encyclopedia_nested_toggle.cget("text"),
+            "Include nested",
+        )
+        self.assertEqual(
+            (
+                int(self.window._encyclopedia_context_picker.cget("width")),
+                int(self.window._encyclopedia_role_filter_picker.cget("width")),
+            ),
+            (9, 10),
+        )
+        self.window._resize_encyclopedia_collection_filters(
+            SimpleNamespace(width=800),
+        )
+        self.assertEqual(
+            self.window._encyclopedia_nested_toggle.cget("text"),
+            "Include nested entities",
+        )
+        self.assertEqual(
+            (
+                int(self.window._encyclopedia_context_picker.cget("width")),
+                int(self.window._encyclopedia_role_filter_picker.cget("width")),
+            ),
+            (14, 16),
+        )
 
     def test_library_navigation_and_game_browse_keep_releases_distinct(self):
         if os.environ.get("PS2TDB_ACCEPTANCE_GEOMETRY"):
