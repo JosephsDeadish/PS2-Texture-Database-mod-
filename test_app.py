@@ -3777,7 +3777,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             screen_width = max(1, self.root.winfo_screenwidth())
             screen_height = max(1, self.root.winfo_screenheight())
             self.root.geometry(
-                f"{min(1280, screen_width)}x{min(760, screen_height)}+0+0"
+                f"{min(1280, screen_width)}x{min(720, screen_height)}+0+0"
             )
         database = self.window.sqlite_catalog
         directory = Path(self.temporary.name) / "synthetic-encyclopedia"
@@ -3787,16 +3787,6 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             "Tor's House": ("Roof", "Walls", "Doors", "Windows", "Floors", "Furniture"),
             "Tor's Farm": ("Terrain", "Vegetation", "Fences", "Buildings"),
         }
-        entities = {
-            name: database.create_entity(
-                name, "Character" if name == "Spyro" else "Building",
-                description=f"Synthetic documentation for {name}",
-            )
-            for name in groups
-        }
-        database.add_entity_relationship(
-            entities["Tor's House"], entities["Tor's Farm"], "located within",
-        )
         records = []
         for group, roles in groups.items():
             for role in roles:
@@ -3814,9 +3804,58 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
                 records.append(self.record(
                     id=identifier, file_name=path.name, path=str(path),
                     pcsx2_identifier=identifier, description=role, related=[],
+                    source_kind=(
+                        "dump" if group == "Spyro" and role == "Body" else ""
+                    ),
+                    variant_of=(
+                        "Spyro-Body"
+                        if group == "Spyro" and role == "Distant model" else ""
+                    ),
                     metadata={"display_name": f"{group} {role}"},
                 ))
+        missing_spyro = self.record(
+            id="Spyro-Missing image", file_name="missing-spyro.png",
+            pcsx2_identifier="missing-spyro",
+            path=str(directory / "not-present" / "missing-spyro.png"),
+            description="A documented Spyro texture with no local image.",
+            folder="Characters/Spyro", related=[],
+            metadata={"display_name": "Spyro missing local image"},
+        )
+        records.append(missing_spyro)
         database.import_records(records)
+        entities = {
+            name: database.create_entity(
+                name, "Character" if name == "Spyro" else "Building",
+                description=f"Synthetic documentation for {name}",
+                game_identity=("serial", "SLUS-12345"),
+            )
+            for name in groups
+        }
+        database.add_entity_relationship(
+            entities["Tor's House"], entities["Tor's Farm"], "located within",
+        )
+        body_target = database.get_texture("Spyro-Body")
+        version_paths = []
+        for version_name, source_kind, color in (
+            ("original", "dump", (70, 130, 200)),
+            ("replacement", "replacement", (220, 80, 70)),
+        ):
+            version_directory = directory / version_name
+            version_directory.mkdir()
+            version_path = version_directory / body_target["file_name"]
+            with Image.new("RGB", (96, 64), color) as version_image:
+                version_image.save(version_path)
+            version_paths.append((version_path, source_kind))
+        database.attach_file_versions([
+            (
+                "Spyro-Body",
+                TextureCatalog.scan_path_entry(
+                    version_path, directory, "SLUS-12345",
+                    source_kind=source_kind,
+                ),
+            )
+            for version_path, source_kind in version_paths
+        ])
         for group, roles in groups.items():
             for index, role in enumerate(roles):
                 database.associate_texture(
@@ -3828,6 +3867,10 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
                     confirmation_status="unverified",
                 )
         database.associate_texture(
+            "Spyro-Missing image", entities["Spyro"], role="Missing reference",
+            usage_context="Character model", confirmation_status="confirmed",
+        )
+        database.associate_texture(
             "Tor's House-Roof", entities["Tor's Farm"], role="Buildings",
             usage_context="Exterior", confirmation_status="unverified",
         )
@@ -3836,7 +3879,20 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             usage_context="Interior", confirmation_status="unverified",
         )
 
-        self.window.open_encyclopedia()
+        self.window.open_game_library()
+        self._pump_until(lambda: len(self.window._game_library_rows) == 1)
+        self._acceptance_screenshot("games-page")
+        game_id = self.window._game_library_rows[0]["id"]
+        self.window.open_game_overview(game_id)
+        self.root.update()
+        self._acceptance_screenshot("game-overview-light")
+        self.window.toggle_theme()
+        self.root.update()
+        self._acceptance_screenshot("game-overview-dark")
+        self.window.toggle_theme()
+        self.window._overview_open_encyclopedia()
+        self.root.update()
+        self.assertEqual(self.window._game_browse_title.get(), "GUI Test Game")
         self.root.update_idletasks()
         if (
             self.window._encyclopedia_panes.winfo_width() < 600
@@ -3880,16 +3936,127 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             if self.window._workspace_inspector_visible else "spyro-gallery"
         )
         self._acceptance_screenshot(screenshot_name)
+        self.window.toggle_theme()
+        self.root.update()
+        self._acceptance_screenshot("spyro-gallery-dark")
+        self.window.toggle_theme()
+        self.root.update()
         self.assertGreaterEqual(
             self.window._encyclopedia_panes.sashpos(0), 240,
             self._entity_split_diagnostics(),
         )
         collection = self.window._encyclopedia_collection
-        self.assertEqual(len(collection.get_children()), 6)
+        self.assertEqual(len(collection.get_children()), 7)
+        self.assertIn("Spyro-Missing image", collection.get_children())
+        self.assertIn(
+            "Missing",
+            self.window._gallery_cards[
+                ("entity", "Spyro-Missing image")
+            ]["status"].cget("text"),
+        )
         self.window._encyclopedia_role_filter.set("Eyes")
         self.window._encyclopedia_load_collection(reset=True)
         self.assertEqual(collection.get_children(), ("Spyro-Eyes",))
 
+        self.window.open_texture_by_id("Spyro-Body")
+        self._pump_until(lambda: self.window._detail_id == "Spyro-Body")
+        variant_label = next(
+            label for label, texture_id
+            in self.window._detail_variant_navigation_labels.items()
+            if texture_id == "Spyro-Distant model"
+        )
+        self.window.detail_variant_navigation.set(variant_label)
+        self.window.detail_variant_open.invoke()
+        self._pump_until(lambda: self.window._detail_id == "Spyro-Distant model")
+        self.assertIn(
+            {"id": "Spyro-Body", "relation": "variant_of"},
+            database.get_texture("Spyro-Distant model")["related"],
+        )
+        self.window.open_texture_by_id("Spyro-Body")
+        self._pump_until(lambda: self.window._detail_id == "Spyro-Body")
+        self.window.show_texture_inspector()
+        inspector_window = next(
+            child for child in self.root.winfo_children()
+            if isinstance(child, app.tk.Toplevel)
+            and child.title() == "Texture inspector"
+        )
+        self.root.update()
+        self._acceptance_screenshot("texture-inspector-light")
+        self.window.toggle_theme()
+        self.root.update()
+        self._acceptance_screenshot("texture-inspector-dark")
+        self.window.toggle_theme()
+        comparison_button = next(
+            widget for widget in inspector_window.winfo_children()
+            if isinstance(widget, app.ttk.Frame)
+            for widget in widget.winfo_children()
+            if isinstance(widget, app.ttk.Button)
+            and widget.cget("text") == "Compare versions"
+        )
+        comparison_button.invoke()
+        self.root.update()
+        comparison_window = next(
+            child for child in inspector_window.winfo_children()
+            if isinstance(child, app.tk.Toplevel)
+            and child.title() == "Local version comparison"
+        )
+        def comparison_widgets(parent):
+            for child in parent.winfo_children():
+                yield child
+                yield from comparison_widgets(child)
+
+        comparison_labels = [
+            widget.cget("text")
+            for widget in comparison_widgets(comparison_window)
+            if isinstance(widget, app.ttk.Label)
+        ]
+        self.assertTrue(any(label.startswith("Original ·") for label in comparison_labels))
+        self.assertTrue(any(
+            label.startswith("Replacement ·") for label in comparison_labels
+        ))
+        close_comparison = comparison_window.protocol("WM_DELETE_WINDOW")
+        if close_comparison:
+            comparison_window.tk.call(close_comparison)
+        close_inspector = inspector_window.protocol("WM_DELETE_WINDOW")
+        if close_inspector:
+            inspector_window.tk.call(close_inspector)
+
+        self.window.open_game_overview(game_id)
+        self.window._overview_open_review_queue()
+        review_dialog = next(
+            child for child in self.root.winfo_children()
+            if isinstance(child, app.tk.Toplevel)
+            and child.title() == "Documentation review queue"
+        )
+
+        def review_widgets(parent):
+            for child in parent.winfo_children():
+                yield child
+                yield from review_widgets(child)
+
+        review_controls = list(review_widgets(review_dialog))
+        local_image_control = next(
+            widget for widget in review_controls
+            if isinstance(widget, app.ttk.Checkbutton)
+            and widget.cget("text") == "Available local image"
+        )
+        for widget in review_controls:
+            if (
+                isinstance(widget, app.ttk.Checkbutton)
+                and widget is not local_image_control
+                and widget.instate(["selected"])
+            ):
+                widget.invoke()
+        next(
+            widget for widget in review_controls
+            if isinstance(widget, app.ttk.Button)
+            and widget.cget("text") == "Review matching textures"
+        ).invoke()
+        self._pump_until(lambda: self.window.table.exists("Spyro-Missing image"))
+        self.assertEqual(self.window._review_missing_filters, ("local_image",))
+        self._acceptance_screenshot("missing-image-review")
+
+        self.window.open_encyclopedia()
         self.window._encyclopedia_role_filter.set("All roles")
         self.window._encyclopedia_open_entity(entities["Tor's House"])
         self.assertEqual(self.window._encyclopedia_search_var.get(), "Tor's House")
@@ -3945,6 +4112,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         collection.selection_set(
             ("Tor's Farm-Terrain", "Tor's Farm-Vegetation"),
         )
+        shared_category = database.add_category("Landscape")
         self.window.open_quick_documentation()
         self.root.update()
         batch_dialog = next(
@@ -3953,6 +4121,28 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             and child.title() == "Quick documentation"
         )
         self._acceptance_screenshot("multi-selection")
+        def all_widgets(parent):
+            for child in parent.winfo_children():
+                yield child
+                yield from all_widgets(child)
+
+        batch_widgets = list(all_widgets(batch_dialog))
+        batch_category_picker = next(
+            widget for widget in batch_widgets
+            if isinstance(widget, app.ttk.Combobox)
+            and widget.grid_info().get("row") == 7
+        )
+        batch_category_picker.set("Landscape")
+        next(
+            widget for widget in batch_widgets
+            if isinstance(widget, app.ttk.Button)
+            and widget.cget("text") == "Apply shared classifications"
+        ).invoke()
+        for texture_id in ("Tor's Farm-Terrain", "Tor's Farm-Vegetation"):
+            self.assertTrue(database.connection.execute(
+                "SELECT 1 FROM texture_categories WHERE texture_id=? AND category_id=?",
+                (texture_id, shared_category),
+            ).fetchone())
         batch_dialog.destroy()
         self.root.update()
         catalog_path = Path(self.temporary.name) / "synthetic.ps2tdb"
@@ -3963,10 +4153,97 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             reopened.export_manifest(manifest)
         self.assertNotIn(str(directory), manifest.read_text())
         with app.SQLiteCatalog(Path(self.temporary.name) / "imported.ps2tdb") as imported:
-            imported.import_manifest(manifest)
+            self.assertGreater(imported.import_manifest(manifest), 0)
             self.assertEqual(imported.get_texture("Tor's House-Roof")["description"], "Documented roof")
             self.assertEqual(
                 len(imported.texture_entities("Tor's House-Roof")), 3,
+            )
+            self.assertEqual(
+                imported.get_texture("Spyro-Body")["path"], "",
+            )
+            self.assertEqual(
+                {
+                    "id": "Spyro-Body", "relation": "variant_of",
+                } in imported.get_texture("Spyro-Distant model")["related"],
+                True,
+            )
+            imported.register_contributor("community-curator", "Community Curator")
+            imported.update_entity(
+                entities["Spyro"],
+                description="Incoming community proposal",
+                contributor_id="community-curator",
+            )
+            community_entity = imported.create_entity(
+                "Tor's Farm field notes", "Location",
+                description="Community-contributed collection notes.",
+                game_identity=("serial", "SLUS-12345"),
+                contributor_id="community-curator",
+            )
+            imported.add_entity_relationship(
+                community_entity, entities["Tor's Farm"], "located within",
+            )
+            imported.associate_texture(
+                "Tor's House-Roof", community_entity, role="Field note",
+                usage_context="Exterior", confirmation_status="confirmed",
+                contributor_id="community-curator",
+            )
+            imported.record_revision(
+                "Spyro-Body", {"note": "Community variant comparison"},
+                contributor_id="community-curator",
+                moderation_status="accepted",
+            )
+            community_manifest = Path(self.temporary.name) / "community-merge.ps2tdb.json"
+            imported.export_manifest(community_manifest)
+
+        preview = Mock()
+        preview.winfo_exists.return_value = False
+        with (
+            patch.object(
+                app.filedialog, "askopenfilename",
+                return_value=str(community_manifest),
+            ),
+            patch.object(self.window, "_show_database_comparison", return_value=preview),
+            patch.object(self.window.root, "wait_window"),
+            patch.object(self.window, "_resolve_sqlite_merge_conflicts", return_value={}),
+            patch.object(
+                self.window, "_resolve_sqlite_entity_conflicts",
+                return_value={
+                    entities["Spyro"]: {
+                        "action": "keep", "target_id": entities["Spyro"],
+                    },
+                },
+            ),
+            patch.object(app.messagebox, "askyesno", return_value=True),
+            patch.object(app.messagebox, "showerror") as showerror,
+            patch.object(app.messagebox, "showinfo"),
+        ):
+            self.window.merge_database()
+        showerror.assert_not_called()
+        self.assertEqual(
+            database.get_entity(entities["Spyro"])["description"],
+            "Synthetic documentation for Spyro",
+        )
+        self.assertIsNotNone(database.get_entity(community_entity))
+        self.assertIn(
+            community_entity,
+            {
+                item["entity_id"]
+                for item in database.texture_entities("Tor's House-Roof")
+            },
+        )
+        self.assertGreaterEqual(len(database.revision_history("Spyro-Body")), 1)
+        self.addCleanup(self.window._last_merge_backup.unlink, missing_ok=True)
+        self.assertTrue(self.window._save_working_database(catalog_path))
+        with app.SQLiteCatalog(catalog_path) as reopened_after_merge:
+            self.assertIsNotNone(reopened_after_merge.get_entity(community_entity))
+            self.assertIn(
+                community_entity,
+                {
+                    item["entity_id"]
+                    for item in reopened_after_merge.texture_entities(
+                        "Tor's House-Roof"
+                    )
+                },
             )
 
     def test_encyclopedia_texture_navigation_respects_cancelled_edits(self):

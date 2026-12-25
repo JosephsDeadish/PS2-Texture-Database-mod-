@@ -3475,6 +3475,9 @@ class TextureDatabaseApp:
             toolbar, text="☰", width=3, command=self._toggle_workspace_sidebar,
         )
         self.navigation_toggle_button.pack(side="left", padx=(0, 6))
+        self._attach_tooltip(
+            self.navigation_toggle_button, "Show or hide workspace navigation."
+        )
         self._workspace_history: list[
             tuple[str, Callable[[], None], dict[str, Any]]
         ] = []
@@ -3489,16 +3492,22 @@ class TextureDatabaseApp:
             toolbar, text="←", width=3, command=self._workspace_back,
         )
         self.workspace_back_button.pack(side="left")
+        self._attach_tooltip(self.workspace_back_button, "Go back to the previous workspace.")
         self.workspace_forward_button = ttk.Button(
             toolbar, text="→", width=3, command=self._workspace_forward,
         )
         self.workspace_forward_button.pack(side="left", padx=(4, 12))
-        ttk.Button(
+        self._attach_tooltip(
+            self.workspace_forward_button, "Go forward to the next workspace."
+        )
+        self.workspace_home_button = ttk.Button(
             toolbar, text="Home",
             command=lambda: self._workspace_navigate(
                 self._open_workspace_overview, "Overview"
             ),
-        ).pack(side="left", padx=(0, 10))
+        )
+        self.workspace_home_button.pack(side="left", padx=(0, 10))
+        self._attach_tooltip(self.workspace_home_button, "Open the workspace overview.")
         self.workspace_title = tk.StringVar(value="Overview")
         ttk.Label(
             toolbar, textvariable=self.workspace_title,
@@ -4015,18 +4024,42 @@ class TextureDatabaseApp:
         )
         selection_tools = ttk.Frame(left, padding=(4, 4))
         selection_tools.grid(row=1, column=0, columnspan=2, sticky="ew")
-        ttk.Button(selection_tools, text="Select page", command=self.select_current_page).pack(side="left")
-        ttk.Button(
+        select_page_button = ttk.Button(
+            selection_tools, text="Select page", command=self.select_current_page,
+        )
+        select_page_button.pack(side="left")
+        self._attach_tooltip(
+            select_page_button, "Select only the texture rows visible on this page."
+        )
+        select_matching_button = ttk.Button(
             selection_tools, text="Select all matching", command=self.select_all_matching
-        ).pack(side="left", padx=4)
-        ttk.Button(selection_tools, text="Clear selection", command=self.clear_bulk_selection).pack(side="left")
+        )
+        select_matching_button.pack(side="left", padx=4)
+        self._attach_tooltip(
+            select_matching_button,
+            "Select every texture matching the current filters, across all pages.",
+        )
+        clear_selection_button = ttk.Button(
+            selection_tools, text="Clear selection", command=self.clear_bulk_selection,
+        )
+        clear_selection_button.pack(side="left")
+        self._attach_tooltip(clear_selection_button, "Clear the current multi-selection.")
         self.bulk_edit_button = ttk.Button(
             selection_tools, text="Bulk edit…", command=self.bulk_edit_selected,
         )
         self.bulk_edit_button.pack(side="left", padx=4)
         self.bulk_edit_button.state(["disabled"])
+        self._attach_tooltip(
+            self.bulk_edit_button,
+            "Edit shared documentation fields for selected textures. Select rows first; "
+            "choose Select all matching to include filtered records on other pages.",
+        )
         self.selection_status = tk.StringVar(value="0 selected")
-        ttk.Label(selection_tools, textvariable=self.selection_status).pack(side="right")
+        selection_count = ttk.Label(selection_tools, textvariable=self.selection_status)
+        selection_count.pack(side="right")
+        self._attach_tooltip(
+            selection_count, "Number of texture records selected for bulk actions."
+        )
         self._attach_tooltip(
             selection_tools, "Select this page or all database records matching current filters."
         )

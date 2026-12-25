@@ -235,7 +235,9 @@ class TextureInspectorWindow:
             f"SHA-256 {version.get('file_sha256') or 'unavailable'} · "
             f"RGBA fingerprint {version.get('decoded_pixel_hash') or 'unavailable'}"
         )
-        self.status.set("Click the image to read an RGBA pixel; middle-drag to pan.")
+        self.status.set(
+            "Wheel: zoom · middle-drag: pan · click: read RGBA pixel."
+        )
         self.fit_to_view()
 
     def _background_changed(self, _event: Any = None) -> None:
