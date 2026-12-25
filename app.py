@@ -11234,10 +11234,11 @@ class TextureDatabaseApp:
         self._encyclopedia_results_toggle_button.pack(side="right", padx=(8, 0))
         listing_heading = ttk.Frame(listing)
         listing_heading.pack(fill="x", pady=(0, 4))
-        ttk.Label(
+        self._encyclopedia_listing_heading_label = ttk.Label(
             listing_heading, text="Entity search results",
             font=("TkDefaultFont", 10, "bold"),
-        ).pack(side="left")
+        )
+        self._encyclopedia_listing_heading_label.pack(side="left")
         self._encyclopedia_results_count = tk.StringVar(value="0 matches")
         ttk.Label(
             listing_heading, textvariable=self._encyclopedia_results_count,
@@ -11954,6 +11955,9 @@ class TextureDatabaseApp:
             self._encyclopedia_hierarchy_frame.pack(fill="both", expand=True)
             self._encyclopedia_browse_mode = "hierarchy"
             self._encyclopedia_browse_mode_button.configure(text="Search results")
+            self._encyclopedia_listing_heading_label.configure(
+                text="Expandable entity hierarchy",
+            )
         else:
             self._encyclopedia_hierarchy_frame.pack_forget()
             self._encyclopedia_list.pack(fill="both", expand=True)
@@ -11962,6 +11966,9 @@ class TextureDatabaseApp:
             )
             self._encyclopedia_browse_mode = "search"
             self._encyclopedia_browse_mode_button.configure(text="Hierarchy")
+            self._encyclopedia_listing_heading_label.configure(
+                text="Entity search results",
+            )
 
     def _encyclopedia_refresh_hierarchy_roots(
         self, entities: list[dict[str, Any]],
@@ -12069,10 +12076,11 @@ class TextureDatabaseApp:
         item_iid = selected[0]
         more = self._encyclopedia_hierarchy_more.pop(item_iid, None)
         if more is not None:
-            self._encyclopedia_hierarchy_tree.delete(item_iid)
+            tree = self._encyclopedia_hierarchy_tree
+            tree.selection_remove(item_iid)
+            tree.delete(item_iid)
             parent_iid, offset = more
             self._encyclopedia_hierarchy_load_children(parent_iid, offset)
-            self._encyclopedia_hierarchy_tree.selection_remove(item_iid)
             return
         entity_id = self._encyclopedia_hierarchy_iids.get(item_iid)
         if entity_id is not None:

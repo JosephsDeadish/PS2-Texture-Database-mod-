@@ -2283,10 +2283,21 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
 
     def test_review_center_is_discoverable_and_routes_unconfirmed_review(self):
         catalog = self.window._active_sqlite_catalog()
+        real_open_reader = app.SQLiteCatalog.open_reader
+        opened_readers = []
+
+        def open_reader(filename):
+            reader = real_open_reader(filename)
+            reader.query_page = Mock(side_effect=[([], 4), ([], 2)])
+            reader.catalog_correction_page = Mock(return_value=([], 1))
+            reader.query_image_content_suggestions = Mock(return_value={"count": 0})
+            opened_readers.append(reader)
+            return reader
+
         with (
-            patch.object(catalog, "query_page", side_effect=[([], 4), ([], 2)]),
-            patch.object(catalog, "catalog_correction_page", return_value=([], 1)),
-            patch.object(catalog, "duplicate_target_page", return_value=([], 3)),
+            patch.object(catalog, "query_page") as main_query_page,
+            patch.object(app.SQLiteCatalog, "open_reader", side_effect=open_reader)
+                as reader_factory,
         ):
             self.window._workspace_nav_buttons["Review Center"].invoke()
             self.assertEqual(
@@ -2294,9 +2305,12 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
                  for key in ("documentation", "unconfirmed", "corrections")],
                 ["Not calculated"] * 3,
             )
-            catalog.query_page.assert_not_called()
-            catalog.catalog_correction_page.assert_not_called()
+            main_query_page.assert_not_called()
             self.window._review_center_count_button.invoke()
+            self._pump_until(
+                lambda: self.window._review_center_count_vars["documentation"].get()
+                == "4",
+            )
 
         self.assertEqual(self.window._review_center_frame.winfo_manager(), "pack")
         self.assertEqual(self.window.workspace_title.get(), "Review Center")
@@ -2305,6 +2319,19 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
              for key in ("documentation", "unconfirmed", "corrections")],
             ["4", "2", "1"],
         )
+        reader_factory.assert_called_once()
+        self.assertEqual(len(opened_readers), 1)
+        opened_readers[0].query_page.assert_has_calls([
+            unittest.mock.call(
+                review_missing=(
+                    "name", "description", "category", "entity", "role",
+                    "local_image", "confirmation",
+                ),
+                limit=1,
+            ),
+            unittest.mock.call(review_missing=("confirmation",), limit=1),
+        ])
+        opened_readers[0].catalog_correction_page.assert_called_once()
         self.assertEqual(
             {button.cget("text") for button in (
                 self.window._review_center_scan_button,
@@ -2342,6 +2369,10 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
 
     def test_duplicate_target_queue_pages_candidates_and_opens_selected_record_read_only(self):
         catalog = self.window._active_sqlite_catalog()
+        group_page = Mock()
+        member_page = Mock()
+        real_open_reader = app.SQLiteCatalog.open_reader
+        opened_readers = []
         candidate = {
             "representative_id": "representative-texture",
             "game": "GUI Test Game",
@@ -2363,16 +2394,21 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             "association_count": 1,
         }]
 
+        def open_reader(filename):
+            reader = real_open_reader(filename)
+            reader.duplicate_target_page = group_page
+            reader.duplicate_target_members = member_page
+            opened_readers.append(reader)
+            return reader
+
+        group_page.return_value = ([candidate], 1)
+        member_page.return_value = (members, 2)
         with (
-            patch.object(catalog, "duplicate_target_page", return_value=([candidate], 1))
-                as group_page,
-            patch.object(catalog, "duplicate_target_members", return_value=(members, 2))
-                as member_page,
             patch.object(catalog, "create_catalog_undo_capture") as capture,
             patch.object(self.window, "open_texture_by_id") as open_texture,
             patch.object(
-                app.SQLiteCatalog, "open_reader", return_value=nullcontext(catalog),
-            ),
+                app.SQLiteCatalog, "open_reader", side_effect=open_reader,
+            ) as reader_factory,
         ):
             self.window.open_duplicate_target_review()
             dialog = self.window._duplicate_target_review_dialog
@@ -2410,6 +2446,8 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
                 and widget.cget("textvariable")
             ]
             self.assertTrue(any("Review-only candidate" in text for text in status_texts))
+            reader_factory.assert_called()
+            self.assertEqual(len(opened_readers), 2)
             group_page.assert_called_once_with(limit=50, offset=0)
             member_page.assert_called_once_with(
                 "representative-texture", limit=50, offset=0,
@@ -4717,6 +4755,10 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.root.update()
 
         tree = self.window._encyclopedia_hierarchy_tree
+        self.assertEqual(
+            self.window._encyclopedia_listing_heading_label.cget("text"),
+            "Expandable entity hierarchy",
+        )
         roots = tree.get_children()
         self.assertEqual(len(roots), 1)
         root_iid = roots[0]
@@ -4730,6 +4772,12 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.assertEqual(self.window._encyclopedia_entity_id, child)
         self.assertEqual(self.window._encyclopedia_search_var.get(), "Old Mill")
         self.assertTrue(tree.exists(root_iid))
+        self.window._encyclopedia_toggle_hierarchy()
+        self.assertEqual(
+            self.window._encyclopedia_listing_heading_label.cget("text"),
+            "Entity search results",
+        )
+        self.assertEqual(self.window._encyclopedia_search_var.get(), "Old Mill")
 
     def test_encyclopedia_location_navigation_contexts_and_off_page_edit(self):
         database = self.window.sqlite_catalog
