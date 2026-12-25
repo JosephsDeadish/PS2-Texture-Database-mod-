@@ -23,6 +23,34 @@ separately.
 
 ## Real-world Windows retest follow-up
 
+- Latest user-reported Sly 3 (`SCUS-97464`) testing imported 2,449 textures,
+  skipped 2,413 files, created 23 virtual folders, and left all textures
+  undocumented. The organized tree includes `characters/Sly` (57 textures),
+  `characters/lady cop fox`, `characters/turtle`, `characters/monster`,
+  `metal`, `wood`, `stone`, `effects`, `electronics`, `signs`,
+  `vehicles/helicopter`, `UI`, and `TBD`. Raw folder paths and hashes replaced
+  meaningful encyclopedia organization; fingerprints and cover artwork were
+  missing, previews were too small, selecting 250 per page still showed 24,
+  and inspector text/layout problems persisted. These observations are
+  user-reported, not independently reproduced; see the Sly 3 retest checklist
+  in [`docs/REAL-WORLD-TESTING.md`](docs/REAL-WORLD-TESTING.md).
+- Synthetic Sly-style folder fixtures now exercise reviewable material,
+  object, vehicle, placeholder and character evidence, including persistent
+  rejection and release/target distinctions. Windows cover discovery also
+  considers redirected Documents, OneDrive and user-profile locations, and
+  additional serial/CRC spellings. Neither change establishes real-catalog or
+  native-Windows acceptance.
+- The main gallery now uses the selected page size and larger preview options,
+  with viewport-limited thumbnails. Scan completion separates excluded,
+  unreadable, invalid and duplicate counts, while SQLite integration skips
+  remain grouped. Focused tests passed, but a 250-card Tk stress attempt
+  aborted under Xvfb with `BadValue (X_CreatePixmap, 0x0)` while the gallery
+  canvas was unmapped; full 250/500-card rendering and native Windows remain
+  unverified.
+- [ ] Recheck the Sly 3 scan's skipped-file reasons, folder and documentation
+  counts, and recognition suggestions against a copy of the real catalog.
+- [ ] Complete unified review, existing-target reconciliation, image-content
+  and LOD suggestions, and native Windows cover and layout acceptance.
 - Integrated recognition work now records per-local-version role and workflow
   state, with explicit confirmation in version review and conservative folder
   suggestions. Reverse search ignores uniform-alpha evidence and uses the

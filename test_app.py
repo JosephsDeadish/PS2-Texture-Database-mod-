@@ -24,6 +24,7 @@ import app
 from app import (
     MAX_GALLERY_ITEMS,
     MAX_THUMBNAIL_CACHE,
+    MAX_VISIBLE_GALLERY_THUMBNAILS,
     PAGE_SIZE_OPTIONS,
     THUMBNAIL_RESULT_QUEUE_SIZE,
     THUMBNAIL_WORKERS,
@@ -2031,6 +2032,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         gallery_window.update()
 
         card = self.window._gallery_cards[("entity", row["id"])]
+        self.assertGreater(card["size"], 192)
         content_bottom = max(
             child.winfo_y() + child.winfo_height()
             for child in card["frame"].winfo_children()
@@ -5027,13 +5029,16 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
                 lambda: self.window._sqlite_query_task is None
                 and self.window._sqlite_query_pending is None
             )
-        self.assertEqual(query_calls[-1]["limit"], MAX_GALLERY_ITEMS)
+        self.assertEqual(query_calls[-1]["limit"], self.window.page_size)
         display_seconds = time.perf_counter() - started
         self.assertGreaterEqual(display_seconds, 0)
         self.assertEqual(self.window.view_mode, "gallery")
-        self.assertEqual(len(self.window._gallery_visible_ids), MAX_GALLERY_ITEMS)
-        self.assertLessEqual(len(self.window.main_gallery_contents.winfo_children()), MAX_GALLERY_ITEMS)
-        self.assertLessEqual(self.window._thumbnail_tasks.qsize(), MAX_GALLERY_ITEMS * 2)
+        self.assertEqual(len(self.window._gallery_visible_ids), 30)
+        self.assertLessEqual(len(self.window.main_gallery_contents.winfo_children()), 30)
+        self.assertLessEqual(
+            self.window._thumbnail_tasks.qsize(),
+            MAX_VISIBLE_GALLERY_THUMBNAILS * 3,
+        )
         self.assertLessEqual(self.window._thumbnail_results.maxsize, THUMBNAIL_RESULT_QUEUE_SIZE)
         self.assertLessEqual(len(self.window._thumbnail_threads), THUMBNAIL_WORKERS)
 
@@ -5047,15 +5052,10 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.window._toggle_gallery_view()
         self.assertEqual(self.window._gallery_selection, set(texture_ids[:2]))
 
-        deadline = time.monotonic() + 2
-        while time.monotonic() < deadline:
-            self.root.update()
-            card = self.window._gallery_cards.get(("main", texture_ids[0]))
-            if card and card["image"] is not None:
-                break
-            time.sleep(0.01)
+        self._pump_until(
+            lambda: self.window._gallery_cards[("main", texture_ids[0])]["image"] is not None
+        )
         card = self.window._gallery_cards[("main", texture_ids[0])]
-        self.assertIsNotNone(card["image"])
         self.assertIn("Local", card["status"].cget("text"))
         self.assertLessEqual(len(self.window._thumbnail_cache), MAX_THUMBNAIL_CACHE)
         self.assertGreater(len(card["canvas"].find_withtag("checkerboard")), 0)
@@ -5069,6 +5069,69 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             )
         }
         self.assertFalse(any("image_data" in column.casefold() for column in texture_columns))
+
+    def test_gallery_previews_load_only_near_viewport_and_release_scrolled_photos(self):
+        texture_ids = self._import_gallery_records(80, png_ids=set(range(80)))
+        self.window._toggle_gallery_view()
+        self._pump_until(
+            lambda: self.window._sqlite_query_task is None
+            and self.window._sqlite_query_pending is None
+        )
+        self.root.update_idletasks()
+        self.root.update()
+        self._pump_until(
+            lambda: bool(self.window._gallery_thumbnail_visible["main"])
+        )
+        visible = self.window._gallery_thumbnail_visible["main"]
+        self.assertLess(len(visible), len(texture_ids))
+        self.assertLessEqual(len(visible), MAX_VISIBLE_GALLERY_THUMBNAILS)
+        self.assertLessEqual(len(self.window._thumbnail_pending["main"]), MAX_VISIBLE_GALLERY_THUMBNAILS)
+        self.assertLessEqual(self.window._thumbnail_tasks.qsize(), MAX_VISIBLE_GALLERY_THUMBNAILS * 3)
+        self.assertLessEqual(len(self.window._thumbnail_cache), MAX_THUMBNAIL_CACHE)
+        self.assertLessEqual(
+            sum(
+                card["image"] is not None
+                for (context, _texture_id), card in self.window._gallery_cards.items()
+                if context == "main"
+            ),
+            MAX_VISIBLE_GALLERY_THUMBNAILS,
+        )
+        self.window.main_gallery_canvas.yview_moveto(1)
+        self.root.update()
+        self._pump_until(
+            lambda: self.window._gallery_cards[("main", texture_ids[-1])]["image"] is not None
+        )
+        self.assertIsNone(
+            self.window._gallery_cards[("main", texture_ids[0])]["image"]
+        )
+        self.assertLessEqual(len(self.window._thumbnail_cache), MAX_THUMBNAIL_CACHE)
+        self.assertLessEqual(
+            sum(
+                card["image"] is not None
+                for (context, _texture_id), card in self.window._gallery_cards.items()
+                if context == "main"
+            ),
+            MAX_VISIBLE_GALLERY_THUMBNAILS,
+        )
+
+    def test_coverage_gallery_keeps_eager_previews_for_its_bounded_page(self):
+        texture_ids = self._import_gallery_records(24, png_ids=set(range(24)))
+        rows = [
+            self.window.sqlite_catalog.get_texture(texture_id)
+            for texture_id in texture_ids
+        ]
+        parent = app.ttk.Frame(self.root)
+        parent.pack(fill="both", expand=True)
+        self.root.update()
+        with (
+            patch.object(self.window, "_queue_gallery_thumbnail") as queue_preview,
+            patch.object(self.window, "_schedule_gallery_thumbnail_visibility") as lazy,
+        ):
+            self.window._render_gallery("coverage", parent, rows)
+        self.assertEqual(queue_preview.call_count, 24)
+        self.assertTrue(all(call.args[0] == "coverage" for call in queue_preview.call_args_list))
+        lazy.assert_not_called()
+        parent.destroy()
 
     def test_gallery_handles_missing_corrupt_and_unsupported_local_images(self):
         self._import_gallery_records(4, png_ids={0}, corrupt_ids={1}, unsupported_ids={3})
@@ -5306,22 +5369,50 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             self.root.update()
         self.assertEqual(self.window._gallery_visible_ids, [texture_ids[5]])
         self.assertEqual(set(self.window._gallery_entries["main"]), {texture_ids[5]})
-        self.assertLessEqual(self.window._thumbnail_tasks.qsize(), MAX_GALLERY_ITEMS * 2)
+        self.assertLessEqual(
+            self.window._thumbnail_tasks.qsize(),
+            MAX_VISIBLE_GALLERY_THUMBNAILS * 3,
+        )
         self.assertLessEqual(self.window._thumbnail_results.qsize(), THUMBNAIL_RESULT_QUEUE_SIZE)
 
-    def test_large_catalog_gallery_renders_only_one_bounded_sqlite_page(self):
-        self._import_gallery_records(1200)
-        started = time.perf_counter()
-        self.window._toggle_gallery_view()
-        self.root.update_idletasks()
-        first_page_seconds = time.perf_counter() - started
-        self.assertGreaterEqual(first_page_seconds, 0)
-        self.assertEqual(len(self.window._gallery_visible_ids), MAX_GALLERY_ITEMS)
-        self.assertEqual(len(self.window._gallery_entries["main"]), MAX_GALLERY_ITEMS)
-        self.assertEqual(len(self.window.main_gallery_contents.winfo_children()), MAX_GALLERY_ITEMS)
-        self.assertLessEqual(self.window._thumbnail_tasks.qsize(), MAX_GALLERY_ITEMS * 2)
-        self.assertLessEqual(self.window._thumbnail_results.qsize(), THUMBNAIL_RESULT_QUEUE_SIZE)
-        self.assertLessEqual(len(self.window._thumbnail_cache), MAX_THUMBNAIL_CACHE)
+    def test_large_catalog_gallery_queries_selected_250_and_500_row_pages(self):
+        self._import_gallery_records(1200, png_ids=set(range(250)))
+        self.window.page_size = 250
+        self.window.page_size_picker.set("250")
+        pages = []
+
+        def capture_gallery(context, _parent, rows, selected_ids=None):
+            pages.append((context, [row["id"] for row in rows]))
+
+        query_calls = []
+        original_query_page = app.SQLiteCatalog.query_page
+
+        def query_page(reader, **options):
+            query_calls.append(options)
+            return original_query_page(reader, **options)
+
+        with (
+            patch.object(self.window, "_render_gallery", side_effect=capture_gallery),
+            patch.object(app.SQLiteCatalog, "query_page", query_page),
+        ):
+            self.window._navigate_gallery()
+            self._pump_until(
+                lambda: self.window._sqlite_query_task is None
+                and self.window._sqlite_query_pending is None
+            )
+            self.assertEqual(query_calls[-1]["limit"], 250)
+            self.assertEqual(len(pages[-1][1]), 250)
+
+            self.window.page_size = 500
+            self.window.page_size_picker.set("500")
+            self.window.refresh()
+            self._pump_until(
+                lambda: self.window._sqlite_query_task is None
+                and self.window._sqlite_query_pending is None
+            )
+        self.assertEqual(query_calls[-1]["limit"], 500)
+        self.assertEqual(pages[-1][0], "main")
+        self.assertEqual(len(pages[-1][1]), 500)
 
     def test_universal_search_navigates_to_exact_game_release_and_entity(self):
         database = self.window.sqlite_catalog

@@ -15,6 +15,37 @@ hashes, although the application displayed all 2,130 textures as documented.
 These values are user-provided and have not been independently reproduced
 against that Windows catalog.
 
+The latest reported Windows test used Sly 3 (`SCUS-97464`): 2,449 textures
+imported, 2,413 files skipped, 23 virtual folders created, and all textures
+left undocumented. The organized tree included `characters/Sly` (57
+textures), `characters/lady cop fox`, `characters/turtle`,
+`characters/monster`, `metal`, `wood`, `stone`, `effects`, `electronics`,
+`signs`, `vehicles/helicopter`, `UI`, and `TBD`. The application showed raw
+folder paths and hashes instead of meaningful encyclopedia organization;
+visual fingerprints and cover artwork were missing. Gallery previews were too
+small, selecting 250 per page still showed 24, and inspector text/layout
+problems remained. These are user reports, not independently reproduced
+results.
+
+### Sly 3 retest checklist
+
+- [ ] Explain the 2,413 skipped files by reason and verify scan progress and
+      cancellation remain accessible across workspaces.
+- [ ] Check the 23 virtual folders and the undocumented coverage of all 2,449
+      imported textures against a copy of the reported catalog.
+- [ ] Review persisted category, entity, role, and usage suggestions against
+      the reported tree without counting suggestions as documentation.
+- [ ] Generate bounded fingerprints with visible progress and cancellation;
+      verify practical image and LOD suggestions remain reviewable.
+- [ ] Browse meaningful nested encyclopedia collections, thumbnails, and
+      original/replacement/backup versions without merging unrelated targets.
+- [ ] Verify unified review, bulk decisions, rejection, and transactional
+      undo/redo on a copy of the real catalog.
+- [ ] Diagnose missing artwork with the actual PCSX2 covers path, including
+      redirected Documents/OneDrive, serial/CRC variants, and manual assignment.
+- [ ] Verify page size 250, readable previews and inspector layout on native
+      Windows at representative window sizes and DPI settings.
+
 The confirmed false-positive mechanism is that scans populate `description`
 from folder labels and the filename stem, while documentation counts treated
 any non-empty description as completed documentation. New scans now tag this
@@ -56,6 +87,20 @@ description, common dump-folder spellings, CRC-suffixed cover candidates, and
 copying table cells, rows, and multi-row selections. They do not establish
 complete acceptance for the broader requirements above.
 
+- Linux/Xvfb: `TMPDIR="$PWD/.test-work" xvfb-run -a python -m unittest -v test_semantic_folder_review test_scan_recognition test_game_identity` — **81 tests passed**. Synthetic Sly-style folder evidence, release/target separation, review decisions, and persistent rejection were exercised; no real catalog was used.
+- Linux/Xvfb: `xvfb-run -a python -m unittest test_pcsx2_covers -v` — **11 tests passed**, including simulated redirected Documents/OneDrive paths and serial/CRC variants. Native Windows discovery remains unverified.
+- Linux/Xvfb: the following focused gallery, inspector and scanning command ran **17 tests successfully**:
+  ```sh
+  TMPDIR="$PWD/.test-tmp" xvfb-run -a python -m unittest -v \
+    test_app.SQLiteWorkingGuiIntegrationTests.test_gallery_switch_is_sqlite_paged_and_selection_survives_view_changes \
+    test_app.SQLiteWorkingGuiIntegrationTests.test_gallery_previews_load_only_near_viewport_and_release_scrolled_photos \
+    test_app.SQLiteWorkingGuiIntegrationTests.test_coverage_gallery_keeps_eager_previews_for_its_bounded_page \
+    test_app.SQLiteWorkingGuiIntegrationTests.test_large_catalog_gallery_queries_selected_250_and_500_row_pages \
+    test_texture_inspector_gui.TextureInspectorGuiTests.test_unexpected_decode_failure_finishes_loading_with_a_visible_error \
+    test_texture_inspector_gui.TextureInspectorGuiTests.test_unsupported_reload_releases_previous_image_and_reports_error \
+    test_scan_streaming.StreamingScanTests
+  ```
+- A 250-card gallery stress attempt under Linux/Xvfb aborted with `BadValue (X_CreatePixmap, 0x0)` while the main gallery canvas was unmapped. The cause is not established; query/viewport tests do not establish successful full 250/500-card rendering or native Windows behavior.
 - `python -m unittest test_app test_texture_coverage test_game_identity test_scan_streaming test_pcsx2_covers test_database test_semantic_folder_review test_image_fingerprints test_workspace_preferences test_ui_features` — **388 tests passed, 92 skipped**. Tk-dependent tests were skipped because this Python runtime has no `tkinter`.
 - `python -m unittest -v test_ui_features` — **25 tests passed**.
 - `python -m unittest -v test_app test_ui_features test_semantic_folder_review test_workspace_preferences test_table_paging` — **222 tests run, 95 Tk-dependent skips** because this Python runtime has no `tkinter`; no failures.

@@ -140,13 +140,14 @@ PAGE_SIZE_OPTIONS = (25, 50, 100, 250, 500)
 MAX_MANUAL_BULK_SELECTION = 5000
 DIMENSION_FILTERS = ("All dimensions", "Square", "Landscape", "Portrait", "Unknown")
 MAX_GALLERY_ITEMS = 24
+MAX_VISIBLE_GALLERY_THUMBNAILS = 48
 MAX_THUMBNAIL_CACHE = 48
 MAX_THUMBNAIL_BYTES = 8 * 1024 * 1024
 COVER_PLACEHOLDER_TEXT = "Cover artwork\nnot found locally"
 MAX_THUMBNAIL_PIXELS = 4_000_000
 THUMBNAIL_WORKERS = 2
 THUMBNAIL_RESULT_QUEUE_SIZE = 4
-THUMBNAIL_SIZE_OPTIONS = (96, 144, 192)
+THUMBNAIL_SIZE_OPTIONS = (144, 224, 320)
 PREVIEW_EXTENSIONS = {".png", ".gif", ".dds", ".jpg", ".jpeg", ".bmp", ".tga", ".webp"}
 CSV_FIELDS = (
     "record_type", "id", "game", "game_serial", "source_kind", "path", "file_name", "description", "tags",
@@ -968,6 +969,27 @@ def paginate_textures(
     return rows[start:start + page_size], page_count
 
 
+def _scan_skip_summary(
+    reasons: dict[str, int] | Counter[str] | None,
+    integration_skipped: int = 0,
+) -> str:
+    labels = (
+        ("replacement_excluded", "replacement folders excluded"),
+        ("dumps_only", "excluded by Dumps only"),
+        ("unreadable", "unreadable files"),
+        ("invalid", "invalid files"),
+        ("duplicate", "already in catalog"),
+    )
+    summary = [
+        f"{label}: {reasons[key]:,}"
+        for key, label in labels
+        if reasons and reasons.get(key, 0)
+    ]
+    if integration_skipped:
+        summary.append(f"catalog integration skips: {integration_skipped:,}")
+    return "; ".join(summary) if summary else "none"
+
+
 class TextureCatalog:
     """In-memory database with import, export, scanning, and deduplicating merge."""
 
@@ -1334,12 +1356,19 @@ class TextureCatalog:
         folder_rules: tuple[dict[str, str], ...] | list[dict[str, str]] = (),
         scan_cache_lookup: Callable[[Path, os.stat_result], dict[str, Any] | None] | None = None,
         force_rescan: bool = False,
+        skipped_reasons: dict[str, int] | Counter[str] | None = None,
     ) -> Iterator[dict[str, Any]]:
         root_path = Path(root).expanduser().resolve()
         if not root_path.is_dir():
             raise ValueError(f"Folder does not exist: {root_path}")
         catalog_titles = dict(title_suggestions or {})
         skipped = skipped if skipped is not None else [0]
+
+        def record_skip(reason: str) -> None:
+            skipped[0] += 1
+            if skipped_reasons is not None:
+                skipped_reasons[reason] = skipped_reasons.get(reason, 0) + 1
+
         processed = 0
         for path in root_path.rglob("*"):
             if cancel_event is not None and cancel_event.is_set():
@@ -1351,9 +1380,11 @@ class TextureCatalog:
                 progress_callback(processed)
             try:
                 source_kind = classify_folder(path.parent, folder_rules) or ""
-                if ((dumps_only and source_kind != "dump")
-                        or (source_kind == "replacement" and not include_replacements)):
-                    skipped[0] += 1
+                if dumps_only and source_kind != "dump":
+                    record_skip("dumps_only")
+                    continue
+                if source_kind == "replacement" and not include_replacements:
+                    record_skip("replacement_excluded")
                     continue
                 yield TextureCatalog.scan_path_entry(
                     path, root_path, game, title_suggestions=catalog_titles,
@@ -1361,8 +1392,10 @@ class TextureCatalog:
                     scan_cache_lookup=scan_cache_lookup,
                     force_rescan=force_rescan,
                 )
-            except (OSError, ValueError):
-                skipped[0] += 1
+            except OSError:
+                record_skip("unreadable")
+            except ValueError:
+                record_skip("invalid")
 
     def scan(
         self, root: str | Path, game: str, include_replacements: bool = False,
@@ -1373,6 +1406,7 @@ class TextureCatalog:
         folder_rules: tuple[dict[str, str], ...] | list[dict[str, str]] = (),
         scan_cache_lookup: Callable[[Path, os.stat_result], dict[str, Any] | None] | None = None,
         force_rescan: bool = False,
+        skipped_reasons: dict[str, int] | Counter[str] | None = None,
     ) -> tuple[int, int]:
         catalog_titles = (self.serial_title_suggestions() if title_suggestions is None
                           else title_suggestions)
@@ -1381,11 +1415,16 @@ class TextureCatalog:
         for entry in self.scan_entries(
             root, game, include_replacements, catalog_titles, dumps_only,
             progress_callback, cancel_event, skipped, folder_rules,
-            scan_cache_lookup, force_rescan,
+            scan_cache_lookup, force_rescan, skipped_reasons,
         ):
             _, was_added = self.add(entry)
             added += int(was_added)
-            skipped[0] += int(not was_added)
+            if not was_added:
+                skipped[0] += 1
+                if skipped_reasons is not None:
+                    skipped_reasons["duplicate"] = (
+                        skipped_reasons.get("duplicate", 0) + 1
+                    )
         return added, skipped[0]
 
     def merge(self, other: "TextureCatalog") -> tuple[int, int]:
@@ -1841,7 +1880,7 @@ class TextureDatabaseApp:
         self._selected_texture_ids: set[str] = set()
         self._select_all_matching = False
         self.view_mode = self._workspace_preferences.get("view_mode", "gallery")
-        self.thumbnail_size = self._workspace_preferences.get("thumbnail_size", 144)
+        self.thumbnail_size = self._workspace_preferences.get("thumbnail_size", 224)
         self.show_gallery_metadata = self._workspace_preferences.get(
             "show_gallery_metadata", False
         )
@@ -1867,13 +1906,18 @@ class TextureDatabaseApp:
         self._gallery_selection: set[str] = set()
         self._gallery_last_selected_id: str | None = None
         self._gallery_cards: dict[tuple[str, str], dict[str, Any]] = {}
+        self._gallery_checkerboards: dict[tuple[int, bool], Any] = {}
+        self._gallery_thumbnail_visible: dict[str, set[str]] = {
+            "main": set(), "entity": set(),
+        }
+        self._gallery_visibility_after: dict[str, str] = {}
         self._thumbnail_generations = {
             "main": 0, "entity": 0, "coverage": 0,
             "main-detail": 0, "entity-detail": 0,
         }
         self._semantic_review_preview_targets: dict[str, dict[str, Any]] = {}
         self._thumbnail_tasks: queue.Queue[tuple[Any, ...] | None] = queue.Queue(
-            maxsize=MAX_GALLERY_ITEMS * 2
+            maxsize=MAX_VISIBLE_GALLERY_THUMBNAILS * 3
         )
         self._thumbnail_results: queue.Queue[tuple[Any, ...]] = queue.Queue(
             maxsize=THUMBNAIL_RESULT_QUEUE_SIZE
@@ -2168,10 +2212,7 @@ class TextureDatabaseApp:
             "sort_column": self.sort_column,
             "descending": self.sort_descending,
             "page": self.current_page,
-            "page_size": (
-                MAX_GALLERY_ITEMS if getattr(self, "view_mode", "table") == "gallery"
-                else self.page_size
-            ),
+            "page_size": self.page_size,
             "debounce_ms": debounce_ms,
         }
         task = self._sqlite_query_task
@@ -2617,6 +2658,14 @@ class TextureDatabaseApp:
             if generation != self._thumbnail_generations.get(context):
                 continue
             self._thumbnail_pending[context].discard(texture_id)
+            if (
+                context in self._gallery_thumbnail_visible
+                and texture_id not in self._gallery_thumbnail_visible[context]
+            ):
+                card = self._gallery_cards.get((context, texture_id))
+                if card is not None:
+                    card["preview_attempted"] = False
+                continue
             if context.startswith("semantic-review-"):
                 target = self._semantic_review_preview_targets.get(context)
                 if (
@@ -2761,6 +2810,8 @@ class TextureDatabaseApp:
             return
         self._thumbnail_generations[context] += 1
         self._thumbnail_pending[context].clear()
+        if context in getattr(self, "_gallery_thumbnail_visible", {}):
+            self._gallery_thumbnail_visible[context].clear()
         remaining: list[tuple[Any, ...] | None] = []
         while True:
             try:
@@ -2899,20 +2950,26 @@ class TextureDatabaseApp:
             )
 
     def _queue_gallery_thumbnail(self, context: str, texture_id: str, entry: dict[str, Any]) -> None:
+        card = self._gallery_cards[(context, texture_id)]
+        if (
+            card.get("preview_attempted")
+            or texture_id in self._thumbnail_pending[context]
+        ):
+            return
+        card["preview_attempted"] = True
         path = Path(str(entry.get("path") or ""))
         suffix = path.suffix.casefold()
         if suffix not in PREVIEW_EXTENSIONS:
             self._set_gallery_placeholder(
-                self._gallery_cards[(context, texture_id)],
+                card,
                 f"Preview unavailable for {suffix or 'this file type'}.",
             )
             return
         if not path.is_file():
             self._set_gallery_placeholder(
-                self._gallery_cards[(context, texture_id)], "Missing local image."
+                card, "Missing local image."
             )
             return
-        card = self._gallery_cards[(context, texture_id)]
         try:
             stat = path.stat()
         except OSError:
@@ -2940,6 +2997,7 @@ class TextureDatabaseApp:
             self._thumbnail_tasks.put_nowait(task)
         except queue.Full:
             self._thumbnail_pending[context].discard(texture_id)
+            card["preview_attempted"] = False
             self._set_gallery_placeholder(card, "Preview queue is full; change page to retry.")
 
     def _set_gallery_placeholder(self, card: dict[str, Any], text: str) -> None:
@@ -2951,6 +3009,113 @@ class TextureDatabaseApp:
             tags=("preview-content",),
         )
         card["image"] = None
+
+    def _schedule_gallery_thumbnail_visibility(self, context: str) -> None:
+        if context in self._gallery_visibility_after:
+            return
+        parent = getattr(
+            self,
+            "main_gallery_contents" if context == "main"
+            else "_encyclopedia_gallery_contents",
+            None,
+        )
+        canvas = getattr(
+            self,
+            "main_gallery_canvas" if context == "main"
+            else "_encyclopedia_gallery_canvas",
+            None,
+        )
+        if parent is None or canvas is None:
+            return
+
+        def update() -> None:
+            self._gallery_visibility_after.pop(context, None)
+            self._update_gallery_thumbnail_visibility(context, parent, canvas)
+
+        try:
+            self._gallery_visibility_after[context] = self.root.after_idle(update)
+        except (AttributeError, tk.TclError):
+            pass
+
+    def _update_gallery_thumbnail_visibility(
+        self, context: str, parent: Any, canvas: Any,
+    ) -> None:
+        try:
+            if not canvas.winfo_exists() or not parent.winfo_exists():
+                return
+            top = canvas.canvasy(0)
+            bottom = canvas.canvasy(max(1, canvas.winfo_height()))
+        except tk.TclError:
+            return
+        entries = self._gallery_entries.get(context, {})
+        cards = [
+            (texture_id, self._gallery_cards.get((context, texture_id)))
+            for texture_id in entries
+        ]
+        cards = [(texture_id, card) for texture_id, card in cards if card is not None]
+        row_height = max(
+            (
+                max(card["frame"].winfo_height(), card["frame"].winfo_reqheight())
+                for _texture_id, card in cards
+            ),
+            default=self.thumbnail_size + 48,
+        )
+        viewport_center = (top + bottom) / 2
+        candidates = []
+        for texture_id, card in cards:
+            frame = card["frame"]
+            y = frame.winfo_y()
+            height = max(1, frame.winfo_height(), frame.winfo_reqheight())
+            if y + height >= top - row_height and y <= bottom + row_height:
+                center_distance = abs(y + height / 2 - viewport_center)
+                candidates.append((center_distance, texture_id, card))
+        candidates.sort(key=lambda candidate: candidate[0])
+        visible = {
+            texture_id
+            for _distance, texture_id, _card
+            in candidates[:MAX_VISIBLE_GALLERY_THUMBNAILS]
+        }
+        self._gallery_thumbnail_visible[context] = visible
+
+        retained: list[tuple[Any, ...] | None] = []
+        while True:
+            try:
+                task = self._thumbnail_tasks.get_nowait()
+            except queue.Empty:
+                break
+            if task is not None and task[0] == context and task[2] not in visible:
+                self._thumbnail_pending[context].discard(task[2])
+                card = self._gallery_cards.get((context, task[2]))
+                if card is not None:
+                    card["preview_attempted"] = False
+            else:
+                retained.append(task)
+        for index, task in enumerate(retained):
+            try:
+                self._thumbnail_tasks.put_nowait(task)
+            except queue.Full:
+                for dropped in retained[index:]:
+                    if dropped is None:
+                        continue
+                    dropped_context, _generation, dropped_id = dropped[:3]
+                    pending = self._thumbnail_pending.get(dropped_context)
+                    if pending is not None:
+                        pending.discard(dropped_id)
+                    card = self._gallery_cards.get((dropped_context, dropped_id))
+                    if card is not None:
+                        card["preview_attempted"] = False
+                break
+
+        for texture_id, card in cards:
+            if texture_id not in visible:
+                if card["image"] is not None:
+                    card["canvas"].delete("preview-content")
+                    card["image"] = None
+                    self._draw_gallery_checkerboard(card)
+                card["preview_attempted"] = False
+                continue
+            if card["image"] is None and texture_id not in self._thumbnail_pending[context]:
+                self._queue_gallery_thumbnail(context, texture_id, entries[texture_id])
 
     def _render_gallery(
         self, context: str, parent: Any, rows: list[dict[str, Any]],
@@ -2999,6 +3164,7 @@ class TextureDatabaseApp:
                 "frame": frame, "canvas": image_canvas, "size": size,
                 "canvas_width": canvas_width, "canvas_height": canvas_height,
                 "status": None, "image": None, "index": index,
+                "preview_attempted": False,
             }
             self._draw_gallery_checkerboard(card)
             title = _texture_display_title(row)
@@ -3109,11 +3275,11 @@ class TextureDatabaseApp:
                         "<Double-Button-1>",
                         lambda _event, item=texture_id: self._encyclopedia_select_main_texture_id(item),
                     )
-            path = Path(str(row.get("path") or ""))
-            if not path.is_file():
-                self._set_gallery_placeholder(card, "Missing local image.")
-            else:
-                self._queue_gallery_thumbnail(context, texture_id, row)
+        if context == "coverage":
+            for row in rows:
+                self._queue_gallery_thumbnail(context, row["id"], row)
+        else:
+            self._schedule_gallery_thumbnail_visibility(context)
         for column in range(columns):
             parent.columnconfigure(column, weight=1)
 
@@ -3133,6 +3299,13 @@ class TextureDatabaseApp:
                 card["frame"].grid_configure(
                     row=index // columns, column=index % columns
                 )
+        self._schedule_gallery_thumbnail_visibility(context)
+
+    def _gallery_scroll_changed(
+        self, context: str, scrollbar: Any, first: str, last: str,
+    ) -> None:
+        scrollbar.set(first, last)
+        self._schedule_gallery_thumbnail_visibility(context)
 
     def _draw_gallery_checkerboard(self, card: dict[str, Any]) -> None:
         background = "#202733" if self.dark_mode.get() else "#f5f7fb"
@@ -3141,14 +3314,28 @@ class TextureDatabaseApp:
         canvas = card["canvas"]
         canvas.configure(background=background)
         canvas.delete("checkerboard")
-        square = max(12, card["size"] // 8)
-        for row, y in enumerate(range(0, card["canvas_height"], square)):
-            for column, x in enumerate(range(0, card["canvas_width"], square)):
-                fill = color_a if (row + column) % 2 == 0 else color_b
-                canvas.create_rectangle(
-                    x, y, x + square, y + square, fill=fill, outline=fill,
-                    tags=("checkerboard",),
-                )
+        key = (card["size"], bool(self.dark_mode.get()))
+        image = self._gallery_checkerboards.get(key)
+        if image is None:
+            width, height = card["canvas_width"], card["canvas_height"]
+            image = tk.PhotoImage(master=self.root, width=width, height=height)
+            image.put(color_b, to=(0, 0, width, height))
+            square = max(12, card["size"] // 8)
+            for row, y in enumerate(range(0, height, square)):
+                for column, x in enumerate(range(0, width, square)):
+                    if (row + column) % 2 == 0:
+                        image.put(
+                            color_a,
+                            to=(
+                                x, y, min(width, x + square),
+                                min(height, y + square),
+                            ),
+                        )
+            self._gallery_checkerboards[key] = image
+        canvas.create_image(
+            0, 0, image=image, anchor="nw", tags=("checkerboard",),
+        )
+        canvas.tag_lower("checkerboard")
         canvas.tag_raise("preview-content")
 
     def _style_gallery_card(self, card: dict[str, Any], selected: bool) -> None:
@@ -4049,7 +4236,11 @@ class TextureDatabaseApp:
             self.main_gallery_frame, orient="vertical",
             command=self.main_gallery_canvas.yview,
         )
-        self.main_gallery_canvas.configure(yscrollcommand=gallery_scrollbar.set)
+        self.main_gallery_canvas.configure(
+            yscrollcommand=lambda first, last: self._gallery_scroll_changed(
+                "main", gallery_scrollbar, first, last,
+            )
+        )
         gallery_scrollbar.pack(side="right", fill="y")
         self.main_gallery_canvas.pack(side="left", fill="both", expand=True)
         self.main_gallery_contents = ttk.Frame(self.main_gallery_canvas, padding=8)
@@ -5433,7 +5624,7 @@ class TextureDatabaseApp:
                 ),
                 "show_gallery_metadata": getattr(self, "show_gallery_metadata", False),
                 "view_mode": getattr(self, "view_mode", "gallery"),
-                "thumbnail_size": getattr(self, "thumbnail_size", 144),
+                "thumbnail_size": getattr(self, "thumbnail_size", 224),
                 "window_geometry": geometry,
                 "sidebar_width": getattr(self, "_workspace_sidebar_width", 176),
                 "inspector_width": max(120, min(900, int(inspector_width))),
@@ -6576,9 +6767,9 @@ class TextureDatabaseApp:
         self._encyclopedia_results_width = 320
         self.show_gallery_metadata = False
         self.gallery_metadata_var.set(False)
-        self.thumbnail_size = 144
-        self.thumbnail_size_picker.set("144")
-        self.thumbnail_size_value.set("144px")
+        self.thumbnail_size = 224
+        self.thumbnail_size_picker.set("224")
+        self.thumbnail_size_value.set("224px")
         self.view_mode = "gallery"
         self._gallery_entity_view = True
         self._texture_filters_visible = False
@@ -8079,7 +8270,7 @@ class TextureDatabaseApp:
         )
         self.release_filter.set(release_label)
         offset = database.texture_file_order_offset(texture_id, entry.get("game_id"))
-        page_size = MAX_GALLERY_ITEMS if self.view_mode == "gallery" else self.page_size
+        page_size = self.page_size
         self.current_page = (offset // page_size + 1) if offset is not None else 1
         self.refresh()
         if self.table.exists(texture_id):
@@ -9154,7 +9345,11 @@ class TextureDatabaseApp:
         entity_gallery_scrollbar = ttk.Scrollbar(
             entity_gallery_frame, orient="vertical", command=entity_gallery_canvas.yview
         )
-        entity_gallery_canvas.configure(yscrollcommand=entity_gallery_scrollbar.set)
+        entity_gallery_canvas.configure(
+            yscrollcommand=lambda first, last: self._gallery_scroll_changed(
+                "entity", entity_gallery_scrollbar, first, last,
+            )
+        )
         entity_gallery_scrollbar.pack(side="right", fill="y")
         entity_gallery_canvas.pack(side="left", fill="both", expand=True)
         self._encyclopedia_gallery_contents = ttk.Frame(
@@ -14145,10 +14340,7 @@ class TextureDatabaseApp:
                 ),
                 self.sort_column, self.sort_descending,
             )
-            legacy_page_size = (
-                MAX_GALLERY_ITEMS if getattr(self, "view_mode", "table") == "gallery"
-                else self.page_size
-            )
+            legacy_page_size = self.page_size
             page_rows, _ = paginate_textures(results_before_render, self.current_page, legacy_page_size)
             if self._detail_id not in {entry["id"] for entry in page_rows}:
                 if not self._confirm_detail_draft():
@@ -14183,10 +14375,7 @@ class TextureDatabaseApp:
             self.sort_column,
             self.sort_descending,
         )
-        legacy_page_size = (
-            MAX_GALLERY_ITEMS if getattr(self, "view_mode", "table") == "gallery"
-            else self.page_size
-        )
+        legacy_page_size = self.page_size
         total_pages = max(1, (len(results) + legacy_page_size - 1) // legacy_page_size)
         self.current_page = min(self.current_page, total_pages)
         page_results, _ = paginate_textures(results, self.current_page, legacy_page_size)
@@ -19616,6 +19805,7 @@ class TextureDatabaseApp:
             self.include_replacements.get() if hasattr(self, "include_replacements") else False
         )
         self._scan_dumps_only = self.dumps_only.get() if hasattr(self, "dumps_only") else False
+        self._scan_skipped_reasons = Counter()
         self._scan_active = True
         self._scan_phase = "scanning"
         self._scan_results = queue.Queue()
@@ -19692,6 +19882,7 @@ class TextureDatabaseApp:
                         scan_cache_reader = None
                 spool = tempfile.TemporaryFile(mode="w+t", encoding="utf-8")
                 skipped = [0]
+                skipped_reasons: Counter[str] = Counter()
                 for entry in TextureCatalog.scan_entries(
                     folder, game,
                     include_replacements=getattr(self, "_scan_include_replacements", False),
@@ -19705,6 +19896,7 @@ class TextureDatabaseApp:
                         if scan_cache_reader is not None else None
                     ),
                     force_rescan=getattr(self, "_scan_force_rescan", False),
+                    skipped_reasons=skipped_reasons,
                 ):
                     for suggestion in suggest_folder_classifications(
                         [entry.get("folder", "")],
@@ -19725,9 +19917,11 @@ class TextureDatabaseApp:
                     }
                     for key, count in folder_suggestions.most_common()
                 ]
+                self._scan_skipped_reasons = skipped_reasons
                 self._scan_results.put((spool, skipped[0], None))
                 return
             scanned = TextureCatalog()
+            skipped_reasons = Counter()
             _, skipped = scanned.scan(
                 folder, game, include_replacements=getattr(self, "_scan_include_replacements", False),
                 title_suggestions=getattr(self, "_scan_title_suggestions", {}),
@@ -19735,12 +19929,15 @@ class TextureDatabaseApp:
                 progress_callback=progress,
                 cancel_event=self._scan_cancel_event,
                 folder_rules=getattr(self, "_scan_folder_rules", ()),
+                skipped_reasons=skipped_reasons,
             )
+            self._scan_skipped_reasons = skipped_reasons
             self._scan_folder_suggestions = suggest_folder_classifications(
                 [entry.get("folder", "") for entry in scanned.textures],
                 getattr(self, "_scan_folder_rules", ()),
             )
         except Exception as error:
+            self._scan_skipped_reasons = Counter()
             if spool is not None:
                 spool.close()
             self._scan_results.put((None, 0, error))
@@ -19950,10 +20147,14 @@ class TextureDatabaseApp:
                 self._discard_sqlite_history_action(database, self._sqlite_undo_history.pop(0))
             self._sqlite_dirty = True
         self.refresh()
+        skipped_summary = _scan_skip_summary(
+            getattr(self, "_scan_skipped_reasons", None), result.skipped,
+        )
         self.status.set(
             f"Scan complete · scanned {result.total_scanned}; matched {result.recognized}; "
             f"linked {result.linked}; ambiguous {result.ambiguous}; "
-            f"undocumented {result.imported}."
+            f"undocumented {result.imported}; skipped {result.skipped + skipped} "
+            f"({skipped_summary})."
         )
         if not quiet:
             messagebox.showinfo(
@@ -19961,7 +20162,7 @@ class TextureDatabaseApp:
                 f"Scanned {result.total_scanned}; matched {result.recognized}; "
                 f"linked {result.linked}; ambiguous {result.ambiguous}; "
                 f"undocumented {result.imported}; conflicting {result.conflicts}; "
-                f"skipped {result.skipped + skipped}; local versions added "
+                f"skipped {result.skipped + skipped} ({skipped_summary}); local versions added "
                 f"{result.versions_added}.\n\n"
                 "Uncertain matches were not accepted automatically. Existing catalog metadata "
                 "and available local files were preserved.",
@@ -20158,10 +20359,13 @@ class TextureDatabaseApp:
                     }, {},
                 ))
             self.refresh()
+            skipped_summary = _scan_skip_summary(
+                getattr(self, "_scan_skipped_reasons", None),
+            )
             messagebox.showinfo(
                 "Scan complete",
                 f"Added {added} new textures; {merged} matching records were already present; "
-                f"skipped {skipped} duplicates, excluded, or unreadable files.",
+                f"skipped {skipped} ({skipped_summary}).",
                 parent=self.root,
             )
             self._review_folder_classification_suggestions()
@@ -20178,10 +20382,13 @@ class TextureDatabaseApp:
             merged += int(not was_added)
         self._record_undo("folder scan", before)
         self.refresh()
+        skipped_summary = _scan_skip_summary(
+            getattr(self, "_scan_skipped_reasons", None),
+        )
         messagebox.showinfo(
             "Scan complete",
             f"Added {added} new textures; updated {merged} matching records; "
-            f"skipped {skipped} duplicates, excluded, or unreadable files.",
+            f"skipped {skipped} ({skipped_summary}).",
             parent=self.root,
         )
         self._review_folder_classification_suggestions()

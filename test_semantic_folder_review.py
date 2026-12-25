@@ -30,13 +30,108 @@ class SemanticFolderReviewTests(unittest.TestCase):
         self.catalog = SQLiteCatalog(":memory:")
         self.addCleanup(self.catalog.close)
 
-    def scan(self, relative, color):
+    def scan(self, relative, color, serial="SLUS-12345", revision=""):
         path = self.root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         Image.new("RGB", (2, 2), color).save(path)
-        entry = TextureCatalog.scan_path_entry(path, self.root, "SLUS-12345")
+        entry = TextureCatalog.scan_path_entry(path, self.root, serial)
+        if revision:
+            entry["revision"] = revision
         result = self.catalog.integrate_scanned_records([entry])
         return result.decisions[0].texture_id
+
+    def test_sly_nested_folders_are_reviewable_without_canonical_guesses(self):
+        examples = (
+            ("characters/Sly/Head/a.png", "builtin:characters", "Sly", "Head", "head"),
+            ("characters/lady cop fox/b.png", "builtin:characters", "lady cop fox", None, None),
+            ("characters/turtle/c.png", "builtin:characters", "turtle", None, None),
+            ("characters/monster/d.png", "builtin:characters", "monster", None, None),
+            ("metal/e.png", "builtin:misc", None, None, "material: metal"),
+            ("wood/f.png", "builtin:misc", None, None, "material: wood"),
+            ("stone/g.png", "builtin:misc", None, None, "material: stone"),
+            ("effects/h.png", "builtin:effects", None, None, None),
+            ("electronics/i.png", "builtin:objects", None, None, None),
+            ("signs/j.png", "builtin:objects", None, None, None),
+            ("vehicles/helicopter/k.png", "builtin:objects", "helicopter", None, None),
+            ("UI/l.png", "builtin:interface", None, None, None),
+            ("TBD/m.png", "builtin:misc.unknown", None, None, None),
+        )
+        for relative, category, name, role, context in examples:
+            texture_id = self.scan(relative, "red", "SCUS-97464")
+            page, _ = self.catalog.semantic_folder_suggestions_page(self.root)
+            item = next(
+                item for item in page
+                if item["texture_id"] == texture_id and item["category_id"] == category
+            )
+            self.assertEqual(item.get("entity_name"), name, relative)
+            self.assertEqual(item.get("role"), role, relative)
+            self.assertEqual(item.get("usage_context"), context, relative)
+            self.assertNotIn(str(self.root), item["evidence"])
+            self.assertEqual(item["game_id"], self.catalog._record_by_id(texture_id)["game_id"])
+
+    def test_material_ambiguity_placeholders_and_exact_labels(self):
+        cases = (
+            ("characters/TBD/a.png", "builtin:characters"),
+            ("characters/to_be_determined/b.png", "builtin:characters"),
+            ("metal/wood/c.png", None),
+            ("metal/glass/d.png", None),
+            ("characters/Sly/metal/wood/e.png", "builtin:characters"),
+            ("metallic/f.png", None),
+            ("vehicles/TBD/g.png", "builtin:objects"),
+        )
+        for relative, expected in cases:
+            texture_id = self.scan(relative, "blue", "SCUS-97464")
+            page, _ = self.catalog.semantic_folder_suggestions_page(self.root)
+            items = [item for item in page if item["texture_id"] == texture_id]
+            if expected:
+                item = next(item for item in items if item["category_id"] == expected)
+                self.assertNotIn("usage_context", item, relative)
+                if "TBD" in relative or "to_be_determined" in relative:
+                    self.assertNotIn("entity_name", item, relative)
+            else:
+                self.assertEqual(items, [], relative)
+
+    def test_new_folder_evidence_rejection_and_acceptance_preserve_identity(self):
+        first = self.scan("vehicles/helicopter/target-a.png", "green", "SCUS-97464", "1")
+        second = self.scan("vehicles/helicopter/target-b.png", "green", "SCUS-97464", "1")
+        other_release = self.scan(
+            "other/vehicles/helicopter/target-c.png", "green", "SCUS-97464", "2",
+        )
+        self.assertEqual(len({first, second, other_release}), 3)
+        first_record = self.catalog.get_texture(first)
+        second_record = self.catalog.get_texture(second)
+        self.assertEqual(first_record["file_sha256"], second_record["file_sha256"])
+        self.assertNotEqual(first_record["pcsx2_identifier"], second_record["pcsx2_identifier"])
+        self.catalog.set_texture_category(first, "builtin:effects", confirmation_status="confirmed")
+        page, _ = self.catalog.semantic_folder_suggestions_page(self.root)
+        items = {item["texture_id"]: item for item in page if item["category_id"] == "builtin:objects"}
+        self.assertEqual(set(items), {first, second, other_release})
+        self.assertNotEqual(items[first]["game_id"], items[other_release]["game_id"])
+        self.assertEqual(self.catalog.reject_semantic_folder_suggestions([items[first]]), 1)
+        self.assertEqual(self.catalog.accept_semantic_folder_suggestions([items[second]]), 1)
+        page, _ = self.catalog.semantic_folder_suggestions_page(self.root)
+        self.assertEqual(
+            {item["texture_id"] for item in page if item["category_id"] == "builtin:objects"},
+            {other_release},
+        )
+        rows = self.catalog.connection.execute(
+            "SELECT category_id,confirmation_status FROM texture_categories WHERE texture_id=?",
+            (first,),
+        ).fetchall()
+        self.assertIn(("builtin:effects", "confirmed"), {tuple(row) for row in rows})
+
+    def test_sly_folder_rejection_survives_reopen(self):
+        filename = Path(self.directory.name) / "sly.sqlite"
+        persistent = SQLiteCatalog(filename)
+        texture_id = self.scan_with_catalog(persistent, "vehicles/helicopter/a.png", "red")
+        page, _ = persistent.semantic_folder_suggestions_page(self.root)
+        item = next(item for item in page if item["texture_id"] == texture_id)
+        self.assertEqual(persistent.reject_semantic_folder_suggestions([item]), 1)
+        persistent.close()
+        reopened = SQLiteCatalog(filename)
+        self.addCleanup(reopened.close)
+        page, _ = reopened.semantic_folder_suggestions_page(self.root)
+        self.assertNotIn(texture_id, {item["texture_id"] for item in page})
 
     def test_nested_aliases_and_distinct_categories(self):
         suggestions = suggest_semantic_folder_categories(

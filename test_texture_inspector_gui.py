@@ -234,6 +234,21 @@ class TextureInspectorGuiTests(unittest.TestCase):
             previous.getpixel((0, 0))
         self.assertIsNone(inspector.photo)
 
+    def test_unexpected_decode_failure_finishes_loading_with_a_visible_error(self):
+        inspector = self._track_window(TextureInspectorWindow(self.root, self.versions))
+        self._pump_until(lambda: inspector.image is not None)
+        inspector.version_picker.current(1)
+        with patch(
+            "texture_inspector.decode_local_image",
+            side_effect=RuntimeError("decoder worker failed"),
+        ):
+            inspector._load_version()
+            self._pump_until(
+                lambda: "Preview unavailable" in inspector.status.get()
+            )
+        self.assertIsNone(inspector.image)
+        self.assertIn("decoder worker failed", inspector.status.get())
+
     def test_atlas_gui_draw_resize_move_visibility_search_and_layout_review(self):
         version = next(item for item in self.versions if item["classification"] == "original")
         source_before = self.original_path.read_bytes()

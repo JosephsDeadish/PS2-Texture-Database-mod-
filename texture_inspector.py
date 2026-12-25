@@ -184,13 +184,20 @@ class TextureInspectorWindow:
         version = self.versions[selected]
         self._load_generation += 1
         generation = self._load_generation
+        if self.image is not None:
+            self.image.close()
+            self.image = None
+        self.photo = None
+        self.metadata = {}
+        self.image_box = (0.0, 0.0, 0.0, 0.0)
+        self.image_info.set("")
+        self.canvas.delete("image")
         self.status.set(f"Loading {local_file_name(version['local_path'])}…")
 
         def load() -> None:
             try:
                 result: tuple[Any, ...] = (decode_local_image(version["local_path"]), "")
-            except (OSError, ValueError, EOFError, SyntaxError, NotImplementedError,
-                    Image.DecompressionBombError) as error:
+            except Exception as error:
                 result = (None, str(error))
             if self._closed or generation != self._load_generation:
                 if result[0] is not None:

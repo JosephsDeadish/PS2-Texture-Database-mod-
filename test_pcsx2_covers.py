@@ -72,6 +72,49 @@ class Pcsx2CoverTests(unittest.TestCase):
                 {(root / "inis" / "PCSX2.ini").resolve() for root in roots},
             )
 
+    def test_detects_redirected_documents_onedrive_and_custom_windows_profiles(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            profile = base / "Custom Profile"
+            redirected_documents = profile / "Company Documents"
+            onedrive_documents = profile / "OneDrive - Example" / "Documents"
+            custom_profile_documents = profile / "Documents"
+            documents_roots = (
+                redirected_documents,
+                onedrive_documents,
+                custom_profile_documents,
+            )
+            for documents in documents_roots:
+                config = documents / "PCSX2" / "inis" / "PCSX2.ini"
+                config.parent.mkdir(parents=True)
+                config.write_text("[Folders]\nCovers = covers\n", encoding="utf-8")
+
+            with (
+                patch("pcsx2_covers.Path", type(base)),
+                patch("pcsx2_covers.os.name", "nt"),
+                patch.dict(
+                    "pcsx2_covers.os.environ",
+                    {
+                        "USERPROFILE": str(profile),
+                        "OneDriveCommercial": "%USERPROFILE%/OneDrive - Example",
+                    },
+                    clear=True,
+                ),
+                patch("pcsx2_covers.Path.home", return_value=base / "Default Profile"),
+                patch(
+                    "pcsx2_covers._windows_documents_registry_paths",
+                    return_value=("%USERPROFILE%/Company Documents",),
+                ),
+            ):
+                installations = discover_installations()
+
+            discovered_configs = {item.config_path for item in installations}
+            self.assertTrue(all(
+                (documents / "PCSX2" / "inis" / "PCSX2.ini").resolve()
+                in discovered_configs
+                for documents in documents_roots
+            ))
+
     def test_recognizes_serial_format_variants_and_keeps_releases_distinct(self):
         with tempfile.TemporaryDirectory() as temporary:
             covers = Path(temporary)
@@ -84,13 +127,14 @@ class Pcsx2CoverTests(unittest.TestCase):
         for filename in (
             "SLUS_213.06_AB12CD34.png",
             "SLUS_213_06_AB12CD34.png",
+            "SLUS-213.06_ab12cd34.png",
         ):
             with self.subTest(filename=filename), tempfile.TemporaryDirectory() as temporary:
                 covers = Path(temporary)
                 cover = covers / filename
                 cover.write_bytes(png_bytes())
                 self.assertEqual(
-                    find_cover(covers, "Example", "SLUS-21306", "AB12CD34"),
+                    find_cover(covers, "Example", "SLUS_213.06", "0xab12cd34"),
                     cover,
                 )
 

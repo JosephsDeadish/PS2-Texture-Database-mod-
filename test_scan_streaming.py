@@ -3,6 +3,7 @@ import threading
 import time
 import unittest
 import os
+from collections import Counter
 from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import patch
@@ -14,6 +15,97 @@ from PIL import Image
 
 
 class StreamingScanTests(unittest.TestCase):
+    def test_scan_entry_skip_reasons_distinguish_filtering_and_file_failures(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for directory, names in (
+                ("replacement", ("replacement.png",)),
+                ("dump", ("dump.png", "unreadable.png", "invalid.png")),
+                ("misc", ("unknown.png",)),
+            ):
+                target = root / directory
+                target.mkdir()
+                for name in names:
+                    (target / name).write_bytes(b"synthetic")
+
+            def folder_kind(path, _rules=()):
+                return {"replacement": "replacement", "dump": "dump"}.get(
+                    Path(path).name, "",
+                )
+
+            def scan_entry(path, *_args, **_kwargs):
+                if path.name == "unreadable.png":
+                    raise OSError("permission denied")
+                if path.name == "invalid.png":
+                    raise ValueError("malformed image")
+                return {"path": str(path), "id": path.name}
+
+            with patch("app.classify_folder", side_effect=folder_kind), patch.object(
+                TextureCatalog, "scan_path_entry", side_effect=scan_entry,
+            ):
+                skipped = [0]
+                reasons = Counter()
+                records = list(TextureCatalog.scan_entries(
+                    root, "Game", skipped=skipped, skipped_reasons=reasons,
+                ))
+                self.assertEqual(skipped[0], 3)
+                self.assertEqual(
+                    reasons,
+                    {
+                        "replacement_excluded": 1,
+                        "unreadable": 1,
+                        "invalid": 1,
+                    },
+                )
+                self.assertEqual(
+                    {Path(record["path"]).name for record in records},
+                    {"dump.png", "unknown.png"},
+                )
+
+                skipped = [0]
+                reasons = Counter()
+                list(TextureCatalog.scan_entries(
+                    root, "Game", include_replacements=True, dumps_only=True,
+                    skipped=skipped, skipped_reasons=reasons,
+                ))
+                self.assertEqual(skipped[0], 4)
+                self.assertEqual(
+                    reasons,
+                    {"dumps_only": 2, "unreadable": 1, "invalid": 1},
+                )
+
+    def test_legacy_scan_counts_duplicate_reason_without_changing_return_tuple(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            Image.new("RGBA", (2, 2), (1, 2, 3, 255)).save(root / "one.png")
+            Image.new("RGBA", (2, 2), (1, 2, 3, 255)).save(root / "two.png")
+            catalog = TextureCatalog()
+            reasons = Counter()
+            added, skipped = catalog.scan(
+                root, "SLUS-12345", skipped_reasons=reasons,
+            )
+
+        self.assertEqual((added, skipped), (1, 1))
+        self.assertEqual(reasons, {"duplicate": 1})
+
+    def test_scan_skip_summary_shows_distinct_categories_and_catalog_skips(self):
+        summary = app._scan_skip_summary(
+            Counter({
+                "replacement_excluded": 2,
+                "dumps_only": 3,
+                "unreadable": 1,
+                "invalid": 4,
+                "duplicate": 5,
+            }),
+            integration_skipped=6,
+        )
+        self.assertEqual(
+            summary,
+            "replacement folders excluded: 2; excluded by Dumps only: 3; "
+            "unreadable files: 1; invalid files: 4; already in catalog: 5; "
+            "catalog integration skips: 6",
+        )
+
     def test_single_file_scan_reuses_metadata_and_preserves_target_filename(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

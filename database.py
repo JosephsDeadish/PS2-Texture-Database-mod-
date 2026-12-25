@@ -83,6 +83,71 @@ def _suggest_catalog_source_kind(folder: str, rules_json: str = "[]") -> str:
     return classify_folder(str(folder), rules) or ""
 
 
+_FOLDER_MATERIALS = {
+    "metal": "metal", "wood": "wood", "wooden": "wood", "stone": "stone",
+    "brick": "brick", "bricks": "brick", "glass": "glass", "fabric": "fabric",
+    "cloth": "fabric", "leather": "leather", "water": "water",
+}
+_FOLDER_PLACEHOLDERS = {
+    "tbd", "to be determined", "unknown", "unclassified", "unsorted",
+}
+_FOLDER_OBJECT_GROUPS = {
+    "electronics", "sign", "signs", "vehicle", "vehicles",
+}
+_FOLDER_VEHICLE_TYPES = {"helicopter", "helicopters"}
+
+
+def _reviewable_folder_suggestions(
+    components: list[str], rules: list[dict[str, Any]], game_context: dict[str, str],
+) -> list[dict[str, str]]:
+    """Augment exact folder evidence without inferring a specific game character."""
+    suggestions = suggest_semantic_folder_categories(
+        components, rules, game_context=game_context,
+    )
+    normalized = [normalize_folder_component(part) for part in components]
+    materials = {_FOLDER_MATERIALS[label] for label in normalized if label in _FOLDER_MATERIALS}
+    for suggestion in suggestions:
+        if normalize_folder_component(suggestion.get("entity_name", "")) in _FOLDER_PLACEHOLDERS:
+            for key in ("entity_name", "entity_type", "usage_context"):
+                suggestion.pop(key, None)
+
+    seen = {item["category_id"] for item in suggestions}
+    for index, label in enumerate(normalized):
+        category = ""
+        if label in _FOLDER_OBJECT_GROUPS:
+            category = "builtin:objects"
+        elif label in _FOLDER_PLACEHOLDERS:
+            category = "builtin:misc.unknown"
+        elif label in _FOLDER_MATERIALS and len(materials) == 1 and not seen:
+            category = "builtin:misc"
+        if not category or category in seen:
+            continue
+        suggestion = {
+            "category_id": category,
+            "confidence": "medium" if label in _FOLDER_OBJECT_GROUPS else "low",
+            "evidence": f"Exact folder label: {components[index]}",
+            "folder_component": components[index],
+        }
+        if (
+            label in {"vehicle", "vehicles"} and index + 1 < len(components)
+            and normalized[index + 1] in _FOLDER_VEHICLE_TYPES
+        ):
+            suggestion["entity_name"] = components[index + 1].strip()
+            suggestion["entity_type"] = "Object"
+        suggestions.append(suggestion)
+        seen.add(category)
+
+    if len(materials) == 1:
+        material_context = f"material: {next(iter(materials))}"
+        for suggestion in suggestions:
+            context = suggestion.get("usage_context", "")
+            if "material: " not in context:
+                suggestion["usage_context"] = "; ".join(
+                    part for part in (context, material_context) if part
+                )
+    return suggestions
+
+
 SCHEMA_VERSION = 17
 MANIFEST_VERSION = 1
 FINGERPRINT_SEARCH_CACHE_MAX_BYTES = 512 * 1024 * 1024
@@ -4171,9 +4236,8 @@ class SQLiteCatalog:
                 row["local_path"].replace("\\", "/")
             ).split("/") if part]
             components = ([root_parts[-1]] if root_parts else []) + parts[len(root_parts):-1]
-            for suggestion in suggest_semantic_folder_categories(
-                components, semantic_rules,
-                game_context={
+            for suggestion in _reviewable_folder_suggestions(
+                components, semantic_rules, {
                     "game_serial": row["disc_serial"],
                     "release_id": row["game_id"],
                 },

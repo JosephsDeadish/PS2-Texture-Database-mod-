@@ -63,6 +63,71 @@ def covers_directory_for_config(config_path: str | os.PathLike[str]) -> Path:
     return (cover_path if cover_path.is_absolute() else data_root / cover_path).resolve()
 
 
+def _windows_documents_registry_paths() -> tuple[str, ...]:
+    """Read redirected Windows Documents locations without requiring winreg elsewhere."""
+    try:
+        import winreg
+    except ImportError:
+        return ()
+
+    paths: list[str] = []
+    for key_name in (
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders",
+    ):
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_name) as key:
+                value, _ = winreg.QueryValueEx(key, "Personal")
+        except (OSError, FileNotFoundError):
+            continue
+        if isinstance(value, str) and value.strip():
+            paths.append(value.strip())
+    return tuple(paths)
+
+
+def _windows_documents_directories(home: Path) -> tuple[Path, ...]:
+    """Return likely Documents locations, including redirected and OneDrive roots."""
+    environment = os.environ
+    environment_by_casefold = {
+        name.casefold(): value for name, value in environment.items()
+    }
+
+    def expand_windows_variables(value: str) -> str:
+        return re.sub(
+            r"%([^%]+)%",
+            lambda match: environment_by_casefold.get(
+                match.group(1).casefold(), match.group(0),
+            ),
+            value,
+        )
+
+    directories: list[Path] = []
+    for value in _windows_documents_registry_paths():
+        directories.append(Path(expand_windows_variables(value)).expanduser())
+
+    for variable in ("OneDrive", "OneDriveCommercial", "OneDriveConsumer"):
+        root_value = environment_by_casefold.get(variable.casefold())
+        if root_value:
+            root = Path(expand_windows_variables(root_value)).expanduser()
+            directories.append(root if root.name.casefold() == "documents" else root / "Documents")
+
+    profiles: list[Path] = []
+    user_profile = environment_by_casefold.get("userprofile")
+    if user_profile:
+        profiles.append(Path(expand_windows_variables(user_profile)).expanduser())
+    home_drive = environment_by_casefold.get("homedrive")
+    home_path = environment_by_casefold.get("homepath")
+    if home_drive and home_path:
+        profiles.append(Path(expand_windows_variables(home_drive + home_path)).expanduser())
+    profiles.append(home)
+    directories.extend(profile / "Documents" for profile in profiles)
+
+    unique: dict[str, Path] = {}
+    for directory in directories:
+        unique.setdefault(os.path.normcase(str(directory)), directory)
+    return tuple(unique.values())
+
+
 def _config_candidates() -> Iterable[Path]:
     import sys
 
@@ -72,7 +137,10 @@ def _config_candidates() -> Iterable[Path]:
         appdata = os.environ.get("APPDATA")
         if appdata:
             candidates.append(Path(appdata) / "PCSX2" / "inis" / "PCSX2.ini")
-        candidates.append(home / "Documents" / "PCSX2" / "inis" / "PCSX2.ini")
+        candidates.extend(
+            documents / "PCSX2" / "inis" / "PCSX2.ini"
+            for documents in _windows_documents_directories(home)
+        )
     elif sys_platform() == "darwin":
         candidates.append(
             home / "Library" / "Application Support" / "PCSX2" / "inis" / "PCSX2.ini"
@@ -148,10 +216,13 @@ def _serial_stems(serial: str) -> tuple[str, ...]:
     if normalized is None:
         return ()
     prefix, digits = normalized.split("-", 1)
+    first, last = digits[:3], digits[3:]
     variants = (
         normalized,
-        f"{prefix}_{digits[:3]}.{digits[3:]}",
-        f"{prefix}_{digits[:3]}_{digits[3:]}",
+        f"{prefix}_{first}.{last}",
+        f"{prefix}_{first}_{last}",
+        f"{prefix}-{first}.{last}",
+        f"{prefix}-{first}_{last}",
         f"{prefix}{digits}",
         f"{prefix}_{digits}",
     )
@@ -169,12 +240,16 @@ def cover_candidates(
     serial_stems = _serial_stems(serial)
     if not serial_stems and not title.strip():
         return ()
-    crc = str(crc or "").strip().upper()
-    if not re.fullmatch(r"[0-9A-F]{8}", crc):
+    crc = str(crc or "").strip()
+    crc_match = re.fullmatch(r"(?:0[xX])?([0-9A-Fa-f]{8})", crc)
+    if crc_match:
+        crc = crc_match.group(1).upper()
+    else:
         crc = ""
     stems: list[str] = []
     if crc:
         stems.extend(f"{stem}_{crc}" for stem in serial_stems)
+        stems.extend(f"{stem}_{crc.lower()}" for stem in serial_stems)
     stems.extend(serial_stems)
     clean_title = _safe_title(title)
     clean_english_title = _safe_title(english_title)
