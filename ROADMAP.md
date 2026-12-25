@@ -103,6 +103,16 @@ separately.
   integration worker on cleanup, suppresses modal error paths, and closes its
   review dialog through the application handler; repeat native verification is
   pending.
+  Follow-up Windows workflow
+  [51773404339](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51773404339)
+  passed all 638 native tests with two skips, built the standalone executable,
+  and passed packaged startup, offline serial-data, local scan/review, gallery,
+  metadata edit, save/reopen, and clean-shutdown smoke checks. Its downloadable
+  [Windows executable](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51773404339/artifacts/17843609704)
+  and [smoke logs](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51773404339/artifacts/17842989390)
+  are available. The run tested commit `f9fc77b`; the later `820794a` change
+  only keeps rescan assertions active when coarse timestamps disable cache
+  reuse, and its focused scan regressions pass locally.
 - Scan recognition now skips the bundled serial-title lookup when the scanned
   title already matches the catalog title. This avoids unnecessary bundled
   database loading in the background worker while preserving title-conflict
