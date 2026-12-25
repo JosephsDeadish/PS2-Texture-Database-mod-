@@ -1948,6 +1948,9 @@ class ReviewCenterQueueTests(unittest.TestCase):
             rows = self.rows["corrections"]
             return rows[offset:offset + limit], len(rows)
 
+        def query_image_content_suggestions(self, *, status, query, offset, limit):
+            return {"rows": [], "count": 0}
+
     def setUp(self):
         self.window = TextureDatabaseApp.__new__(TextureDatabaseApp)
         self.window._folder_classification_rules = [{"name": "Dump"}]
