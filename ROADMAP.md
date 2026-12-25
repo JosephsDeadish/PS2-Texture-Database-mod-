@@ -71,8 +71,16 @@ separately.
   closed, causing a Windows file-lock error. The GUI review test expected the
   entity hint to equal `Ada`, while the updated UI correctly displays
   `Ada · Character`; neither error indicates a production defect. Test resource
-  lifetimes and the assertion are corrected; focused Windows rerun is pending.
-  The latest executable is available as
+  lifetimes and the assertion were corrected without changing production code.
+  Follow-up Windows workflow
+  [51765450160](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51765450160)
+  passed all 633 native tests with one expected skip because the runner
+  filesystem does not support safe scan-cache reuse. Standalone packaging,
+  startup/shutdown smoke acceptance, and artifact uploads also passed. The
+  current [Windows executable](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51765450160/artifacts/17841405252)
+  and [smoke logs](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51765450160/artifacts/17840243370)
+  include the new semantic, LOD, and scan-cache functionality. The preceding
+  build from run 51763998625 is available as
   [artifact 17840357962](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51763998625/artifacts/17840357962),
   with [smoke logs 17840201889](https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/actions/runs/51763998625/artifacts/17840201889).
 - Scan recognition now skips the bundled serial-title lookup when the scanned
