@@ -192,10 +192,14 @@ class StreamingScanTests(unittest.TestCase):
                 catalog.integrate_scanned_records([second_replacement])
                 self.assertEqual(len(catalog.file_versions(texture_id)), 3)
 
-                if catalog.scan_cache_entry(replacement_b, replacement_b.stat()) is None:
-                    self.skipTest("Filesystem timestamps do not support safe cache reuse.")
-                with patch("app.image_metadata", side_effect=AssertionError("decoded")), \
-                        patch("app._file_sha256", side_effect=AssertionError("hashed")):
+                cache_reusable = (
+                    catalog.scan_cache_entry(replacement_b, replacement_b.stat()) is not None
+                )
+                if cache_reusable:
+                    with patch("app.image_metadata", side_effect=AssertionError("decoded")), \
+                            patch("app._file_sha256", side_effect=AssertionError("hashed")):
+                        unchanged = scan(replacement_b, "replacement")
+                else:
                     unchanged = scan(replacement_b, "replacement")
                 self.assertEqual(
                     unchanged["file_sha256"], second_replacement["file_sha256"],
