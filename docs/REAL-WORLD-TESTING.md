@@ -71,6 +71,9 @@ the existing scoped generation workflow, and reruns after generation. The
 focused `test_workspace_preferences` and `test_reverse_image_search_gui`
 suite passed **14 tests** under Linux/Xvfb, including generate-then-find
 coverage. No native Windows PCSX2 installation or real catalog was tested.
+The full `xvfb-run -a python -m unittest` suite passed **803 tests**; two
+Tk `Variable.__del__` main-thread warnings occurred and remain under
+investigation.
 
 The next slice improves gallery card names, source/variant and documentation
 indicators, keyboard selection and copy; table-mode game library navigation;

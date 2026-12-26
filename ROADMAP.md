@@ -278,7 +278,9 @@ review and real-catalog acceptance remain open.
   `xvfb-run -a python -m unittest -v test_workspace_preferences
   test_reverse_image_search_gui` passed all 14 focused tests. This does not
   complete the broader inspector, setup wizard, or secondary-workspace
-  overhaul.
+  overhaul. The full `xvfb-run -a python -m unittest` run passed all 803 tests;
+  two Tk `Variable.__del__` main-thread warnings were emitted during the run
+  and remain for the existing lifecycle investigation.
 - Responsive-layout follow-up addressed wrapped gallery metadata, inspector
   action labels, game-library/overview controls, encyclopedia filters, and the
   nested linked-collection toolbar. The latter stacks its toggle and narrows
