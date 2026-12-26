@@ -172,9 +172,12 @@ ALPHA_BEHAVIOR_OPTIONS = (
 
 def _texture_display_title(record: dict[str, Any]) -> str:
     metadata = record.get("metadata")
-    display_name = metadata.get("display_name", "") if isinstance(metadata, dict) else ""
-    return str(display_name or record.get("description") or record.get("file_name")
-               or "Unnamed texture").strip()
+    metadata_name = metadata.get("display_name") if isinstance(metadata, dict) else None
+    for candidate in (record.get("display_name"), metadata_name,
+                      record.get("description"), record.get("file_name")):
+        if candidate and str(candidate).strip():
+            return str(candidate).strip()
+    return "Unnamed texture"
 
 
 def _png_metadata(data: bytes) -> tuple[int | None, int | None, bool | None]:
@@ -1966,6 +1969,8 @@ class TextureDatabaseApp:
         self._scan_phase = ""
         self._scan_progress_dialog: Any = None
         self._scan_review_filename: str | None = None
+        self._scan_activity_state: tuple[str, bool] = ("", True)
+        self._fingerprint_activities: dict[object, dict[str, Any]] = {}
         self._monitor_config_file = _title_mapping_config_path().with_name(
             "monitored-directories.json"
         )
@@ -2460,6 +2465,12 @@ class TextureDatabaseApp:
         if getattr(self, "_working_database_shutdown", False):
             return
         self._working_database_shutdown = True
+        for after_id in self._gallery_visibility_after.values():
+            try:
+                self.root.after_cancel(after_id)
+            except tk.TclError:
+                pass
+        self._gallery_visibility_after.clear()
         self._close_conflict_review_workspaces()
         self._sqlite_query_shutting_down = True
         self._cancel_sqlite_query()
@@ -3070,7 +3081,7 @@ class TextureDatabaseApp:
         card["image"] = None
 
     def _schedule_gallery_thumbnail_visibility(self, context: str) -> None:
-        if context in self._gallery_visibility_after:
+        if getattr(self, "_working_database_shutdown", False) or context in self._gallery_visibility_after:
             return
         parent = getattr(
             self,
@@ -3257,7 +3268,7 @@ class TextureDatabaseApp:
             name_label = ttk.Label(
                 frame, text=title, width=max(16, (size + 32) // 7),
                 anchor="center", justify="center", wraplength=size + 32,
-                style="Gallery.TLabel",
+                style="GalleryTitle.TLabel",
             )
             name_label.pack(fill="x")
             file_label = ttk.Label(
@@ -3279,8 +3290,13 @@ class TextureDatabaseApp:
             }.get(source_kind, "Source type unknown")
             if row.get("variant_of"):
                 source_label += " · Variant"
+            source = ttk.Label(
+                frame, text=source_label, anchor="center", justify="center",
+                wraplength=size + 32, style="GalleryHint.TLabel",
+            )
+            source.pack(fill="x")
             info = ttk.Label(
-                frame, text=f"{dimension_label} · {alpha_label}\n{source_label}",
+                frame, text=f"{dimension_label} · {alpha_label}",
                 anchor="center", justify="center", wraplength=size + 32,
                 style="Gallery.TLabel",
             )
@@ -3315,6 +3331,8 @@ class TextureDatabaseApp:
                 or row.get("tags")
                 or row.get("texture_roles")
                 or row.get("usage_contexts")
+                or summary
+                or usages
                 or row.get("display_name")
                 or metadata.get("display_name")
             )
@@ -3332,6 +3350,8 @@ class TextureDatabaseApp:
             status.pack(fill="x", pady=(3, 0))
             card["status"] = status
             card["role"] = role_label
+            card["name"] = name_label
+            card["source"] = source
             self._gallery_cards[(context, texture_id)] = card
             self._style_gallery_card(card, texture_id in chosen)
             if context == "main":
@@ -3340,7 +3360,7 @@ class TextureDatabaseApp:
                     lambda _event: self._schedule_gallery_thumbnail_visibility("main"),
                 )
             for widget in (
-                frame, image_canvas, name_label, file_label, info, role_label, status,
+                frame, image_canvas, name_label, file_label, source, info, role_label, status,
             ):
                 if context == "main":
                     widget.bind("<MouseWheel>", self._gallery_mousewheel)
@@ -3371,7 +3391,7 @@ class TextureDatabaseApp:
                     ),
                 )
             if context == "entity":
-                for widget in (frame, image_canvas, name_label, file_label, info, role_label, status):
+                for widget in (frame, image_canvas, name_label, file_label, source, info, role_label, status):
                     widget.bind(
                         "<Double-Button-1>",
                         lambda _event, item=texture_id: self._encyclopedia_select_main_texture_id(item),
@@ -3546,16 +3566,16 @@ class TextureDatabaseApp:
             return
         visible = self._gallery_visible_ids
         old_selection = set(self._gallery_selection)
+        old_anchor = self._gallery_last_selected_id
         if event.state & 0x0001 and self._gallery_last_selected_id in visible:
             start = visible.index(self._gallery_last_selected_id)
             end = visible.index(texture_id)
             self._gallery_selection = set(visible[min(start, end):max(start, end) + 1])
         elif event.state & 0x0004:
             if texture_id in old_selection:
-                old_selection.remove(texture_id)
+                self._gallery_selection = old_selection - {texture_id}
             else:
-                old_selection.add(texture_id)
-            self._gallery_selection = old_selection
+                self._gallery_selection = old_selection | {texture_id}
         else:
             self._gallery_selection = {texture_id}
         self._gallery_last_selected_id = (
@@ -3569,6 +3589,7 @@ class TextureDatabaseApp:
                 parent=self.root,
             )
             self._gallery_selection = old_selection
+            self._gallery_last_selected_id = old_anchor
             return
         for item in visible:
             card = self._gallery_cards.get(("main", item))
@@ -3609,7 +3630,7 @@ class TextureDatabaseApp:
         menu.delete(0, "end")
         menu.add_command(
             label="Copy display name",
-            command=lambda: self._copy_to_clipboard(entry.get("description") or entry["file_name"]),
+            command=lambda: self._copy_to_clipboard(_texture_display_title(entry)),
         )
         menu.add_command(
             label="Copy PCSX2 filename",
@@ -3645,8 +3666,15 @@ class TextureDatabaseApp:
         columns = max(1, min(6, max(self.main_gallery_contents.winfo_width(), 1) //
                              (self.thumbnail_size + 42)))
         delta = {"Left": -1, "Right": 1, "Up": -columns, "Down": columns}.get(event.keysym, 0)
-        next_index = max(0, min(len(self._gallery_visible_ids) - 1, index + delta))
-        self._gallery_card_click("main", self._gallery_visible_ids[next_index], SimpleNamespace(state=0))
+        next_index = (
+            0 if event.keysym == "Home" else
+            len(self._gallery_visible_ids) - 1 if event.keysym == "End" else
+            max(0, min(len(self._gallery_visible_ids) - 1, index + delta))
+        )
+        self._gallery_card_click(
+            "main", self._gallery_visible_ids[next_index],
+            SimpleNamespace(state=getattr(event, "state", 0) & 0x0001),
+        )
         layout = getattr(self, "_main_gallery_layout", None)
         if layout and layout["offsets"]:
             row = next_index // layout["columns"]
@@ -4474,6 +4502,8 @@ class TextureDatabaseApp:
         self.main_gallery_canvas.bind("<Right>", self._gallery_move_selection)
         self.main_gallery_canvas.bind("<Up>", self._gallery_move_selection)
         self.main_gallery_canvas.bind("<Down>", self._gallery_move_selection)
+        self.main_gallery_canvas.bind("<Home>", self._gallery_move_selection)
+        self.main_gallery_canvas.bind("<End>", self._gallery_move_selection)
         self.main_gallery_canvas.bind("<Control-c>", self._copy_selected_table_row)
         self.main_gallery_canvas.bind("<Command-c>", self._copy_selected_table_row)
         self.main_gallery_canvas.bind("<MouseWheel>", self._gallery_mousewheel)
@@ -16941,6 +16971,11 @@ class TextureDatabaseApp:
         self.style.configure("CardHint.TLabel", background=surface, foreground=muted)
         self.style.configure("Gallery.TLabel", background=surface, foreground=foreground)
         self.style.configure(
+            "GalleryTitle.TLabel", background=surface, foreground=foreground,
+            font=("TkDefaultFont", 10, "bold"),
+        )
+        self.style.configure("GalleryHint.TLabel", background=surface, foreground=muted)
+        self.style.configure(
             "Accent.TButton", background=accent_background, foreground="#ffffff",
             padding=(9, 5), borderwidth=0, relief="flat",
             font=("TkDefaultFont", 10, "bold"),
@@ -22567,14 +22602,44 @@ class TextureDatabaseApp:
         _schedule_owned_callback(self.root, 100, self._poll_scan_result)
 
     def _set_scan_activity(self, text: str, *, cancel_enabled: bool = True) -> None:
+        self._scan_activity_state = (text, cancel_enabled)
+        self._render_scan_activity()
+
+    def _set_fingerprint_activity(
+        self, key: object, text: str, cancel: Callable[[], None] | None,
+    ) -> None:
+        activities = getattr(self, "_fingerprint_activities", None)
+        if activities is None:
+            activities = self._fingerprint_activities = {}
+        if text:
+            activities[key] = {"text": text, "cancel": cancel}
+        else:
+            activities.pop(key, None)
+        self._render_scan_activity()
+
+    def _render_scan_activity(self) -> None:
         frame = getattr(self, "_scan_activity_frame", None)
         if frame is None:
             return
-        self._scan_activity_text.set(text)
+        scan_text, scan_cancel = getattr(self, "_scan_activity_state", ("", True))
+        activities = getattr(self, "_fingerprint_activities", {})
+        texts = ([scan_text] if scan_text else []) + [
+            item["text"] for item in activities.values()
+        ]
+        cancel = self.cancel_scan if scan_text and scan_cancel else None
+        cancel_label = "Cancel scan"
+        if cancel is None:
+            for item in activities.values():
+                if item["cancel"] is not None:
+                    cancel = item["cancel"]
+                    cancel_label = "Cancel fingerprinting"
+                    break
+        self._scan_activity_text.set("  |  ".join(texts))
         self._scan_activity_cancel.configure(
-            state="normal" if cancel_enabled else "disabled",
+            text=cancel_label, command=cancel or (lambda: None),
+            state="normal" if cancel else "disabled",
         )
-        if text:
+        if texts:
             if not frame.winfo_manager():
                 frame.pack(side="bottom", fill="x", before=self.status_label)
         else:

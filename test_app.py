@@ -6002,6 +6002,67 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         )
         self._pump_until(lambda: ("main", texture_id) in self.window._gallery_cards)
 
+    def test_gallery_cards_show_names_sources_and_support_keyboard_and_copy(self):
+        texture_ids = self._import_gallery_records(3, png_ids={0})
+        database = self.window.sqlite_catalog
+        record = database.get_texture(texture_ids[0])
+        record["metadata"]["display_name"] = "Dragon scales"
+        database.import_records([record])
+        self.window._toggle_gallery_view()
+        self._pump_until(
+            lambda: self.window._sqlite_query_task is None
+            and self.window._sqlite_query_pending is None
+            and ("main", texture_ids[0]) in self.window._gallery_cards
+        )
+        card = self.window._gallery_cards[("main", texture_ids[0])]
+        self.assertEqual(card["name"].cget("text"), "Dragon scales")
+        self.assertEqual(card["source"].cget("text"), "Original / dump · Variant")
+        self.assertIn("Local", card["status"].cget("text"))
+        self.assertEqual(
+            self.window._gallery_cards[("main", texture_ids[1])]["source"].cget("text"),
+            "Replacement",
+        )
+        self.assertIn(
+            "Missing",
+            self.window._gallery_cards[("main", texture_ids[1])]["status"].cget("text"),
+        )
+        with patch.object(self.window.copy_menu, "tk_popup"), \
+             patch.object(self.window, "_copy_to_clipboard") as copy_text:
+            self.window._gallery_context_menu(SimpleNamespace(x_root=0, y_root=0), texture_ids[0])
+            self.window.copy_menu.invoke(0)
+        copy_text.assert_called_once_with("Dragon scales")
+
+        card["source"].event_generate("<Button-1>", x=5, y=5)
+        self.root.update()
+        self.assertEqual(self.window._gallery_selection, {texture_ids[0]})
+        canvas = self.window.main_gallery_canvas
+        canvas.focus_force()
+        canvas.event_generate("<KeyPress-End>")
+        self.root.update()
+        self.assertEqual(self.window._gallery_selection, {texture_ids[-1]})
+        canvas.event_generate("<Shift-KeyPress-Home>")
+        self.root.update()
+        self.assertEqual(self.window._gallery_selection, set(texture_ids))
+
+        self.window.dark_mode.set(not self.window.dark_mode.get())
+        self.window._apply_theme()
+        self.assertEqual(
+            self.window.style.lookup("GalleryHint.TLabel", "background"),
+            self.window._gallery_cards[("main", texture_ids[0])]["frame"].cget("background"),
+        )
+
+    def test_gallery_selection_limit_preserves_selection_and_anchor(self):
+        texture_ids = self._import_gallery_records(2)
+        self.window._toggle_gallery_view()
+        self._pump_until(lambda: len(self.window._gallery_visible_ids) == 2)
+        self.window._gallery_card_click("main", texture_ids[0], SimpleNamespace(state=0))
+        with patch("app.MAX_MANUAL_BULK_SELECTION", 1), \
+             patch("app.messagebox.showinfo") as warning:
+            self.window._gallery_card_click("main", texture_ids[1], SimpleNamespace(state=4))
+        warning.assert_called_once()
+        self.assertEqual(self.window._gallery_selection, {texture_ids[0]})
+        self.assertEqual(self.window._gallery_last_selected_id, texture_ids[0])
+
     def test_gallery_switch_is_sqlite_paged_and_selection_survives_view_changes(self):
         texture_ids = self._import_gallery_records(30, png_ids={0, 1})
         started = time.perf_counter()

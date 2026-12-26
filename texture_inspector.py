@@ -36,9 +36,9 @@ def _folder_location_evidence(path: str | Path, source_kind: str | None = None) 
 
 
 def _label(version: dict[str, Any]) -> str:
-    role = version.get("classification", "unknown").capitalize()
+    role = (version.get("classification") or "unknown").capitalize()
     dimensions = f"{version.get('width') or '?'}×{version.get('height') or '?'}"
-    return f"{role} · {dimensions} · {local_file_name(version['local_path'])}"
+    return f"{local_file_name(version['local_path'])} · {role} · {dimensions}"
 
 
 def _texture_documentation(texture: dict[str, Any] | None) -> str:
@@ -99,26 +99,43 @@ class TextureInspectorWindow:
         self._load_poll_after_id: str | None = None
         self.status = tk.StringVar(value="Select an available local image version.")
         self.image_info = tk.StringVar(value="")
+        self.file_hash = tk.StringVar(value="")
+        self.pixel_hash = tk.StringVar(value="")
         self.mode = tk.StringVar(value="RGBA")
         self.background = tk.StringVar(value="Checkerboard")
         self.version = tk.StringVar()
+        self.compare_version = tk.StringVar()
+        self._compare_indices: list[int] = []
         self.fit = True
         self._build()
         self.window.protocol("WM_DELETE_WINDOW", self.close)
         if self.versions:
             self.version_picker.current(0)
-            self._load_version()
+        self._version_changed()
 
     def _build(self) -> None:
-        controls = ttk.Frame(self.window, padding=(8, 8, 8, 4))
-        controls.pack(fill="x")
-        ttk.Label(controls, text="Local image version").pack(side="left")
+        versions = ttk.LabelFrame(self.window, text="Local versions", padding=6)
+        versions.pack(fill="x", padx=8, pady=(8, 2))
+        versions.columnconfigure(1, weight=1)
+        ttk.Label(versions, text="Inspect").grid(row=0, column=0, sticky="w", padx=(0, 6))
         self.version_picker = ttk.Combobox(
-            controls, textvariable=self.version, state="readonly", width=42,
+            versions, textvariable=self.version, state="readonly",
             values=[_label(item) for item in self.versions],
         )
-        self.version_picker.pack(side="left", padx=(6, 12))
-        self.version_picker.bind("<<ComboboxSelected>>", lambda _event: self._load_version())
+        self.version_picker.grid(row=0, column=1, columnspan=2, sticky="ew")
+        self.version_picker.bind("<<ComboboxSelected>>", self._version_changed)
+        ttk.Label(versions, text="Compare with").grid(
+            row=1, column=0, sticky="w", padx=(0, 6), pady=(4, 0),
+        )
+        self.compare_picker = ttk.Combobox(
+            versions, textvariable=self.compare_version, state="readonly",
+        )
+        self.compare_picker.grid(row=1, column=1, sticky="ew", pady=(4, 0))
+        self.compare_button = ttk.Button(versions, text="Compare versions", command=self.compare)
+        self.compare_button.grid(row=1, column=2, padx=(6, 0), pady=(4, 0))
+
+        controls = ttk.Frame(self.window, padding=(8, 4))
+        controls.pack(fill="x")
         ttk.Label(controls, text="View").pack(side="left")
         mode_picker = ttk.Combobox(
             controls, textvariable=self.mode, state="readonly", width=9,
@@ -135,7 +152,6 @@ class TextureInspectorWindow:
         background_picker.bind("<<ComboboxSelected>>", self._background_changed)
         ttk.Button(controls, text="Fit", command=self.fit_to_view).pack(side="left", padx=3)
         ttk.Button(controls, text="100%", command=self.actual_size).pack(side="left", padx=3)
-        ttk.Button(controls, text="Compare versions", command=self.compare).pack(side="left", padx=3)
         if self.on_annotate:
             ttk.Button(controls, text="Atlas regions", command=self._annotate).pack(
                 side="left", padx=3,
@@ -144,7 +160,7 @@ class TextureInspectorWindow:
             self.window, background="#777777", highlightthickness=0, borderwidth=0,
         )
         self.canvas.pack(fill="both", expand=True, padx=8, pady=4)
-        self.canvas.bind("<Configure>", lambda _event: self._draw())
+        self.canvas.bind("<Configure>", self._canvas_resized)
         self.canvas.bind("<Button-1>", self._pixel_at)
         self.canvas.bind("<ButtonPress-2>", self._pan_start)
         self.canvas.bind("<B2-Motion>", self._pan_move)
@@ -155,6 +171,40 @@ class TextureInspectorWindow:
         status.pack(fill="x")
         ttk.Label(status, textvariable=self.image_info, anchor="w", padding=(8, 2)).pack(fill="x")
         ttk.Label(status, textvariable=self.status, anchor="w", padding=(8, 2)).pack(fill="x")
+        evidence = ttk.Frame(status, padding=(8, 2, 8, 4))
+        evidence.pack(fill="x")
+        evidence.columnconfigure(1, weight=1)
+        for row, (label, variable) in enumerate((
+            ("File SHA-256", self.file_hash), ("RGBA fingerprint", self.pixel_hash),
+        )):
+            ttk.Label(evidence, text=label).grid(row=row, column=0, sticky="w", padx=(0, 6))
+            ttk.Entry(evidence, textvariable=variable, state="readonly").grid(
+                row=row, column=1, sticky="ew",
+            )
+
+    def _version_changed(self, _event: Any = None) -> None:
+        selected = self.version_picker.current()
+        previous = self.compare_picker.current()
+        previous_index = self._compare_indices[previous] if previous >= 0 else None
+        self._compare_indices = [i for i in range(len(self.versions)) if i != selected]
+        self.compare_picker.configure(values=[_label(self.versions[i]) for i in self._compare_indices])
+        if self._compare_indices:
+            if previous_index not in self._compare_indices:
+                role = self.versions[selected].get("classification")
+                opposite = {"original": "replacement", "replacement": "original"}.get(role)
+                previous_index = next(
+                    (i for i in self._compare_indices
+                     if opposite and self.versions[i].get("classification") == opposite),
+                    self._compare_indices[0],
+                )
+            self.compare_picker.current(self._compare_indices.index(previous_index))
+            self.compare_picker.configure(state="readonly")
+            self.compare_button.configure(state="normal")
+        else:
+            self.compare_version.set("")
+            self.compare_picker.configure(state="disabled")
+            self.compare_button.configure(state="disabled")
+        self._load_version()
 
     def _annotate(self) -> None:
         if self.versions and self.on_annotate:
@@ -191,6 +241,8 @@ class TextureInspectorWindow:
         self.metadata = {}
         self.image_box = (0.0, 0.0, 0.0, 0.0)
         self.image_info.set("")
+        self.file_hash.set("")
+        self.pixel_hash.set("")
         self.canvas.delete("image")
         self.status.set(f"Loading {local_file_name(version['local_path'])}…")
 
@@ -256,10 +308,10 @@ class TextureInspectorWindow:
             f"{_folder_location_evidence(version['local_path'], version.get('source_kind'))} "
             "· "
             f"{self.metadata['width']} × {self.metadata['height']} · "
-            f"{self.metadata['format']}{transparency} · "
-            f"SHA-256 {version.get('file_sha256') or 'unavailable'} · "
-            f"RGBA fingerprint {version.get('decoded_pixel_hash') or 'unavailable'}"
+            f"{self.metadata['format']}{transparency}"
         )
+        self.file_hash.set(version.get("file_sha256") or "unavailable")
+        self.pixel_hash.set(version.get("decoded_pixel_hash") or "unavailable")
         self.status.set(
             "Wheel: zoom · middle-drag: pan · click: read RGBA pixel."
         )
@@ -330,17 +382,25 @@ class TextureInspectorWindow:
         self.canvas.create_image(left, top, image=self.photo, anchor="nw", tags=("image",))
         self.canvas.tag_raise("image")
 
+    def _canvas_resized(self, _event: Any = None) -> None:
+        if self.fit and self.image is not None:
+            self.fit_to_view()
+        else:
+            self._draw()
+
     def fit_to_view(self) -> None:
+        self.fit = True
         if self.image is not None:
             width, height = max(1, self.canvas.winfo_width()), max(1, self.canvas.winfo_height())
             self.scale = min(
-                (width - 24) / self.image.width,
-                (height - 24) / self.image.height,
+                max(1, width - 24) / self.image.width,
+                max(1, height - 24) / self.image.height,
             )
         self.pan_x = self.pan_y = 0
         self._draw()
 
     def actual_size(self) -> None:
+        self.fit = False
         self.scale = 1.0
         self.pan_x = self.pan_y = 0
         self._draw()
@@ -380,6 +440,7 @@ class TextureInspectorWindow:
     def _pan_move(self, event: Any) -> None:
         origin = getattr(self, "_pan_origin", None)
         if origin is not None:
+            self.fit = False
             self.pan_x = origin[2] + event.x - origin[0]
             self.pan_y = origin[3] + event.y - origin[1]
             self._draw()
@@ -397,16 +458,18 @@ class TextureInspectorWindow:
             )
 
     def compare(self) -> None:
-        originals = [item for item in self.versions if item["classification"] == "original"]
-        replacements = [item for item in self.versions if item["classification"] == "replacement"]
-        if not originals or not replacements:
+        selected = self.version_picker.current()
+        other = self.compare_picker.current()
+        if selected < 0 or other < 0 or other >= len(self._compare_indices):
             messagebox.showinfo(
                 "Comparison unavailable",
-                "Comparison needs an available original dump and replacement version.",
+                "Comparison needs two available local versions.",
                 parent=self.window,
             )
             return
-        TextureComparisonWindow(self.window, originals[0], replacements[0])
+        TextureComparisonWindow(
+            self.window, self.versions[selected], self.versions[self._compare_indices[other]],
+        )
 
 
 class TextureComparisonWindow:
@@ -431,22 +494,29 @@ class TextureComparisonWindow:
         self._load_results: queue.Queue[tuple[int, Any]] = queue.Queue(maxsize=1)
         toolbar = ttk.Frame(self.window, padding=8)
         toolbar.pack(fill="x")
-        ttk.Label(toolbar, text="Left").pack(side="left")
-        ttk.Label(toolbar, text=f"SHA-256 {original.get('file_sha256') or 'unavailable'}").pack(
-            side="left", padx=(5, 18),
-        )
-        ttk.Label(toolbar, text="Right").pack(side="left")
-        ttk.Label(toolbar, text=f"SHA-256 {replacement.get('file_sha256') or 'unavailable'}").pack(
-            side="left", padx=5,
-        )
+        ttk.Label(toolbar, text="Layout").pack(side="left")
         ttk.Combobox(
             toolbar, textvariable=self.mode, state="readonly", width=15,
             values=("Side by side", "Overlay"),
-        ).pack(side="right")
+        ).pack(side="left", padx=(5, 16))
+        ttk.Label(toolbar, text="Background").pack(side="left")
         ttk.Combobox(
             toolbar, textvariable=self.background, state="readonly", width=13,
             values=("Checkerboard", "Black", "White"),
-        ).pack(side="right", padx=5)
+        ).pack(side="left", padx=5)
+        evidence = ttk.LabelFrame(self.window, text="Compared local versions", padding=4)
+        evidence.pack(fill="x", padx=8)
+        evidence.columnconfigure(1, weight=3)
+        evidence.columnconfigure(3, weight=2)
+        self._evidence_vars = []
+        for row, (side, version) in enumerate(zip(("Left", "Right"), self.versions)):
+            name = tk.StringVar(master=self.window, value=_label(version))
+            digest = tk.StringVar(master=self.window, value=version.get("file_sha256") or "unavailable")
+            self._evidence_vars.extend((name, digest))
+            ttk.Label(evidence, text=side).grid(row=row, column=0, sticky="w", padx=(0, 5))
+            ttk.Entry(evidence, state="readonly", textvariable=name).grid(row=row, column=1, sticky="ew")
+            ttk.Label(evidence, text="SHA-256").grid(row=row, column=2, padx=5)
+            ttk.Entry(evidence, state="readonly", textvariable=digest).grid(row=row, column=3, sticky="ew")
         self.mode.trace_add("write", lambda *_args: self._draw())
         self.background.trace_add("write", lambda *_args: self._draw())
         _show_documentation(self.window, texture)
@@ -460,9 +530,7 @@ class TextureComparisonWindow:
             pane.pack(side="left", fill="both", expand=True)
             ttk.Label(
                 pane,
-                text=f"{version['classification'].capitalize()} · "
-                     f"{version.get('width') or '?'}×{version.get('height') or '?'} · "
-                     f"{local_file_name(version['local_path'])}",
+                text=f"{'Left' if index == 0 else 'Right'} · {_label(version)}",
             ).pack(fill="x")
             canvas = tk.Canvas(pane, background="#777777", highlightthickness=0)
             canvas.pack(fill="both", expand=True)
