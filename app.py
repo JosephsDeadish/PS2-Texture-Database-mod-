@@ -2024,9 +2024,12 @@ class TextureDatabaseApp:
         self._monitor_activity: deque[tuple[MonitorEvent, str]] = deque(maxlen=500)
         self._monitor_counts = {
             "created": 0, "recognized": 0, "undocumented": 0,
-            "ambiguous": 0, "changed": 0, "missing": 0,
+            "ambiguous": 0, "conflicting": 0, "replacement": 0,
+            "changed": 0, "missing": 0,
         }
         self._monitor_error_status = ""
+        self._monitor_event_evidence: dict[MonitorEvent, dict[str, Any]] = {}
+        self._monitor_review_records: dict[MonitorEvent, tuple[str, int]] = {}
         self._monitor_pending_events: deque[MonitorEvent] = deque(maxlen=256)
         self._monitor_capture_results: queue.Queue[tuple[Any, list[MonitorEvent], list[str]]] = (
             queue.Queue(maxsize=1)
@@ -14820,6 +14823,12 @@ class TextureDatabaseApp:
             command=self._open_monitored_versions, state="disabled",
         )
         versions_button.pack(anchor="w", pady=(4, 0))
+        review_button = ttk.Button(
+            details_frame, text="Review recognition decision…",
+            command=self._open_monitored_review, state="disabled",
+        )
+        review_button.pack(anchor="w", pady=(4, 0))
+        state["review_button"] = review_button
         events = ttk.Treeview(
             events_frame, columns=("time", "event", "release", "path"),
             show="headings", height=10, selectmode="browse",
@@ -14859,7 +14868,7 @@ class TextureDatabaseApp:
             event_filters, textvariable=event_status, state="readonly", width=18,
             values=(
                 "All statuses", "Pending recognition", "Review queued",
-                "Errors", "Canceled", "Removed", "Completed",
+                "Errors", "Conflicting", "Canceled", "Removed", "Completed",
             ),
         )
         status_picker.pack(side="left", padx=(5, 10))
@@ -15190,11 +15199,17 @@ class TextureDatabaseApp:
             ), "Recognition ended; see review queue")
             new_reviews = pending_reviews - self._monitor_batch_previous_reviews
             for review in new_reviews:
-                review_batches[review] = tuple(outcome_batch)
+                review_batches[review] = tuple(
+                    event for event in outcome_batch
+                    if self._monitor_review_records.get(event, (None, 0))[0]
+                    == review
+                )
             if new_reviews:
                 batch_outcome += " · Batch review created"
             for event in outcome_batch:
-                self._monitor_set_event_outcome(event, f"Batch result: {batch_outcome}")
+                self._monitor_set_event_outcome(
+                    event, f"Batch result: {batch_outcome}",
+                )
             self._monitor_outcome_batch = None
         while len(self._monitor_pending_events) < self._monitor_pending_events.maxlen:
             try:
@@ -15212,6 +15227,8 @@ class TextureDatabaseApp:
                 self._monitor_counts["changed"] += 1
             elif event.kind == "removed":
                 self._monitor_counts["missing"] += 1
+            if event.classification == "replacement":
+                self._monitor_counts["replacement"] += 1
 
         if not self._monitor_capture_active and self._monitor_pending_events and not self._scan_active:
             batch: list[MonitorEvent] = []
@@ -15400,12 +15417,14 @@ class TextureDatabaseApp:
                             marker in outcome.casefold()
                             for marker in ("error", "failed", "warning")
                         )
+                        is_conflicting = "conflict" in outcome.casefold()
                         is_canceled = "cancel" in outcome.casefold()
                         is_removed = event.kind == "removed"
                         if (
                             (status_filter == "Pending recognition" and not is_pending)
                             or (status_filter == "Review queued" and not is_review)
                             or (status_filter == "Errors" and not is_error)
+                            or (status_filter == "Conflicting" and not is_conflicting)
                             or (status_filter == "Canceled" and not is_canceled)
                             or (status_filter == "Removed" and not is_removed)
                             or (status_filter == "Completed" and (
@@ -15462,6 +15481,8 @@ class TextureDatabaseApp:
                             f"recognized {self._monitor_counts['recognized']} · "
                             f"undocumented {self._monitor_counts['undocumented']} · "
                             f"ambiguous {self._monitor_counts['ambiguous']} · "
+                            f"conflicting {self._monitor_counts['conflicting']} · "
+                            f"replacement {self._monitor_counts['replacement']} · "
                             f"changed {self._monitor_counts['changed']} · "
                             f"missing {self._monitor_counts['missing']} · "
                             f"pending {len(self._monitor_pending_events) + int(self._monitor_capture_active)} · "
@@ -15482,6 +15503,10 @@ class TextureDatabaseApp:
                     )
             except tk.TclError:
                 state["dialog"] = None
+        active_events = {event for event, _outcome in self._monitor_activity}
+        for event in set(self._monitor_event_evidence) - active_events:
+            self._monitor_event_evidence.pop(event, None)
+            self._monitor_review_records.pop(event, None)
 
         if (
             self._directory_monitor.running or self._monitor_pending_events
@@ -15621,6 +15646,36 @@ class TextureDatabaseApp:
             lines.append(f"Entity links: {total}" + (" (first 20 shown)" if total > 20 else ""))
         else:
             lines.append("No unique catalog record for this path and release.")
+        recognition = self._monitor_event_evidence.get(event)
+        review_record = self._monitor_review_records.get(event)
+        state["review_button"].configure(
+            state=(
+                "normal" if review_record and Path(review_record[0]).is_file()
+                else "disabled"
+            )
+        )
+        if recognition:
+            lines.extend((
+                f"Recognition decision: {recognition['action']}",
+                f"Why: {recognition['reason']}",
+            ))
+            candidates = recognition["candidates"]
+            if candidates:
+                lines.append(f"Candidate evidence ({len(candidates)}):")
+                lines.extend(
+                    f"  {candidate.get('texture_id', 'Unknown target')} · "
+                    f"{candidate.get('game', 'Unknown release')} "
+                    f"[{candidate.get('game_serial', '')}] · "
+                    f"CRC {candidate.get('executable_crc') or 'unknown'} · "
+                    f"{candidate.get('region') or 'unknown'} "
+                    f"{candidate.get('revision') or ''} · "
+                    f"{candidate.get('release_status', 'unverified')}"
+                    for candidate in candidates[:8]
+                )
+                if len(candidates) > 8:
+                    lines.append(f"  … {len(candidates) - 8} additional candidates")
+            else:
+                lines.append("Candidate evidence: no automatic candidate; review manually.")
         state["details"].configure(text="\n".join(lines))
         if preview_key is None:
             state["preview"].configure(text="Local file unavailable.")
@@ -15668,13 +15723,28 @@ class TextureDatabaseApp:
         texture_id = self._monitor_event_texture(event)
         if texture_id:
             self.open_texture_by_id(texture_id)
+        else:
+            self._open_monitored_review()
+
+    def _open_monitored_review(self) -> None:
+        state = self._monitor_workspace or {}
+        table = state.get("events")
+        selection = table.selection() if table is not None else ()
+        event = state.get("selected_events", {}).get(selection[0]) if selection else None
+        review = self._monitor_review_records.get(event) if event is not None else None
+        if review is None or not Path(review[0]).is_file():
             return
-        if event.path in self._monitor_pending_reviews and Path(event.path).is_file():
-            self._monitor_pending_reviews.remove(event.path)
-            self._monitor_pending_review = (
-                self._monitor_pending_reviews[0] if self._monitor_pending_reviews else None
-            )
-            self._show_scan_review_dialog(event.path)
+        filename, record_number = review
+        try:
+            self._monitor_pending_reviews.remove(filename)
+        except ValueError:
+            pass
+        self._monitor_pending_review = (
+            self._monitor_pending_reviews[0] if self._monitor_pending_reviews else None
+        )
+        self._show_scan_review_dialog(
+            filename, selected_record_number=record_number,
+        )
 
     def open_texture_coverage(self, *, release_id: str | None = None) -> None:
         database = self._active_sqlite_catalog()
@@ -26532,12 +26602,62 @@ class TextureDatabaseApp:
             self._monitor_counts["recognized"] += result.recognized
             self._monitor_counts["undocumented"] += result.imported
             self._monitor_counts["ambiguous"] += result.ambiguous
-            event = self._monitor_import_batch[-1]
-            self._monitor_activity.append((
-                event,
-                f"Matched {result.recognized}; new/review {result.imported}; "
-                f"ambiguous {result.ambiguous}; versions {result.versions_added}",
-            ))
+            self._monitor_counts["conflicting"] += result.conflicts
+            batch = tuple(self._monitor_import_batch)
+            review_rows: dict[int, sqlite3.Row] = {}
+            if review_filename and Path(review_filename).is_file():
+                try:
+                    with sqlite3.connect(review_filename) as review_connection:
+                        review_connection.row_factory = sqlite3.Row
+                        review_rows = {
+                            int(row["record_number"]): row
+                            for row in review_connection.execute(
+                                """SELECT record_number,action,reason,texture_id,
+                                          evidence_json
+                                   FROM review_items"""
+                            )
+                        }
+                except sqlite3.Error:
+                    review_rows = {}
+            decisions = {decision.record_number: decision for decision in result.decisions}
+            for record_number, event in enumerate(batch, start=1):
+                decision = decisions.get(record_number)
+                review_row = review_rows.get(record_number)
+                action = (
+                    review_row["action"] if review_row is not None
+                    else decision.action if decision is not None else "skipped"
+                )
+                reason = (
+                    review_row["reason"] if review_row is not None
+                    else decision.reason if decision is not None
+                    else "No recognition decision was retained for this file."
+                )
+                candidates = (
+                    json.loads(review_row["evidence_json"])
+                    if review_row is not None else []
+                )
+                self._monitor_event_evidence[event] = {
+                    "action": action, "reason": reason, "candidates": candidates,
+                }
+                if (
+                    review_filename and action in ("imported", "ambiguous", "conflict")
+                ):
+                    self._monitor_review_records[event] = (
+                        review_filename, record_number,
+                    )
+                outcomes = {
+                    "recognized": "Recognized existing replacement target",
+                    "imported": "New undocumented target · review queued",
+                    "ambiguous": "Ambiguous recognition · review queued",
+                    "conflict": "Conflicting release identity · review queued",
+                    "skipped": f"Not cataloged · {reason}",
+                }
+                outcome = outcomes.get(action, f"{action.title()} · {reason}")
+                if event.kind in ("modified", "renamed"):
+                    outcome = f"Changed file · {outcome}"
+                if event.classification == "replacement":
+                    outcome = f"Replacement · {outcome}"
+                self._monitor_set_event_outcome(event, outcome)
             self._monitor_import_batch = None
             workspace = self._monitor_workspace or {}
             auto_fingerprint = workspace.get("auto_fingerprint")
@@ -26849,7 +26969,9 @@ class TextureDatabaseApp:
         except tk.TclError:
             pass
 
-    def _show_scan_review_dialog(self, filename: str) -> None:
+    def _show_scan_review_dialog(
+        self, filename: str, *, selected_record_number: int | None = None,
+    ) -> None:
         connection = sqlite3.connect(filename)
         connection.row_factory = sqlite3.Row
         self._scan_review_filename = filename
@@ -26901,7 +27023,11 @@ class TextureDatabaseApp:
 
         pager = ttk.Frame(container)
         pager.pack(fill="x", pady=(6, 8))
-        page_state = {"page": 0, "total": 0, "page_size": 50}
+        page_state = {
+            "page": max(0, (selected_record_number - 1) // 50)
+            if selected_record_number else 0,
+            "total": 0, "page_size": 50,
+        }
         page_label = ttk.Label(pager, anchor="center")
         previous = ttk.Button(pager, text="← Previous")
         next_button = ttk.Button(pager, text="Next →")
@@ -27138,13 +27264,23 @@ class TextureDatabaseApp:
             try:
                 connection.close()
             finally:
+                for event, review in tuple(self._monitor_review_records.items()):
+                    if review[0] == filename:
+                        self._monitor_review_records.pop(event, None)
                 self._remove_scan_review_database(filename)
                 self._scan_review_filename = None
                 dialog.destroy()
 
         dialog.protocol("WM_DELETE_WINDOW", close_review)
         display_page()
-        if table.get_children():
+        target_iid = (
+            str(selected_record_number) if selected_record_number is not None else None
+        )
+        if target_iid and target_iid in current_rows:
+            table.selection_set(target_iid)
+            table.see(target_iid)
+            show_selection()
+        elif table.get_children():
             first = table.get_children()[0]
             table.selection_set(first)
             show_selection()

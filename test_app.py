@@ -5560,6 +5560,81 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             f"{category_card['entity_name']} · {category_card['release_id']}",
         )
 
+    def test_monitoring_preserves_per_file_recognition_and_opens_matching_review(self):
+        first = app.MonitorEvent(
+            kind="created", root=self.temporary.name,
+            path=str(Path(self.temporary.name) / "first.png"),
+        )
+        second = app.MonitorEvent(
+            kind="modified", root=self.temporary.name,
+            path=str(Path(self.temporary.name) / "second.png"),
+            classification="replacement",
+        )
+        self.window._monitor_import_batch = [first, second]
+        self.window._monitor_activity.extend((
+            (first, "Pending recognition"),
+            (second, "Pending recognition"),
+        ))
+        review_filename = str(Path(self.temporary.name) / "monitor-review.sqlite")
+        with sqlite3.connect(review_filename) as connection:
+            connection.execute(
+                """CREATE TABLE review_items(
+                       record_number INTEGER, action TEXT, reason TEXT, texture_id TEXT,
+                       evidence_json TEXT
+                   )"""
+            )
+            connection.executemany(
+                "INSERT INTO review_items VALUES(?,?,?,?,?)",
+                [
+                    (1, "recognized", "Exact release target", "target-one", "[]"),
+                    (
+                        2, "ambiguous", "Release evidence is incomplete", "",
+                        json.dumps([{
+                            "texture_id": "candidate-two", "game": "Game",
+                            "game_serial": "SLUS-12345", "release_status": "incomplete",
+                        }]),
+                    ),
+                ],
+            )
+        result = SimpleNamespace(
+            undo_token=None, total_scanned=2, recognized=1, linked=0,
+            ambiguous=1, imported=0, conflicts=0, skipped=0, versions_added=0,
+            decisions=[
+                SimpleNamespace(
+                    record_number=1, action="recognized",
+                    reason="Exact release target", texture_id="target-one",
+                ),
+                SimpleNamespace(
+                    record_number=2, action="ambiguous",
+                    reason="Release evidence is incomplete", texture_id=None,
+                ),
+            ],
+        )
+        with patch.object(self.window, "refresh"):
+            self.window._complete_scan_integration(
+                result, 0, review_filename, quiet=True,
+            )
+
+        outcomes = dict(self.window._monitor_activity)
+        self.assertIn("Recognized existing replacement target", outcomes[first])
+        self.assertIn("Replacement · Changed file · Ambiguous recognition", outcomes[second])
+        self.assertEqual(
+            self.window._monitor_event_evidence[second]["candidates"][0]["texture_id"],
+            "candidate-two",
+        )
+        self.assertEqual(
+            self.window._monitor_review_records[second], (review_filename, 2),
+        )
+        self.window._monitor_workspace = {
+            "events": Mock(selection=Mock(return_value=("second-row",))),
+            "selected_events": {"second-row": second},
+        }
+        with patch.object(self.window, "_show_scan_review_dialog") as open_review:
+            self.window._open_monitored_review()
+        open_review.assert_called_once_with(
+            review_filename, selected_record_number=2,
+        )
+
     def test_encyclopedia_documentation_edits_only_linked_selection(self):
         database = self.window.sqlite_catalog
         database.import_records([
