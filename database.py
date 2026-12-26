@@ -83,6 +83,22 @@ def _suggest_catalog_source_kind(folder: str, rules_json: str = "[]") -> str:
     return classify_folder(str(folder), rules) or ""
 
 
+def _catalog_correction_signature(
+    correction_kind: str, description: str, folder: str, filename: str,
+    source_kind: str, suggested_source_kind: str,
+) -> str:
+    if correction_kind == "description":
+        evidence = ("description", folder or "", filename or "", description or "")
+    elif correction_kind == "source":
+        evidence = (
+            "source", folder or "", filename or "", source_kind or "",
+            suggested_source_kind or "",
+        )
+    else:
+        raise ValueError("Unknown catalog correction evidence type.")
+    return hashlib.sha256(_json(evidence).encode("utf-8")).hexdigest()
+
+
 _FOLDER_MATERIALS = {
     "metal": "metal", "wood": "wood", "wooden": "wood", "stone": "stone",
     "brick": "brick", "bricks": "brick", "glass": "glass", "fabric": "fabric",
@@ -148,7 +164,7 @@ def _reviewable_folder_suggestions(
     return suggestions
 
 
-SCHEMA_VERSION = 19
+SCHEMA_VERSION = 20
 MANIFEST_VERSION = 1
 FINGERPRINT_SEARCH_CACHE_MAX_BYTES = 512 * 1024 * 1024
 HASH_FIELDS = (
@@ -696,6 +712,10 @@ class SQLiteCatalog:
             "catalog_suggest_source_kind", 2, _suggest_catalog_source_kind,
             deterministic=True,
         )
+        self.connection.create_function(
+            "catalog_correction_signature", 6, _catalog_correction_signature,
+            deterministic=True,
+        )
         self.connection.execute("PRAGMA foreign_keys = ON")
         self.connection.execute("PRAGMA busy_timeout = 5000")
         if self.filename != ":memory:":
@@ -734,6 +754,10 @@ class SQLiteCatalog:
         )
         instance.connection.create_function(
             "catalog_suggest_source_kind", 2, _suggest_catalog_source_kind,
+            deterministic=True,
+        )
+        instance.connection.create_function(
+            "catalog_correction_signature", 6, _catalog_correction_signature,
             deterministic=True,
         )
         instance.connection.execute("PRAGMA busy_timeout = 5000")
@@ -1353,6 +1377,9 @@ class SQLiteCatalog:
         if version == 18:
             self._migrate_v18_to_v19()
             version = 19
+        if version == 19:
+            self._migrate_v19_to_v20()
+            version = 20
         if version == SCHEMA_VERSION:
             self._validate_schema()
             self.fts5_available = self._enable_fts and self._has_fts()
@@ -2125,6 +2152,31 @@ class SQLiteCatalog:
                 "Could not migrate SQLite catalog schema version 18 to 19."
             ) from error
 
+    def _migrate_v19_to_v20(self) -> None:
+        try:
+            self._validate_schema(schema_version=19)
+            with self.transaction() as connection:
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS catalog_correction_exceptions(
+                           texture_id TEXT NOT NULL REFERENCES textures(id) ON DELETE CASCADE,
+                           correction_kind TEXT NOT NULL
+                             CHECK(correction_kind IN ('description','source')),
+                           evidence_signature TEXT NOT NULL,
+                           PRIMARY KEY(texture_id,correction_kind,evidence_signature)
+                       )"""
+                )
+                connection.execute(
+                    """CREATE INDEX IF NOT EXISTS catalog_correction_exceptions_lookup_idx
+                       ON catalog_correction_exceptions(
+                           correction_kind,evidence_signature,texture_id
+                       )"""
+                )
+                connection.execute("PRAGMA user_version=20")
+        except sqlite3.Error as error:
+            raise ValueError(
+                "Could not migrate SQLite catalog schema version 19 to 20."
+            ) from error
+
     def _set_catalog_identity(self, identity: str) -> None:
         if not isinstance(identity, str) or not re.fullmatch(
             r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-"
@@ -2434,6 +2486,17 @@ class SQLiteCatalog:
                 raise ValueError("SQLite catalog schema is missing the image-content review index.")
         if schema_version >= 19:
             expected["texture_image_content_suggestions"].add("details_json")
+        if schema_version >= 20:
+            expected["catalog_correction_exceptions"] = {
+                "texture_id", "correction_kind", "evidence_signature",
+            }
+            if not self.connection.execute(
+                """SELECT 1 FROM sqlite_master WHERE type='index'
+                   AND name='catalog_correction_exceptions_lookup_idx'"""
+            ).fetchone():
+                raise ValueError(
+                    "SQLite catalog schema is missing the correction exception index."
+                )
         if schema_version == 1:
             expected["textures"].discard("local_path_key")
         if schema_version < 4:
