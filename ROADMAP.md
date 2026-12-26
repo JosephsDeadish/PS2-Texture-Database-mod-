@@ -81,6 +81,16 @@ acceptance remain open. The Linux/Xvfb full suite passed 797 tests; a
 separate focused run stalled during Tk teardown, so lifecycle stability
 still requires investigation.
 
+The encyclopedia entity workspace now exposes a paginated, searchable-context
+parent picker using only explicitly hierarchical relationships. This enables
+direct navigation from a selected room/location to its building or other
+parent without treating nearby/unrelated links as ancestry; duplicate parent
+names retain distinct IDs in the choices. Parent lookup and child expansion
+remain bounded SQLite pages. The 109-test Linux/Xvfb encyclopedia and
+populated-catalog GUI regression run passed with Tk 8.6 and the repository's
+Pillow 13.0.0. This adds contextual parent navigation, not a complete
+game/release/category root hierarchy or real-catalog acceptance.
+
 ## Real-world Windows retest follow-up
 
 - Latest user-reported Sly 3 (`SCUS-97464`) testing imported 2,449 textures,
