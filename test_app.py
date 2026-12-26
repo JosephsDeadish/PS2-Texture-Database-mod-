@@ -37,6 +37,7 @@ from app import (
 
 
 def write_test_png(path: Path, *, alpha: bool = True) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     color_type = 6 if alpha else 2
     pixel = bytes((255, 40, 20, 0 if alpha else 255)) if alpha else bytes((255, 40, 20))
     scanline = b"\x00" + pixel * 2
@@ -1764,6 +1765,151 @@ class ReviewCenterCountTests(unittest.TestCase):
 
 
 class ReviewCenterQueueTests(unittest.TestCase):
+    def test_all_queue_keeps_missing_preferred_image_sources_disjoint(self):
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        window._folder_classification_rules = ()
+        alternate = {"id": "alternate", "file_name": "alternate.png"}
+        unavailable = {"id": "unavailable", "file_name": "unavailable.png"}
+
+        class Catalog:
+            connection = Mock()
+
+            def query_image_content_suggestions(self, **_kwargs):
+                return {"rows": [], "count": 0}
+
+            def catalog_correction_page(self, **_kwargs):
+                return [], 0
+
+            def duplicate_target_page(self, **_kwargs):
+                return [], 0
+
+            def query_page(self, *, review_missing=(), missing_serial_only=False, **_kwargs):
+                if missing_serial_only or review_missing == ("confirmation",):
+                    return [], 0
+                if review_missing == ("name", "description", "category", "entity", "role"):
+                    return [], 0
+                if review_missing == ("no_available_version",):
+                    return [unavailable], 1
+                if review_missing == ("alternate_available_version",):
+                    return [alternate], 1
+                if review_missing == ("lod_review",):
+                    return [], 0
+                raise AssertionError(f"Unexpected review filters: {review_missing}")
+
+        with patch(
+            "conflict_review.ConflictReviewStore.candidates_page",
+            return_value=([], 0),
+        ):
+            rows, total = window._review_center_page(
+                Catalog(), "all", "", limit=10, offset=0,
+            )
+
+        self.assertEqual(total, 2)
+        self.assertEqual(
+            [(row["review_source"], row["id"]) for row in rows],
+            [("no_local_versions", "unavailable"),
+             ("alternate_versions", "alternate")],
+        )
+
+    def test_review_center_fetches_searchable_conflict_pages(self):
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        database = Mock()
+        candidate = {
+            "representative_id": "texture-id", "target": "target-id",
+            "target_filename": "texture.png", "version_count": 2,
+        }
+        with patch(
+            "conflict_review.ConflictReviewStore.candidates_page",
+            return_value=([candidate], 1),
+        ) as candidates_page:
+            rows, total = window._review_center_fetch_source(
+                database, "conflicts", "target-id", 25, 50,
+            )
+
+        candidates_page.assert_called_once_with(
+            database.connection, search="target-id", limit=25, offset=50,
+        )
+        self.assertEqual((total, rows[0]["id"], rows[0]["pcsx2_identifier"]),
+                         (1, "texture-id", "target-id"))
+
+    def test_loading_review_queue_disables_stale_item_actions(self):
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        window._review_center_cancel_task = Mock()
+        window._active_sqlite_catalog = Mock(return_value=None)
+        window._review_center_rows = {"old-row": {}}
+        window._review_center_table = Mock()
+        window._review_center_table.get_children.return_value = ()
+        window._review_center_detail = Mock()
+        window._review_center_queue_status = Mock()
+        window._review_center_previous_button = Mock()
+        window._review_center_next_button = Mock()
+        window._cancel_thumbnail_requests = Mock()
+        window._set_preview_canvas_text = Mock()
+        window._review_center_preview = Mock()
+        action_names = (
+            "_review_center_mark_suggestion_button",
+            "_review_center_use_folder_source_button",
+            "_review_center_confirm_button", "_review_center_reject_button",
+            "_review_center_open_button", "_review_center_versions_button",
+            "_review_center_document_selected_button", "_review_center_item_lod_button",
+            "_review_center_assign_serial_button", "_review_center_relink_button",
+            "_review_center_duplicate_button", "_review_center_conflict_button",
+            "_review_center_reconsider_button",
+        )
+        for name in action_names:
+            setattr(window, name, Mock())
+
+        window._review_center_load_page()
+
+        self.assertEqual(window._review_center_rows, {})
+        for name in action_names:
+            getattr(window, name).configure.assert_called_once_with(state="disabled")
+
+    def test_review_center_fetches_duplicate_targets_as_searchable_pages(self):
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        database = Mock()
+        candidate = {
+            "representative_id": "duplicate",
+            "pcsx2_identifier": "target-id",
+            "filename_key": "target",
+            "record_count": 2,
+        }
+        database.duplicate_target_page.return_value = ([candidate], 1)
+
+        rows, total = window._review_center_fetch_source(
+            database, "duplicate_targets", "target-id", 25, 50,
+        )
+
+        database.duplicate_target_page.assert_called_once_with(
+            query="target-id", limit=25, offset=50,
+        )
+        self.assertEqual((total, rows[0]["id"]), (1, "duplicate"))
+
+    def test_review_center_routes_serial_and_file_actions_to_selected_records(self):
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        database = Mock()
+        database.connection.execute.return_value.fetchone.return_value = {
+            "title": "Serial-less release", "disc_serial": "",
+        }
+        window._active_sqlite_catalog = Mock(return_value=database)
+        window._review_center_database = database
+        window._review_center_selected_row = Mock(return_value={
+            "id": "serial-texture", "game_id": "release",
+            "review_source": "missing_serial",
+        })
+        window.assign_game_serial = Mock()
+        window._review_center_assign_serial()
+        window.assign_game_serial.assert_called_once_with(
+            identity=("name", "Serial-less release"),
+        )
+
+        window._review_center_selected_row.return_value = {
+            "id": "missing-texture", "review_source": "alternate_versions",
+        }
+        window.relink_file = Mock()
+        window._review_center_relink_file()
+        window.relink_file.assert_called_once_with(texture_id="missing-texture")
+
     def test_encyclopedia_version_review_uses_selected_collection_texture(self):
         window = TextureDatabaseApp.__new__(TextureDatabaseApp)
         database = Mock()
@@ -1923,6 +2069,11 @@ class ReviewCenterQueueTests(unittest.TestCase):
             "_review_center_mark_suggestion_button", "_review_center_use_folder_source_button",
             "_review_center_confirm_button", "_review_center_reject_button",
             "_review_center_open_button", "_review_center_preview",
+            "_review_center_versions_button",
+            "_review_center_document_selected_button", "_review_center_item_lod_button",
+            "_review_center_assign_serial_button", "_review_center_relink_button",
+            "_review_center_duplicate_button", "_review_center_conflict_button",
+            "_review_center_reconsider_button",
             "_review_center_previous_button", "_review_center_next_button",
             "_review_center_queue_status",
         ):
@@ -2065,8 +2216,17 @@ class ReviewCenterQueueTests(unittest.TestCase):
                      "suggested_source_kind": "replacement"},
                 ],
             }
+            self.connection = Mock()
 
-        def query_page(self, *, review_missing, query, limit, offset, **_kwargs):
+        def query_page(
+            self, *, review_missing, query, limit, offset,
+            missing_serial_only=False, **_kwargs,
+        ):
+            if missing_serial_only or review_missing in (
+                ("local_image",), ("no_available_version",),
+                ("alternate_available_version",), ("lod_review",),
+            ):
+                return [], 0
             source = "unconfirmed" if review_missing == ("confirmation",) else "documentation"
             self.calls.append((source, query, limit, offset))
             rows = self.rows[source]
@@ -2081,6 +2241,10 @@ class ReviewCenterQueueTests(unittest.TestCase):
         def query_image_content_suggestions(self, *, status, query, offset, limit):
             return {"rows": [], "count": 0}
 
+        def duplicate_target_page(self, *, query, limit, offset):
+            self.calls.append(("duplicate_targets", query, limit, offset))
+            return [], 0
+
     def setUp(self):
         self.window = TextureDatabaseApp.__new__(TextureDatabaseApp)
         self.window._folder_classification_rules = [{"name": "Dump"}]
@@ -2088,9 +2252,13 @@ class ReviewCenterQueueTests(unittest.TestCase):
     def test_all_review_types_are_source_ordered_and_page_bounded(self):
         catalog = self.Catalog()
 
-        rows, total = self.window._review_center_page(
-            catalog, "all", "needle", limit=3, offset=1,
-        )
+        with patch(
+            "conflict_review.ConflictReviewStore.candidates_page",
+            return_value=([], 0),
+        ):
+            rows, total = self.window._review_center_page(
+                catalog, "all", "needle", limit=3, offset=1,
+            )
 
         self.assertEqual(total, 5)
         self.assertEqual(
@@ -2670,7 +2838,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             self.assertTrue(any("Review-only candidate" in text for text in status_texts))
             reader_factory.assert_called()
             self.assertEqual(len(opened_readers), 2)
-            group_page.assert_called_once_with(limit=50, offset=0)
+            group_page.assert_called_once_with(query="", limit=50, offset=0)
             member_page.assert_called_once_with(
                 "representative-texture", limit=50, offset=0,
             )
@@ -2703,7 +2871,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
                 self.connection.close()
                 reader_closed.set()
 
-            def duplicate_target_page(self, *, limit, offset):
+            def duplicate_target_page(self, *, query="", limit, offset):
                 query_started.set()
                 self.connection.execute(
                     "WITH RECURSIVE n(value) AS (VALUES(1) UNION ALL "
@@ -5392,7 +5560,10 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.window._encyclopedia_hierarchy_select()
         self._pump_until(lambda: self.window._encyclopedia_hierarchy_preview_image is not None)
         self.assertEqual(self.window._encyclopedia_hierarchy_preview_id, "local-example")
-        self.assertIn("nested collection", self.window._encyclopedia_hierarchy_preview_note.get())
+        self.assertIn(
+            "Representative local example; not an identity decision",
+            self.window._encyclopedia_hierarchy_preview_note.get(),
+        )
         tree.focus(category_item)
         self.window._encyclopedia_hierarchy_open(SimpleNamespace(widget=tree))
         entity_item = next(iid for iid in tree.get_children(category_item)

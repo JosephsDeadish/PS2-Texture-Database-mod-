@@ -163,6 +163,16 @@ class TextureCoverageTests(unittest.TestCase):
         self.assertEqual(
             self.catalog.duplicate_target_page(release_id=first_group["game_id"])[1], 2,
         )
+        filtered, filtered_total = self.catalog.duplicate_target_page(
+            query="second-target",
+        )
+        self.assertEqual(filtered_total, 1)
+        self.assertEqual(filtered[0]["pcsx2_identifier"], third["pcsx2_identifier"])
+        description_match, description_total = self.catalog.duplicate_target_page(
+            query="Other notes",
+        )
+        self.assertEqual(description_total, 1)
+        self.assertEqual(description_match[0]["record_count"], 2)
         self.assertEqual(self.catalog.duplicate_target_page(release_id="missing")[1], 0)
         self.assertEqual(self.catalog.connection.execute(
             "SELECT COUNT(*) FROM textures"

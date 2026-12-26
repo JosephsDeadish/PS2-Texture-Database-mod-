@@ -201,38 +201,49 @@ documentation review. Ten focused correction tests passed; other review types
 and universal bulk rejection/undo remain incomplete.
 
 Following `a884ac3`, the Review Center has separate, searchable SQLite-paged
-queues for missing game serials and unavailable preferred local images, in
-addition to its existing indexed queues. Selected queue records can open
-multi-texture quick documentation, local-version review, and LOD comparison
-directly. Rejected image-content suggestions have a separate searchable queue:
-they remain visible but cannot be directly confirmed from historical evidence,
-which may describe an image that has since changed. Bulk image decisions verify
-the persisted status and displayed evidence for every selected suggestion in
-one transaction; changed stored evidence rejects the entire batch, although
-these checks do not verify current image fingerprints. Local-version
-classifications made from the Review Center now join its catalog undo/redo
-history, while file verification and specialized review remain unchanged.
+queues for missing game serials, unavailable preferred images, textures with
+no available local versions, alternate available versions, fingerprinted
+textures ready for LOD review, and duplicate replacement targets. Selected
+rows route serial assignment and file relinking to the exact release/texture;
+searchable file-version conflict groups and other contextual actions open
+local-version, LOD, duplicate-target, and filename-filtered conflict review.
+Missing preferred images now explain whether
+there are no available saved versions or an available alternative. These queues
+preserve the specialized decisions and identity safeguards of their existing
+workspaces.
 
-Focused Linux/Xvfb coverage passed 93 Review Center, local-version, semantic,
-and image-classification tests, including rejected-suggestion visibility,
-stale-batch rollback, documentation routing, and version undo/redo. Missing
-images here refer to the preferred local path, not necessarily every saved
-version. Full Review Center consolidation is **not complete**: serial assignment
-and file relinking still use their specialized workflows; duplicate-target, LOD,
-local-version and conflict candidates are not all unified queue sources;
-safe reconsideration of rejected image suggestions, correction exceptions,
-and broader bulk decisions remain open. Live Monitoring,
-community import/merge interoperability, and application-wide UX milestones
-remain open. Native Windows/DPI and real-catalog acceptance have not been
-performed for these changes.
+Image-content suggestions record a signature over the release, file version,
+image role, source-file hash, and recognition fingerprints. Confirmation
+revalidates that signature against a currently available local file and refuses
+stale or unavailable evidence. Reconsideration explicitly regenerates current
+fingerprints and suggestions; prior rejection exceptions remain tied to the
+rejected signature, rather than suppressing changed evidence. The recompute
+operation participates in catalog undo/redo. Review selection/detail handling
+also preserves unsaved-detail cancellation, safely switches Encyclopedia
+panes, and reports current hierarchy preview evidence.
 
-Additional Linux/Xvfb validation ran 108 SQLite GUI integration tests with
-six errors and one failure: two tests could not create PNGs in missing parent
-directories, four hit an empty encyclopedia paned-window insertion, and one
-expected older hierarchy-preview text. A separate 61-test version/identity/
-missing-serial run had one missing-serial selection failure. Representative
-tests for each failure type also failed on the unmodified `a884ac3` baseline;
-they remain unresolved and are not acceptance evidence.
+Focused Linux/Xvfb validation passed 85 Review Center, local-version, conflict,
+semantic, image-classification, hierarchy, gallery, and serial-assignment
+regressions. These include stale-fingerprint rollback, changed-image
+reconsideration, searchable conflict paging, duplicate-target search, distinct
+missing-version queues, selected-record serial/relink routing, and the reported
+GUI setup/assertion failures. A full Linux/Xvfb suite attempt aborted after
+67 tests with a Tcl cross-thread async-handler error, so these are focused
+synthetic results, not a full-suite result. Full Review Center consolidation is
+**not complete**: conflict candidates now have a searchable, paginated
+Review Center source, while their hash-guarded decisions remain in the
+specialized workspace. Universal bulk decisions, persistent correction
+exceptions, and queue-level decisions for every specialized review type remain
+open. Live Monitoring, community import/merge interoperability, and broader
+application-wide UX remain open. Native Windows/DPI and real-catalog acceptance
+have not been performed for these changes.
+
+Earlier Linux/Xvfb runs reported PNG fixture parent-directory errors, empty
+Encyclopedia paned-window insertions, an outdated hierarchy-preview assertion,
+and a missing-serial selection failure. The test-image helper, pane insertion,
+preview assertion, and release-specific serial routing have since been fixed;
+the focused regressions above pass. The earlier run is not a full-suite or
+Windows acceptance result.
 
 Live Monitoring shows a local preview and per-event source, release, catalog
 target, saved-version and entity-link evidence. It directly opens the matched

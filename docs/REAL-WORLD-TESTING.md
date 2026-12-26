@@ -94,34 +94,42 @@ selected rows can now open local-version review, with a direct missing-file
 review shortcut. This is not yet unified bulk review for all suggestion types,
 and real-catalog and native Windows verification remain open.
 
-After `a884ac3`, separate Review Center filters page missing game serials and
-unavailable preferred local images, and selected queue textures can open quick
-documentation, version review, or LOD comparison. A rejected image suggestion
-is visible in its own queue but cannot be directly confirmed from historical
-evidence. Bulk image decisions recheck every selected suggestion's stored status
-and evidence transactionally, not the current image fingerprint. Version
-classification through the Review Center records an undoable catalog change.
-Ninety-three focused Linux/Xvfb Review Center, version, semantic, and
-image-classification tests passed, including rendered queue actions and
-rejection/undo, stored-evidence stale-batch rollback, and version undo/redo.
+After `a884ac3`, Review Center filters provide separate SQLite-paged queues for
+missing game serials, missing preferred images, no available local versions,
+available alternatives, LOD-review-ready textures, duplicate replacement
+targets, and image suggestions. The all-sources queue excludes the broad image
+filter and documentation gaps no longer include missing files, preventing the
+overlapping missing-image sources from listing the same file more than once.
+Selected records route serial assignment and file relinking to the exact
+release/texture and open version, LOD, duplicate-target, or filename-filtered
+conflict review in their specialized workspaces. File-version conflicts are
+also available as a searchable, SQLite-paged queue; hash-guarded conflict
+decisions remain in the specialized workspace.
 
-This is not completion of the consolidation milestone. Serial assignment and
-relinking remain specialized workflows, missing-image filtering describes the
-preferred path rather than all local versions, and duplicate-target, LOD,
-version, and conflict candidates are not all unified queue sources. Persistent
-correction exceptions, safe reconsideration of rejected image suggestions,
-and other bulk decisions remain open, as do the
-monitoring, community-interoperability, and application-wide UX milestones.
-Native Windows/DPI and real-catalog acceptance were not performed.
+Image suggestions now persist release/file-version/role/source-hash/fingerprint
+evidence signatures. Confirmation verifies the signature against current
+available local image bytes. Reconsideration explicitly regenerates evidence
+and keeps rejection exceptions scoped to the old fingerprint; the operation
+is undoable. Current legacy texture-path fingerprints without a file-version
+association remain confirmable when their source bytes still match. Queue
+reload disables selected-record actions until a current row is selected.
 
-Additional Linux/Xvfb runs reported **108 GUI integration tests: 6 errors,
-1 failure**, and **61 version/identity/missing-serial tests: 1 failure**.
-The errors comprise two missing test-image parent directories and four empty
-encyclopedia pane insertion errors; the GUI assertion expects older hierarchy
-preview text, and the other assertion concerns missing-serial selection.
-Representative tests for all four failure types also failed on an unmodified
-`a884ac3` snapshot. These baseline failures remain unresolved; the runs are
-not full-suite or Windows acceptance.
+Focused Linux/Xvfb Review Center, local-version, semantic, image-classification,
+hierarchy, gallery, and serial-routing regressions pass after fixes for the
+reported queue overlap, legacy fingerprint, and stale-action findings.
+Implementation remains partial: universal bulk
+confirmation/correction/rejection, persistent correction exceptions, and
+transactional decisions across every specialized review type remain open.
+Monitoring, community interoperability, and broader application-wide UX
+milestones remain open. Native Windows/DPI and real-catalog acceptance were not
+performed.
+
+Earlier Linux/Xvfb runs reported test-image parent-directory errors, empty
+Encyclopedia pane insertion errors, an outdated hierarchy-preview assertion,
+and a missing-serial selection failure. The fixture setup, pane insertion,
+assertion, and release-specific serial routing have since been corrected, and
+their focused regressions pass. The earlier runs are not full-suite or Windows
+acceptance.
 
 Live Monitoring presents per-event local preview, source/release context,
 unambiguous catalog record, saved file-version classification and entity links,
@@ -331,7 +339,7 @@ user-authored documentation.
 | 9. Documentation accuracy | Separate undocumented, suggested, partial, and confirmed states; do not count generated names/folder descriptions as documentation; distinguish targets, versions, backups, missing files, and conflicts. | **In progress.** New generated text is marked as a suggestion and excluded from documented counts. The new existing-catalog repair center finds legacy generated descriptions only by exact folder/filename match; users explicitly mark them as suggestions without changing their text. Source corrections are reviewed separately, stale-checked, applied transactionally, and undoable; they update only the active local version. Richer partial/confirmed states and consistent status labels in every workspace remain open. |
 | 10. Cover artwork | Match serial+CRC and serial-only covers; discover redirected/custom PCSX2 roots; provide assignment, refresh/counts/errors, and explicit optional GameTDB/xlenore downloads. | **Partial.** Offline discovery and user-initiated downloads are tested; serial/CRC variants and redirected Documents/OneDrive path candidates have synthetic coverage. The guided setup now supports persistent multiple profiles, effective configuration paths, custom configuration discovery, manual cover/texture paths, and missing/external-path diagnostics. Discovery remains read-only. Game overview permits validated local cover assignment to the selected release's serial/CRC filename, refusing overwrite and keeping images outside SQLite. Actual Windows PCSX2 roots, guided first scans, refresh/counts/errors, and real artwork remain unverified. |
 | 11. Scanning and performance | Keep progress/cancel accessible in every workspace; expose meaningful stages and counts; preserve staged/committed safety and responsiveness on 217,000+ files. | **Partial.** Skip summaries distinguish filter exclusions, unreadable/invalid files, duplicates, and database integration skips. A late cancel no longer makes a subsequent integration error claim rollback; regression coverage exercises this path. Scan and fingerprint jobs remain visible globally; monitoring-file recognition and file organization now report progress and expose cancellation through the shared activity strip. Other background tasks, a real 217,000-file Windows run, and measured responsiveness remain open. |
-| 12. Review workflows | Consolidate serial/source/documentation/semantic/LOD/conflict/missing-file work into a paginated, previewable queue with bulk decisions and undo/redo. | **Partial.** Review Center includes paginated SQL-backed image-content suggestions with confidence/evidence, search, local preview, explicit confirm/reject, persistent state, and undo/redo. Suggestion generation can be started from the queue and canceled between images; the separate opt-in scan flow is scoped to local file versions under the selected scan root. Folder suggestions retain their searchable page stream and bulk decisions; LOD and duplicate-target workflows remain review-driven. Not every source has generalized bulk confirmation/rejection yet. Real-catalog use and large-catalog latency remain unverified. |
+| 12. Review workflows | Consolidate serial/source/documentation/semantic/LOD/conflict/missing-file work into a paginated, previewable queue with bulk decisions and undo/redo. | **Partial.** Searchable SQLite pages now include serial gaps, missing preferred images with distinct no-version/alternate-version queues, LOD-review-ready textures, duplicate-target groups, file-version conflict candidates, image-content suggestions and existing documentation/classification sources. Selected records route directly to serial assignment, file relinking, local-version review, LOD review, duplicate-target review and filename-filtered conflict review. Image confirmations revalidate current local-file fingerprints; explicit reconsideration refreshes evidence and preserves fingerprint-specific rejection history. Missing-file sources are disjoint in the all-sources view and stale actions are disabled while pages reload. Hash-guarded conflict decisions remain in the specialized workspace. Universal bulk confirmation/correction/rejection and undo/redo across all specialized review types remain open. Real-catalog use, native Windows acceptance and large-catalog latency remain unverified. |
 | 13. Existing tools | Make reverse search, monitoring, inspector, atlas, and file organization understandable, copyable, previewable, and safe. | **Partial.** Reverse search explains missing indexed candidates and connects cancellable, scoped fingerprint generation to an automatic refreshed search; this path passes an end-to-end synthetic GUI regression. The texture inspector now separates local source/version and image evidence from collapsible documentation and copyable advanced identifiers, with in-context documentation edit/refresh and LOD review actions. Monitoring recognition and organization progress join the shared activity strip. Full secondary-workspace layout/context/empty-state acceptance, native themes, guided organization previews, and diagnostic copying remain open. |
 | 14. Database and sharing | Keep SQLite authoritative; explain backup/report/legacy export/portable contributions; preserve versions and metadata without switching active DB or leaking private paths/images. | **Partial.** SQLite catalog and metadata-only portable manifest contract are documented and tested. Real large-catalog legacy export/import memory, format fidelity, active-database behavior, and complete interoperability acceptance remain open. |
 | 15. Integrated validation | Exercise realistic populated multi-game/release catalogs, nested/duplicate/backup files, LODs, missing images, long names, and serial+CRC covers; capture native Windows layouts/themes/DPI. | **Open.** Existing synthetic GUI/database tests and screenshots cover subsets. They do not replace the reported real-catalog workflows. Native Windows DPI at 100%, 125%, and 150% remains unverified. |
@@ -508,6 +516,17 @@ complete acceptance for the broader requirements above.
 - With temporary Tk/Pillow and Linux/Xvfb, `python -m unittest -v test_semantic_folder_review test_game_identity` — **49 tests passed**, including nested material/role suggestions and ambiguous-material handling.
 - `python -m unittest -v test_image_fingerprints` — **21 tests passed**, including uniform-alpha exclusion and current local-version role handling.
 - A Linux/Xvfb `python -m unittest -q` run reported **679 tests passed** during the integrated work; concurrent edits mean that result is not proof of the exact final snapshot. Available local versions lacking a recorded file hash must be rescanned before classification confirmation.
+- Linux/Xvfb, Python 3.12.3, Tk 8.6, Pillow 13.0.0:
+  `LD_LIBRARY_PATH="/tmp/ps2tdb-tk/usr/lib" PYTHONPATH="/tmp/ps2tdb-tk/usr/lib/python3.12:/tmp/ps2tdb-tk/usr/lib/python3.12/lib-dynload:/tmp/ps2tdb-test-deps:$PWD" xvfb-run -a python3 -m unittest test_conflict_review test_image_classification_catalog.ImageClassificationCatalogTests test_review_center_corrections.ReviewCenterCorrectionTests test_texture_coverage.TextureCoverageTests.test_duplicate_target_candidates_are_release_scoped_and_paged test_database.SQLiteCatalogTests.test_missing_preferred_image_queues_distinguish_version_availability test_app.ReviewCenterQueueTests test_app.SQLiteWorkingGuiIntegrationTests.test_encyclopedia_hierarchy_local_example_tracks_selection test_app.SQLiteWorkingGuiIntegrationTests.test_encyclopedia_hierarchy_expands_without_losing_search_context test_app.SQLiteWorkingGuiIntegrationTests.test_gallery_switch_is_sqlite_paged_and_selection_survives_view_changes test_app.SQLiteWorkingGuiIntegrationTests.test_gallery_handles_missing_corrupt_and_unsupported_local_images test_app.SQLiteWorkingGuiIntegrationTests.test_game_rename_and_serial_assignment_use_sqlite_transactions test_catalog_identity.CatalogIdentityTests.test_bulk_serial_assignment_prompt_and_confirmation -v`
+  — **85 tests passed**. Covers current and legacy fingerprint validation,
+  stale-evidence reconsideration, disjoint missing-image queues, stale-action
+  disabling, searchable conflict and duplicate-target paging, conflict decision
+  filtering, selected-record actions, queue corrections/undo, and the reported
+  GUI setup/assertion failures.
+- A full Linux/Xvfb `python3 -m unittest -v` attempt on this snapshot aborted
+  after 67 tests with exit code 134 (`Tcl_AsyncDelete: async handler deleted
+  by the wrong thread`). It is not a full-suite result; the focused runs above
+  passed independently.
 - After further scan-undo and migration safeguards, **204 focused database tests and 17 GUI tests passed**; the full suite was not rerun afterward. Pre-upgrade scan undo actions conservatively reject undo when confirmed local-version reviews exist.
 - `xvfb-run -a python -m unittest` — **653 tests passed** on the current checkout under Linux/Xvfb; no Tk teardown crash recurred. Two earlier `test_app` failures were stale test assumptions: one fixture's inherited `original` tag made its record documented, and one expected-navigation set omitted the existing Encyclopedia destination. The fixture and expectation were corrected without weakening production behavior. The historical Tk teardown crash was not reproduced, so its original cause is not established.
 - With temporary Tk/Pillow and Linux/Xvfb, **15 focused path, toolbar, dialog-bound, and Review Center fixture tests passed**, followed by **17 hierarchy query/rendering and Review Center queue tests**. The full-suite attempt exposed an outdated fake catalog missing the image-content suggestion query; its fixture was corrected. The run did not complete: it stalled during monitoring-workspace teardown while repeatedly reporting Tk `main thread is not in main loop` destructor exceptions, so no full-suite result is claimed.

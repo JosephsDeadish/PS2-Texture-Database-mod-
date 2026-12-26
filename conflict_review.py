@@ -268,7 +268,7 @@ class ConflictReviewStore:
             self.connection.commit()
 
     @staticmethod
-    def _group_ctes(scope: str = "") -> str:
+    def _group_ctes(scope: str = "", *, include_decisions: bool = True) -> str:
         return f"""
             WITH grouped AS (
                 SELECT
@@ -278,6 +278,7 @@ class ConflictReviewStore:
                     g.executable_crc,
                     g.region,
                     g.revision,
+                    MIN(t.id) AS representative_id,
                     MIN(t.pcsx2_identifier COLLATE NOCASE) AS target,
                     MIN(t.pcsx2_filename) AS target_filename,
                     conflict_review_filename_key(
@@ -328,14 +329,14 @@ class ConflictReviewStore:
             ),
             reviewed AS (
                 SELECT identified.*,
-                       d.decision AS saved_decision,
-                       d.decision_key
+                       {("d.decision AS saved_decision,d.decision_key" if include_decisions else
+                         "NULL AS saved_decision,NULL AS decision_key")}
                 FROM identified
-                LEFT JOIN {_DECISION_TABLE} d
+                {f"""LEFT JOIN {_DECISION_TABLE} d
                   ON d.target_key=conflict_review_target_key(
                       identified.game_id,identified.target,identified.filename_key
                   )
-                 AND d.signature=identified.signature
+                 AND d.signature=identified.signature""" if include_decisions else ""}
             )
         """
 
@@ -435,9 +436,10 @@ class ConflictReviewStore:
                     OR game_serial LIKE ? ESCAPE '\\' COLLATE NOCASE
                     OR region LIKE ? ESCAPE '\\' COLLATE NOCASE
                     OR revision LIKE ? ESCAPE '\\' COLLATE NOCASE
-                    OR target LIKE ? ESCAPE '\\' COLLATE NOCASE)"""
+                    OR target LIKE ? ESCAPE '\\' COLLATE NOCASE
+                    OR target_filename LIKE ? ESCAPE '\\' COLLATE NOCASE)"""
             )
-            parameters.extend([f"%{escaped}%"] * 5)
+            parameters.extend([f"%{escaped}%"] * 6)
         if evidence != "All evidence":
             clauses.append("evidence=?")
             parameters.append(evidence)
@@ -446,6 +448,47 @@ class ConflictReviewStore:
         elif review_state == "Reviewed":
             clauses.append("saved_decision IS NOT NULL")
         return (" WHERE " + " AND ".join(clauses) if clauses else ""), parameters
+
+    @staticmethod
+    def candidates_page(
+        connection: sqlite3.Connection, *, search: str = "",
+        limit: int = DEFAULT_PAGE_SIZE, offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Read a bounded page of undecided conflict groups without changing catalog state."""
+        if not 1 <= limit <= MAX_PAGE_SIZE or offset < 0:
+            raise ValueError("Conflict pages must have a valid limit and non-negative offset.")
+        proxy = object.__new__(ConflictReviewStore)
+        proxy.connection = connection
+        proxy._register_sql_functions(connection)
+        has_decisions = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (_DECISION_TABLE,),
+        ).fetchone() is not None
+        where, parameters = ConflictReviewStore._filters(
+            search=search, evidence="All evidence", review_state="Needs review",
+        )
+        ctes = ConflictReviewStore._group_ctes(
+            include_decisions=has_decisions,
+        )
+        total = int(connection.execute(
+            ctes + " SELECT COUNT(*) FROM reviewed" + where, parameters,
+        ).fetchone()[0])
+        rows = [
+            dict(row) for row in connection.execute(
+                ctes + """ SELECT * FROM reviewed""" + where + """
+                ORDER BY game COLLATE NOCASE,game_serial COLLATE NOCASE,game_id,
+                         target COLLATE NOCASE,filename_key
+                LIMIT ? OFFSET ?""",
+                [*parameters, limit, offset],
+            )
+        ]
+        for row in rows:
+            row["target_key"] = _target_key(
+                row["game_id"], row["target"], row["filename_key"],
+            )
+            row["decision_label"] = DECISION_LABELS.get(row.get("saved_decision"), "")
+            row["can_decide"] = bool(row["signature"])
+        return rows, total
 
     def page(
         self,
@@ -1498,6 +1541,7 @@ class ConflictReviewWindow:
         on_change: Callable[[str, str | None], Any] | None = None,
         page_size: int = DEFAULT_PAGE_SIZE,
         background_tasks: list[dict[str, Any]] | None = None,
+        search_text: str = "",
     ):
         self.parent = parent
         self.catalog = catalog
@@ -1525,7 +1569,7 @@ class ConflictReviewWindow:
         self._version_has_more = False
         self._comparisons: list[TextureComparisonWindow] = []
         self._preference_window: ConflictPreferenceWindow | None = None
-        self.search = tk.StringVar()
+        self.search = tk.StringVar(value=search_text)
         self.release = tk.StringVar()
         self.evidence = tk.StringVar(value="All evidence")
         self.review_state = tk.StringVar(value="Needs review")

@@ -1,7 +1,7 @@
 import io
 import json
+import tempfile
 import unittest
-import uuid
 from pathlib import Path
 from unittest.mock import patch
 
@@ -13,7 +13,9 @@ from image_fingerprints import fingerprint_bytes
 
 class ImageClassificationCatalogTests(unittest.TestCase):
     def setUp(self):
-        self.path = Path.cwd() / f".image-content-catalog-{uuid.uuid4().hex}.sqlite"
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.path = Path(self.temporary.name) / "catalog.sqlite"
         self.catalog = SQLiteCatalog(self.path)
         self.addCleanup(self.cleanup_catalog)
         image = Image.new("RGBA", (64, 64))
@@ -23,7 +25,8 @@ class ImageClassificationCatalogTests(unittest.TestCase):
         ])
         data = io.BytesIO()
         image.save(data, format="PNG")
-        self.fingerprint = fingerprint_bytes(data.getvalue())
+        self.image_bytes = data.getvalue()
+        self.fingerprint = fingerprint_bytes(self.image_bytes)
         self.add_texture("target")
 
     def cleanup_catalog(self):
@@ -33,10 +36,12 @@ class ImageClassificationCatalogTests(unittest.TestCase):
 
     def add_texture(self, identifier, **overrides):
         fingerprint = self.fingerprint
+        image_path = Path(self.temporary.name) / f"{identifier}.png"
+        image_path.write_bytes(self.image_bytes)
         record = {
             "id": identifier, "game": "Example", "game_serial": "SLUS-12345",
             "region": "NTSC-U", "revision": "1.0", "executable_crc": "AB12CD34",
-            "path": f"C:\\private\\originals\\{identifier}.png",
+            "path": str(image_path),
             "file_name": f"{identifier}.png", "pcsx2_identifier": identifier,
             "pcsx2_identifier_explicit": True,
             "description": "Keep manual description", "tags": ["manual"],
@@ -49,6 +54,10 @@ class ImageClassificationCatalogTests(unittest.TestCase):
         }
         record.update(overrides)
         self.catalog.import_records([record])
+        if "fingerprints" not in overrides:
+            self.catalog.generate_missing_fingerprints(
+                texture_ids=(identifier,), force=True,
+            )
         return self.catalog.connection.execute(
             "SELECT game_id FROM textures WHERE id=?", (identifier,)
         ).fetchone()["game_id"]
@@ -89,6 +98,65 @@ class ImageClassificationCatalogTests(unittest.TestCase):
         self.assertEqual(next(item for item in regenerated
                               if item["category_id"] == category)["status"], "rejected")
         self.assertEqual(self.category_rows(), [])
+
+    def test_reconsideration_uses_new_fingerprints_and_keeps_rejection_history(self):
+        suggestion = self.catalog.suggest_texture_image_content("target")[0]
+        category = suggestion["category_id"]
+        rejected_signature = suggestion["fingerprint_signature"]
+        self.catalog.review_image_content_suggestion(
+            "target", category, status="rejected",
+        )
+        image_path = Path(self.catalog.get_texture("target")["path"])
+        Image.new("RGBA", (64, 64), (0, 80, 20, 255)).save(image_path)
+        fresh_suggestion = {
+            "category_id": category, "confidence": 0.6,
+            "evidence": ["Fresh current image evidence."], "status": "suggested",
+        }
+        with patch(
+            "image_fingerprints.suggest_image_content",
+            return_value=[fresh_suggestion],
+        ):
+            refreshed = self.catalog.reconsider_rejected_image_suggestions("target")
+
+        current = next(item for item in refreshed if item["category_id"] == category)
+        self.assertEqual(current["status"], "suggested")
+        self.assertNotEqual(current["fingerprint_signature"], rejected_signature)
+        self.assertIn(
+            rejected_signature, current["rejected_fingerprint_signatures"],
+        )
+        self.assertTrue(self.catalog.image_content_suggestion_evidence_is_current(
+            "target", category,
+        ))
+        self.assertTrue(self.catalog.review_image_content_suggestion(
+            "target", category, status="confirmed",
+        ))
+
+    def test_confirmation_rejects_fingerprints_stale_since_suggestion(self):
+        suggestion = self.catalog.suggest_texture_image_content("target")[0]
+        image_path = Path(self.catalog.get_texture("target")["path"])
+        Image.new("RGBA", (64, 64), (1, 2, 3, 255)).save(image_path)
+        with self.assertRaisesRegex(ValueError, "Current image evidence changed"):
+            self.catalog.review_image_content_suggestion(
+                "target", suggestion["category_id"], status="confirmed",
+            )
+
+    def test_confirmation_accepts_current_legacy_texture_path_fingerprint(self):
+        with self.catalog.transaction() as connection:
+            connection.execute(
+                "UPDATE image_fingerprints SET file_version_id=NULL WHERE texture_id='target'"
+            )
+        suggestion = self.catalog.suggest_texture_image_content("target")[0]
+        self.assertIsNone(
+            self.catalog._image_content_fingerprint(
+                "target", require_available=True,
+            )["file_version_id"]
+        )
+        self.assertTrue(self.catalog.image_content_suggestion_evidence_is_current(
+            "target", suggestion["category_id"],
+        ))
+        self.assertTrue(self.catalog.review_image_content_suggestion(
+            "target", suggestion["category_id"], status="confirmed",
+        ))
 
     def test_explicit_confirmation_and_catalog_undo_redo(self):
         category = self.catalog.suggest_texture_image_content("target")[0]["category_id"]
@@ -265,6 +333,10 @@ class ImageClassificationCatalogTests(unittest.TestCase):
             "status": "suggested", "role": "Diffuse", "usage_context": "Forest",
             "entity_name": "Oak", "entity_type": "Object", "detail_source": "folder",
         }
+        fingerprint = self.catalog._image_content_fingerprint("target")
+        suggestion["fingerprint_signature"] = (
+            self.catalog._image_content_fingerprint_signature(fingerprint)
+        )
         with patch("image_fingerprints.suggest_image_content", return_value=[suggestion]):
             rows = self.catalog.suggest_texture_image_content("target")
         self.assertEqual(rows, [suggestion])

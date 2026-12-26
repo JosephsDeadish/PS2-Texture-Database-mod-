@@ -107,6 +107,40 @@ class ConflictReviewTests(unittest.TestCase):
         self.assertEqual(max(page_sizes), 37)
         self.assertEqual(page_sizes[-1], 1200 % 37)
 
+    def test_review_center_conflict_candidates_search_page_and_skip_decisions(self):
+        self.add_game("release-main", "Bulk")
+        first_id = self.add_target(
+            "release-main", "target-one", "first.png",
+            hashes=("auto", "auto"), target_id="texture-one",
+        )
+        self.add_target(
+            "release-main", "target-two", "second.png",
+            hashes=("auto", "auto"), target_id="texture-two",
+        )
+        self.catalog.connection.commit()
+
+        matches, count = ConflictReviewStore.candidates_page(
+            self.catalog.connection, search="first.png", limit=1, offset=0,
+        )
+        self.assertEqual(count, 1)
+        self.assertEqual(matches[0]["representative_id"], first_id)
+        self.assertEqual(matches[0]["version_count"], 2)
+
+        group = next(
+            row for row in self.store.page(review_state="Needs review")["rows"]
+            if row["target"] == "target-one"
+        )
+        self.store.save_decision(
+            game_id=group["game_id"], target=group["target"],
+            filename_key=group["filename_key"], expected_signature=group["signature"],
+            decision="same-image",
+        )
+        remaining, remaining_count = ConflictReviewStore.candidates_page(
+            self.catalog.connection, limit=10, offset=0,
+        )
+        self.assertEqual(remaining_count, 1)
+        self.assertEqual([row["representative_id"] for row in remaining], ["texture-two"])
+
     def test_target_identity_includes_release_identifier_and_normalized_filename(self):
         self.add_game("release-upper", "Same game")
         self.add_game("release-lower", "same Game")

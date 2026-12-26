@@ -130,7 +130,9 @@ class ReviewCenterCorrectionTests(unittest.TestCase):
             "_review_center_mark_suggestion_button",
             "_review_center_use_folder_source_button", "_review_center_open_button",
             "_review_center_versions_button", "_review_center_document_selected_button",
-            "_review_center_item_lod_button",
+            "_review_center_item_lod_button", "_review_center_assign_serial_button",
+            "_review_center_relink_button", "_review_center_duplicate_button",
+            "_review_center_conflict_button", "_review_center_reconsider_button",
             "_review_center_detail", "_review_center_preview",
             "_set_preview_canvas_text", "_cancel_thumbnail_requests",
         ):

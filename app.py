@@ -2112,7 +2112,7 @@ class TextureDatabaseApp:
             workspace.on_catalog_changed()
         workspaces.clear()
 
-    def _open_conflict_review_workspace(self) -> None:
+    def _open_conflict_review_workspace(self, search: str = "") -> None:
         database = self._active_sqlite_catalog()
         if database is None:
             messagebox.showinfo(
@@ -2121,10 +2121,13 @@ class TextureDatabaseApp:
             return
         if not self._confirm_detail_draft():
             return
-        workspace = ConflictReviewWindow(
-            self.root, database, on_change=self._push_sqlite_catalog_capture,
-            background_tasks=self._sqlite_background_tasks,
-        )
+        options = {
+            "on_change": self._push_sqlite_catalog_capture,
+            "background_tasks": self._sqlite_background_tasks,
+        }
+        if search:
+            options["search_text"] = search
+        workspace = ConflictReviewWindow(self.root, database, **options)
         workspaces = self._conflict_review_workspaces
         workspaces.add(workspace)
 
@@ -3778,20 +3781,21 @@ class TextureDatabaseApp:
         self.on_select()
 
     def _encyclopedia_toggle_gallery(self) -> None:
+        pane = self._encyclopedia_collection_pane
         self._gallery_entity_view = not self._gallery_entity_view
         if self._gallery_entity_view:
-            self._encyclopedia_collection_pane.forget(
-                self._encyclopedia_collection_table_frame
-            )
-            self._encyclopedia_collection_pane.insert(
-                0, self._encyclopedia_gallery_frame, weight=2
-            )
+            pane.forget(self._encyclopedia_collection_table_frame)
+            if pane.panes():
+                pane.insert(0, self._encyclopedia_gallery_frame, weight=2)
+            else:
+                pane.add(self._encyclopedia_gallery_frame, weight=2)
             self._encyclopedia_collection_view_button.configure(text="Table view")
         else:
-            self._encyclopedia_collection_pane.forget(self._encyclopedia_gallery_frame)
-            self._encyclopedia_collection_pane.insert(
-                0, self._encyclopedia_collection_table_frame, weight=2
-            )
+            pane.forget(self._encyclopedia_gallery_frame)
+            if pane.panes():
+                pane.insert(0, self._encyclopedia_collection_table_frame, weight=2)
+            else:
+                pane.add(self._encyclopedia_collection_table_frame, weight=2)
             self._encyclopedia_collection_view_button.configure(text="Gallery view")
         self._encyclopedia_load_collection(reset=True)
 
@@ -5814,7 +5818,9 @@ class TextureDatabaseApp:
                 "Unconfirmed classifications", "Catalog corrections",
                 "Folder category suggestions", "Image-content suggestions",
                 "Rejected image suggestions", "Missing game serials",
-                "Missing local images",
+                "Missing local images", "No available local versions",
+                "Alternate local versions", "LOD review ready",
+                "Duplicate replacement targets", "File-version conflicts",
             ),
             state="readonly", width=18,
         )
@@ -5964,6 +5970,36 @@ class TextureDatabaseApp:
             state="disabled",
         )
         self._review_center_item_lod_button.pack(side="left", padx=(4, 0))
+        self._review_center_assign_serial_button = ttk.Button(
+            queue_item_actions, text="Assign serial…",
+            command=self._review_center_assign_serial,
+            state="disabled",
+        )
+        self._review_center_assign_serial_button.pack(side="left", padx=(4, 0))
+        self._review_center_relink_button = ttk.Button(
+            queue_item_actions, text="Locate file…",
+            command=self._review_center_relink_file,
+            state="disabled",
+        )
+        self._review_center_relink_button.pack(side="left", padx=(4, 0))
+        self._review_center_duplicate_button = ttk.Button(
+            queue_item_actions, text="Review duplicate target…",
+            command=self._review_center_open_duplicate_target,
+            state="disabled",
+        )
+        self._review_center_duplicate_button.pack(side="left", padx=(4, 0))
+        self._review_center_conflict_button = ttk.Button(
+            queue_item_actions, text="Review file conflicts…",
+            command=self._review_center_open_related_conflicts,
+            state="disabled",
+        )
+        self._review_center_conflict_button.pack(side="left", padx=(4, 0))
+        self._review_center_reconsider_button = ttk.Button(
+            queue_item_actions, text="Recompute rejected evidence…",
+            command=self._review_center_reconsider_rejected,
+            state="disabled",
+        )
+        self._review_center_reconsider_button.pack(side="left", padx=(4, 0))
         self._bind_responsive_toolbar(queue_item_actions, minimum_cell_width=165)
         self._review_center_decision_buttons = ttk.Frame(queue_details)
         self._review_center_decision_buttons.grid(
@@ -6027,6 +6063,14 @@ class TextureDatabaseApp:
         self._review_center_mark_suggestion_button.configure(state="disabled")
         self._review_center_use_folder_source_button.configure(state="disabled")
         self._review_center_open_button.configure(state="disabled")
+        self._review_center_versions_button.configure(state="disabled")
+        self._review_center_document_selected_button.configure(state="disabled")
+        self._review_center_item_lod_button.configure(state="disabled")
+        self._review_center_assign_serial_button.configure(state="disabled")
+        self._review_center_relink_button.configure(state="disabled")
+        self._review_center_duplicate_button.configure(state="disabled")
+        self._review_center_conflict_button.configure(state="disabled")
+        self._review_center_reconsider_button.configure(state="disabled")
 
         queue_footer = ttk.Frame(review_queue)
         queue_footer.pack(side="bottom", fill="x", before=queue_body, pady=(7, 0))
@@ -8111,6 +8155,11 @@ class TextureDatabaseApp:
             "Rejected image suggestions": "image_rejected",
             "Missing game serials": "missing_serial",
             "Missing local images": "missing_image",
+            "No available local versions": "no_local_versions",
+            "Alternate local versions": "alternate_versions",
+            "LOD review ready": "lod_review",
+            "Duplicate replacement targets": "duplicate_targets",
+            "File-version conflicts": "conflicts",
         }.get(label, "all")
 
     def _review_center_fetch_source(
@@ -8134,14 +8183,52 @@ class TextureDatabaseApp:
                 folder_rules=getattr(self, "_folder_classification_rules", ()),
                 limit=limit, offset=offset,
             )
-        if source in ("missing_serial", "missing_image"):
+        if source == "duplicate_targets":
+            groups, count = database.duplicate_target_page(
+                query=query, limit=limit, offset=offset,
+            )
+            return [
+                {
+                    **row, "id": row["representative_id"],
+                    "file_name": row["filename_key"],
+                    "folder": row.get("game", ""),
+                    "description": "",
+                }
+                for row in groups
+            ], count
+        if source == "conflicts":
+            from conflict_review import ConflictReviewStore
+
+            groups, count = ConflictReviewStore.candidates_page(
+                database.connection, search=query, limit=limit, offset=offset,
+            )
+            return [
+                {
+                    **row, "id": row["representative_id"],
+                    "pcsx2_identifier": row["target"],
+                    "file_name": row["target_filename"],
+                    "folder": row.get("game", ""),
+                    "description": "",
+                }
+                for row in groups
+            ], count
+        if source in (
+            "missing_serial", "missing_image", "no_local_versions",
+            "alternate_versions", "lod_review",
+        ):
+            review_missing = {
+                "missing_image": ("local_image",),
+                "no_local_versions": ("no_available_version",),
+                "alternate_versions": ("alternate_available_version",),
+                "lod_review": ("lod_review",),
+            }.get(source, ())
             return database.query_page(
-                query=query, review_missing=("local_image",) if source == "missing_image" else (),
+                query=query, review_missing=review_missing,
                 missing_serial_only=source == "missing_serial",
                 sort_column="game", limit=limit, offset=offset,
             )
         missing = (
-            ("name", "description", "category", "entity", "role", "local_image")
+            ("name", "description", "category", "entity", "role")
             if source == "documentation" else ("confirmation",)
         )
         return database.query_page(
@@ -8159,6 +8246,12 @@ class TextureDatabaseApp:
             ("unconfirmed", "Unconfirmed classification"),
             ("corrections", "Catalog correction"),
             ("image_content", "Image-content suggestion"),
+            ("missing_serial", "Missing game serial"),
+            ("no_local_versions", "No available local versions"),
+            ("alternate_versions", "Alternate local versions"),
+            ("lod_review", "LOD review ready"),
+            ("duplicate_targets", "Duplicate replacement target"),
+            ("conflicts", "File-version conflict"),
         )
         if source != "all":
             rows, total = self._review_center_fetch_source(
@@ -8169,6 +8262,11 @@ class TextureDatabaseApp:
                 "image_rejected": "Rejected image suggestion",
                 "missing_serial": "Missing game serial",
                 "missing_image": "Missing local image",
+                "no_local_versions": "No available local versions",
+                "alternate_versions": "Alternate local versions",
+                "lod_review": "LOD review ready",
+                "duplicate_targets": "Duplicate replacement target",
+                "conflicts": "File-version conflict",
             }[source]
             return [
                 dict(row, review_kind=source_label, review_source=source)
@@ -8239,6 +8337,14 @@ class TextureDatabaseApp:
         self._review_center_confirm_button.configure(state="disabled")
         self._review_center_reject_button.configure(state="disabled")
         self._review_center_open_button.configure(state="disabled")
+        self._review_center_versions_button.configure(state="disabled")
+        self._review_center_document_selected_button.configure(state="disabled")
+        self._review_center_item_lod_button.configure(state="disabled")
+        self._review_center_assign_serial_button.configure(state="disabled")
+        self._review_center_relink_button.configure(state="disabled")
+        self._review_center_duplicate_button.configure(state="disabled")
+        self._review_center_conflict_button.configure(state="disabled")
+        self._review_center_reconsider_button.configure(state="disabled")
         self._cancel_thumbnail_requests("review-center")
         self._review_center_preview_image = None
         self._set_preview_canvas_text(
@@ -8368,6 +8474,22 @@ class TextureDatabaseApp:
                 hint = "Game release has no recorded serial"
             elif row["review_source"] == "missing_image":
                 hint = "Preferred local image is unavailable"
+            elif row["review_source"] == "no_local_versions":
+                hint = "No saved local version is currently available"
+            elif row["review_source"] == "alternate_versions":
+                hint = "Preferred image missing; alternate version available"
+            elif row["review_source"] == "lod_review":
+                hint = "Fingerprint indexed; compare release-scoped LOD candidates"
+            elif row["review_source"] == "duplicate_targets":
+                hint = (
+                    f"{row.get('record_count', 0)} records share target "
+                    f"{row.get('pcsx2_identifier', '')}"
+                )
+            elif row["review_source"] == "conflicts":
+                hint = (
+                    f"{row.get('version_count', 0)} local versions · "
+                    f"{row.get('evidence', 'Evidence unavailable')}"
+                )
             else:
                 hint = "One or more documentation fields are missing"
             self._review_center_table.insert(
@@ -8515,6 +8637,11 @@ class TextureDatabaseApp:
         self._review_center_versions_button.configure(state="disabled")
         self._review_center_document_selected_button.configure(state="disabled")
         self._review_center_item_lod_button.configure(state="disabled")
+        self._review_center_assign_serial_button.configure(state="disabled")
+        self._review_center_relink_button.configure(state="disabled")
+        self._review_center_duplicate_button.configure(state="disabled")
+        self._review_center_conflict_button.configure(state="disabled")
+        self._review_center_reconsider_button.configure(state="disabled")
         self._cancel_thumbnail_requests("review-center")
         self._review_center_preview_image = None
         if row is None:
@@ -8532,6 +8659,17 @@ class TextureDatabaseApp:
         self._review_center_versions_button.configure(state="normal")
         self._review_center_document_selected_button.configure(state="normal")
         self._review_center_item_lod_button.configure(state="normal")
+        if row["review_source"] == "missing_serial":
+            self._review_center_assign_serial_button.configure(state="normal")
+        if row["review_source"] in (
+            "missing_image", "no_local_versions", "alternate_versions",
+        ):
+            self._review_center_relink_button.configure(state="normal")
+        if row["review_source"] == "duplicate_targets":
+            self._review_center_duplicate_button.configure(state="normal")
+        if row["review_source"] == "image_rejected":
+            self._review_center_reconsider_button.configure(state="normal")
+        self._review_center_conflict_button.configure(state="normal")
         detail = (
             f"{row['review_kind']} · {row.get('game', 'Unknown game')} "
             f"({row.get('game_serial') or row.get('disc_serial') or 'no serial'})\n"
@@ -8576,9 +8714,57 @@ class TextureDatabaseApp:
                 "assignment workflow after checking the exact release."
             )
         elif row["review_source"] == "missing_image":
+            try:
+                versions = database.file_versions(row["id"])
+                available_versions = [item for item in versions if item["available"]]
+            except (sqlite3.DatabaseError, ValueError):
+                versions, available_versions = [], []
+            version_note = (
+                f"\nNo available local versions are linked ({len(versions)} saved)."
+                if not available_versions else
+                f"\n{len(available_versions)} alternate local version(s) are available."
+            )
             detail += (
                 "\nThe preferred local image is unavailable. Review local versions "
-                "or open the texture to locate a file; documentation is retained."
+                "or locate a file; documentation is retained."
+                + version_note
+            )
+        elif row["review_source"] in ("no_local_versions", "alternate_versions"):
+            versions = database.file_versions(row["id"])
+            available_versions = [item for item in versions if item["available"]]
+            detail += (
+                "\nPreferred local image is unavailable. "
+                + (
+                    f"No available local versions ({len(versions)} saved). Locate a file "
+                    "or review missing-file evidence."
+                    if not available_versions else
+                    f"{len(available_versions)} alternative version(s) are available. "
+                    "Review versions and choose a preferred copy."
+                )
+            )
+        elif row["review_source"] == "lod_review":
+            detail += (
+                "\nThis release-scoped texture has an indexed perceptual fingerprint "
+                "and no confirmed LOD-family association. Compare generated candidates; "
+                "visual similarity is evidence, not proof of identity."
+            )
+        elif row["review_source"] == "duplicate_targets":
+            detail += (
+                f"\nCandidate replacement target: {row.get('pcsx2_identifier', '')} · "
+                f"{row.get('filename_key', '')}"
+                f"\n{row.get('record_count', 0)} records · "
+                f"{row.get('description_count', 0)} description variants · "
+                f"{row.get('inferred_identifier_count', 0)} inferred identifiers"
+                "\nReview every record and resolve metadata conflicts explicitly; "
+                "no records are merged automatically."
+            )
+        elif row["review_source"] == "conflicts":
+            detail += (
+                f"\nCompeting local file versions: {row.get('version_count', 0)}"
+                f"\nEvidence: {row.get('evidence', 'Unavailable')} · "
+                f"{row.get('missing_count', 0)} unavailable file(s)"
+                "\nInspect hashes, image roles, availability, and version previews "
+                "in the specialized conflict workspace before recording a decision."
             )
         elif row["review_source"] == "corrections":
             detail += (
@@ -8606,7 +8792,7 @@ class TextureDatabaseApp:
             )
         self._review_center_detail.set(detail)
         record = row
-        if row["review_source"] == "corrections":
+        if row["review_source"] in ("corrections", "duplicate_targets"):
             try:
                 record = database.get_texture(row["id"]) or row
             except sqlite3.DatabaseError:
@@ -8670,6 +8856,7 @@ class TextureDatabaseApp:
                         keys = (
                             "status", "confidence", "evidence", "role",
                             "usage_context", "entity_name", "entity_type", "detail_source",
+                            "fingerprint_signature",
                         )
                         if current is None or any(
                             current.get(key) != item.get(key) for key in keys
@@ -8743,6 +8930,109 @@ class TextureDatabaseApp:
         ))
         if texture_ids:
             self.open_quick_documentation(texture_ids=texture_ids)
+
+    def _review_center_assign_serial(self) -> None:
+        row = self._review_center_selected_row()
+        database = self._active_sqlite_catalog()
+        if (
+            row is None or row.get("review_source") != "missing_serial"
+            or database is None or database is not self._review_center_database
+        ):
+            return
+        game = database.connection.execute(
+            "SELECT title,disc_serial FROM games WHERE id=?",
+            (row.get("game_id"),),
+        ).fetchone()
+        if game is None:
+            self._review_center_load_page()
+            return
+        identity = (
+            ("serial", game["disc_serial"]) if game["disc_serial"]
+            else ("name", game["title"])
+        )
+        self.assign_game_serial(identity=identity)
+
+    def _review_center_relink_file(self) -> None:
+        row = self._review_center_selected_row()
+        if (
+            row is not None
+            and row.get("review_source") in (
+                "missing_image", "no_local_versions", "alternate_versions",
+            )
+            and self._active_sqlite_catalog() is self._review_center_database
+        ):
+            self.relink_file(texture_id=row["id"])
+
+    def _review_center_reconsider_rejected(self) -> None:
+        row = self._review_center_selected_row()
+        database = self._active_sqlite_catalog()
+        if (
+            row is None or row.get("review_source") != "image_rejected"
+            or database is None or database is not self._review_center_database
+        ):
+            return
+        if not messagebox.askyesno(
+            "Recompute rejected image evidence",
+            "Refresh fingerprints from this texture’s currently available local images "
+            "and regenerate its review-only suggestions? Existing rejection exceptions "
+            "remain attached to the image evidence that was rejected.",
+            parent=self.root,
+        ):
+            return
+        token = database.create_catalog_undo_capture()
+        try:
+            suggestions = database.reconsider_rejected_image_suggestions(row["id"])
+        except (OSError, ValueError, sqlite3.DatabaseError) as error:
+            database.discard_catalog_undo_capture(token)
+            messagebox.showerror(
+                "Could not recompute image evidence", str(error), parent=self.root,
+            )
+            return
+        if self._active_sqlite_catalog() is not database:
+            database.discard_catalog_undo_capture(token)
+            return
+        try:
+            changed = database.finalize_catalog_undo_capture(token)
+        except (ValueError, sqlite3.DatabaseError) as error:
+            database.discard_catalog_undo_capture(token)
+            messagebox.showerror(
+                "Could not record image evidence update", str(error), parent=self.root,
+            )
+            return
+        if changed:
+            self._push_sqlite_catalog_capture("Recompute rejected image evidence", token)
+        else:
+            database.discard_catalog_undo_capture(token)
+        self._review_center_load_page()
+        self._review_center_queue_status.set(
+            f"Recomputed current image evidence; {len(suggestions):,} suggestion(s) "
+            "remain. Any confirmation must use the refreshed fingerprint. "
+            "Use Undo or Redo to reverse or restore fingerprint and suggestion updates."
+        )
+
+    def _review_center_open_duplicate_target(self) -> None:
+        row = self._review_center_selected_row()
+        if (
+            row is not None and row.get("review_source") == "duplicate_targets"
+            and self._active_sqlite_catalog() is self._review_center_database
+        ):
+            self.open_duplicate_target_review(
+                representative_id=row["representative_id"],
+                query=row.get("pcsx2_identifier", ""),
+            )
+
+    def _review_center_open_related_conflicts(self) -> None:
+        row = self._review_center_selected_row()
+        if (
+            row is None or self._active_sqlite_catalog() is not self._review_center_database
+        ):
+            return
+        self._open_conflict_review_workspace(
+            str(
+                row.get("pcsx2_identifier") or row.get("target")
+                or row.get("file_name") or ""
+            ),
+        )
 
     def _review_center_open_versions(self) -> None:
         row = self._review_center_selected_row()
@@ -8948,7 +9238,9 @@ class TextureDatabaseApp:
         self.refresh()
         return summary
 
-    def open_duplicate_target_review(self) -> None:
+    def open_duplicate_target_review(
+        self, *, representative_id: str | None = None, query: str = "",
+    ) -> None:
         database = self._active_sqlite_catalog()
         if database is None:
             messagebox.showinfo(
@@ -9132,7 +9424,7 @@ class TextureDatabaseApp:
                                 return
                             if kind == "groups":
                                 result = reader.duplicate_target_page(
-                                    limit=group_page_size, offset=offset,
+                                    query=query, limit=group_page_size, offset=offset,
                                 )
                             else:
                                 result = reader.duplicate_target_members(
@@ -9223,9 +9515,15 @@ class TextureDatabaseApp:
                 if group_offset["value"] + group_page_size < total else "disabled",
             )
             if rows:
-                representative_id = rows[0]["representative_id"]
-                selected_group["id"] = representative_id
-                group_table.selection_set(representative_id)
+                selected_id = next(
+                    (
+                        row["representative_id"] for row in rows
+                        if row["representative_id"] == representative_id
+                    ),
+                    rows[0]["representative_id"],
+                )
+                selected_group["id"] = selected_id
+                group_table.selection_set(selected_id)
                 load_member_page()
             else:
                 member_page_var.set("No candidate records")
@@ -20599,7 +20897,7 @@ class TextureDatabaseApp:
             return False
         if answer:
             return self.save_details()
-        self.clear_details()
+        self._discard_detail_draft()
         return True
 
     def _restore_view_state(self) -> None:
@@ -22471,10 +22769,15 @@ class TextureDatabaseApp:
         self.clear_details()
         self.refresh()
 
-    def relink_file(self) -> None:
+    def relink_file(self, *, texture_id: str | None = None) -> None:
         if not self._confirm_detail_draft():
             return
-        entry = self._selected_entry()
+        database = self._active_sqlite_catalog()
+        entry = (
+            database.get_texture(texture_id)
+            if texture_id is not None and database is not None
+            else self._selected_entry()
+        )
         if not entry:
             messagebox.showinfo("Select a texture", "Select a texture whose source file you want to locate.")
             return
@@ -22484,7 +22787,6 @@ class TextureDatabaseApp:
         )
         if not filename:
             return
-        database = self._active_sqlite_catalog()
         if database is not None:
             if not messagebox.askyesno(
                 "Relink texture",
@@ -25198,13 +25500,15 @@ class TextureDatabaseApp:
         self.game_filter.set(target)
         self.reset_page()
 
-    def assign_game_serial(self) -> None:
+    def assign_game_serial(
+        self, game: str | None = None, *, identity: tuple[str, str] | None = None,
+    ) -> None:
         if not self._confirm_detail_draft():
             return
-        game = self.game_filter.get()
+        game = game or self.game_filter.get()
         database = self._active_sqlite_catalog()
         if database is not None:
-            identity = self._sqlite_game_filters.get(game)
+            identity = identity or self._sqlite_game_filters.get(game)
             if identity is None:
                 messagebox.showerror(
                     "Could not assign serial",
@@ -25217,6 +25521,8 @@ class TextureDatabaseApp:
             except (ValueError, sqlite3.Error) as error:
                 messagebox.showerror("Could not assign serial", str(error), parent=self.root)
                 return
+            if game == "All games":
+                game = summary["title"]
             count = summary["texture_count"]
             serial = simpledialog.askstring(
                 "Correct game serial",

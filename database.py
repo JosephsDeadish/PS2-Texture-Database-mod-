@@ -3918,7 +3918,8 @@ class SQLiteCatalog:
             )
 
     def duplicate_target_page(
-        self, *, release_id: str | None = None, limit: int = 100, offset: int = 0,
+        self, *, release_id: str | None = None, query: str = "",
+        limit: int = 100, offset: int = 0,
     ) -> tuple[list[dict[str, Any]], int]:
         """Find possible duplicate targets within a release without modifying records."""
         if not 1 <= limit <= 500 or offset < 0:
@@ -3928,9 +3929,24 @@ class SQLiteCatalog:
             "catalog_target_filename_key(t.pcsx2_filename) != ''",
         ]
         parameters: list[Any] = []
+        search_parameters: list[Any] = []
         if release_id:
             conditions.append("t.game_id=?")
             parameters.append(release_id)
+        search = query.strip()
+        search_condition = ""
+        if search:
+            escaped = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            search_condition = (
+                """ AND SUM(CASE WHEN
+                    g.title LIKE ? ESCAPE '\\' COLLATE NOCASE
+                    OR g.disc_serial LIKE ? ESCAPE '\\' COLLATE NOCASE
+                    OR t.pcsx2_identifier LIKE ? ESCAPE '\\' COLLATE NOCASE
+                    OR t.pcsx2_filename LIKE ? ESCAPE '\\' COLLATE NOCASE
+                    OR t.description LIKE ? ESCAPE '\\' COLLATE NOCASE
+                    THEN 1 ELSE 0 END)>0"""
+            )
+            search_parameters.extend([f"%{escaped}%"] * 5)
         grouped = """SELECT t.game_id,MIN(g.title) AS game,
                    MIN(g.disc_serial) AS game_serial,MIN(g.executable_crc) AS executable_crc,
                    MIN(g.region) AS region,MIN(g.revision) AS revision,
@@ -3945,16 +3961,16 @@ class SQLiteCatalog:
             WHERE """ + " AND ".join(conditions) + """
             GROUP BY t.game_id,t.pcsx2_identifier COLLATE NOCASE,
                      catalog_target_filename_key(t.pcsx2_filename)
-            HAVING COUNT(*) > 1"""
+            HAVING COUNT(*) > 1""" + search_condition
         count = int(self.connection.execute(
-            "SELECT COUNT(*) FROM (" + grouped + ")", parameters,
+            "SELECT COUNT(*) FROM (" + grouped + ")", [*parameters, *search_parameters],
         ).fetchone()[0])
         rows = self.connection.execute(
             "SELECT * FROM (" + grouped + """)
             ORDER BY game COLLATE NOCASE,game_serial COLLATE NOCASE,game_id,
                      pcsx2_identifier COLLATE NOCASE,filename_key,representative_id
             LIMIT ? OFFSET ?""",
-            [*parameters, limit, offset],
+            [*parameters, *search_parameters, limit, offset],
         )
         return [dict(row) for row in rows], count
 
@@ -5612,12 +5628,13 @@ class SQLiteCatalog:
         game_serial: str = "",
         folder: str = "",
         path_root: str | Path | None = None,
+        force: bool = False,
         progress: Any = None,
         cancel_check: Any = None,
         batch_size: int = 50,
     ) -> dict[str, Any]:
         """Fingerprint available local image versions in bounded, cancellable batches."""
-        if not 1 <= batch_size <= 500:
+        if not 1 <= batch_size <= 500 or type(force) is not bool:
             raise ValueError("Fingerprint batches must contain between 1 and 500 files.")
         selected_ids = (
             tuple(dict.fromkeys(str(item) for item in texture_ids if str(item)))
@@ -5724,7 +5741,7 @@ class SQLiteCatalog:
                     result["processed"] += 1
                     try:
                         stat = Path(version["local_path"]).stat()
-                        if version["fingerprints_ready"] == 6:
+                        if version["fingerprints_ready"] == 6 and not force:
                             if (
                                 version["file_size"] == stat.st_size
                                 and version["file_mtime_ns"] == stat.st_mtime_ns
@@ -7490,7 +7507,7 @@ class SQLiteCatalog:
 
     def _image_content_fingerprint(
         self, texture_id: str, row: Any = None, *,
-        path_root: str | Path | None = None,
+        path_root: str | Path | None = None, require_available: bool = False,
     ) -> dict[str, Any] | None:
         if row is None:
             scope_sql = ""
@@ -7502,26 +7519,61 @@ class SQLiteCatalog:
                     f"AND {path_clause}"
                 )
                 parameters += path_parameters
+            elif require_available:
+                scope_sql = (
+                    "AND ((f.file_version_id IS NULL "
+                    "AND catalog_file_available(t.local_path)=1) "
+                    "OR (v.available=1 AND catalog_file_available(v.local_path)=1))"
+                )
             version_join = (
                 "JOIN texture_file_versions v ON v.id=f.file_version_id"
                 if path_root else
                 "LEFT JOIN texture_file_versions v ON v.id=f.file_version_id"
             )
-            row = self.connection.execute(
-                f"""SELECT f.* FROM image_fingerprints f
+            rows = self.connection.execute(
+                f"""SELECT f.*,t.game_id,
+                          COALESCE(v.local_path,t.local_path) AS fingerprint_path
+                   FROM image_fingerprints f
                    JOIN textures t ON t.id=f.texture_id
                    {version_join}
                    WHERE f.texture_id=? AND f.algorithm='phash64' AND f.algorithm_version=1
                      {scope_sql}
                    ORDER BY CASE WHEN v.local_path_key=t.local_path_key THEN 1 ELSE 0 END DESC,
                             CASE f.image_role WHEN 'original' THEN 0
-                              WHEN 'unknown' THEN 1 ELSE 2 END, f.id LIMIT 1""",
+                              WHEN 'unknown' THEN 1 ELSE 2 END, f.id
+                   LIMIT {1000 if require_available else 1}""",
                 parameters,
-            ).fetchone()
+            ).fetchall()
+            row = rows[0] if rows else None
+            if require_available:
+                from image_fingerprints import file_content_signature
+                signatures: dict[str, str | None] = {}
+                row = None
+                for candidate in rows:
+                    path = candidate["fingerprint_path"]
+                    if not path or not self._file_available(path):
+                        continue
+                    if path not in signatures:
+                        try:
+                            signatures[path] = str(
+                                file_content_signature(path)["file_sha256"]
+                            )
+                        except (OSError, ValueError):
+                            signatures[path] = None
+                    if signatures[path] == candidate["source_file_sha256"]:
+                        row = candidate
+                        break
         if row is None:
             return None
         return {
             "version": row["algorithm_version"],
+            "release_id": row["game_id"] if "game_id" in row.keys() else
+                self.connection.execute(
+                    "SELECT game_id FROM textures WHERE id=?", (texture_id,),
+                ).fetchone()["game_id"],
+            "source_file_sha256": row["source_file_sha256"],
+            "file_version_id": row["file_version_id"],
+            "image_role": row["image_role"],
             "width": row["width"], "height": row["height"],
             "characteristics": json.loads(row["characteristics_json"]),
             "fingerprints": [
@@ -7537,6 +7589,22 @@ class SQLiteCatalog:
                 )
             ],
         }
+
+    @staticmethod
+    def _image_content_fingerprint_signature(fingerprint: dict[str, Any]) -> str:
+        evidence = {
+            "release_id": fingerprint.get("release_id"),
+            "source_file_sha256": fingerprint.get("source_file_sha256"),
+            "file_version_id": fingerprint.get("file_version_id"),
+            "image_role": fingerprint.get("image_role"),
+            "fingerprints": sorted(
+                (
+                    item["algorithm"], item["version"], item["digest"],
+                )
+                for item in fingerprint.get("fingerprints", ())
+            ),
+        }
+        return hashlib.sha256(_json(evidence).encode("utf-8")).hexdigest()
 
     def get_confirmed_image_content_examples(
         self, release_id: str, *, limit: int = 64,
@@ -7573,7 +7641,7 @@ class SQLiteCatalog:
     def suggest_texture_image_content(
         self, texture_id: str, *, folder_components: Sequence[str] | None = None,
         _confirmed_examples: list[dict[str, Any]] | None = None,
-        path_root: str | Path | None = None,
+        path_root: str | Path | None = None, _reconsider_rejected: bool = False,
     ) -> list[dict[str, Any]]:
         """Persist reviewable evidence only; scanning and manual metadata stay untouched."""
         from image_fingerprints import suggest_image_content
@@ -7583,9 +7651,13 @@ class SQLiteCatalog:
         ).fetchone()
         if row is None:
             raise ValueError("The selected texture no longer exists.")
-        fingerprint = self._image_content_fingerprint(texture_id, path_root=path_root)
+        fingerprint = self._image_content_fingerprint(
+            texture_id, path_root=path_root,
+            require_available=_reconsider_rejected,
+        )
         if fingerprint is None:
             return self.image_content_suggestions(texture_id)
+        fingerprint_signature = self._image_content_fingerprint_signature(fingerprint)
         if folder_components is None:
             try:
                 folder = _clean_folder(row["folder"])
@@ -7630,7 +7702,7 @@ class SQLiteCatalog:
                     or suggestion.get("status") != "suggested"
                 ):
                     raise ValueError("Invalid or non-portable image-content evidence.")
-                details = {}
+                details = {"fingerprint_signature": fingerprint_signature}
                 if suggestion.get("detail_source") == "folder":
                     for key in ("role", "usage_context", "entity_name", "entity_type"):
                         value = suggestion.get(key)
@@ -7646,17 +7718,120 @@ class SQLiteCatalog:
                             details[key] = value.strip()
                     if details:
                         details["detail_source"] = "folder"
+                existing = connection.execute(
+                    """SELECT status,details_json
+                       FROM texture_image_content_suggestions
+                       WHERE texture_id=? AND category_id=?""",
+                    (texture_id, category_id),
+                ).fetchone()
+                if existing and existing["status"] == "rejected":
+                    old_details = json.loads(existing["details_json"])
+                    rejected_signatures = set(
+                        old_details.get("rejected_fingerprint_signatures", ())
+                    )
+                    if old_details.get("fingerprint_signature"):
+                        rejected_signatures.add(old_details["fingerprint_signature"])
+                    if fingerprint_signature in rejected_signatures:
+                        continue
+                    details["rejected_fingerprint_signatures"] = sorted(
+                        rejected_signatures,
+                    )
                 connection.execute(
                     """INSERT INTO texture_image_content_suggestions(
                            texture_id,category_id,confidence,evidence_json,status,details_json
                        ) VALUES(?,?,?,?,'suggested',?)
                        ON CONFLICT(texture_id,category_id) DO UPDATE SET
                          confidence=excluded.confidence,evidence_json=excluded.evidence_json,
+                         status=CASE
+                           WHEN texture_image_content_suggestions.status='rejected'
+                             AND ?=1 THEN 'suggested'
+                           ELSE texture_image_content_suggestions.status END,
                          details_json=excluded.details_json
-                       WHERE texture_image_content_suggestions.status='suggested'""",
-                    (texture_id, category_id, confidence, json.dumps(evidence), json.dumps(details)),
+                       WHERE texture_image_content_suggestions.status='suggested'
+                          OR (?=1 AND texture_image_content_suggestions.status='rejected')""",
+                    (
+                        texture_id, category_id, confidence, json.dumps(evidence),
+                        json.dumps(details), int(_reconsider_rejected),
+                        int(_reconsider_rejected),
+                    ),
                 )
         return self.image_content_suggestions(texture_id)
+
+    def reconsider_rejected_image_suggestions(
+        self, texture_id: str, *, progress: Any = None, cancel_check: Any = None,
+    ) -> list[dict[str, Any]]:
+        """Recompute one texture's review suggestions from its current available images."""
+        rejected = self.connection.execute(
+            """SELECT COUNT(*) FROM texture_image_content_suggestions
+               WHERE texture_id=? AND status='rejected'""",
+            (texture_id,),
+        ).fetchone()[0]
+        if not rejected:
+            raise ValueError("The selected texture has no rejected image suggestions.")
+        result = self.generate_missing_fingerprints(
+            texture_ids=(texture_id,), force=True, progress=progress,
+            cancel_check=cancel_check,
+        )
+        if result["cancelled"]:
+            return self.image_content_suggestions(texture_id)
+        if result["errors"]:
+            raise ValueError("Could not refresh current image fingerprints.")
+        fingerprint = self._image_content_fingerprint(
+            texture_id, require_available=True,
+        )
+        if fingerprint is None:
+            raise ValueError(
+                "No available local image version can provide current recognition evidence."
+            )
+        return self.suggest_texture_image_content(
+            texture_id, _reconsider_rejected=True,
+        )
+
+    def image_content_suggestion_evidence_is_current(
+        self, texture_id: str, category_id: str,
+    ) -> bool:
+        row = self.connection.execute(
+            """SELECT details_json FROM texture_image_content_suggestions
+               WHERE texture_id=? AND category_id=?""",
+            (texture_id, category_id),
+        ).fetchone()
+        if row is None:
+            return False
+        details = json.loads(row["details_json"])
+        expected = details.get("fingerprint_signature")
+        if not isinstance(expected, str) or not expected:
+            return False
+        fingerprint = self._image_content_fingerprint(
+            texture_id, require_available=True,
+        )
+        if (
+            fingerprint is None
+            or self._image_content_fingerprint_signature(fingerprint) != expected
+        ):
+            return False
+        version_id = fingerprint.get("file_version_id")
+        if version_id:
+            version = self.connection.execute(
+                """SELECT local_path,available FROM texture_file_versions
+                   WHERE id=? AND texture_id=?""",
+                (version_id, texture_id),
+            ).fetchone()
+            if version is None or not version["available"]:
+                return False
+            path = version["local_path"]
+        else:
+            path_row = self.connection.execute(
+                "SELECT local_path FROM textures WHERE id=?", (texture_id,),
+            ).fetchone()
+            path = path_row["local_path"] if path_row else ""
+        if not path or not self._file_available(path):
+            return False
+        try:
+            from image_fingerprints import file_content_signature
+            current = file_content_signature(path)
+        except (OSError, ValueError):
+            return False
+        return current["file_sha256"] == fingerprint["source_file_sha256"]
 
     def image_content_suggestions(self, texture_id: str) -> list[dict[str, Any]]:
         return [
@@ -7830,6 +8005,13 @@ class SQLiteCatalog:
             if status == "rejected" and row["status"] == "confirmed" and confirmed:
                 raise ValueError("Remove a confirmed category explicitly before rejecting it.")
             if status == "confirmed":
+                if not self.image_content_suggestion_evidence_is_current(
+                    texture_id, category_id,
+                ):
+                    raise ValueError(
+                        "Current image evidence changed or is unavailable; regenerate "
+                        "the suggestion before confirming it."
+                    )
                 if connection.execute(
                     """SELECT 1 FROM texture_categories WHERE texture_id=?
                        AND confirmation_status='confirmed' AND category_id!=? LIMIT 1""",
@@ -7837,10 +8019,25 @@ class SQLiteCatalog:
                 ).fetchone():
                     raise ValueError("Review existing confirmed categories before confirming.")
                 self.set_texture_category(texture_id, category_id)
+            details = json.loads(connection.execute(
+                """SELECT details_json FROM texture_image_content_suggestions
+                   WHERE texture_id=? AND category_id=?""",
+                (texture_id, category_id),
+            ).fetchone()["details_json"])
+            if status == "rejected":
+                rejected_signatures = set(
+                    details.get("rejected_fingerprint_signatures", ())
+                )
+                if details.get("fingerprint_signature"):
+                    rejected_signatures.add(details["fingerprint_signature"])
+                details["rejected_fingerprint_signatures"] = sorted(
+                    rejected_signatures,
+                )
             connection.execute(
                 """UPDATE texture_image_content_suggestions SET status=?
+                   ,details_json=?
                    WHERE texture_id=? AND category_id=?""",
-                (status, texture_id, category_id),
+                (status, json.dumps(details), texture_id, category_id),
             )
             return True
 
@@ -12503,6 +12700,27 @@ class SQLiteCatalog:
                 "WHERE a.texture_id=t.id AND r.name!='Unspecified' COLLATE NOCASE)"
             ),
             "local_image": "catalog_file_available(t.local_path)=0",
+            "no_available_version": (
+                "catalog_file_available(t.local_path)=0 "
+                "AND NOT EXISTS(SELECT 1 FROM texture_file_versions v "
+                "WHERE v.texture_id=t.id AND v.available=1 "
+                "AND catalog_file_available(v.local_path)=1)"
+            ),
+            "alternate_available_version": (
+                "catalog_file_available(t.local_path)=0 "
+                "AND EXISTS(SELECT 1 FROM texture_file_versions v "
+                "WHERE v.texture_id=t.id AND v.available=1 "
+                "AND catalog_file_available(v.local_path)=1)"
+            ),
+            "lod_review": (
+                "EXISTS(SELECT 1 FROM image_fingerprints f "
+                "WHERE f.texture_id=t.id AND f.algorithm='phash64' "
+                "AND f.algorithm_version=1) "
+                "AND NOT EXISTS(SELECT 1 FROM texture_entity_associations a "
+                "JOIN entities e ON e.id=a.entity_id "
+                "JOIN entity_types et ON et.id=e.entity_type_id "
+                "WHERE a.texture_id=t.id AND et.name='LOD family' COLLATE NOCASE)"
+            ),
             "confirmation": (
                 "EXISTS(SELECT 1 FROM texture_categories tc "
                 "WHERE tc.texture_id=t.id AND tc.confirmation_status!='confirmed') "

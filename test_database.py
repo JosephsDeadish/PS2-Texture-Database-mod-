@@ -3053,7 +3053,6 @@ class SQLiteCatalogTests(unittest.TestCase):
             self.assertEqual(
                 catalog.recent_documentation_values()["usage"], ["Exterior"]
             )
-
             self.assertEqual(catalog.apply_documentation_undo(token, undo=True), 2)
             self.assertNotIn("display_name", catalog.get_texture("doc-a")["metadata"])
             self.assertEqual(
@@ -3086,6 +3085,48 @@ class SQLiteCatalogTests(unittest.TestCase):
                     )[1],
                     2,
                 )
+
+    def test_missing_preferred_image_queues_distinguish_version_availability(self):
+        alternate_path = Path(self.temporary.name) / "alternate" / "texture.png"
+        alternate_path.parent.mkdir(parents=True)
+        alternate_path.write_bytes(b"local alternative")
+        preferred_path = Path(self.temporary.name) / "available" / "preferred.png"
+        preferred_path.parent.mkdir(parents=True)
+        preferred_path.write_bytes(b"preferred")
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([
+                self.record(id="no-local-version", path="/missing/preferred.png"),
+                self.record(
+                    id="alternate-version", path="/missing/alternate.png",
+                    pcsx2_identifier="alternate-target",
+                ),
+                self.record(
+                    id="preferred-available", path=str(preferred_path),
+                    pcsx2_identifier="available-target",
+                ),
+            ])
+            catalog.connection.execute(
+                """INSERT INTO texture_file_versions(
+                       id,texture_id,local_path,local_path_key,available
+                   ) VALUES(?,?,?,?,1)""",
+                (
+                    "available-alternative", "alternate-version",
+                    str(alternate_path), str(alternate_path).casefold(),
+                ),
+            )
+            catalog.connection.commit()
+
+            no_versions, no_version_count = catalog.query_page(
+                review_missing=("no_available_version",), limit=10,
+            )
+            alternatives, alternative_count = catalog.query_page(
+                review_missing=("alternate_available_version",), limit=10,
+            )
+
+        self.assertEqual(no_version_count, 1)
+        self.assertEqual([item["id"] for item in no_versions], ["no-local-version"])
+        self.assertEqual(alternative_count, 1)
+        self.assertEqual([item["id"] for item in alternatives], ["alternate-version"])
 
     def test_quick_documentation_rolls_back_all_textures_on_identity_mismatch(self):
         with SQLiteCatalog(self.path) as catalog:
