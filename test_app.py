@@ -1396,6 +1396,7 @@ class BackgroundScanTests(unittest.TestCase):
         self.window.file_status = Mock()
         self.window.scan_button = Mock()
         self.window.cancel_scan_button = Mock()
+        self.window._scan_discoveries_button = Mock()
         self.window.scan_progress = Mock()
         self.window.status = Mock()
         self.window.refresh = Mock()
@@ -4129,6 +4130,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
     def test_add_file_writes_sqlite_and_undo_removes_the_record(self):
         texture_path = Path(self.temporary.name) / "new.png"
         texture_path.write_bytes(b"texture data")
+        self.window._pcsx2_texture_directory = Path(self.temporary.name)
         file_dialog = Mock(return_value=str(texture_path))
         with (
             patch.object(app.filedialog, "askopenfilename", file_dialog),
