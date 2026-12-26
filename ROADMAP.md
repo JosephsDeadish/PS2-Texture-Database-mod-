@@ -34,12 +34,25 @@ separately.
   evidence counts. Correction buttons now explain their effects, and Return
   opens the selected texture from the queue. In-memory catalogs retain the
   existing synchronous path.
-- This is a focused correction-review improvement, not completion of all
-  background review work. Semantic/image classification and conflict-review
-  bulk operations still require equivalent background execution, and the
-  other workspace overhaul, interoperability with the external Mod Manager,
-  cross-thread Tk lifecycle issue, native Windows, and real-catalog acceptance
-  remain open. Local favorites and recent paths were not changed.
+- Semantic-folder and image-content confirmation, correction, and rejection
+  now use the same cancellable writer/streamed-undo boundary for file-backed
+  catalogs. Folder suggestions are re-fetched for the reviewed root, page,
+  rules, and evidence; corrected categories persist rejection of the original
+  folder evidence. Image evidence fields are rechecked before the category-only
+  decision. In-memory catalogs retain the existing synchronous path.
+- Filtered conflict decisions now move the bounded write transaction off the
+  Tk thread. The writer rechecks each target's current identity/hash signature,
+  version bound, and undecided state; cancellation or stale evidence rolls back
+  the entire batch. Undo deltas are streamed in bounded batches, and the
+  workspace exposes progress and cancellation before stale-safe undo/redo.
+  Selected single-target decisions remain synchronous.
+- The reported manual-cover test fixture omission is fixed by initializing
+  `_cover_thumbnail_deferred`; cover assignment behavior and assertions are
+  unchanged. These changes complete the identified background Review Center
+  operations, not the broader workspace overhaul. External Mod Manager
+  interoperability, the Tk lifecycle/finalizer defect, native Windows, and
+  real-catalog acceptance remain open. Local favorites and recent paths were
+  not changed.
 - Scan recognition review now navigates a successfully committed texture to
   its saved entity and location associations (including atlas-region links),
   direct texture categories, its texture documentation, and LOD review.
@@ -104,12 +117,13 @@ separately.
   tests passed under Linux/Xvfb; real-catalog and Windows testing remain open.
 - Conflict review now offers an explicitly confirmed filtered snapshot of up
   to 25 undecided groups, skipping unknown hashes and groups with more than
-  32 versions. Snapshot reads run in a background SQLite reader; the bounded
-  decision transaction rechecks the catalog revision, signatures and existing
-  decisions and participates in undo. The transaction still runs on the Tk
-  thread: latency on large real catalogs remains unverified, and this is not
-  a universal all-queue decision. Twenty-eight conflict-review tests passed
-  under Linux/Xvfb, including the conflict-review GUI tests.
+  32 versions. Snapshot reads and the bounded decision transaction run on
+  separate SQLite workers. The write rechecks current signatures, version
+  bounds and existing decisions, streams undo deltas, and supports cancellation;
+  selected-target checks remain synchronous. Focused headless worker tests now
+  cover commit, hash-stale rollback, cancellation after capture, and undo.
+  Native Windows, large real catalogs, and populated GUI responsiveness remain
+  unverified.
 - Local-version classification workers no longer retain their Tk review
   window during file verification; destruction cancels the polling callback
   and removes the variable trace. Real-Tk focused checks passed. A combined
@@ -182,8 +196,9 @@ real-catalog and application-wide acceptance remain open.
   attribution through the atomic merge.
 - [ ] Improve contribution field-level merge summaries and verify portable
   database interoperability with the separate PS2 Texture and Mod Manager.
-- [ ] Complete eligible bulk Review Center actions without blocking Tk and
-  continue investigating intermittent Tk lifecycle/finalizer failures.
+- [x] Complete the identified eligible bulk Review Center operations without
+  blocking Tk; continue investigating intermittent Tk lifecycle/finalizer
+  failures.
 - [x] Add a guided setup workflow with PCSX2 profiles, custom configuration
   discovery, editable effective-directory overrides, path diagnostics, and a
   recommended first-scan flow.

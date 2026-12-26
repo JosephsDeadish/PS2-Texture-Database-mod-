@@ -880,6 +880,8 @@ class ConflictReviewStore:
         *,
         require_undecided: bool = False,
         expected_revision: tuple[int, int] | None = None,
+        cancel_event: threading.Event | None = None,
+        progress_callback: Callable[[int], Any] | None = None,
     ) -> bool:
         if require_undecided and expected_revision is not None:
             actual_data_version = int(
@@ -893,7 +895,9 @@ class ConflictReviewStore:
                 )
         changed = False
         seen: set[str] = set()
-        for group in groups:
+        for index, group in enumerate(groups, start=1):
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Conflict review canceled; no decisions were saved.")
             game_id, target = group["game_id"], group["target"]
             filename_key, expected = group["filename_key"], group["signature"]
             target_key = _target_key(game_id, target, filename_key)
@@ -945,6 +949,10 @@ class ConflictReviewStore:
                 connection, game_id, target, filename_key, actual, decision,
             )
             changed = True
+            if progress_callback is not None:
+                progress_callback(index)
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("Conflict review canceled; no decisions were saved.")
         return changed
 
     @staticmethod
@@ -1399,6 +1407,125 @@ class _ReviewWorker:
         self.thread.start()
 
 
+class _ConflictDecisionWorker:
+    def __init__(
+        self, filename: str, groups: list[dict[str, str]], decision: str,
+        *, background_tasks: list[dict[str, Any]] | None = None,
+    ):
+        self.filename = filename
+        self.groups = groups
+        self.decision = decision
+        self.cancel = threading.Event()
+        self.ready = threading.Event()
+        self.messages: queue.Queue = queue.Queue(maxsize=3)
+        self.progress: queue.Queue = queue.Queue(maxsize=1)
+        self.background_tasks = background_tasks
+        self.task_state: dict[str, Any] = {
+            "filename": filename, "operation": "filtered_decision",
+            "kind": "conflict_review", "thread": None, "connection": None,
+            "closed": False,
+        }
+        self.thread = threading.Thread(
+            target=self._run, name="local-conflict-review-writer", daemon=True,
+        )
+        self.task_state["thread"] = self.thread
+
+    def start(self) -> None:
+        if self.background_tasks is not None:
+            self.background_tasks.append(self.task_state)
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.cancel.set()
+        connection = self.task_state.get("connection")
+        if connection is not None:
+            try:
+                connection.interrupt()
+            except sqlite3.Error:
+                pass
+
+    def _report(self, count: int) -> None:
+        try:
+            self.progress.put_nowait(count)
+        except queue.Full:
+            try:
+                self.progress.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self.progress.put_nowait(count)
+            except queue.Full:
+                pass
+
+    def _run(self) -> None:
+        from database import SQLiteCatalog
+
+        catalog = None
+        token = ""
+        changed = False
+        error = None
+        committed = False
+        try:
+            catalog = SQLiteCatalog(self.filename)
+            connection = catalog.connection
+            self.task_state["connection"] = connection
+            connection.set_progress_handler(
+                lambda: int(self.cancel.is_set() or self.task_state["closed"]), 1000,
+            )
+            store = ConflictReviewStore(catalog)
+            catalog._ensure_catalog_undo_capture()
+            token = catalog.create_catalog_undo_capture()
+            with catalog.transaction() as transaction:
+                changed = store._apply_decisions(
+                    transaction, self.groups, self.decision,
+                    require_undecided=True, cancel_event=self.cancel,
+                    progress_callback=self._report,
+                )
+                cursor = transaction.execute(
+                    """SELECT table_name,key_json,before_json,after_json
+                       FROM temp.gui_catalog_undo_rows
+                       WHERE token=? AND before_json IS NOT after_json
+                       ORDER BY sequence""",
+                    (token,),
+                )
+                while batch := cursor.fetchmany(100):
+                    if self.cancel.is_set():
+                        raise InterruptedError(
+                            "Conflict review canceled; no decisions were saved."
+                        )
+                    self.messages.put(("capture", token, [tuple(row) for row in batch]))
+                self.messages.put(("prepared", token, changed))
+                while not self.ready.wait(0.05):
+                    if self.cancel.is_set():
+                        raise InterruptedError(
+                            "Conflict review canceled; no decisions were saved."
+                        )
+                if self.cancel.is_set():
+                    raise InterruptedError("Conflict review canceled; no decisions were saved.")
+            committed = True
+        except Exception as caught:
+            error = (
+                InterruptedError("Conflict review canceled; no decisions were saved.")
+                if self.cancel.is_set() else caught
+            )
+        finally:
+            self.task_state["connection"] = None
+            self.task_state["closed"] = True
+            if catalog is not None:
+                try:
+                    catalog.connection.set_progress_handler(None, 0)
+                    catalog.close()
+                except Exception as caught:
+                    if error is None and not committed:
+                        error = caught
+            if self.background_tasks is not None:
+                try:
+                    self.background_tasks.remove(self.task_state)
+                except ValueError:
+                    pass
+        self.messages.put(("done", token, changed, error))
+
+
 def _readonly_page(
     connection: sqlite3.Connection,
     *,
@@ -1739,6 +1866,9 @@ class ConflictReviewWindow:
         self._page_loading = False
         self._bulk_snapshot_pending = False
         self._bulk_snapshot_revision: tuple[int, int] | None = None
+        self._bulk_decision_worker: _ConflictDecisionWorker | None = None
+        self._bulk_imported_undo_rows = 0
+        self._bulk_writer_revision: tuple[int, int] | None = None
         self._poll_after: str | None = None
         self._results: queue.Queue[tuple[int, Any, Exception | None]] = queue.Queue()
         self._cursor: tuple[Any, str, str, str] | None = None
@@ -1904,6 +2034,11 @@ class ConflictReviewWindow:
             command=self._request_filtered_decision, state="disabled",
         )
         self.filtered_button.pack(side="left", padx=5)
+        self.cancel_bulk_button = ttk.Button(
+            decision_controls, text="Cancel bulk decision",
+            command=self._cancel_filtered_decision, state="disabled",
+        )
+        self.cancel_bulk_button.pack(side="left", padx=5)
         ttk.Button(
             version_controls, text="Reusable preferences", command=self._open_preferences,
         ).pack(side="left", padx=5)
@@ -2026,6 +2161,7 @@ class ConflictReviewWindow:
         self._poll_after = None
         if self._closed:
             return
+        self._poll_filtered_decision()
         while True:
             try:
                 generation, result, error = self._results.get_nowait()
@@ -2065,7 +2201,10 @@ class ConflictReviewWindow:
             else:
                 self._display_versions(result)
         self._launch_pending()
-        if self._workers or self._pending_worker is not None:
+        if (
+            self._workers or self._pending_worker is not None
+            or getattr(self, "_bulk_decision_worker", None) is not None
+        ):
             self._schedule_poll()
 
     def _request_page(self, *, reset: bool) -> None:
@@ -2241,7 +2380,8 @@ class ConflictReviewWindow:
             return
         available = (
             not self._closed and not self._page_loading and
-            not self._bulk_snapshot_pending and
+            not self._bulk_snapshot_pending
+            and getattr(self, "_bulk_decision_worker", None) is None and
             getattr(self.catalog, "filename", None) != ":memory:"
         )
         self.filtered_button.configure(state="normal" if available else "disabled")
@@ -2356,9 +2496,9 @@ class ConflictReviewWindow:
         else:
             details += "This snapshot contains the complete matching filtered queue.\n"
         details += (
-            "Existing decisions are preserved. Changes are atomic and undoable. "
-            "Final per-target signature checks, undo capture, and saving run on the UI "
-            "thread; targets with many recorded versions may take time."
+            "Existing decisions are preserved. Signature checks and saving run in a "
+            "cancellable background transaction; progress is shown and the atomic "
+            "decision can be undone."
         )
         if not messagebox.askyesno(
             "Apply decision to filtered queue", details, parent=self.window,
@@ -2375,28 +2515,145 @@ class ConflictReviewWindow:
             if not self._closed:
                 self._request_page(reset=True)
             return
+        self._start_filtered_decision_worker(groups, choice, arguments)
+
+    def _start_filtered_decision_worker(
+        self, groups: list[dict[str, str]], decision: str, arguments: dict[str, Any],
+    ) -> None:
+        if self._closed or self._bulk_decision_worker is not None:
+            return
         try:
-            self.store.save_decisions(
-                [{
-                    "game_id": row["game_id"], "target": row["target"],
-                    "filename_key": row["filename_key"], "signature": row["signature"],
-                } for row in groups],
-                decision=choice,
-                require_undecided=True,
-                expected_revision=self._bulk_snapshot_revision,
-                on_change=self.on_change,
+            self.catalog._ensure_catalog_undo_capture()
+            worker = _ConflictDecisionWorker(
+                str(self.catalog.filename), groups, decision,
+                background_tasks=self.background_tasks,
             )
-        except (ValueError, sqlite3.Error) as error:
+            worker.parent_token = ""
+            worker.start()
+        except (ValueError, OSError, sqlite3.Error, RuntimeError) as error:
+            self.status.set(f"Filtered bulk decision could not start: {error}")
             self._bulk_snapshot_revision = None
-            self.status.set(str(error))
             self._request_page(reset=True)
             return
-        self._bulk_snapshot_revision = None
-        self.status.set(
-            f"Saved “{DECISION_LABELS[choice]}” for {actionable_count} filtered group(s); "
-            "previous decisions were not overwritten."
-        )
-        self._request_page(reset=True)
+        self._bulk_decision_worker = worker
+        self._bulk_apply_arguments = dict(arguments)
+        self._bulk_imported_undo_rows = 0
+        snapshot_revision = self._bulk_snapshot_revision
+        self._bulk_writer_revision = (
+            int(snapshot_revision[0]), int(self.catalog.connection.total_changes),
+        ) if snapshot_revision is not None else None
+        self._bulk_snapshot_pending = True
+        self._update_filtered_button()
+        self.save_button.configure(state="disabled")
+        self.cancel_bulk_button.configure(state="normal")
+        self.status.set(f"Applying decision to 0 of {len(groups)} filtered groups…")
+        self._schedule_poll()
+
+    def _cancel_filtered_decision(self) -> None:
+        worker = getattr(self, "_bulk_decision_worker", None)
+        if worker is not None:
+            worker.stop()
+            self.cancel_bulk_button.configure(state="disabled")
+            self.status.set("Canceling filtered conflict decision…")
+
+    def _poll_filtered_decision(self) -> None:
+        worker = getattr(self, "_bulk_decision_worker", None)
+        if worker is None:
+            return
+        latest = 0
+        while True:
+            try:
+                latest = worker.progress.get_nowait()
+            except queue.Empty:
+                break
+        if not worker.cancel.is_set():
+            self.status.set(
+                f"Applying filtered decision: {latest} of {len(worker.groups)} groups…"
+            )
+        try:
+            message = worker.messages.get_nowait()
+        except queue.Empty:
+            return
+        kind, worker_token = message[:2]
+        if kind == "capture":
+            if not worker.cancel.is_set():
+                try:
+                    self.catalog.connection.executemany(
+                        """INSERT INTO temp.gui_catalog_undo_rows(
+                               token,table_name,key_json,before_json,after_json
+                           ) VALUES(?,?,?,?,?)""",
+                        ((worker_token, *row) for row in message[2]),
+                    )
+                    self.catalog.connection.commit()
+                    self._bulk_imported_undo_rows += len(message[2])
+                except (ValueError, sqlite3.Error) as error:
+                    self.catalog.connection.rollback()
+                    worker.cancel.set()
+                    worker.error = error
+        elif kind == "prepared":
+            expected = self._bulk_writer_revision
+            current = self._catalog_revision()
+            expected_total_changes = (
+                expected[1] + self._bulk_imported_undo_rows
+                if expected is not None else -1
+            )
+            if (
+                expected is None
+                or self._bulk_apply_arguments != self._filtered_snapshot_arguments()
+                or current[0] != expected[0]
+                or current[1] != expected_total_changes
+            ):
+                worker.cancel.set()
+            else:
+                try:
+                    worker.parent_token = self.catalog.create_catalog_undo_capture()
+                    self.catalog.connection.execute(
+                        """UPDATE temp.gui_catalog_undo_rows SET token=?
+                           WHERE token=?""",
+                        (worker.parent_token, worker_token),
+                    )
+                    self.catalog.connection.commit()
+                except (ValueError, sqlite3.Error) as error:
+                    worker.error = error
+                    worker.cancel.set()
+            worker.ready.set()
+        else:
+            self._bulk_decision_worker = None
+            self._bulk_snapshot_pending = False
+            self._bulk_snapshot_revision = None
+            self.cancel_bulk_button.configure(state="disabled")
+            self._update_filtered_button()
+            self._update_decision_button()
+            changed, error = message[2:]
+            error = getattr(worker, "error", None) or error
+            if error is not None or not changed:
+                if worker.parent_token:
+                    self.catalog.discard_catalog_undo_capture(worker.parent_token)
+                self.status.set(
+                    "Filtered bulk decision canceled; no decisions were saved."
+                    if isinstance(error, InterruptedError)
+                    else f"Filtered bulk decision failed: {error}"
+                    if error is not None
+                    else "No filtered conflict decisions were changed."
+                )
+            else:
+                try:
+                    if self.on_change is not None:
+                        self.on_change("Review local file conflict", worker.parent_token)
+                    else:
+                        self.catalog.finalize_catalog_undo_capture(worker.parent_token)
+                    self.status.set(
+                        f"Saved “{DECISION_LABELS[worker.decision]}” for "
+                        f"{len(worker.groups)} filtered group(s); previous decisions "
+                        "were not overwritten."
+                    )
+                except (ValueError, sqlite3.Error) as error:
+                    self.status.set(f"Decision saved, but undo registration failed: {error}")
+            if not self._closed:
+                self._request_page(reset=True)
+            return
+        if not self._closed:
+            self._schedule_poll()
 
     def _open_preferences(self) -> None:
         if self._preference_window is not None:
@@ -2517,6 +2774,15 @@ class ConflictReviewWindow:
         self._pending_worker = None
         for worker in self._workers:
             worker.stop()
+        bulk_worker = getattr(self, "_bulk_decision_worker", None)
+        if bulk_worker is not None:
+            bulk_worker.stop()
+            if bulk_worker.parent_token:
+                try:
+                    self.catalog.discard_catalog_undo_capture(bulk_worker.parent_token)
+                except (ValueError, sqlite3.Error):
+                    pass
+            self._bulk_decision_worker = None
         if self._poll_after is not None:
             try:
                 self.window.after_cancel(self._poll_after)

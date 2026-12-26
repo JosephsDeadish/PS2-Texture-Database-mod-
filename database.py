@@ -5452,6 +5452,7 @@ class SQLiteCatalog:
                             preserve_existing=True,
                         )
                         related_changes += 1
+            check_cancelled()
         return count or int(bool(related_changes))
 
     def reject_semantic_folder_suggestions(
@@ -5505,6 +5506,8 @@ class SQLiteCatalog:
                 ).rowcount
                 if callable(progress_callback):
                     progress_callback(index)
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Folder suggestion review was cancelled.")
         return rejected
 
     def apply_organization_associations(self, files: Iterable[Any], mode: str) -> int:

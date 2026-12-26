@@ -18,7 +18,7 @@ from PIL import Image
 
 from conflict_review import (
     MAX_FILTERED_BULK_VERSIONS, ConflictReviewStore, ConflictReviewWindow,
-    _ReviewWorker, _filename_key,
+    _ConflictDecisionWorker, _ReviewWorker, _filename_key,
 )
 from database import SQLiteCatalog
 
@@ -488,6 +488,132 @@ class ConflictReviewTests(unittest.TestCase):
         )
         self.assertEqual(len(self.store.page(review_state="Reviewed")["rows"]), 2)
         self.catalog.apply_catalog_undo_capture(captures[0], undo=True)
+
+    def test_background_filtered_decision_streams_undo_and_rechecks_hashes(self):
+        self.add_game("release-main", "Bulk background")
+        self.add_target("release-main", "target-a", "a.png", hashes=("auto", "auto"))
+        self.add_target("release-main", "target-b", "b.png", hashes=("auto", "auto"))
+        self.catalog.connection.commit()
+        self.store.page(limit=10, review_state="All")
+        groups = self.store.filtered_snapshot(
+            limit=10, review_state="Needs review",
+        )["groups"]
+        self.assertEqual(len(groups), 2)
+
+        self.catalog._ensure_catalog_undo_capture()
+        parent_token = self.catalog.create_catalog_undo_capture()
+        worker = _ConflictDecisionWorker(
+            str(self.filename), groups, "keep-both",
+        )
+        worker.parent_token = parent_token
+        worker.start()
+        completed = None
+        while completed is None:
+            message = worker.messages.get(timeout=10)
+            if message[0] == "capture":
+                self.catalog.connection.executemany(
+                    """INSERT INTO temp.gui_catalog_undo_rows(
+                           token,table_name,key_json,before_json,after_json
+                       ) VALUES(?,?,?,?,?)""",
+                    ((parent_token, *row) for row in message[2]),
+                )
+                self.catalog.connection.commit()
+            elif message[0] == "prepared":
+                worker.ready.set()
+            else:
+                completed = message
+        worker.thread.join(timeout=10)
+        self.assertFalse(worker.thread.is_alive())
+        self.assertIsNone(completed[3])
+        self.assertEqual(
+            {row["saved_decision"] for row in self.store.page(
+                limit=10, review_state="Reviewed",
+            )["rows"]},
+            {"keep-both"},
+        )
+        self.assertGreater(self.catalog.finalize_catalog_undo_capture(parent_token), 0)
+        self.catalog.apply_catalog_undo_capture(parent_token, undo=True)
+        self.assertEqual(
+            self.store.page(limit=10, review_state="Needs review")["total_count"], 2,
+        )
+
+        stale = self.store.filtered_snapshot(
+            limit=10, review_state="Needs review",
+        )
+        target = stale["groups"][0]
+        self.catalog.connection.execute(
+            """UPDATE texture_file_versions SET file_sha256=?
+               WHERE id=(SELECT v.id FROM texture_file_versions v
+                         JOIN textures t ON t.id=v.texture_id
+                         WHERE t.game_id=? AND t.pcsx2_identifier=? COLLATE NOCASE
+                           AND conflict_review_filename_key(t.pcsx2_filename)=?
+                         ORDER BY v.id LIMIT 1)""",
+            (
+                hashlib.sha256(b"changed").hexdigest(), target["game_id"],
+                target["target"], target["filename_key"],
+            ),
+        )
+        self.catalog.connection.commit()
+        worker = _ConflictDecisionWorker(
+            str(self.filename), stale["groups"], "same-image",
+        )
+        worker.parent_token = self.catalog.create_catalog_undo_capture()
+        worker.start()
+        result = None
+        while result is None:
+            message = worker.messages.get(timeout=10)
+            if message[0] == "prepared":
+                worker.ready.set()
+            elif message[0] == "done":
+                result = message
+        worker.thread.join(timeout=10)
+        self.assertIsInstance(result[3], ValueError)
+        self.catalog.discard_catalog_undo_capture(worker.parent_token)
+        self.assertEqual(
+            self.store.page(limit=10, review_state="Needs review")["total_count"], 2,
+        )
+
+    def test_background_filtered_decision_cancellation_rolls_back_after_capture(self):
+        self.add_game("release-main", "Bulk cancellation")
+        self.add_target("release-main", "target-a", "a.png", hashes=("auto", "auto"))
+        self.catalog.connection.commit()
+        self.store.page(limit=10, review_state="All")
+        groups = self.store.filtered_snapshot(
+            limit=10, review_state="Needs review",
+        )["groups"]
+        self.catalog._ensure_catalog_undo_capture()
+        parent_token = self.catalog.create_catalog_undo_capture()
+        worker = _ConflictDecisionWorker(
+            str(self.filename), groups, "confirmed-distinct",
+        )
+        worker.parent_token = parent_token
+        worker.start()
+        completed = None
+        captures = 0
+        while completed is None:
+            message = worker.messages.get(timeout=10)
+            if message[0] == "capture":
+                captures += len(message[2])
+                self.catalog.connection.executemany(
+                    """INSERT INTO temp.gui_catalog_undo_rows(
+                           token,table_name,key_json,before_json,after_json
+                       ) VALUES(?,?,?,?,?)""",
+                    ((parent_token, *row) for row in message[2]),
+                )
+                self.catalog.connection.commit()
+            elif message[0] == "prepared":
+                worker.stop()
+                worker.ready.set()
+            else:
+                completed = message
+        worker.thread.join(timeout=10)
+        self.assertFalse(worker.thread.is_alive())
+        self.assertGreater(captures, 0)
+        self.assertIsInstance(completed[3], InterruptedError)
+        self.catalog.discard_catalog_undo_capture(parent_token)
+        self.assertEqual(
+            self.store.page(limit=10, review_state="Needs review")["total_count"], 1,
+        )
 
     def test_filtered_snapshot_is_bounded_and_worker_returns_read_only_snapshot(self):
         self.add_game("release-main", "Filtered snapshot")

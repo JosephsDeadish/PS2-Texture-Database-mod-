@@ -120,6 +120,44 @@ class SemanticFolderReviewTests(unittest.TestCase):
         ).fetchall()
         self.assertIn(("builtin:effects", "confirmed"), {tuple(row) for row in rows})
 
+    def test_cancellation_after_semantic_progress_rolls_back_confirmation_and_rejection(self):
+        texture_id = self.scan("vehicles/helicopter/target.png", "green", "SCUS-97464")
+        page, _ = self.catalog.semantic_folder_suggestions_page(self.root)
+        suggestion = next(
+            item for item in page
+            if item["texture_id"] == texture_id and item["category_id"] == "builtin:objects"
+        )
+
+        for operation in ("accept_semantic_folder_suggestions",
+                          "reject_semantic_folder_suggestions"):
+            cancellation = threading.Event()
+            progress = []
+
+            def cancel_after_progress(count):
+                progress.append(count)
+                cancellation.set()
+
+            with self.assertRaises(InterruptedError):
+                getattr(self.catalog, operation)(
+                    [suggestion], cancel_event=cancellation,
+                    progress_callback=cancel_after_progress,
+                )
+            self.assertEqual(progress, [1])
+            self.assertEqual(
+                self.catalog.connection.execute(
+                    """SELECT COUNT(*) FROM texture_categories
+                       WHERE texture_id=? AND category_id='builtin:objects'""",
+                    (texture_id,),
+                ).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                self.catalog.connection.execute(
+                    "SELECT COUNT(*) FROM semantic_folder_rejections",
+                ).fetchone()[0],
+                0,
+            )
+
     def test_per_texture_folder_evidence_is_path_private_correctable_and_persistent(self):
         texture_id = self.scan(
             "Characters/Sly/Head/Interior/a.png", "orange", "SCUS-97464",

@@ -17,20 +17,36 @@ classifications remain untouched. Review correction buttons explain their
 effects, and Return opens the selected texture from the queue. In-memory
 catalogs retain the existing synchronous path.
 
-On Linux/Xvfb with temporary Tk/Pillow support,
-`python -m unittest -v test_review_center_corrections` passed **21 tests**,
-including rendered selection, a responsive event-loop heartbeat, background
-commit and undo/redo of both source updates and persistent rejection,
-preservation of confirmed version classification, cancellation after undo
-transfer, rollback after progress, and stale-folder rejection. Five additional
-focused database correction/migration tests passed. A separate 25-test
-background-scan/Review Center count run had one unrelated error: the
-manual-cover test fixture lacks `_cover_thumbnail_deferred`; the remaining
-24 passed. No native Windows, large real-catalog, or full-suite validation was
-performed. Semantic/image and conflict-review bulk
-operations are not yet backgrounded; other workspace improvements, external
-Mod Manager interoperability, and the known Tk finalization defect remain
-open. Directory favorites and recent paths were preserved.
+Semantic-folder and image-content confirmation, correction, and rejection
+also use a cancellable background writer for file-backed catalogs. Semantic
+evidence is re-fetched for the reviewed page/root/rules before the transaction;
+category correction records the original evidence as rejected. Image suggestion
+fields are revalidated before the category-only change. The streamed undo
+capture is imported before commit; cancellation or stale evidence rolls back
+the whole operation. In-memory catalogs retain synchronous behavior.
+
+Filtered conflict decisions now apply in a cancellable writer transaction
+after a background snapshot of at most 25 undecided groups. The write
+revalidates each exact target signature/hash, the 32-version bound, and
+undecided state. Undo rows transfer in bounded batches before commit.
+`test_conflict_review.ConflictReviewTests.test_background_filtered_decision_streams_undo_and_rechecks_hashes`,
+`test_conflict_review.ConflictReviewTests.test_background_filtered_decision_cancellation_rolls_back_after_capture`,
+and `test_conflict_review.ConflictReviewLifecycleTests.test_requests_coalesce_and_close_never_joins`
+passed. `test_review_center_corrections.ReviewCorrectionWorkerTests.test_classification_worker_streams_corrected_semantic_decision_for_undo`,
+`test_review_center_corrections.ReviewCorrectionWorkerTests.test_classification_worker_rejects_image_evidence_and_streams_undo`,
+and `test_semantic_folder_review.SemanticFolderReviewTests.test_cancellation_after_semantic_progress_rolls_back_confirmation_and_rejection`
+also passed.
+
+The manual-cover regression fixture now initializes
+`_cover_thumbnail_deferred`; no cover implementation or assertion was changed.
+Its focused test passed with test-only dialog adapters because this runner has
+no Python Tkinter module. The changed backend tests and manifest-v1 fixture,
+round-trip, unsupported-version, and release-scope tests passed. The runner
+also lacks Tkinter, so rendered GUI, event-loop responsiveness, and shutdown
+ownership could not be revalidated here. No native Windows, large real-catalog,
+or full-suite result is claimed. The broader workspace overhaul, external Mod
+Manager acceptance, and the known Tk finalization defect remain open.
+Directory favorites and recent paths were preserved.
 
 Scan recognition review now offers paginated navigation to committed textures,
 saved entity/location associations (including atlas-region links), directly
@@ -92,11 +108,14 @@ Windows and populated catalogs remain untested.
 
 Conflict review can apply one confirmed decision to a background-snapshotted
 filtered batch of at most 25 undecided groups, excluding groups with unknown
-hashes or more than 32 versions. It rechecks catalog revision, signatures and
-existing decisions within the undoable transaction. That bounded transaction
-still executes on the Tk thread; large-catalog latency, native Windows behavior
-and comprehensive queue coverage remain open. Twenty-eight conflict-review
-tests passed under Linux/Xvfb, including the conflict-review GUI tests.
+hashes or more than 32 versions. The write now runs in a cancellable background
+transaction and rechecks current signatures, version bounds, and existing
+decisions before changing the catalog. Undo deltas are streamed in bounded
+batches before commit. Earlier Linux/Xvfb runs covered 28 conflict-review and
+GUI tests; current headless worker regressions cover successful streamed undo,
+hash-stale rollback, cancellation after capture, and nonblocking close. This
+runner lacks Tkinter, so rendered GUI responsiveness, native Windows behavior,
+large-catalog latency, and comprehensive queue coverage remain open.
 
 Local browser navigation now remembers up to 12 validated recent directories
 in workspace-only preferences, alongside configured PCSX2 texture and cover

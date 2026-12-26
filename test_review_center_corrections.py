@@ -6,8 +6,10 @@ import tempfile
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from PIL import Image
+
 import app
-from app import TextureDatabaseApp
+from app import TextureCatalog, TextureDatabaseApp
 from database import SQLiteCatalog
 
 
@@ -570,6 +572,175 @@ class ReviewCorrectionWorkerTests(unittest.TestCase):
                 self.assertIsInstance(result[3], ValueError)
                 self.assertEqual(catalog.get_texture("alpha")["source_kind"], "")
                 self.assertEqual(catalog.get_texture("beta")["source_kind"], "")
+            finally:
+                catalog.close()
+
+    def test_classification_worker_streams_corrected_semantic_decision_for_undo(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "scanned"
+            source = root / "Characters" / "Sly" / "hero.png"
+            source.parent.mkdir(parents=True)
+            Image.new("RGB", (2, 2), "red").save(source)
+            filename = str(Path(temporary) / "catalog.sqlite")
+            catalog = SQLiteCatalog(filename)
+            try:
+                catalog.integrate_scanned_records([
+                    TextureCatalog.scan_path_entry(source, root, "SCUS-97464")
+                ])
+                suggestions, _ = catalog.semantic_folder_suggestions_page(root)
+                item = next(
+                    row for row in suggestions
+                    if row["category_id"] == "builtin:characters"
+                )
+                corrected = {
+                    **item,
+                    "category_id": "builtin:objects",
+                    "rejected_category_id": "builtin:characters",
+                }
+                catalog._ensure_catalog_undo_capture()
+                messages = queue.Queue(maxsize=3)
+                progress = queue.Queue(maxsize=1)
+                ready = threading.Event()
+                worker = threading.Thread(
+                    target=TextureDatabaseApp._review_classification_worker_run,
+                    args=(
+                        filename, "semantic", "confirm", [corrected],
+                        {"root": str(root), "cursor": None, "limit": 100,
+                         "rules": (), "query": ""},
+                        threading.Event(), ready, messages, progress,
+                    ),
+                    daemon=True,
+                )
+                worker.start()
+                token = ""
+                completed = None
+                while completed is None:
+                    message = messages.get(timeout=10)
+                    if message[0] == "capture":
+                        token = message[1]
+                        catalog.connection.executemany(
+                            """INSERT INTO temp.gui_catalog_undo_rows(
+                                   token,table_name,key_json,before_json,after_json
+                               ) VALUES(?,?,?,?,?)""",
+                            ((token, *row) for row in message[2]),
+                        )
+                        catalog.connection.commit()
+                    elif message[0] == "prepared":
+                        token = message[1]
+                        ready.set()
+                    else:
+                        completed = message
+                worker.join(timeout=10)
+                self.assertFalse(worker.is_alive())
+                self.assertIsNone(completed[3])
+                self.assertGreater(completed[2], 0)
+                self.assertGreater(catalog.connection.execute(
+                    "SELECT COUNT(*) FROM temp.gui_catalog_undo_rows WHERE token=?",
+                    (token,),
+                ).fetchone()[0], 0)
+                texture_id = item["texture_id"]
+                self.assertTrue(catalog.connection.execute(
+                    """SELECT 1 FROM texture_categories
+                       WHERE texture_id=? AND category_id='builtin:objects'
+                         AND confirmation_status='confirmed'""",
+                    (texture_id,),
+                ).fetchone())
+                self.assertTrue(catalog.connection.execute(
+                    """SELECT 1 FROM semantic_folder_rejections
+                       WHERE texture_id=? AND category_id='builtin:characters'""",
+                    (texture_id,),
+                ).fetchone())
+                catalog.apply_catalog_undo_capture(token, undo=True)
+                self.assertFalse(catalog.connection.execute(
+                    "SELECT 1 FROM texture_categories WHERE texture_id=?",
+                    (texture_id,),
+                ).fetchone())
+                self.assertEqual(catalog.connection.execute(
+                    "SELECT COUNT(*) FROM semantic_folder_rejections",
+                ).fetchone()[0], 0)
+                catalog.apply_catalog_undo_capture(token, undo=False)
+                self.assertTrue(catalog.connection.execute(
+                    """SELECT 1 FROM texture_categories
+                       WHERE texture_id=? AND category_id='builtin:objects'""",
+                    (texture_id,),
+                ).fetchone())
+            finally:
+                catalog.close()
+
+    def test_classification_worker_rejects_image_evidence_and_streams_undo(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            filename = str(Path(temporary) / "catalog.sqlite")
+            catalog = SQLiteCatalog(filename)
+            try:
+                catalog.import_records([{
+                    "id": "texture", "game": "Example", "game_serial": "SLUS-12345",
+                    "file_name": "texture.png", "pcsx2_identifier": "texture",
+                }])
+                category = catalog.add_category("Image review")
+                with catalog.transaction() as connection:
+                    connection.execute(
+                        """INSERT INTO texture_image_content_suggestions(
+                               texture_id,category_id,confidence,evidence_json,status,details_json
+                           ) VALUES(?,?,?,'["Pattern evidence"]','suggested',?)""",
+                        ("texture", category, 0.6,
+                         '{"fingerprint_signature":"fingerprint-v1"}'),
+                    )
+                row = {
+                    "id": "texture", "texture_id": "texture",
+                    "category_id": category, "review_source": "image_content",
+                    "status": "suggested", "confidence": 0.6,
+                    "evidence": ["Pattern evidence"],
+                    "fingerprint_signature": "fingerprint-v1",
+                }
+                catalog._ensure_catalog_undo_capture()
+                messages = queue.Queue(maxsize=3)
+                ready = threading.Event()
+                worker = threading.Thread(
+                    target=TextureDatabaseApp._review_classification_worker_run,
+                    args=(filename, "image_content", "reject", [row], {},
+                          threading.Event(), ready, messages, queue.Queue()),
+                    daemon=True,
+                )
+                worker.start()
+                token = ""
+                completed = None
+                while completed is None:
+                    message = messages.get(timeout=10)
+                    if message[0] == "capture":
+                        token = message[1]
+                        catalog.connection.executemany(
+                            """INSERT INTO temp.gui_catalog_undo_rows(
+                                   token,table_name,key_json,before_json,after_json
+                               ) VALUES(?,?,?,?,?)""",
+                            ((token, *delta) for delta in message[2]),
+                        )
+                        catalog.connection.commit()
+                    elif message[0] == "prepared":
+                        token = message[1]
+                        ready.set()
+                    else:
+                        completed = message
+                worker.join(timeout=10)
+                self.assertFalse(worker.is_alive())
+                self.assertIsNone(completed[3])
+                self.assertEqual(
+                    catalog.image_content_suggestions("texture")[0]["status"], "rejected",
+                )
+                self.assertGreater(
+                    catalog.connection.execute(
+                        "SELECT COUNT(*) FROM temp.gui_catalog_undo_rows WHERE token=?",
+                        (token,),
+                    ).fetchone()[0],
+                    0,
+                )
+                catalog.apply_catalog_undo_capture(token, undo=True)
+                self.assertEqual(
+                    catalog.image_content_suggestions("texture")[0]["status"], "suggested",
+                )
+                catalog.apply_catalog_undo_capture(token, undo=False)
+                self.assertEqual(
+                    catalog.image_content_suggestions("texture")[0]["status"], "rejected",
+                )
             finally:
                 catalog.close()
 
