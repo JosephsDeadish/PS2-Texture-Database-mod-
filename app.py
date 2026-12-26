@@ -98,7 +98,9 @@ def _trace_owned_variable(owner: Any, variable: Any, mode: str,
     owner.bind("<Destroy>", remove_trace, add="+")
 
 
-def _schedule_owned_callback(owner: Any, delay_ms: int, callback: Callable[[], None]) -> str:
+def _schedule_owned_callback(
+    owner: Any, delay_ms: int, callback: Callable[[], None], *, idle: bool = False,
+) -> str:
     """Schedule a Tk callback and cancel it when its owning widget is destroyed."""
     callback_ids = getattr(owner, "_owned_after_ids", None)
     if callback_ids is None:
@@ -125,7 +127,7 @@ def _schedule_owned_callback(owner: Any, delay_ms: int, callback: Callable[[], N
             callback_ids.discard(after_id)
         callback()
 
-    after_id = owner.after(delay_ms, invoke)
+    after_id = owner.after_idle(invoke) if idle else owner.after(delay_ms, invoke)
     scheduled["id"] = after_id
     callback_ids.add(after_id)
     return after_id
@@ -4960,6 +4962,20 @@ class TextureDatabaseApp:
         self.status_label.pack(side="bottom", fill="x", before=pane)
         self._bind_copy_menu(self.status_label)
         self._attach_tooltip(self.status_label, "Database status. Right-click to copy.")
+        self._scan_activity_frame = ttk.Frame(self.root, padding=(8, 3), style="Card.TFrame")
+        self._scan_activity_text = tk.StringVar()
+        ttk.Label(
+            self._scan_activity_frame, textvariable=self._scan_activity_text,
+            style="Card.TLabel",
+        ).pack(side="left", fill="x", expand=True)
+        self._scan_activity_cancel = ttk.Button(
+            self._scan_activity_frame, text="Cancel scan", command=self.cancel_scan,
+        )
+        self._scan_activity_cancel.pack(side="right")
+        self._attach_tooltip(
+            self._scan_activity_cancel,
+            "Cancel scanning or recognition after the current operation finishes.",
+        )
 
         self._universal_search_frame = ttk.Frame(self.root, padding=10)
         self._universal_browse_title = tk.StringVar(value="Search results")
@@ -5383,22 +5399,21 @@ class TextureDatabaseApp:
             style="Hint.TLabel",
         ).pack(anchor="w", pady=(15, 0))
 
-        self._review_center_frame = ttk.Frame(self.root, padding=(28, 22))
+        self._review_center_frame = ttk.Frame(self.root, padding=(16, 10))
         ttk.Label(
             self._review_center_frame, text="Review Center",
-            font=("TkDefaultFont", 23, "bold"),
-        ).pack(anchor="w", pady=(0, 4))
+            font=("TkDefaultFont", 17, "bold"),
+        ).pack(anchor="w", pady=(0, 2))
         ttk.Label(
             self._review_center_frame,
             text=(
-                "Search one paginated queue across documentation gaps, unconfirmed "
-                "classifications, and catalog corrections. Decisions stay explicit and reversible."
+                "Review documentation and suggestions. Decisions remain explicit and reversible."
             ),
             style="Hint.TLabel", wraplength=900, justify="left",
-        ).pack(anchor="w", pady=(0, 14))
+        ).pack(anchor="w", pady=(0, 6))
 
         review_counts = ttk.Frame(self._review_center_frame)
-        review_counts.pack(fill="x", pady=(0, 14))
+        review_counts.pack(fill="x", pady=(0, 6))
         count_actions = ttk.Frame(review_counts)
         count_actions.pack(fill="x", pady=(0, 6))
         ttk.Label(
@@ -5411,32 +5426,34 @@ class TextureDatabaseApp:
         )
         self._review_center_count_button.pack(side="right")
         self._review_center_count_vars: dict[str, tk.StringVar] = {}
-        for key, title, description in (
-            ("documentation", "Documentation candidates",
+        count_cards = ttk.Frame(review_counts)
+        count_cards.pack(fill="x")
+        for column in range(4):
+            count_cards.columnconfigure(column, weight=1, uniform="review-counts")
+        for index, (key, title, description) in enumerate((
+            ("documentation", "Documentation",
              "Missing one or more default review fields"),
-            ("unconfirmed", "Unconfirmed classifications",
+            ("unconfirmed", "Unconfirmed",
              "Recognition or classification still needs confirmation"),
-            ("corrections", "Catalog correction candidates",
+            ("corrections", "Corrections",
              "Generated descriptions and source-folder suggestions"),
-            ("image_content", "Image-content suggestions",
+            ("image_content", "Image suggestions",
              "Offline visual evidence; review before accepting"),
-        ):
-            card = ttk.Frame(review_counts, style="Card.TFrame", padding=(14, 10))
-            card.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        )):
+            card = ttk.Frame(count_cards, style="Card.TFrame", padding=(7, 3))
+            card.grid(row=0, column=index, sticky="ew", padx=(0, 5))
             value = tk.StringVar(value="—")
             self._review_center_count_vars[key] = value
             ttk.Label(
-                card, textvariable=value, font=("TkDefaultFont", 19, "bold"),
+                card, textvariable=value, font=("TkDefaultFont", 11, "bold"),
                 style="Card.TLabel",
             ).pack(anchor="w")
-            ttk.Label(
+            title_label = ttk.Label(
                 card, text=title, font=("TkDefaultFont", 10, "bold"),
                 style="Card.TLabel",
-            ).pack(anchor="w", pady=(3, 0))
-            ttk.Label(
-                card, text=description, style="CardHint.TLabel",
-                wraplength=260, justify="left",
-            ).pack(anchor="w")
+            )
+            title_label.pack(anchor="w", pady=(2, 0))
+            self._attach_tooltip(title_label, description)
 
         review_queue = ttk.Frame(
             self._review_center_frame, style="Card.TFrame", padding=12,
@@ -5448,6 +5465,7 @@ class TextureDatabaseApp:
         ).pack(anchor="w", pady=(0, 7))
         queue_filters = ttk.Frame(review_queue)
         queue_filters.pack(fill="x", pady=(0, 7))
+        queue_filters.columnconfigure(2, weight=1)
         self._review_center_filter = tk.StringVar(value="All indexed queues")
         self._review_center_filter_picker = ttk.Combobox(
             queue_filters, textvariable=self._review_center_filter,
@@ -5456,36 +5474,38 @@ class TextureDatabaseApp:
                 "Unconfirmed classifications", "Catalog corrections",
                 "Folder category suggestions", "Image-content suggestions",
             ),
-            state="readonly", width=27,
+            state="readonly", width=18,
         )
-        self._review_center_filter_picker.pack(side="left", padx=(0, 7))
+        self._review_center_filter_picker.grid(row=0, column=0, sticky="ew", padx=(0, 7))
         self._review_center_semantic_root = tk.StringVar()
         self._review_center_choose_root_button = ttk.Button(
             queue_filters, text="Choose folder…",
             command=self._review_center_choose_semantic_root,
             state="disabled",
         )
-        self._review_center_choose_root_button.pack(side="left", padx=(0, 7))
+        self._review_center_choose_root_button.grid(row=0, column=1, sticky="ew", padx=(0, 7))
         self._review_center_search = tk.StringVar()
         self._review_center_search_entry = ttk.Entry(
             queue_filters, textvariable=self._review_center_search,
         )
-        self._review_center_search_entry.pack(side="left", fill="x", expand=True, padx=(0, 7))
+        self._review_center_search_entry.grid(
+            row=1, column=0, columnspan=2, sticky="ew", padx=(0, 7), pady=(5, 0),
+        )
         ttk.Button(
             queue_filters, text="Search", command=self._review_center_reset_page,
-        ).pack(side="left", padx=(0, 7))
+        ).grid(row=1, column=3, sticky="ew", padx=(0, 7), pady=(5, 0))
         ttk.Button(
             queue_filters, text="Refresh queue", command=self._review_center_reset_page,
-        ).pack(side="left")
+        ).grid(row=0, column=3, sticky="ew", padx=(0, 7))
         ttk.Button(
-            queue_filters, text="Generate image suggestions…",
+            queue_filters, text="Generate suggestions…",
             command=self._review_center_generate_image_suggestions,
-        ).pack(side="left", padx=(7, 0))
+        ).grid(row=1, column=2, sticky="e", padx=(0, 7), pady=(5, 0))
 
         queue_body = ttk.Frame(review_queue)
         queue_body.pack(fill="both", expand=True)
-        queue_body.columnconfigure(0, weight=3)
-        queue_body.columnconfigure(1, weight=2)
+        queue_body.columnconfigure(0, weight=3, uniform="review-body")
+        queue_body.columnconfigure(1, weight=2, uniform="review-body")
         queue_body.rowconfigure(0, weight=1)
         queue_tree_frame = ttk.Frame(queue_body)
         queue_tree_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
@@ -5509,18 +5529,57 @@ class TextureDatabaseApp:
             queue_tree_frame, orient="vertical",
             command=self._review_center_table.yview,
         )
-        self._review_center_table.configure(yscrollcommand=queue_scroll.set)
+        queue_horizontal_scroll = ttk.Scrollbar(
+            queue_tree_frame, orient="horizontal",
+            command=self._review_center_table.xview,
+        )
+        self._review_center_table.configure(
+            yscrollcommand=queue_scroll.set,
+            xscrollcommand=queue_horizontal_scroll.set,
+        )
         self._review_center_table.grid(row=0, column=0, sticky="nsew")
         queue_scroll.grid(row=0, column=1, sticky="ns")
+        queue_horizontal_scroll.grid(row=1, column=0, sticky="ew")
         self._bind_copy_menu(self._review_center_table)
 
-        queue_details = ttk.Frame(queue_body)
-        queue_details.grid(row=0, column=1, sticky="nsew")
+        queue_details_outer = ttk.Frame(queue_body)
+        queue_details_outer.grid(row=0, column=1, sticky="nsew")
+        queue_details_outer.columnconfigure(0, weight=1)
+        queue_details_outer.rowconfigure(0, weight=1)
+        details_canvas = tk.Canvas(
+            queue_details_outer, highlightthickness=0, borderwidth=0,
+            width=260, height=120,
+        )
+        details_scroll = ttk.Scrollbar(
+            queue_details_outer, orient="vertical", command=details_canvas.yview,
+        )
+        details_canvas.configure(yscrollcommand=details_scroll.set)
+        details_canvas.grid(row=0, column=0, sticky="nsew")
+        details_scroll.grid(row=0, column=1, sticky="ns")
+        queue_details = ttk.Frame(details_canvas)
+        details_window = details_canvas.create_window(
+            0, 0, anchor="nw", window=queue_details,
+        )
+        queue_details.bind(
+            "<Configure>",
+            lambda _event: details_canvas.configure(
+                scrollregion=details_canvas.bbox("all")
+            ),
+        )
+        details_canvas.bind(
+            "<Configure>",
+            lambda event: details_canvas.itemconfigure(
+                details_window, width=event.width,
+            ),
+        )
+        self._review_center_details_canvas = details_canvas
         queue_details.columnconfigure(0, weight=1)
-        ttk.Label(
+        review_details_heading = ttk.Label(
             queue_details, text="Selected item",
             font=("TkDefaultFont", 11, "bold"), style="Card.TLabel",
-        ).grid(row=0, column=0, sticky="w")
+        )
+        review_details_heading.grid(row=0, column=0, sticky="w")
+        self._attach_tooltip(review_details_heading, "Scroll down to inspect evidence and review actions.")
         self._review_center_preview = tk.Canvas(
             queue_details, height=135, highlightthickness=0, borderwidth=0,
         )
@@ -5576,44 +5635,69 @@ class TextureDatabaseApp:
             state="disabled",
         )
         self._review_center_reject_button.pack(side="left", padx=4)
+        self._bind_responsive_toolbar(
+            self._review_center_decision_buttons, minimum_cell_width=165,
+        )
+        self._bind_responsive_toolbar(
+            self._review_center_semantic_buttons, minimum_cell_width=175,
+        )
+
+        def scroll_review_details(event: Any) -> str:
+            if event.num == 4:
+                units = -1
+            elif event.num == 5:
+                units = 1
+            else:
+                units = -1 if event.delta > 0 else 1
+            details_canvas.yview_scroll(units, "units")
+            return "break"
+
+        pending_details = [queue_details]
+        while pending_details:
+            widget = pending_details.pop()
+            pending_details.extend(widget.winfo_children())
+            for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                widget.bind(sequence, scroll_review_details, add="+")
         self._review_center_mark_suggestion_button.configure(state="disabled")
         self._review_center_use_folder_source_button.configure(state="disabled")
         self._review_center_open_button.configure(state="disabled")
 
         queue_footer = ttk.Frame(review_queue)
-        queue_footer.pack(fill="x", pady=(7, 0))
+        queue_footer.pack(side="bottom", fill="x", before=queue_body, pady=(7, 0))
         self._review_center_queue_status = tk.StringVar(
             value="Choose a review type and select Refresh queue to load a page."
         )
         ttk.Label(
             queue_footer, textvariable=self._review_center_queue_status,
             style="Hint.TLabel",
-        ).pack(side="left", fill="x", expand=True)
+        ).pack(fill="x")
+        queue_paging = ttk.Frame(queue_footer)
+        queue_paging.pack(fill="x", pady=(3, 0))
         self._review_center_page_size = tk.StringVar(value="50")
-        ttk.Label(queue_footer, text="Rows:").pack(side="left", padx=(8, 3))
+        ttk.Label(queue_paging, text="Rows:").pack(side="left", padx=(0, 3))
         self._review_center_page_size_picker = ttk.Combobox(
-            queue_footer, textvariable=self._review_center_page_size,
+            queue_paging, textvariable=self._review_center_page_size,
             values=("25", "50", "100"), state="readonly", width=5,
         )
         self._review_center_page_size_picker.pack(side="left", padx=(0, 8))
         self._review_center_previous_button = ttk.Button(
-            queue_footer, text="← Previous", command=self._review_center_previous_page,
+            queue_paging, text="← Previous", command=self._review_center_previous_page,
             state="disabled",
         )
         self._review_center_previous_button.pack(side="left", padx=(0, 4))
         self._review_center_next_button = ttk.Button(
-            queue_footer, text="Next →", command=self._review_center_next_page,
+            queue_paging, text="Next →", command=self._review_center_next_page,
             state="disabled",
         )
         self._review_center_next_button.pack(side="left")
         self._review_center_undo_button = ttk.Button(
-            queue_footer, text="Undo last catalog change",
+            queue_paging, text="Undo",
             command=self._review_center_undo,
             state="disabled",
         )
         self._review_center_undo_button.pack(side="left", padx=(8, 0))
         self._review_center_redo_button = ttk.Button(
-            queue_footer, text="Redo last catalog change",
+            queue_paging, text="Redo",
             command=self._review_center_redo,
             state="disabled",
         )
@@ -5641,8 +5725,21 @@ class TextureDatabaseApp:
             "<<TreeviewSelect>>", self._review_center_selection_changed,
         )
 
+        review_tools_toggle = ttk.Button(self._review_center_frame, text="More review tools ▾")
+        review_tools_toggle.pack(side="bottom", fill="x", before=review_queue)
         review_workflows = ttk.Frame(self._review_center_frame)
-        review_workflows.pack(fill="x")
+
+        def toggle_review_tools() -> None:
+            if review_workflows.winfo_manager():
+                review_workflows.pack_forget()
+                review_tools_toggle.configure(text="More review tools ▾")
+            else:
+                review_workflows.pack(side="bottom", fill="x", before=review_tools_toggle)
+                review_tools_toggle.configure(text="Hide review tools ▴")
+
+        review_tools_toggle.configure(command=toggle_review_tools)
+        self._review_center_tools_toggle = review_tools_toggle
+        self._review_center_tools_frame = review_workflows
         review_workflows.columnconfigure((0, 1, 2), weight=1, uniform="review-center")
         self._review_center_scan_button = ttk.Button(
             review_workflows, text="Scan a folder…", command=self.scan_folder,
@@ -7052,7 +7149,7 @@ class TextureDatabaseApp:
                 if toolbar.winfo_exists():
                     apply_reflow()
 
-            toolbar.after_idle(apply_when_idle)
+            _schedule_owned_callback(toolbar, 0, apply_when_idle, idle=True)
 
         toolbar.bind("<Configure>", reflow, add="+")
         reflow()
@@ -8263,7 +8360,7 @@ class TextureDatabaseApp:
         if self._workspace_pane.winfo_manager():
             self._workspace_pane.pack_forget()
         self._review_center_frame.pack(
-            fill="both", expand=True, before=self.status_label,
+            fill="both", expand=True, after=self.status_label,
         )
         self.workspace_title.set("Review Center")
         self._update_workspace_nav_selection("Review Center")
@@ -12744,6 +12841,7 @@ class TextureDatabaseApp:
                 self._scan_cancel_event = threading.Event()
                 self._scan_integration_results = queue.Queue()
                 self._scan_integration_progress = queue.Queue(maxsize=1)
+                self._set_scan_activity("Recognizing monitored textures…")
                 self._start_scan_integration(spool, len(errors), quiet=True)
                 _schedule_owned_callback(self.root, 100, self._poll_scan_result)
             else:
@@ -16735,6 +16833,7 @@ class TextureDatabaseApp:
             background, foreground, field = "#f4f6fa", "#1c2430", "#ffffff"
             selected, border = "#dce9fa", "#dce2eb"
             accent, surface, muted = "#4c6fd2", "#ffffff", "#687588"
+        accent_background = "#365f9f" if dark else "#3d5eb5"
         self.root.configure(background=background)
         pending = list(self.root.winfo_children())
         while pending:
@@ -16842,14 +16941,15 @@ class TextureDatabaseApp:
         self.style.configure("CardHint.TLabel", background=surface, foreground=muted)
         self.style.configure("Gallery.TLabel", background=surface, foreground=foreground)
         self.style.configure(
-            "Accent.TButton", background=accent, foreground="#ffffff",
+            "Accent.TButton", background=accent_background, foreground="#ffffff",
             padding=(9, 5), borderwidth=0, relief="flat",
             font=("TkDefaultFont", 10, "bold"),
         )
         self.style.map(
             "Accent.TButton",
-            background=[("active", "#4468b8" if not dark else "#638fd1"),
-                        ("pressed", "#36589f" if not dark else "#4f79b7")],
+            background=[("disabled", field),
+                        ("pressed", "#294b82" if dark else "#304c97"),
+                        ("active", "#416fae" if dark else "#486ac0")],
             foreground=[("disabled", muted), ("active", "#ffffff")],
         )
         self.style.configure(
@@ -22445,6 +22545,7 @@ class TextureDatabaseApp:
             self.cancel_scan_button.configure(state="normal")
         if hasattr(self, "scan_progress"):
             self.scan_progress.start(12)
+        self._set_scan_activity("Scanning local textures…")
         self.status.set(f"Scanning {folder}… The app remains available while files are read.")
         worker = threading.Thread(
             target=self._scan_folder_worker,
@@ -22460,9 +22561,24 @@ class TextureDatabaseApp:
                 self.cancel_scan_button.configure(state="disabled")
             if hasattr(self, "scan_progress"):
                 self.scan_progress.stop()
+            self._set_scan_activity("")
             messagebox.showerror("Could not start folder scan", str(error), parent=self.root)
             return
         _schedule_owned_callback(self.root, 100, self._poll_scan_result)
+
+    def _set_scan_activity(self, text: str, *, cancel_enabled: bool = True) -> None:
+        frame = getattr(self, "_scan_activity_frame", None)
+        if frame is None:
+            return
+        self._scan_activity_text.set(text)
+        self._scan_activity_cancel.configure(
+            state="normal" if cancel_enabled else "disabled",
+        )
+        if text:
+            if not frame.winfo_manager():
+                frame.pack(side="bottom", fill="x", before=self.status_label)
+        else:
+            frame.pack_forget()
 
     def cancel_scan(self) -> None:
         if not self._scan_active:
@@ -22476,6 +22592,7 @@ class TextureDatabaseApp:
             else "Canceling scan… The current file operation will finish first."
         )
         self.status.set(text)
+        self._set_scan_activity(text, cancel_enabled=False)
         dialog = getattr(self, "_scan_progress_dialog", None)
         if dialog is not None and dialog.winfo_exists():
             dialog.status_label.configure(text=text)
@@ -22731,6 +22848,7 @@ class TextureDatabaseApp:
     def _finish_scan_controls(self) -> None:
         self._scan_phase = ""
         self._scan_active = False
+        self._set_scan_activity("")
         self._close_scan_progress_dialog()
         if hasattr(self, "scan_progress"):
             self.scan_progress.stop()
@@ -22906,6 +23024,7 @@ class TextureDatabaseApp:
                     f"ambiguous {ambiguous}; undocumented {undocumented}."
                 )
                 self.status.set(text)
+                self._set_scan_activity(text)
                 if self._scan_progress_dialog is not None:
                     self._scan_progress_dialog.status_label.configure(text=text)
             try:
@@ -22948,7 +23067,9 @@ class TextureDatabaseApp:
             except queue.Empty:
                 break
         if processed and not self._scan_cancel_event.is_set():
-            self.status.set(f"Scanning… processed {processed} supported files.")
+            text = f"Scanning… processed {processed} supported files."
+            self.status.set(text)
+            self._set_scan_activity(text)
         try:
             scanned, skipped, error = self._scan_results.get_nowait()
         except queue.Empty:

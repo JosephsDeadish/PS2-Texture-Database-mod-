@@ -2335,6 +2335,66 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         with ImageGrab.grab() as screenshot:
             screenshot.save(Path(destination) / f"{name}.png")
 
+    def test_review_center_populated_layout_and_global_scan_activity(self):
+        geometry = os.environ.get("PS2TDB_ACCEPTANCE_GEOMETRY", "1280x720")
+        self.root.geometry(geometry + "+0+0")
+        database = self.window.sqlite_catalog
+        image_path = Path(self.temporary.name) / "stone-wall.png"
+        write_test_png(image_path)
+        database.import_records([
+            self.record(
+                id="review-layout-texture", file_name="stone-wall.png",
+                path=str(image_path), description="", tags=[], related=[],
+            ),
+        ])
+        self.window._open_review_center()
+        self.window._review_center_filter.set("Documentation gaps")
+        self.window._review_center_reset_page()
+        self._pump_until(lambda: bool(self.window._review_center_table.get_children()))
+        self.window._review_center_table.selection_set(
+            self.window._review_center_table.get_children()[0]
+        )
+        self.window.dark_mode.set(False)
+        self.window._apply_theme()
+        self.root.update()
+        self.assertTrue(self.window._review_center_search_entry.winfo_viewable())
+        self.assertTrue(self.window._review_center_table.winfo_viewable())
+        self.assertTrue(self.window._review_center_preview.winfo_viewable())
+        self.assertTrue(self.window._review_center_tools_toggle.winfo_viewable())
+        self.assertLessEqual(
+            self.window._review_center_tools_toggle.winfo_rooty()
+            + self.window._review_center_tools_toggle.winfo_height(),
+            self.root.winfo_rooty() + self.root.winfo_height(),
+        )
+        if self.window._review_center_details_canvas.yview()[1] < 1:
+            self.window._review_center_details_canvas.yview_moveto(1)
+            self.root.update()
+            self.assertGreater(self.window._review_center_details_canvas.yview()[0], 0)
+            self.window._review_center_details_canvas.yview_moveto(0)
+        self.window._review_center_tools_toggle.invoke()
+        self.assertTrue(self.window._review_center_tools_frame.winfo_manager())
+        self.window._review_center_tools_toggle.invoke()
+        self.assertFalse(self.window._review_center_tools_frame.winfo_manager())
+        self._acceptance_screenshot("review-center-light")
+        self.window.dark_mode.set(True)
+        self.window._apply_theme()
+        self.root.update()
+        self._acceptance_screenshot("review-center-dark")
+
+        self.window._scan_active = True
+        self.window._scan_phase = "scanning"
+        self.window._scan_cancel_event = threading.Event()
+        self.window._set_scan_activity("Scanning… processed 42 supported files.")
+        self.window._open_workspace_overview()
+        self.root.update()
+        self.assertTrue(self.window._scan_activity_frame.winfo_viewable())
+        self.assertIn("42", self.window._scan_activity_text.get())
+        self.window._scan_activity_cancel.invoke()
+        self.assertTrue(self.window._scan_cancel_event.is_set())
+        self.assertIn("disabled", self.window._scan_activity_cancel.state())
+        self.window._finish_scan_controls()
+        self.assertFalse(self.window._scan_activity_frame.winfo_manager())
+
     def test_review_center_is_discoverable_and_routes_unconfirmed_review(self):
         catalog = self.window._active_sqlite_catalog()
         real_open_reader = app.SQLiteCatalog.open_reader
