@@ -21,6 +21,26 @@ separately.
 - Defer macOS compatibility investigation, including the recorded native
   test exit code 139, until final release preparation.
 
+## Application-wide UI, GUI, UX and responsive layout overhaul
+
+This milestone improves the existing Tk workspaces incrementally without
+replacing SQLite or changing catalog semantics. Earlier recognition,
+encyclopedia, performance and real-catalog requirements remain open.
+
+- [ ] Establish consistent, accessible visual styles and light/dark themes
+  across workspaces, dialogs and classic widgets.
+- [ ] Make navigation, game/release/category/entity browsing, gallery cards,
+  comparisons and inspector details cohesive and responsive.
+- [ ] Improve Review Center layout, contextual actions, keyboard access,
+  onboarding, settings and empty/error guidance.
+- [ ] Keep scanning, recognition, fingerprinting and other background
+  operations visible and cancellable across workspaces.
+- [ ] Investigate Tk thread lifecycle warnings and the full-suite monitoring
+  teardown stall; retain all existing test assertions.
+- [ ] Inspect populated layouts and capture screenshots in both themes at
+  1280×720 and 1920×1080, plus narrow windows; verify native Windows DPI and
+  real-catalog workflows before release.
+
 ## Real-world Windows retest follow-up
 
 - Latest user-reported Sly 3 (`SCUS-97464`) testing imported 2,449 textures,

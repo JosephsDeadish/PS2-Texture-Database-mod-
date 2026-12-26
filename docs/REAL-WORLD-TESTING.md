@@ -5,6 +5,19 @@ synthetic acceptance tests. A backend API or isolated test is not evidence that
 a complete real-catalog workflow is usable. Statuses below describe verified
 scope, not release readiness.
 
+## Application-wide UI, GUI, UX and responsive layout milestone
+
+- [ ] Inspect cohesive navigation, game, encyclopedia, gallery, inspector and
+  Review Center workflows on populated catalogs in light and dark themes.
+- [ ] Verify keyboard access, readable controls, scrolling, dialogs, adjustable
+  panels, background progress and cancellation at 1280×720, 1920×1080 and
+  narrow window sizes; capture representative screenshots.
+- [ ] Investigate the monitoring teardown stall and Tk lifecycle warnings;
+  rerun the full suite without removing or weakening tests.
+- [ ] Repeat acceptance on native Windows at representative DPI settings and
+  against copies of the reported real catalogs. Linux/Xvfb evidence is not
+  Windows acceptance.
+
 ## Reported catalog baseline
 
 The user reports that scanning Spyro: A Hero's Tail (`SLUS-20884`) found 2,134
