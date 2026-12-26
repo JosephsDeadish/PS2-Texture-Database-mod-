@@ -17,7 +17,8 @@ except ImportError:
 from PIL import Image
 
 from conflict_review import (
-    ConflictReviewStore, ConflictReviewWindow, _ReviewWorker, _filename_key,
+    MAX_FILTERED_BULK_VERSIONS, ConflictReviewStore, ConflictReviewWindow,
+    _ReviewWorker, _filename_key,
 )
 from database import SQLiteCatalog
 
@@ -487,6 +488,300 @@ class ConflictReviewTests(unittest.TestCase):
         )
         self.assertEqual(len(self.store.page(review_state="Reviewed")["rows"]), 2)
         self.catalog.apply_catalog_undo_capture(captures[0], undo=True)
+
+    def test_filtered_snapshot_is_bounded_and_worker_returns_read_only_snapshot(self):
+        self.add_game("release-main", "Filtered snapshot")
+        for index in range(3):
+            self.add_target(
+                "release-main", f"target-{index}", f"{index}.png",
+                hashes=("auto",) * (
+                    MAX_FILTERED_BULK_VERSIONS + 1 if index == 2 else 2
+                ),
+                version_count=MAX_FILTERED_BULK_VERSIONS + 1 if index == 2 else 2,
+            )
+        self.catalog.connection.commit()
+        self.store.page(limit=2, review_state="All")
+        dirty_before = self.catalog.connection.execute(
+            "SELECT count(*) FROM local_conflict_review_dirty"
+        ).fetchone()[0]
+
+        snapshot = self.store.filtered_snapshot(
+            limit=2, review_state="All", search="target-",
+        )
+        self.assertEqual(snapshot["candidate_count"], 2)
+        self.assertEqual(snapshot["actionable_count"], 2)
+        self.assertEqual(snapshot["unknown_signature_count"], 0)
+        self.assertEqual(snapshot["oversized_count"], 0)
+        self.assertTrue(snapshot["has_more"])
+        self.assertEqual(len(snapshot["groups"]), 2)
+        self.assertTrue(all(row["target"].startswith("target-") for row in snapshot["groups"]))
+        self.assertFalse(self.catalog.connection.in_transaction)
+        self.assertEqual(
+            self.catalog.connection.execute(
+                "SELECT count(*) FROM local_conflict_review_dirty"
+            ).fetchone()[0],
+            dirty_before,
+        )
+        full_bounded_page = self.store.filtered_snapshot(
+            limit=10, review_state="All", search="target-",
+        )
+        self.assertEqual(full_bounded_page["candidate_count"], 3)
+        self.assertEqual(full_bounded_page["actionable_count"], 2)
+        self.assertEqual(full_bounded_page["oversized_count"], 1)
+        self.assertEqual(full_bounded_page["unknown_signature_count"], 0)
+        oversized = next(
+            row for row in self.store.page(limit=10, review_state="All")["rows"]
+            if row["target"] == "target-2"
+        )
+        with self.assertRaisesRegex(ValueError, "per-group version limit"):
+            self.store.save_decisions(
+                [{
+                    "game_id": oversized["game_id"], "target": oversized["target"],
+                    "filename_key": oversized["filename_key"],
+                    "signature": oversized["signature"],
+                }],
+                decision="keep-both",
+                require_undecided=True,
+            )
+
+        results = queue.Queue()
+        worker = _ReviewWorker(
+            str(self.filename), "filtered_snapshot",
+            {"limit": 2, "review_state": "All", "search": "target-"},
+        )
+        worker.start(results, 7)
+        worker.thread.join(timeout=5)
+        self.assertFalse(worker.thread.is_alive())
+        generation, result, error = results.get_nowait()
+        self.assertEqual(generation, 7)
+        self.assertIsNone(error)
+        self.assertEqual(result["_conflict_operation"], "filtered_snapshot")
+        self.assertEqual(result["arguments"]["limit"], 2)
+        self.assertTrue(result["payload"]["has_more"])
+        expected_revision = (
+            int(self.catalog.connection.execute("PRAGMA data_version").fetchone()[0]),
+            int(self.catalog.connection.total_changes),
+        )
+        selected = result["payload"]["groups"][0]
+        self.store.save_decisions(
+            [{
+                "game_id": selected["game_id"], "target": selected["target"],
+                "filename_key": selected["filename_key"],
+                "signature": selected["signature"],
+            }],
+            decision="keep-both",
+            require_undecided=True,
+            expected_revision=expected_revision,
+        )
+        self.assertEqual(
+            self.store.page(limit=5, review_state="Reviewed")["total_count"], 1,
+        )
+
+    def test_stale_filtered_decision_rolls_back_all_targets(self):
+        self.add_game("release-main", "Stale filtered decision")
+        self.add_target(
+            "release-main", "target-a", "a.png", hashes=("auto", "auto"),
+        )
+        self.add_target(
+            "release-main", "target-b", "b.png", hashes=("auto", "auto"),
+        )
+        self.catalog.connection.commit()
+        snapshot_groups = self.store.page(
+            limit=10, review_state="Needs review",
+        )["rows"]
+        self.assertEqual(len(snapshot_groups), 2)
+        newly_decided = next(row for row in snapshot_groups if row["target"] == "target-b")
+        self.store.save_decision(
+            game_id=newly_decided["game_id"], target=newly_decided["target"],
+            filename_key=newly_decided["filename_key"],
+            expected_signature=newly_decided["signature"], decision="same-image",
+        )
+        changed = []
+
+        with self.assertRaisesRegex(ValueError, "already reviewed"):
+            self.store.save_decisions(
+                [{
+                    "game_id": row["game_id"], "target": row["target"],
+                    "filename_key": row["filename_key"], "signature": row["signature"],
+                } for row in snapshot_groups],
+                decision="keep-both",
+                require_undecided=True,
+                on_change=lambda label, token: changed.append((label, token)),
+            )
+
+        decisions = {
+            row["target"]: row["saved_decision"]
+            for row in self.store.page(limit=10, review_state="All")["rows"]
+        }
+        self.assertEqual(decisions, {"target-b": "same-image", "target-a": None})
+        self.assertEqual(changed, [])
+
+    def test_selected_group_decision_can_still_replace_prior_decision(self):
+        self.add_game("release-main", "Selected decision replacement")
+        self.add_target(
+            "release-main", "target-a", "a.png", hashes=("auto", "auto"),
+        )
+        self.catalog.connection.commit()
+        row = self.store.page(limit=1, review_state="Needs review")["rows"][0]
+        self.store.save_decision(
+            game_id=row["game_id"], target=row["target"],
+            filename_key=row["filename_key"], expected_signature=row["signature"],
+            decision="same-image",
+        )
+
+        self.store.save_decision(
+            game_id=row["game_id"], target=row["target"],
+            filename_key=row["filename_key"], expected_signature=row["signature"],
+            decision="keep-both",
+        )
+
+        reviewed = self.store.page(limit=1, review_state="Reviewed")["rows"][0]
+        self.assertEqual(reviewed["saved_decision"], "keep-both")
+
+    def test_filtered_apply_aborts_when_catalog_revision_changes_before_transaction(self):
+        self.add_game("release-main", "Scope revision")
+        self.add_target(
+            "release-main", "target-a", "a.png", hashes=("auto", "auto"),
+        )
+        self.catalog.connection.commit()
+        row = self.store.page(limit=1, review_state="Needs review")["rows"][0]
+        expected_revision = (
+            int(self.catalog.connection.execute("PRAGMA data_version").fetchone()[0]),
+            int(self.catalog.connection.total_changes),
+        )
+
+        other = SQLiteCatalog(self.filename)
+        try:
+            other.connection.execute(
+                "UPDATE games SET title='Changed search scope' WHERE id='release-main'"
+            )
+            other.connection.commit()
+        finally:
+            other.close()
+
+        with self.assertRaisesRegex(ValueError, "catalog changed"):
+            self.store.save_decisions(
+                [{
+                    "game_id": row["game_id"], "target": row["target"],
+                    "filename_key": row["filename_key"], "signature": row["signature"],
+                }],
+                decision="keep-both",
+                require_undecided=True,
+                expected_revision=expected_revision,
+            )
+
+        self.assertEqual(
+            self.store.page(limit=1, review_state="All")["rows"][0]["saved_decision"],
+            None,
+        )
+
+    def test_filtered_apply_detects_same_connection_scope_change(self):
+        self.add_game("release-main", "Same connection scope")
+        self.add_target(
+            "release-main", "target-a", "a.png", hashes=("auto", "auto"),
+        )
+        self.catalog.connection.commit()
+        row = self.store.page(limit=1, review_state="Needs review")["rows"][0]
+        expected_revision = (
+            int(self.catalog.connection.execute("PRAGMA data_version").fetchone()[0]),
+            int(self.catalog.connection.total_changes),
+        )
+        self.catalog.connection.execute(
+            "UPDATE games SET title='Updated local scope' WHERE id='release-main'"
+        )
+        self.catalog.connection.commit()
+
+        with self.assertRaisesRegex(ValueError, "catalog changed"):
+            self.store.save_decisions(
+                [{
+                    "game_id": row["game_id"], "target": row["target"],
+                    "filename_key": row["filename_key"], "signature": row["signature"],
+                }],
+                decision="keep-both",
+                require_undecided=True,
+                expected_revision=expected_revision,
+            )
+
+        self.assertEqual(
+            self.store.page(limit=1, review_state="All")["rows"][0]["saved_decision"],
+            None,
+        )
+
+    def test_filtered_snapshot_cancel_and_closed_window_do_not_write(self):
+        status_messages = []
+        applied = []
+
+        class Variable:
+            def __init__(self, value):
+                self.value = value
+            def get(self):
+                return self.value
+
+        window = object.__new__(ConflictReviewWindow)
+        window._closed = False
+        window._page_loading = False
+        window._bulk_snapshot_pending = True
+        window._bulk_snapshot_revision = (
+            int(self.catalog.connection.execute("PRAGMA data_version").fetchone()[0]),
+            int(self.catalog.connection.total_changes),
+        )
+        window.catalog = self.catalog
+        window.store = SimpleNamespace(
+            connection=self.catalog.connection,
+            save_decisions=lambda *args, **kwargs: applied.append((args, kwargs)),
+        )
+        window.search = Variable("")
+        window.release = Variable("")
+        window.evidence = Variable("All evidence")
+        window.review_state = Variable("Needs review")
+        window.sort = Variable("game")
+        window.descending = Variable(False)
+        window.decision = Variable("Keep both")
+        window.filtered_button = SimpleNamespace(configure=lambda **_kwargs: None)
+        window.status = SimpleNamespace(set=status_messages.append)
+        window.window = object()
+        arguments = window._filtered_snapshot_arguments()
+        result = {
+            "_conflict_operation": "filtered_snapshot",
+            "arguments": arguments,
+            "payload": {
+                "groups": [{
+                    "can_decide": True, "saved_decision": None, "version_count": 2,
+                }],
+                "candidate_count": 1, "actionable_count": 1,
+                "unknown_signature_count": 0, "oversized_count": 0,
+                "limit": arguments["limit"],
+                "has_more": False,
+            },
+        }
+        with patch("conflict_review.messagebox.askyesno", return_value=False):
+            window._display_filtered_snapshot(result)
+        self.assertEqual(applied, [])
+        self.assertIn("cancelled", status_messages[-1])
+
+        window.review_state.value = "Reviewed"
+        window._bulk_snapshot_revision = (
+            int(self.catalog.connection.execute("PRAGMA data_version").fetchone()[0]),
+            int(self.catalog.connection.total_changes),
+        )
+        reviewed_result = {
+            "arguments": window._filtered_snapshot_arguments(),
+            "payload": {
+                "groups": [], "candidate_count": 0, "actionable_count": 0,
+                "unknown_signature_count": 0, "oversized_count": 0,
+                "limit": arguments["limit"], "has_more": False,
+            },
+        }
+        with patch("conflict_review.messagebox.askyesno") as confirm:
+            window._display_filtered_snapshot(reviewed_result)
+        confirm.assert_not_called()
+        self.assertIn("only to undecided groups", status_messages[-1])
+        self.assertEqual(applied, [])
+
+        window._closed = True
+        window._bulk_snapshot_pending = True
+        window._display_filtered_snapshot(result)
+        self.assertEqual(applied, [])
 
     def test_registered_background_reader_closes_its_connection(self):
         self.add_game("release-main", "Worker")

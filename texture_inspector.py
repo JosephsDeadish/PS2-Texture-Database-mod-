@@ -936,6 +936,7 @@ class FileVersionReviewWindow:
         self.identity = tk.StringVar()
         self._closed = False
         self._classification_pending = False
+        self._classification_after_id: str | None = None
         self.comparisons: list[TextureComparisonWindow] = []
 
         container = ttk.Frame(self.window, padding=8)
@@ -990,7 +991,7 @@ class FileVersionReviewWindow:
         self.review_role = tk.StringVar(value="unknown")
         self.review_organization = tk.StringVar(value="unknown")
         self.review_location = tk.StringVar(value="unknown")
-        self.review_role.trace_add("write", self._review_role_changed)
+        self._review_role_trace = self.review_role.trace_add("write", self._review_role_changed)
         for label, variable, choices in (
             ("Role", self.review_role, ("unknown", "original", "replacement")),
             ("Dump organization", self.review_organization,
@@ -1009,6 +1010,7 @@ class FileVersionReviewWindow:
         ttk.Button(actions, text="Compare selected", command=self.compare).pack(side="right")
         ttk.Label(container, textvariable=self.status, wraplength=1050).pack(fill="x")
         self.window.protocol("WM_DELETE_WINDOW", self.close)
+        self.window.bind("<Destroy>", self._on_destroy, add="+")
         self.refresh()
 
     def refresh(self) -> None:
@@ -1119,22 +1121,24 @@ class FileVersionReviewWindow:
             "replacement_location": self.review_location.get(),
         }
         results: queue.Queue = queue.Queue(maxsize=1)
+        verify_version = self.database.verify_file_version_for_classification
         self._classification_pending = True
         self.status.set("Checking local file before confirming classification…")
 
         def verify() -> None:
             try:
-                results.put((self.database.verify_file_version_for_classification(expected), None))
+                results.put((verify_version(expected), None))
             except (OSError, ValueError) as error:
                 results.put((None, str(error)))
 
         def finish() -> None:
+            self._classification_after_id = None
             if self._closed:
                 return
             try:
                 signature, error = results.get_nowait()
             except queue.Empty:
-                self.window.after(50, finish)
+                self._classification_after_id = self.window.after(50, finish)
                 return
             self._classification_pending = False
             if error is not None:
@@ -1155,7 +1159,7 @@ class FileVersionReviewWindow:
             self.status.set("Classification confirmed for this local version.")
 
         threading.Thread(target=verify, daemon=True).start()
-        self.window.after(50, finish)
+        self._classification_after_id = self.window.after(50, finish)
 
     def compare(self) -> None:
         selected = self._selected_ids()
@@ -1181,6 +1185,18 @@ class FileVersionReviewWindow:
                 self.window, current[selected[0]], current[selected[1]], texture=texture,
             )
         )
+
+    def _on_destroy(self, event: Any) -> None:
+        if event.widget is not self.window:
+            return
+        self._closed = True
+        if self._classification_after_id is not None:
+            try:
+                self.window.after_cancel(self._classification_after_id)
+            except tk.TclError:
+                pass
+            self._classification_after_id = None
+        self.review_role.trace_remove("write", self._review_role_trace)
 
     def close(self) -> None:
         self._closed = True

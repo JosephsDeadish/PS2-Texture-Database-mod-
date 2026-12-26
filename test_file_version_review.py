@@ -1,8 +1,10 @@
+import gc
 import hashlib
 import tempfile
 import threading
 import time
 import unittest
+import weakref
 from pathlib import Path
 from unittest.mock import patch
 
@@ -21,7 +23,7 @@ class FileVersionReviewTests(unittest.TestCase):
         except tk.TclError as error:
             self.skipTest(f"Tk display unavailable: {error}")
         self.root.withdraw()
-        self.addCleanup(self.root.destroy)
+        self.addCleanup(self.destroy_root)
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.paths = [
@@ -59,6 +61,13 @@ class FileVersionReviewTests(unittest.TestCase):
     def close_review(self):
         if not self.review._closed:
             self.review.close()
+
+    def destroy_root(self):
+        self.review = None
+        root, self.root = self.root, None
+        root.destroy()
+        del root
+        gc.collect()
 
     def wait_for(self, condition):
         deadline = time.monotonic() + 5
@@ -236,6 +245,50 @@ class FileVersionReviewTests(unittest.TestCase):
             release.set()
             self.wait_for(lambda: not self.review._classification_pending)
         self.assertIn("confirmed", self.review.status.get())
+
+    def test_closed_review_is_not_retained_by_classification_worker(self):
+        for destroy_parent in (False, True):
+            with self.subTest(destroy_parent=destroy_parent):
+                parent = tk.Toplevel(self.root)
+                review = FileVersionReviewWindow(parent, self.catalog, "target")
+                review.table.selection_set(next(iter(review.versions)))
+                started = threading.Event()
+                release = threading.Event()
+                workers = []
+                original_start = threading.Thread.start
+
+                def slow_verify(_expected):
+                    started.set()
+                    release.wait(5)
+                    return None
+
+                def start_worker(worker):
+                    workers.append(worker)
+                    original_start(worker)
+
+                try:
+                    with patch.object(self.catalog, "verify_file_version_for_classification",
+                                      side_effect=slow_verify), \
+                         patch.object(threading.Thread, "start", start_worker):
+                        review.confirm_classification()
+                        self.assertTrue(started.wait(5))
+                        callback = review._classification_after_id
+                        reference = weakref.ref(review)
+                        if destroy_parent:
+                            parent.destroy()
+                        else:
+                            review.close()
+                            parent.destroy()
+                        del review
+                        gc.collect()
+                        self.assertIsNone(reference())
+                        with self.assertRaises(tk.TclError):
+                            self.root.tk.call("after", "info", callback)
+                finally:
+                    release.set()
+                    for worker in workers:
+                        worker.join(timeout=5)
+                        self.assertFalse(worker.is_alive())
 
 
 if __name__ == "__main__":

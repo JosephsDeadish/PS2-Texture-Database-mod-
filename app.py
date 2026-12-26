@@ -14884,7 +14884,7 @@ class TextureDatabaseApp:
         state.update({
             "preview": preview, "details": details, "entity_var": entity_var,
             "entity_picker": entity_picker, "entity_choices": {}, "detail_key": None,
-            "texture_id": None,
+            "texture_id": None, "catalog_revision": None,
             "preview_context": f"semantic-review-monitor-{id(dialog)}",
         })
         context = state["preview_context"]
@@ -14901,6 +14901,16 @@ class TextureDatabaseApp:
             details_frame, text="Open selected entity",
             command=lambda: self._open_monitored_entity(),
         ).pack(anchor="w", pady=(4, 0))
+        lod_button = ttk.Button(
+            details_frame, text="Review LOD family…",
+            command=self._open_monitored_lod_review, state="disabled",
+        )
+        lod_button.pack(anchor="w", pady=(4, 0))
+        self._attach_tooltip(
+            lod_button,
+            "Compare release-scoped LOD candidates for the uniquely resolved catalog texture.",
+        )
+        state["lod_button"] = lod_button
         versions_button = ttk.Button(
             details_frame, text="Review saved versions…",
             command=self._open_monitored_versions, state="disabled",
@@ -14918,13 +14928,18 @@ class TextureDatabaseApp:
             show="headings", height=10, selectmode="browse",
         )
         for column, title, width in (
-            ("time", "Detected", 135), ("event", "Activity", 130),
+            ("time", "Detected", 135), ("event", "Event / result", 210),
             ("release", "Game / release", 250), ("path", "Local file", 520),
         ):
             events.heading(column, text=title)
             events.column(column, width=width, minwidth=80, stretch=column == "path")
         events.grid(row=0, column=0, sticky="nsew")
         self._bind_copy_menu(events)
+        self._attach_tooltip(
+            events,
+            "Select an event to inspect its local preview and recognition evidence. "
+            "Double-click to open its unambiguous catalog record.",
+        )
         event_scroll = ttk.Scrollbar(events_frame, orient="vertical", command=events.yview)
         events.configure(yscrollcommand=event_scroll.set)
         event_scroll.grid(row=0, column=1, sticky="ns")
@@ -14960,7 +14975,15 @@ class TextureDatabaseApp:
         query_entry = ttk.Entry(event_filters, textvariable=event_query, width=30)
         query_entry.pack(side="left", fill="x", expand=True, padx=(5, 0))
         self._attach_tooltip(
-            query_entry, "Filter recent monitoring activity by local path, game, or outcome."
+            query_entry,
+            "Filter recent monitoring activity by local path, game, release, or recognition result.",
+        )
+        self._attach_tooltip(
+            kind_picker, "Show only file creation, change, rename, or removal events."
+        )
+        self._attach_tooltip(
+            status_picker,
+            "Filter by recognition, review, conflict, cancellation, removal, or completion status.",
         )
         empty_events = ttk.Label(
             events_frame, text="No monitoring activity yet. Start monitoring a local directory.",
@@ -15429,10 +15452,6 @@ class TextureDatabaseApp:
                         state["selected_events"].get(previous_selection[0])
                         if previous_selection else None
                     )
-                    selected_pair = (
-                        selected_event,
-                        state.get("selected_event_outcomes", {}).get(previous_selection[0]),
-                    ) if selected_event is not None else None
                     for child in event_table.get_children():
                         event_table.delete(child)
                     state["selected_events"] = {}
@@ -15488,11 +15507,10 @@ class TextureDatabaseApp:
                                 event.path,
                             ),
                         )
-                        pair = (event, outcome)
                         state["selected_events"][row_id] = event
                         state["selected_event_outcomes"][row_id] = outcome
                         visible_count += 1
-                        if pair == selected_pair:
+                        if event is selected_event:
                             event_table.selection_set(row_id)
                     empty_events = state["empty_events"]
                     empty_events.configure(
@@ -15644,7 +15662,10 @@ class TextureDatabaseApp:
         if state.get("detail_key") == key and not preview_lost:
             return
         state["detail_key"] = key
+        state["database"] = database
+        state["catalog_revision"] = catalog_revision
         state["texture_id"] = None
+        state["lod_button"].configure(state="disabled")
         state["versions_button"].configure(state="disabled")
         previous_entity = state["entity_var"].get()
         state["entity_choices"] = {}
@@ -15685,6 +15706,7 @@ class TextureDatabaseApp:
                 texture_id = None
                 state["texture_id"] = None
         if texture_id:
+            state["lod_button"].configure(state="normal")
             state["versions_button"].configure(state="normal")
             lines.extend((
                 f"Catalog target: {record.get('pcsx2_identifier') or '(not specified)'}",
@@ -15775,6 +15797,28 @@ class TextureDatabaseApp:
             and database is state.get("database")
         ):
             FileVersionReviewWindow(self.root, database, texture_id)
+
+    def _open_monitored_lod_review(self) -> None:
+        state = self._monitor_workspace or {}
+        table = state.get("events")
+        selection = table.selection() if table is not None else ()
+        event = state.get("selected_events", {}).get(selection[0]) if selection else None
+        database = self._active_sqlite_catalog()
+        if event is None or database is None or database is not state.get("database"):
+            self._update_monitor_details()
+            return
+        current_revision = (
+            database.connection.total_changes,
+            database.connection.execute("PRAGMA data_version").fetchone()[0],
+        )
+        if current_revision != state.get("catalog_revision"):
+            self._update_monitor_details()
+            return
+        texture_id = state.get("texture_id")
+        if not texture_id or self._monitor_event_texture(event) != texture_id:
+            self._update_monitor_details()
+            return
+        self.open_lod_review(texture_id)
 
     def _open_monitored_event(self, table: Any) -> None:
         state = self._monitor_workspace or {}
@@ -24708,6 +24752,10 @@ class TextureDatabaseApp:
                 current = self._active_sqlite_catalog()
                 if current is None:
                     return
+                preview_revision = (
+                    current.connection.total_changes,
+                    current.connection.execute("PRAGMA data_version").fetchone()[0],
+                )
                 comparison = current.compare(imported)
                 preview = self._show_database_comparison(comparison)
                 try:
@@ -24718,6 +24766,22 @@ class TextureDatabaseApp:
                 finally:
                     if preview.winfo_exists():
                         preview.destroy()
+                encyclopedia = comparison.get("encyclopedia") or {}
+                contributor_conflicts = encyclopedia.get("contributor_conflicts", ())
+                if (
+                    encyclopedia.get("contributor_conflicts_truncated")
+                    or any(entry.get("mapping_conflicts") for entry in contributor_conflicts)
+                ):
+                    messagebox.showerror(
+                        "Cannot safely merge contributors",
+                        "The contributor mapping contains a collision or its details "
+                        "were truncated, so the complete mapping cannot be verified. "
+                        "Review the comparison and correct contributor identities in the "
+                        "source or current catalog before trying again. No merge or backup "
+                        "was started.",
+                        parent=self.root,
+                    )
+                    return
                 if getattr(self, "_scan_active", False):
                     messagebox.showinfo(
                         "Scan in progress", "Wait for the folder scan before merging.",
@@ -24798,6 +24862,22 @@ class TextureDatabaseApp:
                     "catalog backup is created before applying the merge.",
                     parent=self.root,
                 ):
+                    return
+                if (
+                    getattr(self, "_scan_active", False)
+                    or self._active_sqlite_catalog() is not current
+                    or preview_revision != (
+                        current.connection.total_changes,
+                        current.connection.execute("PRAGMA data_version").fetchone()[0],
+                    )
+                ):
+                    messagebox.showinfo(
+                        "Merge preview is stale",
+                        "The active catalog changed or a scan started during review. "
+                        "No merge or backup was started. Wait for any scan to finish, "
+                        "then import again to review a fresh comparison.",
+                        parent=self.root,
+                    )
                     return
                 merge_counts, backup = self._merge_sqlite_import(
                     imported, choices, entity_choices
@@ -25012,6 +25092,44 @@ class TextureDatabaseApp:
             f' · Different: {result.get("different_count", 0)}'
             f' · Ambiguous: {result.get("ambiguous_count", 0)}'
         )
+        if "source_contributor_count" in result:
+            from database import _portable
+
+            yield (
+                f'  Incoming contributors: {result["source_contributor_count"]} · '
+                f'Identity remappings or collisions: '
+                f'{result.get("contributor_conflict_count", 0)}'
+            )
+            yield "  Contributor identity mapping:"
+            for entry in result.get("contributor_conflicts", []):
+                def value(key: str) -> str:
+                    return json.dumps(_portable(entry.get(key)), ensure_ascii=False)
+
+                yield (
+                    f'    Incoming {value("incoming_display_name")} '
+                    f'(id: {value("incoming_id")}); '
+                    f'existing name: {value("current_display_name")}; '
+                    f'mapped id: {value("mapped_id")}'
+                )
+                if entry.get("mapping_conflicts"):
+                    yield (
+                        "      COLLISION: this mapping cannot be merged safely"
+                        + ("; mapped id also belongs to an incoming contributor."
+                           if entry.get("incoming_id_collision") else ".")
+                    )
+                else:
+                    yield "      Attribution will use the mapped id."
+            if not result.get("contributor_conflicts"):
+                yield (
+                    "    (No details shown)"
+                    if result.get("contributor_conflicts_truncated")
+                    else "    (No remappings or collisions)"
+                )
+            if result.get("contributor_conflicts_truncated"):
+                yield (
+                    "    Contributor details are capped; omitted mappings may contain "
+                    "collisions. Import is blocked until the complete mapping can be verified."
+                )
         source_metadata_counts = result.get("source_metadata_counts", {})
         if source_metadata_counts:
             yield "  Metadata records in selected database: " + json.dumps(

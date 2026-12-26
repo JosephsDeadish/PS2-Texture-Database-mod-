@@ -7,6 +7,37 @@ scope, not release readiness.
 
 ## Current checkpoint follow-up
 
+The import/compare interface now displays contributor remappings and
+collisions, blocks unsafe or truncated mappings, and refuses a preview made
+stale by catalog changes or a newly started scan. Portable imports discard
+incoming local-file paths and filesystem timestamps, preserving recipient-local
+paths. Real interoperability with the separate Mod Manager and interactive
+collision resolution remain unvalidated.
+
+Monitoring now links uniquely resolved events to LOD review, explains filters,
+and retains selection across outcome changes and navigation across catalog
+switches. Twenty-four focused monitoring tests passed under Linux/Xvfb; native
+Windows and populated catalogs remain untested.
+
+Conflict review can apply one confirmed decision to a background-snapshotted
+filtered batch of at most 25 undecided groups, excluding groups with unknown
+hashes or more than 32 versions. It rechecks catalog revision, signatures and
+existing decisions within the undoable transaction. That bounded transaction
+still executes on the Tk thread; large-catalog latency, native Windows behavior
+and comprehensive queue coverage remain open. Twenty-eight conflict-review
+tests passed under Linux/Xvfb, including the conflict-review GUI tests.
+
+The local-version verification worker no longer retains its Tk review window;
+dialog destruction cancels its polling callback and variable trace. Focused
+real-Tk lifecycle checks passed, but a combined file-version/inspector/reverse
+search run still aborted with cross-thread Tcl finalization. Its cause and
+native Windows behavior remain unresolved.
+
+On committed checkpoint `67d9174`, 24 monitoring, encyclopedia-card and
+Tk-cycle cleanup tests passed under Linux/Xvfb with Pillow 13. This includes
+rendered monitoring interactions but is not a full-suite, native Windows,
+or real-catalog acceptance result.
+
 Additional explicit organized/organised texture-dump folder labels now produce
 organized-dump evidence; conflicting folder and serial evidence is not
 silently resolved. Four focused folder and serial tests passed. Real folder
@@ -16,21 +47,20 @@ Mixed scan batches use each staged filename for exact matching and conflict
 evidence. Catalog comparison also reports contributor remapping and collisions
 using the same attribution plan as merge. Fourteen community and scan tests
 passed under Linux/Xvfb, including read-only comparison and atomic rejection.
-The new contributor details are not yet displayed in the import dialog;
-interactive conflict resolution and real Mod Manager interoperability remain
-unvalidated. Manifest v1 is unchanged.
+The import dialog now displays contributor details; interactive conflict
+resolution and real Mod Manager interoperability remain unvalidated.
+Manifest v1 is unchanged.
 
-Filtered conflict-queue decisions remain open. The existing background reader
-uses a separate connection from the catalog's undo capture; a synchronous
-full-queue operation was not retained because it could block large catalogs.
+The earlier proposed synchronous full-queue operation was not retained;
+the bounded filtered snapshot described above is a partial alternative.
 Existing selected-record, hash-guarded decisions remain available.
 
 Monitoring now reports outcomes and available recognition evidence for each
 file rather than copying the last batch result to every event. It also fixes
 workspace initialization and canceled-capture cleanup. Eight focused
-headless monitoring/scan tests passed; the changed monitoring GUI was not
-rerun. LOD navigation, broader event explanations and populated Windows
-validation remain open.
+headless monitoring/scan tests passed at that checkpoint. Subsequent
+monitoring GUI verification and LOD navigation are described above; broader
+event explanations and populated Windows validation remain open.
 
 In a targeted Linux/Xvfb run on the committed checkpoint, the Tk-cycle cleanup
 and encyclopedia-card tests passed with Pillow 13. Thumbnail workers decode

@@ -1,7 +1,8 @@
 import tkinter as tk
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from tkinter import ttk
 
@@ -66,6 +67,191 @@ class CommunityWorkflowGuiTests(unittest.TestCase):
         self.workflow.compare_database.assert_called_once_with()
         self.workflow.merge_database.assert_called_once_with()
         self.workflow.export_contribution.assert_called_once_with()
+
+    def test_comparison_window_shows_remappings_collisions_and_truncation(self):
+        app = object.__new__(TextureDatabaseApp)
+        app.root = self.root
+        app._comparison_texts = set()
+        app.dark_mode = tk.BooleanVar(master=self.root, value=False)
+        app._active_sqlite_catalog = Mock(return_value=None)
+        app._bind_copy_menu = Mock()
+        app._attach_tooltip = Mock()
+        app._theme_comparison_text = Mock()
+        result = {
+            "new_count": 0, "shared_count": 0, "different_count": 0,
+            "new_textures": [], "differences": [], "details_truncated": True,
+            "encyclopedia": {
+                "source_contributor_count": 2, "contributor_conflict_count": 2,
+                "contributor_conflicts_truncated": True,
+                "contributor_conflicts": [
+                    {"incoming_id": "curator", "incoming_display_name": "Community",
+                     "current_display_name": "Local", "mapped_id": "curator:123",
+                     "mapping_conflicts": False},
+                    {"incoming_id": "/home/private/contributor",
+                     "incoming_display_name": "Other", "current_display_name": "Local",
+                     "mapped_id": "collision", "mapping_conflicts": True,
+                     "incoming_id_collision": True},
+                ],
+            },
+        }
+        window = app._show_database_comparison(result)
+        text = next(
+            widget for widget in self.descendants(window) if isinstance(widget, tk.Text)
+        ).get("1.0", "end-1c")
+        for expected in (
+            "Incoming contributors: 2", "Identity remappings or collisions: 2",
+            '"Community"', '"Local"', '"curator:123"',
+            "Attribution will use the mapped id", "COLLISION",
+            "mapped id also belongs to an incoming contributor",
+            "omitted mappings may contain collisions", "Import is blocked",
+            "[local path omitted]",
+        ):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, text)
+        self.assertNotIn("/home/private/contributor", text)
+        window.destroy()
+
+    def test_merge_blocks_unsafe_or_incomplete_contributor_mappings(self):
+        for details in (
+            {"contributor_conflicts": [{"mapping_conflicts": True}]},
+            {"contributor_conflicts": [{"mapping_conflicts": False}],
+             "contributor_conflicts_truncated": True},
+        ):
+            with self.subTest(details=details):
+                preview = Mock()
+                preview.winfo_exists.return_value = False
+                comparison = {"encyclopedia": details}
+                catalog = Mock()
+                catalog.compare.return_value = comparison
+                catalog.connection.total_changes = 0
+                catalog.connection.execute.return_value.fetchone.return_value = (1,)
+                workflow = SimpleNamespace(
+                    root=self.root, _confirm_detail_draft=Mock(return_value=True),
+                    _active_sqlite_catalog=Mock(return_value=catalog),
+                    _staged_sqlite_catalog=Mock(return_value=nullcontext(object())),
+                    _show_database_comparison=Mock(return_value=preview),
+                    _resolve_sqlite_merge_conflicts=Mock(),
+                    _merge_sqlite_import=Mock(),
+                )
+                with (
+                    patch("app.filedialog.askopenfilename", return_value="incoming"),
+                    patch("app.messagebox.showerror") as error,
+                    patch("app.messagebox.askyesno") as confirm,
+                    patch.object(self.root, "wait_window"),
+                ):
+                    TextureDatabaseApp._merge_sqlite_database(workflow)
+                workflow._show_database_comparison.assert_called_once_with(comparison)
+                confirm.assert_not_called()
+                workflow._resolve_sqlite_merge_conflicts.assert_not_called()
+                workflow._merge_sqlite_import.assert_not_called()
+                self.assertIn("truncated", error.call_args.args[1])
+                self.assertIn("No merge or backup", error.call_args.args[1])
+
+    def test_comparison_supports_legacy_data_without_contributor_summary(self):
+        app = object.__new__(TextureDatabaseApp)
+        app.root = self.root
+        app._comparison_texts = set()
+        app.dark_mode = tk.BooleanVar(master=self.root, value=False)
+        app._active_sqlite_catalog = Mock(return_value=None)
+        app._bind_copy_menu = Mock()
+        app._attach_tooltip = Mock()
+        app._theme_comparison_text = Mock()
+        window = app._show_database_comparison({
+            "new_count": 0, "shared_count": 0, "different_count": 0,
+            "new_textures": [], "differences": [],
+        })
+        text = next(
+            widget for widget in self.descendants(window) if isinstance(widget, tk.Text)
+        ).get("1.0", "end-1c")
+        self.assertIn("Matching textures: 0", text)
+        window.destroy()
+
+    def test_safe_remapping_keeps_existing_review_choices(self):
+        preview = Mock()
+        preview.winfo_exists.return_value = False
+        comparison = {
+            "new_count": 0, "different_count": 1,
+            "encyclopedia": {
+                "new_count": 0, "different_count": 1,
+                "contributor_conflicts": [{"mapping_conflicts": False}],
+            },
+        }
+        catalog = Mock()
+        catalog.compare.return_value = comparison
+        catalog.connection.total_changes = 0
+        catalog.connection.execute.return_value.fetchone.return_value = (1,)
+        texture_choices = {"texture": {"action": "update"}}
+        entity_choices = {"entity": {"action": "keep"}}
+        workflow = SimpleNamespace(
+            root=self.root, _confirm_detail_draft=Mock(return_value=True),
+            _active_sqlite_catalog=Mock(return_value=catalog),
+            _staged_sqlite_catalog=Mock(return_value=nullcontext("incoming")),
+            _show_database_comparison=Mock(return_value=preview),
+            _resolve_sqlite_merge_conflicts=Mock(return_value=texture_choices),
+            _resolve_sqlite_entity_conflicts=Mock(return_value=entity_choices),
+            _merge_sqlite_import=Mock(return_value=(
+                {"added": 0, "updated": 1, "skipped": 0, "unresolved": 0}, "backup"
+            )),
+            table=Mock(), clear_details=Mock(), folder_picker=Mock(), refresh=Mock(),
+        )
+        workflow.table.selection.return_value = ()
+        with (
+            patch("app.filedialog.askopenfilename", return_value="incoming"),
+            patch("app.messagebox.askyesno", return_value=True),
+            patch("app.messagebox.showinfo"),
+            patch.object(self.root, "wait_window"),
+        ):
+            TextureDatabaseApp._merge_sqlite_database(workflow)
+        workflow._merge_sqlite_import.assert_called_once_with(
+            "incoming", texture_choices, entity_choices
+        )
+
+    def test_merge_rechecks_catalog_and_scan_after_final_confirmation(self):
+        for change in ("scan", "catalog", "local write", "external write"):
+            with self.subTest(change=change):
+                preview = Mock()
+                preview.winfo_exists.return_value = False
+                catalog = Mock()
+                catalog.compare.return_value = {"encyclopedia": {}}
+                catalog.connection.total_changes = 0
+                catalog.connection.execute.return_value.fetchone.return_value = (1,)
+                workflow = SimpleNamespace(
+                    root=self.root, _scan_active=False,
+                    _confirm_detail_draft=Mock(return_value=True),
+                    _active_sqlite_catalog=Mock(return_value=catalog),
+                    _staged_sqlite_catalog=Mock(return_value=nullcontext("incoming")),
+                    _show_database_comparison=Mock(return_value=preview),
+                    _resolve_sqlite_merge_conflicts=Mock(return_value={}),
+                    _resolve_sqlite_entity_conflicts=Mock(return_value={}),
+                    _merge_sqlite_import=Mock(),
+                )
+                confirmations = 0
+
+                def confirm(*_args, **_kwargs):
+                    nonlocal confirmations
+                    confirmations += 1
+                    if confirmations == 2:
+                        if change == "scan":
+                            workflow._scan_active = True
+                        elif change == "catalog":
+                            workflow._active_sqlite_catalog.return_value = Mock()
+                        elif change == "local write":
+                            catalog.connection.total_changes += 1
+                        else:
+                            catalog.connection.execute.return_value.fetchone.return_value = (2,)
+                    return True
+
+                with (
+                    patch("app.filedialog.askopenfilename", return_value="incoming"),
+                    patch("app.messagebox.askyesno", side_effect=confirm),
+                    patch("app.messagebox.showinfo") as info,
+                    patch.object(self.root, "wait_window"),
+                ):
+                    TextureDatabaseApp._merge_sqlite_database(workflow)
+                self.assertEqual(confirmations, 2)
+                workflow._merge_sqlite_import.assert_not_called()
+                self.assertEqual(info.call_args.args[0], "Merge preview is stale")
+                self.assertIn("No merge or backup", info.call_args.args[1])
 
 
 if __name__ == "__main__":

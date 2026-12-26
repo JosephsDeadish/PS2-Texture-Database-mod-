@@ -11894,12 +11894,20 @@ class SQLiteCatalog:
                 def records() -> Iterator[dict[str, Any]]:
                     for raw in arrays["textures"]:
                         record = dict(raw)
+                        # A portable contribution cannot establish local file state.
+                        # In particular, do not let local_path supply a missing filename.
+                        for field in (
+                            "path", "local_path", "file_mtime_ns",
+                            "file_ctime_ns", "file_inode",
+                        ):
+                            record.pop(field, None)
                         existing = self.get_texture(str(record.get("id") or ""))
                         if existing is not None:
                             # Portable manifests omit local paths; retain the recipient's path
                             # while checking the rest of the record for an exact idempotent import.
-                            record["path"] = existing["path"]
-                            if self._import_fingerprint(_portable(_clean_record(record))) != self._import_fingerprint(
+                            cleaned = _clean_record(record)
+                            cleaned["path"] = existing["path"]
+                            if self._import_fingerprint(_portable(cleaned)) != self._import_fingerprint(
                                 _portable(_clean_record(existing))
                             ):
                                 raise sqlite3.IntegrityError(

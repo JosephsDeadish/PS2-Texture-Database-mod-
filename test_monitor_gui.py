@@ -557,6 +557,51 @@ class MonitoringGuiTests(unittest.TestCase):
         open_entity.assert_called_once_with(entity_id)
         self.assertEqual(image.read_bytes(), self.png_bytes())
 
+    def test_monitor_lod_navigation_requires_fresh_unique_catalog_identity(self):
+        image = Path(self.temporary.name) / "lod-target.png"
+        image.write_bytes(self.png_bytes())
+        catalog = self.window.sqlite_catalog
+        catalog.import_records([{
+            "id": "lod-target", "game": "Game", "game_serial": "SLUS-12345",
+            "path": str(image), "file_name": image.name, "pcsx2_identifier": "lod-target",
+            "pcsx2_identifier_explicit": True, "related": [],
+        }])
+        record = catalog.get_texture("lod-target")
+        event = MonitorEvent(
+            kind="created", root=str(image.parent), path=str(image),
+            game_id=record["game_id"], game_title="Game", game_serial="SLUS-12345",
+            detected_at=time.time(),
+        )
+        self.window._monitor_activity.append((event, "Recognition complete"))
+        self.window.open_monitoring_workspace()
+        self.window._poll_monitor_workspace()
+        state = self.window._monitor_workspace
+        self.assertEqual(state["events"].heading("event", "text"), "Event / result")
+        state["events"].selection_set("0")
+        self.window._update_monitor_details()
+        self.assertEqual(state["texture_id"], "lod-target")
+        self.assertEqual(str(state["lod_button"].cget("state")), "normal")
+
+        with patch.object(self.window, "open_lod_review") as open_lod:
+            self.window._open_monitored_lod_review()
+        open_lod.assert_called_once_with("lod-target")
+
+        catalog.create_entity("Hall", "Room")
+        with patch.object(self.window, "open_lod_review") as open_lod:
+            self.window._open_monitored_lod_review()
+        open_lod.assert_not_called()
+        self.assertEqual(state["texture_id"], "lod-target")
+
+        with patch.object(self.window, "open_lod_review") as open_lod:
+            self.window._open_monitored_lod_review()
+        open_lod.assert_called_once_with("lod-target")
+
+        with app.SQLiteCatalog(Path(self.temporary.name) / "other-catalog.sqlite") as other:
+            with patch.object(self.window, "_active_sqlite_catalog", return_value=other), \
+                 patch.object(self.window, "open_lod_review") as open_lod:
+                self.window._open_monitored_lod_review()
+            open_lod.assert_not_called()
+
     def test_selected_activity_details_invalidate_on_catalog_switch(self):
         image = Path(self.temporary.name) / "switch.png"
         image.write_bytes(self.png_bytes())
@@ -580,12 +625,41 @@ class MonitoringGuiTests(unittest.TestCase):
         context = state["preview_context"]
         generation = self.window._thumbnail_generations[context]
         with app.SQLiteCatalog(Path(self.temporary.name) / "other.sqlite") as other:
+            other.import_records([{
+                "id": "target", "game": "Game", "game_serial": "SLUS-11111",
+                "path": str(image), "file_name": image.name, "pcsx2_identifier": "target",
+                "pcsx2_identifier_explicit": True, "related": [],
+            }])
             with patch.object(self.window, "_active_sqlite_catalog", return_value=other):
                 self.window._update_monitor_details()
-                self.assertIn("No unique catalog record", state["details"].cget("text"))
+                self.assertIn("Catalog target: target", state["details"].cget("text"))
                 self.assertEqual(self.window._thumbnail_generations[context], generation)
+                self.assertIs(state["database"], other)
+                with patch.object(self.window, "open_lod_review") as open_lod:
+                    self.window._open_monitored_lod_review()
+                open_lod.assert_called_once_with("target")
+                with patch.object(app, "FileVersionReviewWindow") as review_versions:
+                    self.window._open_monitored_versions()
+                review_versions.assert_called_once_with(self.root, other, "target")
         self.window._update_monitor_details()
         self.assertIn("Catalog target: target", state["details"].cget("text"))
+
+    def test_monitor_selection_survives_outcome_updates(self):
+        event = MonitorEvent(
+            kind="created", root=".", path="outcome-change.png", detected_at=time.time(),
+        )
+        self.window._monitor_activity.append((event, "Pending recognition"))
+        self.window.open_monitoring_workspace()
+        self.window._poll_monitor_workspace()
+        state = self.window._monitor_workspace
+        state["events"].selection_set("0")
+
+        self.window._monitor_set_event_outcome(event, "Recognized existing target")
+        self.window._poll_monitor_workspace()
+
+        self.assertEqual(state["events"].selection(), ("0",))
+        self.assertIs(state["selected_events"]["0"], event)
+        self.assertIn("Recognized existing target", state["events"].item("0", "values")[1])
 
     def test_catalog_switch_requeues_discarded_pending_preview_only(self):
         image = Path(self.temporary.name) / "preview.png"
@@ -680,6 +754,10 @@ class MonitoringGuiTests(unittest.TestCase):
         self.window._update_monitor_details()
         self.assertIn("No unique catalog record", state["details"].cget("text"))
         self.assertEqual(state["preview"].cget("text"), "Local file unavailable.")
+        self.assertEqual(str(state["lod_button"].cget("state")), "disabled")
+        with patch.object(self.window, "open_lod_review") as open_lod:
+            self.window._open_monitored_lod_review()
+        open_lod.assert_not_called()
         with patch.object(self.window, "open_texture_by_id") as open_texture:
             self.window._open_monitored_event(state["events"])
         open_texture.assert_not_called()

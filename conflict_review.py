@@ -43,6 +43,8 @@ EVIDENCE_VALUES = ("Byte-identical", "Pixel-identical", "Role disagreement",
                    "Different content", "Hash unknown")
 DEFAULT_PAGE_SIZE = 50
 MAX_PAGE_SIZE = 200
+MAX_FILTERED_BULK_GROUPS = 25
+MAX_FILTERED_BULK_VERSIONS = 32
 _HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 _DECISION_TABLE = "local_conflict_review_decisions"
 _PREFERENCE_TABLE = "local_conflict_review_preferences"
@@ -595,6 +597,108 @@ class ConflictReviewStore:
         return {"rows": rows, "has_more": has_more, "next_cursor": next_cursor,
                 "total_count": total_count}
 
+    def filtered_snapshot(
+        self,
+        *,
+        limit: int = MAX_FILTERED_BULK_GROUPS,
+        search: str = "",
+        evidence: str = "All evidence",
+        review_state: str = "Needs review",
+        sort: str = "game",
+        descending: bool = False,
+        game_id: str = "",
+        release: str = "",
+    ) -> dict[str, Any]:
+        """Capture a bounded, read-only snapshot of the filtered undecided queue."""
+        if not 1 <= limit <= MAX_FILTERED_BULK_GROUPS:
+            raise ValueError(
+                f"Filtered bulk decisions are limited to {MAX_FILTERED_BULK_GROUPS} groups."
+            )
+        if evidence != "All evidence" and evidence not in EVIDENCE_VALUES:
+            raise ValueError("Unknown conflict evidence filter.")
+        if review_state not in ("All", "Needs review", "Reviewed"):
+            raise ValueError("Unknown review-state filter.")
+        sort_columns = {
+            "game": "game",
+            "target": "target",
+            "versions": "version_count",
+            "evidence": "evidence",
+        }
+        if sort not in sort_columns:
+            raise ValueError("Unknown conflict sort column.")
+
+        connection = self.connection
+        self._register_sql_functions(connection)
+        connection.execute("BEGIN")
+        try:
+            initialized = connection.execute(
+                "SELECT initialized FROM local_conflict_review_cache_state WHERE id=1"
+            ).fetchone()
+            if initialized is None or not initialized[0]:
+                raise ValueError("Refresh the conflict queue before applying a filtered decision.")
+            if connection.execute(
+                f"SELECT 1 FROM {_DIRTY_TABLE} LIMIT 1"
+            ).fetchone() is not None:
+                raise ValueError("The filtered conflict queue changed. Refresh it and try again.")
+
+            where, parameters = self._filters(
+                search=search, evidence=evidence, review_state=review_state,
+                game_id=game_id, release=release,
+            )
+            undecided = f"{' AND' if where else ' WHERE'} saved_decision IS NULL"
+            column = sort_columns[sort]
+            direction = "DESC" if descending else "ASC"
+            rows = [
+                dict(row) for row in connection.execute(
+                    f"""WITH reviewed AS (
+                            SELECT c.*,d.decision AS saved_decision,d.decision_key
+                            FROM {_CACHE_TABLE} c
+                            LEFT JOIN {_DECISION_TABLE} d
+                              ON d.target_key=c.target_key AND d.signature=c.signature
+                        )
+                        SELECT * FROM reviewed{where}{undecided}
+                        ORDER BY {column} COLLATE NOCASE {direction},
+                                 game_id {direction},target COLLATE NOCASE {direction},
+                                 filename_key {direction}
+                        LIMIT ?""",
+                    [*parameters, limit + 1],
+                )
+            ]
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+
+        has_more = len(rows) > limit
+        rows = rows[:limit]
+        for row in rows:
+            row["target_key"] = _target_key(
+                row["game_id"], row["target"], row["filename_key"],
+            )
+            row["decision_label"] = DECISION_LABELS.get(row["saved_decision"], "")
+            row["can_decide"] = bool(row["signature"])
+        oversized = [
+            row for row in rows
+            if row["version_count"] > MAX_FILTERED_BULK_VERSIONS
+        ]
+        actionable = [
+            row for row in rows
+            if row["can_decide"] and row["version_count"] <= MAX_FILTERED_BULK_VERSIONS
+        ]
+        return {
+            "groups": actionable,
+            "candidate_count": len(rows),
+            "actionable_count": len(actionable),
+            "unknown_signature_count": sum(
+                1 for row in rows
+                if row["version_count"] <= MAX_FILTERED_BULK_VERSIONS
+                and not row["can_decide"]
+            ),
+            "oversized_count": len(oversized),
+            "has_more": has_more,
+            "limit": limit,
+        }
+
     def versions_page(
         self,
         game_id: str,
@@ -680,31 +784,51 @@ class ConflictReviewStore:
         groups: list[dict[str, str]],
         *,
         decision: str,
+        require_undecided: bool = False,
+        expected_revision: tuple[int, int] | None = None,
         on_change: Callable[[str, str | None], Any] | None = None,
     ) -> list[str]:
         if decision not in DECISIONS:
             raise ValueError("Choose one of the supported non-destructive decisions.")
         if not groups:
             return []
+        if require_undecided and len(groups) > MAX_FILTERED_BULK_GROUPS:
+            raise ValueError(
+                f"Filtered bulk decisions are limited to {MAX_FILTERED_BULK_GROUPS} groups."
+            )
         if any(not _HASH_RE.fullmatch(str(group.get("signature") or ""))
                for group in groups):
             raise ValueError("A decision requires known file hashes for every version.")
         token: str | None = None
         create_capture = getattr(self.catalog, "create_catalog_undo_capture", None)
         finalize_capture = getattr(self.catalog, "finalize_catalog_undo_capture", None)
+        changes_before_capture = self.connection.total_changes
         if callable(create_capture):
             token = create_capture()
+        capture_changes = self.connection.total_changes - changes_before_capture
+        transaction_revision = (
+            (expected_revision[0], expected_revision[1] + capture_changes)
+            if require_undecided and expected_revision is not None else None
+        )
         changed = False
         try:
             transaction = getattr(self.catalog, "transaction", None)
             if callable(transaction):
                 with transaction() as connection:
-                    changed = self._apply_decisions(connection, groups, decision)
+                    changed = self._apply_decisions(
+                        connection, groups, decision,
+                        require_undecided=require_undecided,
+                        expected_revision=transaction_revision,
+                    )
             else:
                 connection = self.connection
                 connection.execute("BEGIN IMMEDIATE")
                 try:
-                    changed = self._apply_decisions(connection, groups, decision)
+                    changed = self._apply_decisions(
+                        connection, groups, decision,
+                        require_undecided=require_undecided,
+                        expected_revision=transaction_revision,
+                    )
                     connection.commit()
                 except BaseException:
                     connection.rollback()
@@ -753,7 +877,20 @@ class ConflictReviewStore:
         connection: sqlite3.Connection,
         groups: list[dict[str, str]],
         decision: str,
+        *,
+        require_undecided: bool = False,
+        expected_revision: tuple[int, int] | None = None,
     ) -> bool:
+        if require_undecided and expected_revision is not None:
+            actual_data_version = int(
+                connection.execute("PRAGMA data_version").fetchone()[0]
+            )
+            actual_revision = (actual_data_version, int(connection.total_changes))
+            if actual_revision != expected_revision:
+                raise ValueError(
+                    "The catalog changed while the filtered decision was awaiting "
+                    "confirmation. No decisions were saved; refresh and try again."
+                )
         changed = False
         seen: set[str] = set()
         for group in groups:
@@ -763,19 +900,47 @@ class ConflictReviewStore:
             if target_key in seen:
                 raise ValueError("The selection contains a duplicate target.")
             seen.add(target_key)
+            if require_undecided:
+                version_count = connection.execute(
+                    """SELECT COUNT(*) FROM (
+                           SELECT v.id
+                           FROM games g
+                           JOIN textures t ON t.game_id=g.id
+                           JOIN texture_file_versions v ON v.texture_id=t.id
+                           WHERE g.id=? AND t.pcsx2_identifier=? COLLATE NOCASE
+                             AND t.pcsx2_identifier_explicit=1
+                             AND conflict_review_filename_key(t.pcsx2_filename)=?
+                           LIMIT ?
+                       )""",
+                    (
+                        game_id, target, filename_key,
+                        MAX_FILTERED_BULK_VERSIONS + 1,
+                    ),
+                ).fetchone()[0]
+                if version_count > MAX_FILTERED_BULK_VERSIONS:
+                    raise ValueError(
+                        "A filtered target now exceeds the per-group version limit. "
+                        "No decisions were saved; refresh and review it separately."
+                    )
             actual = self.current_signature(game_id, target, filename_key)
             if actual != expected:
                 raise ValueError(
                     "A selected target changed or has unknown hashes. "
                     "Refresh and review the selection again."
                 )
-            key = _decision_key(target_key, actual)
             existing = connection.execute(
-                f"SELECT decision FROM {_DECISION_TABLE} WHERE decision_key=?",
-                (key,),
+                f"""SELECT decision FROM {_DECISION_TABLE}
+                    WHERE target_key=? AND signature=?""",
+                (target_key, actual),
             ).fetchone()
-            if existing is not None and existing["decision"] == decision:
-                continue
+            if existing is not None:
+                if require_undecided:
+                    raise ValueError(
+                        "A filtered target was already reviewed. No decisions were saved; "
+                        "refresh the conflict queue and try again."
+                    )
+                if existing["decision"] == decision:
+                    continue
             self._write_decision(
                 connection, game_id, target, filename_key, actual, decision,
             )
@@ -1148,7 +1313,10 @@ class _ReviewWorker:
                 if self.task_state["closed"]:
                     return
                 path = Path(self.filename).expanduser().resolve()
-                connection = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=0.5)
+                mode = "ro" if self.operation == "filtered_snapshot" else "rw"
+                connection = sqlite3.connect(
+                    path.as_uri() + f"?mode={mode}", uri=True, timeout=0.5,
+                )
                 self.task_state["connection"] = connection
                 connection.row_factory = sqlite3.Row
                 connection.execute("PRAGMA busy_timeout=500")
@@ -1175,6 +1343,13 @@ class _ReviewWorker:
                     result_value = ConflictReviewStore.preview_preference(
                         proxy, **self.arguments
                     )
+                elif self.operation == "filtered_snapshot":
+                    proxy = object.__new__(ConflictReviewStore)
+                    proxy.connection = connection
+                    proxy._register_sql_functions(connection)
+                    result_value = ConflictReviewStore.filtered_snapshot(
+                        proxy, **self.arguments
+                    )
                 else:
                     result_value = ConflictReviewStore._versions_connection(
                         connection, **self.arguments
@@ -1183,8 +1358,10 @@ class _ReviewWorker:
                 if not self.cancel.is_set() and not self.task_state["closed"]:
                     self.result.put((
                         self.generation, (
-                            {"_conflict_operation": self.operation, "payload": result_value}
-                            if self.operation == "preference_preview" else result_value
+                            {"_conflict_operation": self.operation, "payload": result_value,
+                             "arguments": self.arguments}
+                            if self.operation in ("preference_preview", "filtered_snapshot")
+                            else result_value
                         ), error,
                     ))
             except Exception as caught:
@@ -1192,8 +1369,10 @@ class _ReviewWorker:
                 if not self.cancel.is_set() and not self.task_state["closed"]:
                     self.result.put((
                         self.generation, (
-                            {"_conflict_operation": self.operation, "payload": result_value}
-                            if self.operation == "preference_preview" else result_value
+                            {"_conflict_operation": self.operation, "payload": result_value,
+                             "arguments": self.arguments}
+                            if self.operation in ("preference_preview", "filtered_snapshot")
+                            else result_value
                         ), error,
                     ))
             finally:
@@ -1558,6 +1737,8 @@ class ConflictReviewWindow:
         self._workers: list[_ReviewWorker] = []
         self._pending_worker: tuple[str, dict[str, Any], int] | None = None
         self._page_loading = False
+        self._bulk_snapshot_pending = False
+        self._bulk_snapshot_revision: tuple[int, int] | None = None
         self._poll_after: str | None = None
         self._results: queue.Queue[tuple[int, Any, Exception | None]] = queue.Queue()
         self._cursor: tuple[Any, str, str, str] | None = None
@@ -1691,6 +1872,11 @@ class ConflictReviewWindow:
             state="disabled",
         )
         self.save_button.pack(side="left", padx=5)
+        self.filtered_button = ttk.Button(
+            controls, text="Apply to filtered queue…",
+            command=self._request_filtered_decision, state="disabled",
+        )
+        self.filtered_button.pack(side="left", padx=5)
         ttk.Button(
             controls, text="Reusable preferences", command=self._open_preferences,
         ).pack(side="left", padx=5)
@@ -1721,8 +1907,23 @@ class ConflictReviewWindow:
     def _start_worker(self, operation: str, arguments: dict[str, Any]) -> None:
         if self._closed:
             return
+        if operation != "filtered_snapshot" and getattr(
+            self, "_bulk_snapshot_pending", False,
+        ):
+            self._bulk_snapshot_pending = False
+            self._bulk_snapshot_revision = None
+            self._update_filtered_button()
         self._generation += 1
         if self.catalog.filename == ":memory:":
+            if operation == "filtered_snapshot":
+                self._bulk_snapshot_pending = False
+                self._bulk_snapshot_revision = None
+                self.status.set(
+                    "Filtered bulk decisions require a file-backed catalog so the "
+                    "snapshot can run in the background."
+                )
+                self._update_filtered_button()
+                return
             try:
                 if operation == "page":
                     result = self.store.page(**arguments)
@@ -1788,6 +1989,11 @@ class ConflictReviewWindow:
             if generation != self._generation:
                 continue
             if error is not None:
+                if isinstance(result, dict) and result.get("_conflict_operation") \
+                        == "filtered_snapshot":
+                    self._bulk_snapshot_pending = False
+                    self._bulk_snapshot_revision = None
+                    self._update_filtered_button()
                 if self._page_loading:
                     self.selection_explanation.set(
                         "Could not load conflict groups. Refresh to try again."
@@ -1806,6 +2012,9 @@ class ConflictReviewWindow:
                     == "preference_preview":
                 if self._preference_window is not None:
                     self._preference_window.display_preview(result["payload"])
+            elif isinstance(result, dict) and result.get("_conflict_operation") \
+                    == "filtered_snapshot":
+                self._display_filtered_snapshot(result)
             elif isinstance(result, dict) and "next_cursor" in result:
                 self._display_page(result)
             else:
@@ -1817,12 +2026,16 @@ class ConflictReviewWindow:
     def _request_page(self, *, reset: bool) -> None:
         if self._closed:
             return
+        self._bulk_snapshot_pending = False
+        self._bulk_snapshot_revision = None
+        self._update_filtered_button()
         if reset:
             self._cursor = None
             self._cursor_history.clear()
             self.page_status.set("Page 1")
         self._page_loading = True
         self.save_button.configure(state="disabled")
+        self._update_filtered_button()
         self.rows = []
         self._has_more = False
         for item in self.table.get_children():
@@ -1867,6 +2080,7 @@ class ConflictReviewWindow:
             f"Showing {len(self.rows)} of {page['total_count']} conflict groups."
         )
         self.save_button.configure(state="disabled")
+        self._update_filtered_button()
         self._clear_versions()
         self.selection_explanation.set("Select a conflict group to inspect its evidence.")
 
@@ -1965,6 +2179,179 @@ class ConflictReviewWindow:
 
     def _version_selected(self, _event: Any = None) -> None:
         self._update_decision_button()
+
+    def _filtered_snapshot_arguments(self) -> dict[str, Any]:
+        return {
+            "limit": MAX_FILTERED_BULK_GROUPS,
+            "search": self.search.get(),
+            "release": self.release.get().strip(),
+            "evidence": self.evidence.get(),
+            "review_state": self.review_state.get(),
+            "sort": self.sort.get(),
+            "descending": self.descending.get(),
+        }
+
+    def _update_filtered_button(self) -> None:
+        if not hasattr(self, "filtered_button"):
+            return
+        available = (
+            not self._closed and not self._page_loading and
+            not self._bulk_snapshot_pending and
+            getattr(self.catalog, "filename", None) != ":memory:"
+        )
+        self.filtered_button.configure(state="normal" if available else "disabled")
+
+    def _request_filtered_decision(self) -> None:
+        if self._closed or self._page_loading or self._bulk_snapshot_pending:
+            return
+        arguments = self._filtered_snapshot_arguments()
+        self._bulk_snapshot_revision = self._catalog_revision()
+        self._bulk_snapshot_pending = True
+        self.save_button.configure(state="disabled")
+        self._update_filtered_button()
+        self.status.set("Building a bounded, read-only filtered snapshot…")
+        self._start_worker("filtered_snapshot", arguments)
+
+    def _catalog_revision(self) -> tuple[int, int]:
+        data_version = int(self.store.connection.execute(
+            "PRAGMA data_version"
+        ).fetchone()[0])
+        return data_version, int(self.store.connection.total_changes)
+
+    def _filtered_snapshot_is_current(self) -> bool:
+        return (
+            self._bulk_snapshot_revision is not None
+            and self._catalog_revision() == self._bulk_snapshot_revision
+        )
+
+    def _display_filtered_snapshot(self, result: dict[str, Any]) -> None:
+        self._bulk_snapshot_pending = False
+        self._update_filtered_button()
+        if self._closed:
+            return
+        arguments = result.get("arguments")
+        snapshot = result.get("payload")
+        if arguments != self._filtered_snapshot_arguments():
+            self.status.set("The filtered scope changed; refresh and request the bulk decision again.")
+            return
+        if not self._filtered_snapshot_is_current():
+            self._bulk_snapshot_revision = None
+            self.status.set("The catalog changed during the snapshot; refresh before deciding.")
+            self._request_page(reset=True)
+            return
+        if not isinstance(snapshot, dict):
+            self.status.set("The filtered snapshot was invalid; no decisions were saved.")
+            return
+        groups = snapshot.get("groups")
+        candidate_count = snapshot.get("candidate_count")
+        actionable_count = snapshot.get("actionable_count")
+        unknown_count = snapshot.get("unknown_signature_count")
+        oversized_count = snapshot.get("oversized_count")
+        limit = snapshot.get("limit")
+        if (
+            not isinstance(groups, list) or not isinstance(candidate_count, int)
+            or not isinstance(actionable_count, int) or not isinstance(unknown_count, int)
+            or not isinstance(oversized_count, int)
+            or not isinstance(limit, int) or limit != arguments["limit"]
+            or not 0 <= candidate_count <= limit
+            or actionable_count != len(groups)
+            or candidate_count != actionable_count + unknown_count + oversized_count
+            or any(not row.get("can_decide") or row.get("saved_decision") is not None
+                   or row.get("version_count", MAX_FILTERED_BULK_VERSIONS + 1)
+                   > MAX_FILTERED_BULK_VERSIONS for row in groups)
+        ):
+            self.status.set("The filtered snapshot was inconsistent; no decisions were saved.")
+            return
+        if not groups:
+            if arguments["review_state"] == "Reviewed":
+                self.status.set(
+                    "The Reviewed filter contains only existing decisions; filtered bulk "
+                    "decisions apply only to undecided groups."
+                )
+            else:
+                self.status.set(
+                    f"No actionable groups in the first {candidate_count} matching groups: "
+                    f"{unknown_count} with unknown hashes, {oversized_count} over "
+                    f"{MAX_FILTERED_BULK_VERSIONS} versions."
+                    + (" Additional matching groups were not checked." if snapshot.get("has_more")
+                       else "")
+                )
+            return
+
+        choice = next(
+            (key for key, label in DECISION_LABELS.items() if label == self.decision.get()),
+            None,
+        )
+        if choice is None:
+            self.status.set("Choose a supported decision before applying it.")
+            return
+        scope = (
+            f"search={arguments['search']!r}; release={arguments['release']!r}; "
+            f"evidence={arguments['evidence']}; review={arguments['review_state']}; "
+            f"order={arguments['sort']} "
+            f"{'descending' if arguments['descending'] else 'ascending'}"
+        )
+        details = (
+            f"Apply “{DECISION_LABELS[choice]}” to {actionable_count} currently undecided "
+            f"groups from the first {candidate_count} matching groups?\n\n"
+            f"Filters: {scope}.\n"
+        )
+        if unknown_count:
+            details += f"{unknown_count} group(s) in this snapshot lack valid hashes and will be skipped.\n"
+        if oversized_count:
+            details += (
+                f"{oversized_count} group(s) have more than "
+                f"{MAX_FILTERED_BULK_VERSIONS} recorded versions and will be skipped.\n"
+            )
+        if snapshot.get("has_more"):
+            details += (
+                f"Only the first {limit} matching groups are actionable; additional "
+                "matching groups exist and will not be changed.\n"
+            )
+        else:
+            details += "This snapshot contains the complete matching filtered queue.\n"
+        details += (
+            "Existing decisions are preserved. Changes are atomic and undoable. "
+            "Final per-target signature checks, undo capture, and saving run on the UI "
+            "thread; targets with many recorded versions may take time."
+        )
+        if not messagebox.askyesno(
+            "Apply decision to filtered queue", details, parent=self.window,
+        ):
+            self._bulk_snapshot_revision = None
+            self.status.set("Filtered bulk decision cancelled; no changes were made.")
+            return
+        if (
+            self._closed or arguments != self._filtered_snapshot_arguments()
+            or not self._filtered_snapshot_is_current()
+        ):
+            self._bulk_snapshot_revision = None
+            self.status.set("The filtered scope changed; no decisions were saved.")
+            if not self._closed:
+                self._request_page(reset=True)
+            return
+        try:
+            self.store.save_decisions(
+                [{
+                    "game_id": row["game_id"], "target": row["target"],
+                    "filename_key": row["filename_key"], "signature": row["signature"],
+                } for row in groups],
+                decision=choice,
+                require_undecided=True,
+                expected_revision=self._bulk_snapshot_revision,
+                on_change=self.on_change,
+            )
+        except (ValueError, sqlite3.Error) as error:
+            self._bulk_snapshot_revision = None
+            self.status.set(str(error))
+            self._request_page(reset=True)
+            return
+        self._bulk_snapshot_revision = None
+        self.status.set(
+            f"Saved “{DECISION_LABELS[choice]}” for {actionable_count} filtered group(s); "
+            "previous decisions were not overwritten."
+        )
+        self._request_page(reset=True)
 
     def _open_preferences(self) -> None:
         if self._preference_window is not None:
@@ -2079,6 +2466,8 @@ class ConflictReviewWindow:
         if preference_window is not None:
             preference_window.close()
         self._closed = True
+        self._bulk_snapshot_pending = False
+        self._bulk_snapshot_revision = None
         self._generation += 1
         self._pending_worker = None
         for worker in self._workers:

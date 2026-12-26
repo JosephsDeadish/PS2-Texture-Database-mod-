@@ -2249,6 +2249,122 @@ class SQLiteCatalogTests(unittest.TestCase):
             self.assertNotIn("New folder", catalog.folders())
             self.assertEqual(catalog.get_texture("existing")["description"], "A test tree texture")
 
+    def test_manifest_ignores_foreign_local_file_state_and_keeps_attribution(self):
+        manifest_path = Path(self.temporary.name) / "foreign.json"
+        foreign_file = Path(self.temporary.name) / "foreign.png"
+        foreign_file.write_bytes(b"not an imported texture")
+        records = [
+            self.record(
+                id=f"foreign-{target}", revision="1.00",
+                pcsx2_identifier=target, path=str(foreign_file),
+                local_path=str(foreign_file), file_mtime_ns=1,
+                file_ctime_ns=2, file_inode=3, related=[],
+            )
+            for target in ("target-a", "target-b")
+        ]
+        manifest = {
+            "manifest_version": 1,
+            "textures": records,
+            "contributors": [{"id": "curator", "display_name": "Curator"}],
+            "revisions": [{
+                "texture_id": "foreign-target-a", "revision": 1,
+                "contributor_id": "curator", "created_at": "2024-01-01",
+                "payload": {"description": "Reviewed"}, "moderation_status": "accepted",
+            }],
+            "foreign_extension": {"ignored": True},
+        }
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        exported = Path(self.temporary.name) / "roundtrip.json"
+        with SQLiteCatalog(self.path) as catalog:
+            self.assertEqual(catalog.import_manifest(manifest_path), 2)
+            self.assertEqual(catalog.import_manifest(manifest_path), 0)
+            for record in records:
+                imported = catalog.get_texture(record["id"])
+                self.assertEqual(imported["path"], "")
+                self.assertEqual(imported["revision"], "1.00")
+                self.assertEqual(imported["pcsx2_identifier"], record["pcsx2_identifier"])
+                self.assertEqual(catalog.file_versions(record["id"]), [])
+            self.assertEqual(
+                catalog.revision_history("foreign-target-a")[0]["contributor_id"], "curator"
+            )
+            catalog.export_manifest(exported)
+            self.assertNotIn(str(foreign_file), exported.read_text(encoding="utf-8"))
+            self.assertTrue(foreign_file.is_file())
+
+    def test_manifest_foreign_file_state_does_not_replace_recipient_file(self):
+        manifest_path = Path(self.temporary.name) / "existing.json"
+        local_file = Path(self.temporary.name) / "recipient.png"
+        local_file.write_bytes(b"recipient texture")
+        original = self.record(path=str(local_file), related=[])
+        incoming = {
+            **original, "path": "/foreign/source.png", "local_path": "/foreign/other.png",
+            "file_mtime_ns": 10, "file_ctime_ns": 20, "file_inode": 30,
+        }
+        manifest_path.write_text(json.dumps({
+            "manifest_version": 1, "textures": [incoming],
+        }), encoding="utf-8")
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([original])
+            before = catalog.file_versions("texture-a")
+            self.assertEqual(catalog.import_manifest(manifest_path), 0)
+            self.assertEqual(catalog.get_texture("texture-a")["path"], str(local_file))
+            self.assertEqual(catalog.file_versions("texture-a"), before)
+
+            incoming.pop("file_name")
+            incoming["original_filename"] = original["file_name"]
+            manifest_path.write_text(json.dumps({
+                "manifest_version": 1, "textures": [incoming],
+            }), encoding="utf-8")
+            self.assertEqual(catalog.import_manifest(manifest_path), 0)
+            self.assertEqual(catalog.import_manifest(manifest_path), 0)
+            self.assertEqual(catalog.get_texture("texture-a")["path"], str(local_file))
+
+            incoming.pop("original_filename")
+            manifest_path.write_text(json.dumps({
+                "manifest_version": 1,
+                "textures": [self.record(id="new", related=[]), incoming],
+                "folders": ["Must not persist"],
+            }), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "filename"):
+                catalog.import_manifest(manifest_path)
+            self.assertIsNone(catalog.get_texture("new"))
+            self.assertNotIn("Must not persist", catalog.folders())
+            self.assertEqual(catalog.get_texture("texture-a")["path"], str(local_file))
+            self.assertEqual(catalog.file_versions("texture-a"), before)
+
+            incoming["file_name"] = original["file_name"]
+            incoming["revision"] = "2.00"
+            manifest_path.write_text(json.dumps({
+                "manifest_version": 1, "textures": [
+                    self.record(id="new", related=[]), incoming,
+                ], "folders": ["Must not persist"],
+            }), encoding="utf-8")
+            with self.assertRaises(sqlite3.IntegrityError):
+                catalog.import_manifest(manifest_path)
+            self.assertIsNone(catalog.get_texture("new"))
+            self.assertNotIn("Must not persist", catalog.folders())
+            self.assertEqual(catalog.get_texture("texture-a")["path"], str(local_file))
+            self.assertEqual(catalog.file_versions("texture-a"), before)
+
+    def test_manifest_foreign_path_cannot_supply_missing_filename_and_rolls_back(self):
+        manifest_path = Path(self.temporary.name) / "missing-name.json"
+        manifest_path.write_text(json.dumps({
+            "manifest_version": 1,
+            "folders": ["Must not persist"],
+            "textures": [
+                self.record(id="valid", related=[]),
+                self.record(id="invalid", file_name="", path="/foreign/texture.png",
+                            local_path="/foreign/other.png", related=[]),
+            ],
+        }), encoding="utf-8")
+        with SQLiteCatalog(self.path) as catalog:
+            identity = catalog._catalog_identity()
+            with self.assertRaisesRegex(ValueError, "filename"):
+                catalog.import_manifest(manifest_path, source_identity_fallback=str(uuid.uuid4()))
+            self.assertEqual(catalog.table_count("textures"), 0)
+            self.assertEqual(catalog.folders(), [])
+            self.assertEqual(catalog._catalog_identity(), identity)
+
     def test_manifest_import_streams_arrays_and_resolves_forward_references(self):
         manifest_path = Path(self.temporary.name) / "forward-references.json"
         first = self.record(id="first", related=[{

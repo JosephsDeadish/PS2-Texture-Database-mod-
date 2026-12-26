@@ -23,6 +23,34 @@ separately.
 
 ## Current checkpoint follow-up
 
+- The contribution comparison and import preview now show contributor
+  remappings and unsafe collisions. Unsafe or truncated mapping details block
+  import, and a changed catalog or newly started scan invalidates the preview.
+  Portable v1 imports disregard incoming local-file paths and filesystem
+  timestamps; recipient-local paths remain local. Actual Mod Manager
+  interoperability and interactive resolution of contributor collisions
+  remain unverified.
+- Monitoring adds release-scoped LOD review for a uniquely resolved event,
+  clearer event labeling and filter help. Catalog switches update the selected
+  details and selection survives changing outcomes. Twenty-four monitoring
+  tests passed under Linux/Xvfb; real-catalog and Windows testing remain open.
+- Conflict review now offers an explicitly confirmed filtered snapshot of up
+  to 25 undecided groups, skipping unknown hashes and groups with more than
+  32 versions. Snapshot reads run in a background SQLite reader; the bounded
+  decision transaction rechecks the catalog revision, signatures and existing
+  decisions and participates in undo. The transaction still runs on the Tk
+  thread: latency on large real catalogs remains unverified, and this is not
+  a universal all-queue decision. Twenty-eight conflict-review tests passed
+  under Linux/Xvfb, including the conflict-review GUI tests.
+- Local-version classification workers no longer retain their Tk review
+  window during file verification; destruction cancels the polling callback
+  and removes the variable trace. Real-Tk focused checks passed. A combined
+  GUI run still aborted with cross-thread Tcl finalization, so the broader
+  lifecycle defect remains unresolved.
+- On committed checkpoint `67d9174`, Linux/Xvfb with Pillow 13 passed 24
+  focused monitoring, encyclopedia-card and Tk-cycle cleanup tests, including
+  rendered monitoring workspace interactions. This is not a full-suite or
+  native Windows lifecycle result.
 - Folder recognition now treats additional explicit organized/organised
   texture-dump labels consistently with existing dump labels. Conflicting
   organization evidence remains unresolved for review. Four focused folder
@@ -34,21 +62,18 @@ separately.
 - Catalog comparison now previews contributor-ID remapping and collisions;
   comparison and merge use the same attribution mapping plan, and unsafe
   collisions reject the merge. Fourteen focused community/scan tests passed
-  under Linux/Xvfb. The import dialog does not yet present these new preview
-  details; interactive resolution and external manager interoperability
-  remain open. Portable manifest v1 was not changed.
+  under Linux/Xvfb. The import dialog now presents these preview details;
+  interactive resolution and external manager interoperability remain open.
+  Portable manifest v1 was not changed.
 - Monitoring now retains each file's own recognition outcome, evidence and
   review destination instead of replacing all results with the last event's
   batch status. Workspace initialization, cancellation reporting and
   shutdown-time capture cleanup were also corrected. Eight focused headless
-  monitoring/scan tests passed; the changed monitoring GUI was not rerun.
-  LOD navigation, broader event explanations and real-catalog acceptance
-  remain open.
-- Filtered conflict-queue bulk decisions remain open: the existing background
-  reader uses a separate SQLite connection, while undo capture is bound to the
-  catalog connection. A synchronous full-queue operation was not retained
-  because it could block the UI on large catalogs. Existing hash-guarded
-  selected-record decisions remain available.
+  monitoring/scan tests passed at that checkpoint. LOD navigation and
+  subsequent monitoring GUI tests are described above; broader event
+  explanations and real-catalog acceptance remain open.
+- The earlier proposed synchronous full-queue operation was not retained;
+  the bounded filtered snapshot described above is a partial alternative.
 - A targeted Linux/Xvfb checkpoint investigation found that thumbnail workers
   decode image data without creating Tk images; Tk image creation occurs in
   the UI polling callback. Shutdown uses bounded joins, and the reported
