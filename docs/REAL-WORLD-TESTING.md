@@ -1,0 +1,503 @@
+# Real-world testing requirements and evidence
+
+This document tracks the user's Windows catalog findings separately from
+synthetic acceptance tests. A backend API or isolated test is not evidence that
+a complete real-catalog workflow is usable. Statuses below describe verified
+scope, not release readiness.
+
+## Application-wide UI, GUI, UX and responsive layout milestone
+
+- [ ] Inspect cohesive navigation, game, encyclopedia, gallery, inspector and
+  Review Center workflows on populated catalogs in light and dark themes.
+- [ ] Verify keyboard access, readable controls, scrolling, dialogs, adjustable
+  panels, background progress and cancellation at 1280×720, 1920×1080 and
+  narrow window sizes; capture representative screenshots.
+- [ ] Investigate the monitoring teardown stall and Tk lifecycle warnings;
+  rerun the full suite without removing or weakening tests.
+- [ ] Repeat acceptance on native Windows at representative DPI settings and
+  against copies of the reported real catalogs. Linux/Xvfb evidence is not
+  Windows acceptance.
+- [x] Categorize Settings by appearance/layout, PCSX2 configuration, scanning,
+  recognition, fingerprinting, gallery behavior, performance, storage,
+  backups and community sharing; persist page size and PCSX2 texture/cover
+  paths.
+- [x] Explain zero-candidate reverse searches, launch scoped cancellable
+  fingerprint generation, and rerun search after fingerprints are saved.
+- [x] Implement guided setup diagnostics, persistent PCSX2 installation
+  profiles, manual directory overrides, and a recommended first-scan flow.
+- [ ] Validate the guided setup against actual Windows PCSX2 configurations,
+  redirected/custom roots, and multiple installations.
+- [x] Filter monitoring history by event, status, and local-path/details text,
+  preserve selection while refreshing, and route review to the selected queued
+  file.
+- [x] Keep concurrent background-job progress visible and select which job the
+  shared cancellation control targets.
+- [x] Apply selected-texture and local-directory organization searches in
+  SQLite before paging, with filtered counts and page results.
+
+Organization dry runs now show complete candidate paths through all selected
+rules, including combinations of ambiguous associations. The preview names
+the ambiguous rules, collapses duplicate paths, and reports when the
+64-destination limit is reached. Focused backend regressions passed 25 tests,
+including explicit destination resolution; real-catalog, rendered GUI, and
+Windows verification are still needed.
+
+Local-version conflict review now explains the selected evidence and decision,
+and prevents actions on stale selections while a filtered page is loading or
+after a page-load failure.
+The focused Linux/Xvfb review suite passed 26 tests; review-type consolidation,
+universal undo/redo, and native Windows validation remain open.
+
+The encyclopedia implementation now includes release-scoped entity cards for
+character, creature, object, building, and location types, plus paginated
+category/nested-collection cards. Cards show local representative previews
+when available, readable names, texture/entity/child counts, documentation
+status, and original/replacement/version/LOD indicators. Category cards open
+their existing release-scoped texture collection. Entity and category cards
+reuse the bounded local thumbnail worker/cache and size controls.
+
+The selected linked-texture panel contains inline image and semantic-folder
+recognition evidence, with editable category/entity/type/role/usage suggestions.
+Users can confirm, correct, or reject multiple selected suggestions; corrections
+persist rejection of the original category, decisions are stored in SQLite,
+and catalog undo/redo reverses them. This does not make a folder label proof of
+identity. Database/API tests passed (35 semantic-folder tests, 117 database
+tests, and 25 UI-feature helper tests; the combined database/UI run passed
+142 tests). The new rendered GUI regressions
+were skipped because Tkinter is unavailable in this runtime. Thus the source
+implementation is in place, but native Windows, populated real-catalog,
+responsive/theme, DPI, and actual GUI interaction acceptance are not claimed.
+
+The local-version inspector and review table separately display recorded
+workflow state/confirmation and folder-name hints. Fixes also restore ttk
+inspector construction, selected-version hashes, and initial documentation
+display. Nineteen focused GUI tests passed on Linux/Xvfb; native Windows
+verification remains outstanding.
+
+Selecting a category or nested entity in the release-scoped encyclopedia
+hierarchy displays a lazy local example where bounded lookup finds an
+available linked texture; 15 focused hierarchy/query tests passed. These
+examples do not prove classification or guarantee that every collection has
+a thumbnail.
+
+Portable export now presents an interactive scope choice for selected textures,
+current release/game/folder, or the whole catalog. It previews count and sample
+metadata before export, while excluding image bytes and local paths. The
+142-test database/UI suite (including scope preview/export agreement) passed.
+Real contribution review on Windows and
+round-trip interoperability with the separate Mod Manager remain unvalidated.
+
+The Review Center supports a single undoable transaction for eligible selected
+generated-description or folder-source corrections, rejecting changed
+evidence and mixed ineligible selections. Ten focused correction tests passed;
+selected rows can now open local-version review, with a direct missing-file
+review shortcut. This is not yet unified bulk review for all suggestion types,
+and real-catalog and native Windows verification remain open.
+
+Live Monitoring presents per-event local preview, source/release context,
+unambiguous catalog record, saved file-version classification and entity links,
+with direct navigation to the catalog inspector, saved-version review, and
+Encyclopedia. Pending recognition rows route to scan review; unknown or
+ambiguous paths are not guessed.
+Queued captures are discarded if canceled before integration, and previews lost
+on catalog switches are retried. Twenty-two focused monitoring tests passed.
+Recognition batch outcomes are still aggregate status, not conclusive per-file
+identity; richer candidate explanations, Windows validation, and populated
+real-catalog acceptance remain open.
+
+The first implementation slice compacts the Review Center, separates search
+and filtering controls, adds horizontal table scrolling and a scrollable
+selection inspector, and places secondary tools behind an explicit disclosure.
+Scan and scan-integration status/cancellation remain available when switching
+between Overview, Review Center, Games, Encyclopedia and Textures. The shared
+activity strip now also reports cancellable monitoring-file recognition and
+texture-organization progress. Other background jobs do not yet use a single
+shared progress surface.
+
+The guided setup now exposes discovered and user-added PCSX2 configurations as
+separate local profiles, reads effective cover/replacement directories, and
+allows manual paths for portable, redirected, or external-drive installs.
+Path validation distinguishes errors from unavailable-but-saveable locations;
+the first scan is explicit, cancellable, and retains the established default
+filters. The image inspector now presents source/version, dimensions and
+transparency above collapsible documentation/classification and advanced
+identity/hash sections. Documentation can be edited through the existing
+single/batch documentation workflow and refreshed in place; LOD review opens
+for the selected catalog record. These changes have source regressions, but no
+rendered GUI, native Windows/DPI, or actual PCSX2 configuration acceptance has
+been performed in this run.
+
+Focused organization regressions passed (22 tests), along with Python
+compilation and diff-whitespace checks. GUI regressions were added for selected
+monitor-event review and concurrent job cancellation, but could not run here:
+the environment's Python lacks Tkinter. Linux/Xvfb, populated-catalog,
+light/dark-theme, and native Windows acceptance remain pending.
+
+Rendered synthetic Review Center captures (light / dark):
+[1280×720](https://github.com/user-attachments/assets/b9d96a87-5227-49e5-9e8e-26ca5b51c100) /
+[dark](https://github.com/user-attachments/assets/d392eb31-764d-4a47-a01e-37521cb6ac08),
+[1920×1080](https://github.com/user-attachments/assets/0dc15b54-8ec2-4582-bc3e-93919b606fc4) /
+[dark](https://github.com/user-attachments/assets/e661f275-d8c9-4eb3-bb93-899d9a9aacd5),
+[900×650](https://github.com/user-attachments/assets/dfe04c61-1af7-43ef-9891-6bc4f51ed1f1) /
+[dark](https://github.com/user-attachments/assets/e88d5afc-7ce8-4762-90e3-254c31f32db5).
+The client geometries were 1280×690, 1920×1050 and 900×620 respectively to
+allow for the Xvfb window frame. Synthetic populated game, overview and
+encyclopedia journeys also passed at 1280×720 and 1920×1080. The narrow
+inspector requires scrolling; broader narrow-window layouts remain open.
+
+Linux, Python 3.12.3, Tk 8.6, Pillow 13.0.0:
+`timeout 360s env PYTHONPATH="/tmp/ps2tdb-test-deps:$PWD" xvfb-run -a
+python -m unittest -v` — **773 tests passed**, with one
+`invalid command name ... update` Tk warning and no main-thread destructor
+warnings in that run. An earlier combined 84-test GUI sequence emitted
+main-thread destructor warnings and timed out waiting for an atlas image.
+After the monitoring fixture was changed to perform the normal application
+shutdown and collect Tk objects on the main thread, that same sequence passed
+without those warnings or the timeout. An earlier monitoring stall did not
+recur, so its root cause remains unknown.
+`test_app.SQLiteWorkingGuiIntegrationTests.test_review_center_populated_layout_and_global_scan_activity`,
+`test_workspace_preferences.ResponsiveWindowGuiTests.test_destroyed_toolbar_cancels_pending_idle_reflow`
+and `test_app.BackgroundScanTests` subsequently passed **17 focused tests**.
+The lifecycle regression verifies cancellation of an owner-bound pending idle
+reflow; it does not explain the remaining unrelated Tk `update` warning.
+
+The Settings menus now group actions by workflow, restore validated PCSX2
+texture/cover paths and page size, and synchronize the Settings page-size
+choice with the gallery toolbar. Re-detection retains a selected config by
+path, distinguishes installations sharing cover paths, and preserves edited
+manual overrides. Reverse image search
+now distinguishes an empty fingerprint index from a threshold miss, offers
+the existing scoped generation workflow, and reruns after generation. The
+focused `test_workspace_preferences` and `test_reverse_image_search_gui`
+suite passed **14 tests** under Linux/Xvfb, including generate-then-find
+coverage. No native Windows PCSX2 installation or real catalog was tested.
+The full `xvfb-run -a python -m unittest` suite passed **803 tests**; two
+Tk `Variable.__del__` main-thread warnings occurred and remain under
+investigation.
+
+The next slice improves gallery card names, source/variant and documentation
+indicators, keyboard selection and copy; table-mode game library navigation;
+and local-version selection, comparison and resize behavior in the image
+inspector. The shared activity strip now includes fingerprint generation and
+monitor-triggered fingerprinting; other background jobs remain outstanding.
+
+Synthetic Linux/Xvfb captures at 1280×720 (light / dark):
+[game library](https://github.com/user-attachments/assets/9751c7f0-7fe3-4b85-84e4-e49e914d2c80) /
+[dark](https://github.com/user-attachments/assets/4c639fe9-c121-4e09-b295-d6d6bbf3c747),
+[game overview](https://github.com/user-attachments/assets/272553e9-9a27-4c56-8b54-0b6e484b109c) /
+[dark](https://github.com/user-attachments/assets/92b8e5b7-9a50-4eca-9ad3-3464eea7b34e),
+[encyclopedia and shared inspector](https://github.com/user-attachments/assets/fc365751-75b8-4a34-a44c-d8e5d4be1b74) /
+[dark](https://github.com/user-attachments/assets/295390af-79e3-4c8c-8955-9ea493504d15),
+[image inspector](https://github.com/user-attachments/assets/21514039-5a1e-45b8-acc0-e797492bccd6) /
+[dark](https://github.com/user-attachments/assets/dafd2a7b-c523-490c-a732-076dcef871c9).
+1920×1080 captures (light / dark):
+[game library](https://github.com/user-attachments/assets/557259a1-8374-44df-a037-c9e0fa2e40d3) /
+[dark](https://github.com/user-attachments/assets/73b69ac4-839e-4494-adf6-4937bb4dd40b),
+[game overview](https://github.com/user-attachments/assets/38b8a961-3a6e-4c32-8a5c-deae422e77e6) /
+[dark](https://github.com/user-attachments/assets/82933dd4-937c-4585-966e-73e451b410c5),
+[encyclopedia and shared inspector](https://github.com/user-attachments/assets/f2ba7c8e-21b5-4644-89d7-e55f51e28cc7) /
+[dark](https://github.com/user-attachments/assets/4b6d4b01-0352-4a45-8abe-a0db94c1dbc5),
+[image inspector](https://github.com/user-attachments/assets/e3b019fd-4a12-4914-97a6-cb9448b3b60e) /
+[dark](https://github.com/user-attachments/assets/d2a372c0-6e0d-496d-a3cb-282536dea807).
+These synthetic images do not establish native Windows, real-catalog, or
+complete application-wide acceptance. The populated journey passed at
+1280×720 and 1920×1080. A 900×650 run initially failed on a clipped library
+button. The journey passed after reflowing the library toolbar and release
+filter; broader narrow layouts remain open.
+
+900×650 captures (light / dark):
+[game library](https://github.com/user-attachments/assets/5af82611-f1ab-4c3c-9381-4c4f1038c490) /
+[dark](https://github.com/user-attachments/assets/132a0d60-3bdd-4767-b8c7-6b6bd1af89de),
+[game overview](https://github.com/user-attachments/assets/73d30eed-3458-48d3-8478-84f20c853060) /
+[dark](https://github.com/user-attachments/assets/0c6cce1c-3576-462c-84c3-a9d902394609),
+[encyclopedia](https://github.com/user-attachments/assets/dceec52d-9dae-4d92-9c50-2ec5c759d985) /
+[dark](https://github.com/user-attachments/assets/2c3e23de-7b22-4fc8-a08c-78692fc4ef16),
+[image inspector](https://github.com/user-attachments/assets/99a5bf3d-b5a0-4ab8-a2df-c55900e26204) /
+[dark](https://github.com/user-attachments/assets/f3040a1d-12b5-4447-a87f-92a76110358e).
+
+On Linux with Tk 8.6 and Pillow 13.0.0, the final full Xvfb unittest suite
+passed 797 tests without warnings. An earlier run exposed a theme-update
+error for a partially constructed test window; the corrected run passed. A
+separate fingerprint regression run was stopped after Tk
+teardown stalled, so lifecycle stability still needs investigation. The
+monitor and manual fingerprint workers can run independently; the strip's
+single cancel control prioritizes the scan and then the first cancellable
+fingerprint job. Concurrent SQLite contention has not been validated.
+
+## Reported catalog baseline
+
+The user reports that scanning Spyro: A Hero's Tail (`SLUS-20884`) found 2,134
+files, created 2,130 texture records and 97 folders, and left 1,111 files with
+unknown source classification. The user also reports zero category
+assignments, entity associations, tags, perceptual hashes, or decoded-pixel
+hashes, although the application displayed all 2,130 textures as documented.
+These values are user-provided and have not been independently reproduced
+against that Windows catalog.
+
+The latest reported Windows test used Sly 3 (`SCUS-97464`): 2,449 textures
+imported, 2,413 files skipped, 23 virtual folders created, and all textures
+left undocumented. The organized tree included `characters/Sly` (57
+textures), `characters/lady cop fox`, `characters/turtle`,
+`characters/monster`, `metal`, `wood`, `stone`, `effects`, `electronics`,
+`signs`, `vehicles/helicopter`, `UI`, and `TBD`. The application showed raw
+folder paths and hashes instead of meaningful encyclopedia organization;
+visual fingerprints and cover artwork were missing. Gallery previews were too
+small, selecting 250 per page still showed 24, and inspector text/layout
+problems remained. These are user reports, not independently reproduced
+results.
+
+### Sly 3 retest checklist
+
+- [ ] Explain the 2,413 skipped files by reason and verify scan progress and
+      cancellation remain accessible across workspaces.
+- [ ] Check the 23 virtual folders and the undocumented coverage of all 2,449
+      imported textures against a copy of the reported catalog.
+- [ ] Review persisted category, entity, role, and usage suggestions against
+      the reported tree without counting suggestions as documentation.
+- [ ] Generate bounded fingerprints with visible progress and cancellation;
+      verify practical image and LOD suggestions remain reviewable.
+- [ ] Enable opt-in category suggestions after scan fingerprinting and verify
+      only local file versions under the selected scan root are analyzed,
+      suggestions remain unconfirmed, and
+      cancellation/retry preserves completed fingerprints and review decisions.
+- [ ] Generate image-content suggestions from the Review Center and verify
+      paginated evidence, local previews, search, explicit category
+      confirmation/rejection, and undo/redo on the real catalog.
+- [ ] Browse meaningful nested encyclopedia collections, thumbnails, and
+      original/replacement/backup versions without merging unrelated targets.
+      The linked-texture collection now opens local-version classification
+      review and LOD comparison directly; verify both against the real catalog.
+- [ ] Verify unified review, bulk decisions, rejection, and transactional
+      undo/redo on a copy of the real catalog.
+- [ ] Verify discovery against the actual PCSX2 covers path and redirected
+      Documents/OneDrive. Synthetic tests cover serial/CRC matching and manual
+      assignment, but real installation and artwork refresh remain pending.
+- [ ] Verify virtualized 250/500 gallery pages, readable previews and inspector
+      layout on native Windows at representative window sizes and DPI settings.
+
+The confirmed false-positive mechanism is that scans populate `description`
+from folder labels and the filename stem, while documentation counts treated
+any non-empty description as completed documentation. New scans now tag this
+text as `folder_filename_suggestion`; coverage and game-library counts exclude
+it, and gallery cards label it as a suggestion. Editing that description
+promotes the text to authored documentation. Historical rows created before
+this provenance marker are not automatically backfilled: their original
+description provenance cannot be inferred with certainty, and rescanning an
+already recognized target preserves its existing metadata. They require
+explicit review; silently relabeling legacy descriptions could demote
+user-authored documentation.
+
+## Requirements and current status
+
+| Area | Requirement / acceptance evidence | Status |
+| --- | --- | --- |
+| 1. UI overhaul | Responsive, readable layouts and synchronized light/dark styling in every workspace and dialog; verify populated Windows layouts at 1280×720 and 1920×1080. | **Open.** Linux/Xvfb populated layouts have been reviewed at 900×650, 1280×720, and 1920×1080, and synthetic Tk scaling checks covered 1.0, 1.25, and 1.5. Recent responsive fixes address long gallery cards, inspector actions, game-library and overview controls, encyclopedia search filters, and the nested-collection toolbar; the shared toolbar helper is covered by a rendered Tk regression. Tkinter and Pillow were restored in an isolated local test environment; focused hierarchy, Review Center, path, toolbar, and dialog-bound tests pass. Workflow 51847730273 exposed three Windows-specific failures; path handling and dialog frame margins were corrected, and the toolbar test now processes resize events before checking placement. Native Windows rerun, DPI review, and systematic all-dialog acceptance remain pending. |
+| 2. Navigation and usability | Correct active-workspace state; directly accessible Encyclopedia; categorized settings, onboarding/contextual help, and consistent copy/context menus. | **Partial.** Encyclopedia is a primary sidebar destination; Settings now group appearance/layout, PCSX2, scanning, recognition, fingerprinting, gallery behavior, performance, storage, backups, and community sharing. Page size and PCSX2 paths persist, with toolbar synchronization covered by Tk tests. The guided setup provides explicit first-scan onboarding and keeps saved manual paths when reopening the selected installation profile. The image inspector separates prominent image/source details from collapsible documentation and advanced identifiers. Contextual tooltips explain compact controls and navigation actions. Standard application tables, including the Review Center queue, support cell/row copying by context menu and selected-row copying with Ctrl+C/Cmd+C; specialized texture and correction tables retain their existing menus. Native Windows layout and systematic all-workspace usability remain open. |
+| 3. Folder recognition | Recognize common dump/replacement spellings and nesting; distinguish backup/WIP and active/inactive locations; reclassify without full rescans. | **Partial.** Exact folder evidence can now be persisted as suggested local-version workflow state and explicitly confirmed or corrected in local-version review. Organized/unorganized dumps and backup, WIP, active, or inactive replacement locations are supported; uncertain and conflicting evidence is not silently confirmed. Broader real folder-tree coverage, bulk decisions, reusable workflow-state rules, and real-catalog acceptance remain open. |
+| 4. Intelligent classification | Turn nested folders and image evidence into reviewable semantic category/entity/role/usage suggestions with reusable rules and persistent rejection. | **Partial.** Folder evidence suggests categories, exact-release entities, roles, and distinct usage contexts; visual classification now ranks review-only category suggestions using local fingerprint structure, color/alpha/pattern evidence, dimensions, exact folder labels, and bounded confirmed examples from the same release. Human/entity hints remain folder-derived evidence, not visual identity claims. Explicit folder-suggestion acceptance creates/reuses only exact-release entities and associations; image-content categories require separate explicit confirmation. Both decision types preserve rejection and support catalog undo/redo. Ambiguous/typo-heavy real paths, reusable rule coverage, classifier confidence on a real catalog, and the reported real hierarchy remain unvalidated. |
+| 5. Texture identity | Group local file versions by release-scoped PCSX2 target; retain original/replacement/backup versions and surface conflicts without hash-only merging. | **Partial.** The paginated candidate review now supports transactional consolidation only when release, replacement identifier, and normalized target filename match. Conflicting record/metadata values require explicit choices; versions, fingerprints, atlas data, associations, categories, LOD relationships, search terms, hashes, and contribution revisions are preserved, with catalog undo/redo. Hash or visual similarity is never sufficient identity evidence. Large-catalog performance and real-catalog identity validation remain open. |
+| 6. Visual recognition | Generate decoded-pixel/RGB/alpha/perceptual fingerprints; provide offline, evidence-based suggestions with confidence, confirmation, and rejection. | **Partial.** Fingerprint generation remains opt-in, bounded, and cancellable. A second explicit preference can generate review-only category suggestions for local file versions under the successful scan's resolved root after auto-fingerprinting. The Review Center also offers explicit, cancellable page generation over fingerprinted textures, with SQL-paginated review/search, local previews, confidence/evidence, persistent decisions, and undo/redo. Confirmed examples are bounded to the exact same release; suggestions never identify entities or silently confirm. Uniform alpha evidence is treated consistently for legacy/new fingerprints; sparse transparency remains useful, and LOD scoring retains resize/mipmap cautions. Real-catalog confidence/performance, native Windows UI, and default high-distance perceptual-search latency remain open. |
+| 7. LOD and variants | Show visual/dimension/detail comparisons in ordinary browsing; distinguish LODs, mipmaps, alternatives, and unrelated matches; permit correction. | **Partial.** LOD/variant relationships, comparisons, and persistent rejection exist. Review Center can open LOD suggestions for its selected texture, including folder-suggestion rows. The evidence is still review-only; real-target validation and reliable distinction from mipmaps/resizes remain open. |
+| 8. Encyclopedia and gallery | Browse game → release → category → entity/location → texture with nested locations, meaningful thumbnails/names, version badges, and original/replacement comparison. | **Partial.** Main gallery still uses 250/500-row SQLite pages and virtualized local previews. The encyclopedia now has an empty-search game-identity → release → release-used category → top-level entity tree, with bounded pages at each level and explicit hierarchical relationship expansion. Category-linked textures open the paginated virtual collection; selecting an entity opens its linked texture gallery, shows a lazy representative local preview, status/counts and game/category/ancestor breadcrumbs. Existing nested collections, interior/exterior contexts, local-version review and LOD comparison remain available there. Synthetic browse-path and query regressions pass. Native Windows comparison, representative card imagery, and the reported real-catalog hierarchy remain unverified. |
+| 9. Documentation accuracy | Separate undocumented, suggested, partial, and confirmed states; do not count generated names/folder descriptions as documentation; distinguish targets, versions, backups, missing files, and conflicts. | **In progress.** New generated text is marked as a suggestion and excluded from documented counts. The new existing-catalog repair center finds legacy generated descriptions only by exact folder/filename match; users explicitly mark them as suggestions without changing their text. Source corrections are reviewed separately, stale-checked, applied transactionally, and undoable; they update only the active local version. Richer partial/confirmed states and consistent status labels in every workspace remain open. |
+| 10. Cover artwork | Match serial+CRC and serial-only covers; discover redirected/custom PCSX2 roots; provide assignment, refresh/counts/errors, and explicit optional GameTDB/xlenore downloads. | **Partial.** Offline discovery and user-initiated downloads are tested; serial/CRC variants and redirected Documents/OneDrive path candidates have synthetic coverage. The guided setup now supports persistent multiple profiles, effective configuration paths, custom configuration discovery, manual cover/texture paths, and missing/external-path diagnostics. Discovery remains read-only. Game overview permits validated local cover assignment to the selected release's serial/CRC filename, refusing overwrite and keeping images outside SQLite. Actual Windows PCSX2 roots, guided first scans, refresh/counts/errors, and real artwork remain unverified. |
+| 11. Scanning and performance | Keep progress/cancel accessible in every workspace; expose meaningful stages and counts; preserve staged/committed safety and responsiveness on 217,000+ files. | **Partial.** Skip summaries distinguish filter exclusions, unreadable/invalid files, duplicates, and database integration skips. A late cancel no longer makes a subsequent integration error claim rollback; regression coverage exercises this path. Scan and fingerprint jobs remain visible globally; monitoring-file recognition and file organization now report progress and expose cancellation through the shared activity strip. Other background tasks, a real 217,000-file Windows run, and measured responsiveness remain open. |
+| 12. Review workflows | Consolidate serial/source/documentation/semantic/LOD/conflict/missing-file work into a paginated, previewable queue with bulk decisions and undo/redo. | **Partial.** Review Center includes paginated SQL-backed image-content suggestions with confidence/evidence, search, local preview, explicit confirm/reject, persistent state, and undo/redo. Suggestion generation can be started from the queue and canceled between images; the separate opt-in scan flow is scoped to local file versions under the selected scan root. Folder suggestions retain their searchable page stream and bulk decisions; LOD and duplicate-target workflows remain review-driven. Not every source has generalized bulk confirmation/rejection yet. Real-catalog use and large-catalog latency remain unverified. |
+| 13. Existing tools | Make reverse search, monitoring, inspector, atlas, and file organization understandable, copyable, previewable, and safe. | **Partial.** Reverse search explains missing indexed candidates and connects cancellable, scoped fingerprint generation to an automatic refreshed search; this path passes an end-to-end synthetic GUI regression. The texture inspector now separates local source/version and image evidence from collapsible documentation and copyable advanced identifiers, with in-context documentation edit/refresh and LOD review actions. Monitoring recognition and organization progress join the shared activity strip. Full secondary-workspace layout/context/empty-state acceptance, native themes, guided organization previews, and diagnostic copying remain open. |
+| 14. Database and sharing | Keep SQLite authoritative; explain backup/report/legacy export/portable contributions; preserve versions and metadata without switching active DB or leaking private paths/images. | **Partial.** SQLite catalog and metadata-only portable manifest contract are documented and tested. Real large-catalog legacy export/import memory, format fidelity, active-database behavior, and complete interoperability acceptance remain open. |
+| 15. Integrated validation | Exercise realistic populated multi-game/release catalogs, nested/duplicate/backup files, LODs, missing images, long names, and serial+CRC covers; capture native Windows layouts/themes/DPI. | **Open.** Existing synthetic GUI/database tests and screenshots cover subsets. They do not replace the reported real-catalog workflows. Native Windows DPI at 100%, 125%, and 150% remains unverified. |
+
+## New focused acceptance evidence
+
+Linux, Python 3.12.3, Pillow installed, Tkinter unavailable:
+`python -m unittest -v test_workspace_preferences.WorkspacePreferenceTests
+test_app.BackgroundScanTests.test_guided_first_scan_uses_validated_folder_without_prompts
+test_app.BackgroundScanTests.test_guided_first_scan_rejects_a_folder_that_disappeared
+test_app.BackgroundScanTests.test_scan_starts_a_daemon_worker_and_schedules_ui_polling
+test_app.BackgroundScanTests.test_scan_folder_uses_existing_configured_pcsx2_textures_directory
+test_pcsx2_covers test_texture_organization` — **46 tests passed**.
+`python -m py_compile app.py guided_setup.py texture_inspector.py test_app.py
+test_workspace_preferences.py test_texture_inspector_gui.py
+test_global_fingerprint_activity.py` and `git diff --check` passed. The
+Tk-rendered wizard, inspector, and global-activity regressions could not run in
+this environment; no Windows, DPI, or real-catalog acceptance is claimed.
+
+The encyclopedia parent picker provides paginated direct-parent navigation
+without treating nearby/unrelated relationships as ancestry. The catalog tree
+now starts without a search and expands game identities, releases, relevant
+category branches, top-level categorized/uncategorized entities and explicit
+hierarchical entity children. Tests cover a release with two revisions, nested
+categories and locations, direct category texture browsing, and opening an
+entity's linked texture collection. These synthetic checks do not constitute
+native Windows or real-catalog validation.
+
+Workflow 51847730273 reported three Windows failures involving POSIX path
+separators, responsive toolbar reflow, and oversized dialog bounds. The
+cross-flavor path helper predates this validation, and this update adds a
+Windows frame-border margin and makes the toolbar regression process native
+resize events before retaining the original placement assertions. The isolated
+Linux/Xvfb GUI environment now has Tkinter and Pillow; the focused regressions
+pass, but the upcoming native Windows run is still required to verify the
+workflow failures are resolved.
+
+Record results here only after actually running the tests; retain the exact
+command, outcome, and platform. The regressions added for this report cover
+folder-generated descriptions not counting as documented, editing such a
+description, common dump-folder spellings, CRC-suffixed cover candidates, and
+copying table cells, rows, and multi-row selections. They do not establish
+complete acceptance for the broader requirements above.
+
+- Linux/Xvfb, Python 3.12.3, Tk 8.6, Pillow 13.0.0:
+  `PYTHONPATH="/tmp/ps2tdb-test-deps:$PWD" xvfb-run -a python -m unittest -v
+  test_app.ReviewCenterQueueTests
+  test_app.SQLiteWorkingGuiIntegrationTests.test_encyclopedia_collection_review_buttons_route_selected_texture
+  test_app.SQLiteWorkingGuiIntegrationTests.test_encyclopedia_gui_creates_searches_and_browses_sqlite_entities
+  test_app.SQLiteWorkingGuiIntegrationTests.test_encyclopedia_hierarchy_expands_without_losing_search_context
+  test_file_version_review` — **26 tests passed**. Tk bindings were installed
+  in the test environment and the repository-pinned Pillow package was placed
+  in temporary test storage. The rendered encyclopedia regression invokes
+  both new collection-toolbar actions against its selected linked texture.
+  This is synthetic Linux/Xvfb evidence, not native Windows or real-catalog
+  acceptance.
+  - Linux/Xvfb, Python 3.12.3, Tk 8.6, Pillow 13.0.0:
+    `PYTHONPATH="/tmp/ps2tdb-ui-test-libs/pillow13:/tmp/ps2tdb-ui-test-libs/usr/lib/python3/dist-packages:/tmp/ps2tdb-ui-test-libs/usr/lib/python3.12:/tmp/ps2tdb-ui-test-libs/usr/lib/python3.12/lib-dynload" LD_LIBRARY_PATH="/tmp/ps2tdb-ui-test-libs/usr/lib:/tmp/ps2tdb-ui-test-libs/usr/lib/x86_64-linux-gnu" xvfb-run -a python -m unittest -q test_community_encyclopedia test_app.SQLiteWorkingGuiIntegrationTests`
+    — **109 tests passed**. Covers bounded parent/child queries, relation filtering,
+    rendered parent navigation from a room to its building, and loading a
+    51-child hierarchy in SQLite-backed pages. Tk and Debian's Pillow 10.2.0
+    package were unpacked under `/tmp` for this environment; repository-pinned
+    Pillow 13.0.0 was loaded first. This is synthetic Linux evidence, not native
+    Windows or real-catalog acceptance.
+- Linux/Xvfb, Python 3.12.3:
+  `PYTHONPATH="/tmp/ps2tdb-test-deps:$PWD" xvfb-run -a python -m unittest -v
+  test_game_identity.FolderTests.test_local_file_paths_split_windows_and_posix_separators
+  test_semantic_folder_review.SemanticFolderReviewTests.test_responsive_toolbar_reflows_and_restores_controls
+  test_workspace_preferences.ResponsiveWindowGuiTests.test_oversized_dialog_is_clamped_and_centered_on_its_owner`
+  — **3 tests passed**. These are the three regressions reported in Windows
+  workflow 51847730273; this Linux result does not replace the still-pending
+  native Windows rerun.
+- Linux/Xvfb, Python 3.12.3, Tk 8.6, Pillow 13.0.0:
+  `timeout 360s env PYTHONPATH="/tmp/ps2tdb-test-deps:$PWD" xvfb-run -a
+  python -m unittest -v` — **not completed**. The run remained in
+  `test_monitor_gui.MonitoringGuiTests.test_monitoring_and_coverage_workspaces_open`
+  with Tk variable/image destructor warnings; it was stopped after more than
+  four minutes without a suite summary. The same test passed by itself:
+  `timeout 90s env PYTHONPATH="/tmp/ps2tdb-test-deps:$PWD" xvfb-run -a
+  python -m unittest -v
+  test_monitor_gui.MonitoringGuiTests.test_monitoring_and_coverage_workspaces_open`
+  — **1 test passed**. The populated encyclopedia tests ran earlier in the
+  full-suite attempt, but this run is not a complete-suite acceptance result.
+
+- Linux, Python 3.12, with Pillow from an isolated test environment:
+  `PYTHONPATH="/tmp/ps2tdb-image-content-deps:$PWD" python -m unittest -q
+  test_database test_semantic_folder_review test_image_classification_catalog
+  test_image_fingerprints test_scan_recognition test_pcsx2_covers
+  test_app.AutomaticFingerprintPreferenceTests
+  test_app.  ReviewCenterCountTests` — **241 tests passed, 4 Tk-dependent tests
+  skipped**. Covers fingerprint-only bounded suggestion generation,
+  scan-root-scoped fingerprint and suggestion generation, including
+  preferred out-of-root versus in-root version selection, release-scoped
+  evidence, persisted review/undo, scan opt-in routing,
+  Review Center query forwarding, and synthetic PCSX2 configuration discovery.
+  Python compilation also passed for the changed application, catalog,
+  classifier, configuration, and test modules. This did not render or exercise
+  the new dialogs.
+- A broader Linux attempt,
+  `TMPDIR=/tmp/ps2tdb-test-work
+  PYTHONPATH="/tmp/ps2tdb-image-content-deps:$PWD" python -m unittest -q
+  test_app test_database test_semantic_folder_review
+  test_image_classification_catalog test_image_fingerprints
+  test_scan_recognition test_pcsx2_covers`, ran **430 tests** but could not
+  validate GUI behavior because this Python runtime has no Tkinter (96 GUI
+  setup errors). It also exposed a folder-label issue where `Diffuse` was
+  counted as a usage context; it is now treated as a texture-role hint and the
+  focused core run above passes. A Tk-enabled rerun remains necessary.
+- Linux: `python -m unittest -v test_texture_coverage test_image_fingerprints`
+  — **37 tests passed**. Covers strict duplicate-target identity and
+  consolidation/undo, release-scoped folder entities and separate usage
+  associations, metadata preservation, semantic search/counts, alpha
+  evidence, and LOD warnings.
+- Linux, Python 3.12.3, headless controllers: `python -m unittest -v
+  test_app.ReviewCenterQueueTests test_app.ReviewCenterCountTests
+  test_app.DuplicateTargetMergeActionTests
+  test_app.SQLiteWorkingGuiIntegrationTests.test_review_center_table_has_one_standard_copy_binding_per_event`
+  — **21 tests run, 20 passed, 1 skipped** because Tkinter was unavailable.
+  The agent reports this includes semantic search forwarding, background count
+  cancellation, empty-batch navigation, selected-row LOD navigation, gallery
+  fallback, and the standard copy binding; rendered Tk windows were not
+  exercised.
+- Linux: `python -m py_compile app.py test_app.py` and
+  `git diff --check -- app.py test_app.py` passed, as reported by the agent.
+
+- Linux/Xvfb: `TMPDIR="$PWD/.test-work" xvfb-run -a python -m unittest -v test_semantic_folder_review test_scan_recognition test_game_identity` — **81 tests passed**. Synthetic Sly-style folder evidence, release/target separation, review decisions, and persistent rejection were exercised; no real catalog was used.
+- Linux/Xvfb: `xvfb-run -a python -m unittest test_pcsx2_covers -v` — **11 tests passed**, including simulated redirected Documents/OneDrive paths and serial/CRC variants. Native Windows discovery remains unverified.
+- Historical Linux/Xvfb run, before gallery virtualization: the following focused command ran **17 tests successfully**:
+  ```sh
+  TMPDIR="$PWD/.test-tmp" xvfb-run -a python -m unittest -v \
+    test_app.SQLiteWorkingGuiIntegrationTests.test_gallery_switch_is_sqlite_paged_and_selection_survives_view_changes \
+    test_app.SQLiteWorkingGuiIntegrationTests.test_gallery_previews_load_only_near_viewport_and_release_scrolled_photos \
+    test_app.SQLiteWorkingGuiIntegrationTests.test_coverage_gallery_keeps_eager_previews_for_its_bounded_page \
+    test_app.SQLiteWorkingGuiIntegrationTests.test_large_catalog_gallery_queries_selected_250_and_500_row_pages \
+    test_texture_inspector_gui.TextureInspectorGuiTests.test_unexpected_decode_failure_finishes_loading_with_a_visible_error \
+    test_texture_inspector_gui.TextureInspectorGuiTests.test_unsupported_reload_releases_previous_image_and_reports_error \
+    test_scan_streaming.StreamingScanTests
+  ```
+- The initial 250-card stress attempt under Linux/Xvfb aborted with
+  `BadValue (X_CreatePixmap, 0x0)` while the canvas was unmapped. The cause
+  was not established. The gallery has since been virtualized and synthetic
+  250/500-row tests now pass; native Windows behavior is pending.
+- Historical Linux/Xvfb: the following bounded-gallery regression command ran **19 tests successfully** before virtualization:
+  ```sh
+  TMPDIR="$PWD/.test-tmp" xvfb-run -a python -m unittest -v \
+    test_app.TextureCatalogTests.test_page_size_change_resets_to_first_page_and_refreshes \
+    test_app.TextureCatalogTests.test_invalid_page_size_does_not_change_pagination \
+    test_app.SQLiteWorkingGuiIntegrationTests.test_gallery_switch_is_sqlite_paged_and_selection_survives_view_changes \
+    test_app.SQLiteWorkingGuiIntegrationTests.test_gallery_previews_load_only_near_viewport_and_release_scrolled_photos \
+    test_app.SQLiteWorkingGuiIntegrationTests.test_coverage_gallery_keeps_eager_previews_for_its_bounded_page \
+    test_app.SQLiteWorkingGuiIntegrationTests.test_large_catalog_gallery_renders_one_bounded_sqlite_page \
+    test_texture_inspector_gui.TextureInspectorGuiTests.test_unexpected_decode_failure_finishes_loading_with_a_visible_error \
+    test_texture_inspector_gui.TextureInspectorGuiTests.test_unsupported_reload_releases_previous_image_and_reports_error \
+    test_scan_streaming.StreamingScanTests
+  ```
+- Linux/Xvfb: the combined focused run covering cover discovery/assignment,
+  scanning, paging, gallery virtualization, cancellation reporting, and
+  inspector regressions passed **64 tests**. A follow-up cover-specific run
+  passed **19 tests**, including late network cancellation, stale preview
+  generations, and assignment refresh.
+- Linux/Xvfb: `xvfb-run -a python -m unittest` — **708 tests passed**. The
+  run printed a Tk teardown `invalid command name ... update` message but
+  reported no test failures; native Windows/DPI validation remains outstanding.
+- `python -m unittest test_app test_texture_coverage test_game_identity test_scan_streaming test_pcsx2_covers test_database test_semantic_folder_review test_image_fingerprints test_workspace_preferences test_ui_features` — **388 tests passed, 92 skipped**. Tk-dependent tests were skipped because this Python runtime has no `tkinter`.
+- `python -m unittest -v test_ui_features` — **25 tests passed**.
+- `python -m unittest -v test_app test_ui_features test_semantic_folder_review test_workspace_preferences test_table_paging` — **222 tests run, 95 Tk-dependent skips** because this Python runtime has no `tkinter`; no failures.
+- `xvfb-run -a python -m unittest` — **not a valid full-suite result in this environment**: GUI imports and packaged-smoke tests error because Python has no `tkinter`; Xvfb alone cannot provide the missing Python Tk bindings.
+- `xvfb-run -a python -m unittest -v test_workspace_preferences test_appearance_persistence test_ui_features test_detail_scrolling` — **62 tests passed** with Tk/Pillow available under Linux/Xvfb. Includes newly added oversized-dialog placement and open-window/classic-widget theme synchronization regressions. This focused result does not establish full-suite success.
+- `xvfb-run -a python -m unittest -v test_app.*` — **160 tests passed** under Linux/Xvfb. The same test module passed with `PS2TDB_ACCEPTANCE_GEOMETRY=900x650` and `PS2TDB_ACCEPTANCE_GEOMETRY=1280x720`, including the populated encyclopedia journey. The narrow collection-toolbar regression verifies compact controls at 350 pixels and restoration at 800 pixels.
+- `xvfb-run -a python -m unittest -v test_semantic_folder_review` — **25 tests run, 21 passed, 4 Tk-dependent tests skipped** because Tkinter is unavailable in this runtime. The role suggestion regression passed; the new dialog toolbar reflow and interaction regressions were among the skipped GUI tests.
+- `xvfb-run -a python -m unittest -v test_game_identity test_semantic_folder_review test_database test_ui_features` — **184 tests run, 180 passed, 4 Tk-dependent tests skipped** because Tkinter is unavailable in this runtime.
+- `python -m unittest` — **641 tests run, 149 skipped, 7 errors**. The errors are environment-related Tkinter import/runtime failures in GUI and packaged-smoke tests; no test assertion failures were reported. Tk bindings could not be installed in this sandbox, so GUI acceptance remains pending.
+- `python -m unittest -v test_game_identity test_scan_recognition test_scan_streaming` — **62 tests passed, 4 Tk-dependent tests skipped** because Tkinter is unavailable. Exact folder-state classifications, conflicting/unspecified-state handling, Windows/POSIX path splitting, and source-kind gating passed; scan-review GUI assertions were added but skipped locally.
+- With temporary Tk/Pillow and Linux/Xvfb, `python -m unittest -v test_semantic_folder_review test_game_identity` — **49 tests passed**, including nested material/role suggestions and ambiguous-material handling.
+- `python -m unittest -v test_image_fingerprints` — **21 tests passed**, including uniform-alpha exclusion and current local-version role handling.
+- A Linux/Xvfb `python -m unittest -q` run reported **679 tests passed** during the integrated work; concurrent edits mean that result is not proof of the exact final snapshot. Available local versions lacking a recorded file hash must be rescanned before classification confirmation.
+- After further scan-undo and migration safeguards, **204 focused database tests and 17 GUI tests passed**; the full suite was not rerun afterward. Pre-upgrade scan undo actions conservatively reject undo when confirmed local-version reviews exist.
+- `xvfb-run -a python -m unittest` — **653 tests passed** on the current checkout under Linux/Xvfb; no Tk teardown crash recurred. Two earlier `test_app` failures were stale test assumptions: one fixture's inherited `original` tag made its record documented, and one expected-navigation set omitted the existing Encyclopedia destination. The fixture and expectation were corrected without weakening production behavior. The historical Tk teardown crash was not reproduced, so its original cause is not established.
+- With temporary Tk/Pillow and Linux/Xvfb, **15 focused path, toolbar, dialog-bound, and Review Center fixture tests passed**, followed by **17 hierarchy query/rendering and Review Center queue tests**. The full-suite attempt exposed an outdated fake catalog missing the image-content suggestion query; its fixture was corrected. The run did not complete: it stalled during monitoring-workspace teardown while repeatedly reporting Tk `main thread is not in main loop` destructor exceptions, so no full-suite result is claimed.
+- Synthetic populated-screen scaling checks at Tk scaling values 1.0, 1.25, and 1.5 passed; these are synthetic Linux/Xvfb checks, not native Windows DPI validation.
+- Native Windows build / populated real-catalog acceptance: pending.
+- New screenshots / native Windows scaling: pending.
+
+## Remaining limitations and next validation
+
+- Reopen/rescan a copy of the reported Spyro catalog and compare source
+  classification, documentation counts, target/version counts, and pending
+  fingerprints against the reported baseline. Preserve the original catalog.
+- Review pre-marker generated descriptions conservatively; do not silently
+  rewrite authored documentation.
+- Validate the user's PCSX2 `covers` directory and effective configuration
+  path, including redirected Documents and portable/custom installations.
+- Perform the remaining UI, review-center, large-scan, export-memory, and
+  Windows DPI workflows listed above. Do not report synthetic Linux scaling as
+  native Windows verification.
+- The prior Tk teardown crash did not recur in the current complete suite.
+  Continue to treat its historical root cause as unknown until reproduced and
+  isolated on a representative platform.

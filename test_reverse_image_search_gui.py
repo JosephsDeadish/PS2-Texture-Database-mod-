@@ -1,0 +1,427 @@
+import tempfile
+import time
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from PIL import Image, ImageDraw
+
+import app
+
+
+@unittest.skipIf(app.tk is None, "Tkinter is unavailable")
+class ReverseImageSearchGuiTests(unittest.TestCase):
+    def test_lod_review_confirms_shared_family_and_supports_undo_redo(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root_path = Path(temporary)
+            high_path, low_path = root_path / "surface-hi.png", root_path / "surface-low.png"
+            high = Image.new("RGBA", (64, 64), (30, 50, 90, 255))
+            draw = ImageDraw.Draw(high)
+            draw.rectangle((8, 8, 55, 55), fill=(190, 130, 45, 255))
+            draw.ellipse((18, 18, 47, 47), fill=(30, 150, 120, 255))
+            high.save(high_path)
+            high.resize((32, 32), Image.Resampling.LANCZOS).save(low_path)
+            try:
+                root = app.tk.Tk()
+            except app.tk.TclError as error:
+                self.skipTest(f"Tk display is unavailable: {error}")
+            root.withdraw()
+            window = app.TextureDatabaseApp(root)
+            self.addCleanup(root.destroy)
+            self.addCleanup(window._stop_thumbnail_workers)
+            self.addCleanup(window._sqlite_working_directory.cleanup)
+            self.addCleanup(window.sqlite_catalog.close)
+            window.sqlite_catalog.import_records([
+                {
+                    "id": "surface-hi", "game": "Example", "game_serial": "SLUS-12345",
+                    "file_name": "surface-hi.png", "pcsx2_identifier": "surface-hi-target",
+                    "pcsx2_identifier_explicit": True, "source_kind": "replacement",
+                    "folder": "organized/surfaces", "path": str(high_path),
+                    "description": "Individual high-resolution notes",
+                },
+                {
+                    "id": "surface-low", "game": "Example", "game_serial": "SLUS-12345",
+                    "file_name": "surface-low.png", "pcsx2_identifier": "surface-low-target",
+                    "pcsx2_identifier_explicit": True, "source_kind": "replacement",
+                    "folder": "organized/surfaces", "path": str(low_path),
+                    "description": "Individual low-resolution notes",
+                },
+            ])
+            window.sqlite_catalog.generate_missing_fingerprints()
+            window.sqlite_catalog.add_category("Architecture")
+            window.open_lod_review("surface-hi")
+            dialog = next(
+                child for child in root.winfo_children()
+                if isinstance(child, app.tk.Toplevel) and child.title().startswith("LOD family review")
+            )
+
+            def widgets(parent):
+                for child in parent.winfo_children():
+                    yield child
+                    yield from widgets(child)
+
+            controls = list(widgets(dialog))
+            table = next(item for item in controls if isinstance(item, app.ttk.Treeview))
+            deadline = time.monotonic() + 8
+            while not table.get_children() and time.monotonic() < deadline:
+                root.update()
+                time.sleep(0.01)
+            self.assertIn("surface-low", table.get_children())
+            table.selection_set("surface-low")
+            next(
+                item for item in controls if isinstance(item, app.ttk.Button)
+                and item.cget("text") == "Add selected catalog textures / suggestions"
+            ).invoke()
+            entries = {
+                (int(item.grid_info()["row"]), int(item.grid_info()["column"])): item
+                for item in controls if isinstance(item, app.ttk.Entry)
+                and item.master.winfo_class() == "TLabelframe"
+            }
+            entries[(0, 2)].delete(0, "end")
+            entries[(0, 2)].insert(0, "Stone arch family")
+            entries[(1, 2)].delete(0, "end")
+            entries[(1, 2)].insert(0, "Shared arch surface documentation")
+            entries[(4, 1)].insert(0, "stone arch, exterior")
+            category_list = next(
+                item for item in controls if isinstance(item, app.tk.Listbox)
+                and item.master.winfo_class() == "TLabelframe"
+                and int(item.grid_info()["row"]) == 3
+            )
+            architecture_index = next(
+                index for index in range(category_list.size())
+                if category_list.get(index).startswith("Architecture (")
+            )
+            category_list.selection_set(architecture_index)
+            next(
+                item for item in controls if isinstance(item, app.ttk.Button)
+                and item.cget("text") == "Save family"
+            ).invoke()
+            family = window.sqlite_catalog.lod_families_for_texture("surface-hi")
+            self.assertEqual(len(family), 1)
+            family_id = family[0]["id"]
+            self.assertEqual(
+                window.sqlite_catalog.get_entity(family_id)["description"],
+                "Shared arch surface documentation",
+            )
+            family_doc = window.sqlite_catalog.get_entity(family_id)
+            self.assertEqual(family_doc["metadata"]["tags"], ["stone arch", "exterior"])
+            self.assertEqual([item["name"] for item in family_doc["categories"]], ["Architecture"])
+            self.assertEqual(
+                window.sqlite_catalog.get_texture("surface-hi")["description"],
+                "Individual high-resolution notes",
+            )
+            with patch.object(window, "open_encyclopedia") as open_workspace, \
+                    patch.object(window, "_encyclopedia_open_entity") as open_entity:
+                next(
+                    item for item in controls if isinstance(item, app.ttk.Button)
+                    and item.cget("text") == "Open family documentation in Encyclopedia"
+                ).invoke()
+            open_workspace.assert_called_once_with()
+            open_entity.assert_called_once_with(family_id)
+
+            window.undo_catalog_change()
+            self.assertEqual(window.sqlite_catalog.lod_families_for_texture("surface-hi"), [])
+            window.redo_catalog_change()
+            self.assertEqual(len(window.sqlite_catalog.lod_families_for_texture("surface-hi")), 1)
+
+    def test_selected_local_texture_searches_and_renders_match_in_background(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "same.png"
+            Image.new("RGBA", (18, 18), (30, 100, 170, 255)).save(path)
+            try:
+                root = app.tk.Tk()
+            except app.tk.TclError as error:
+                self.skipTest(f"Tk display is unavailable: {error}")
+            root.withdraw()
+            window = app.TextureDatabaseApp(root)
+            self.addCleanup(root.destroy)
+            self.addCleanup(window._stop_thumbnail_workers)
+            self.addCleanup(window._sqlite_working_directory.cleanup)
+            self.addCleanup(window.sqlite_catalog.close)
+            window.sqlite_catalog.import_records([
+                {
+                    "id": "reference", "game": "Example", "game_serial": "SLUS-12345",
+                    "file_name": "reference.png", "pcsx2_identifier": "reference-target",
+                    "pcsx2_identifier_explicit": True, "source_kind": "dump",
+                    "path": str(path),
+                },
+                {
+                    "id": "candidate", "game": "Example", "game_serial": "SLUS-12345",
+                    "file_name": "candidate.png", "pcsx2_identifier": "candidate-target",
+                    "pcsx2_identifier_explicit": True, "source_kind": "replacement",
+                    "path": str(path),
+                },
+            ])
+            window.sqlite_catalog.generate_missing_fingerprints()
+            window._selected_texture_ids = {"reference"}
+            window.open_reverse_image_search()
+            dialog = next(
+                child for child in root.winfo_children()
+                if isinstance(child, app.tk.Toplevel)
+                and child.title() == "Local reverse image search"
+            )
+
+            def widgets(parent):
+                for child in parent.winfo_children():
+                    yield child
+                    yield from widgets(child)
+
+            controls = list(widgets(dialog))
+            next(
+                item for item in controls
+                if isinstance(item, app.ttk.Button)
+                and item.cget("text") == "Use selected texture"
+            ).invoke()
+            next(
+                item for item in controls
+                if isinstance(item, app.ttk.Button)
+                and item.cget("text") == "Search"
+            ).invoke()
+            table = next(item for item in controls if isinstance(item, app.ttk.Treeview))
+            deadline = time.monotonic() + 8
+            while not table.get_children() and time.monotonic() < deadline:
+                root.update()
+                time.sleep(0.01)
+            root.update()
+
+            self.assertEqual(len(table.get_children()), 1)
+            row = table.item(table.get_children()[0], "values")
+            self.assertEqual(row[3].split(" · ")[0], "candidate-target")
+            self.assertEqual(row[4], "replacement")
+            preview_labels = [
+                item for item in widgets(dialog)
+                if isinstance(item, app.ttk.Label) and item.cget("image")
+            ]
+            self.assertGreaterEqual(len(preview_labels), 2)
+
+            def search_status():
+                return " ".join(
+                    str(root.getvar(str(item.cget("textvariable"))))
+                    for item in widgets(dialog)
+                    if isinstance(item, app.ttk.Label) and item.cget("textvariable")
+                )
+
+            self.assertIn("Resolution: 18 × 18 · Transparency: none", search_status())
+            self.assertIn("mipmaps or resized replacements", search_status())
+            self.assertEqual(
+                window.sqlite_catalog.get_texture("candidate")["pcsx2_identifier"],
+                "candidate-target",
+            )
+
+            for change, expected in (
+                ("metadata", "Catalog changed"),
+                ("reference", "Search inputs changed"),
+                ("cancel", "Search cancelled"),
+            ):
+                started = threading.Event()
+                release = threading.Event()
+
+                def delayed_search(_catalog, *_args, **_kwargs):
+                    self.assertIsNot(threading.current_thread(), threading.main_thread())
+                    started.set()
+                    release.wait(3)
+                    return {"results": [], "total": 0, "candidate_count": 0,
+                            "candidates_truncated": False}
+
+                with patch.object(app.SQLiteCatalog, "search_similar_textures", delayed_search):
+                    next(
+                        item for item in controls
+                        if isinstance(item, app.ttk.Button) and item.cget("text") == "Search"
+                    ).invoke()
+                    deadline = time.monotonic() + 3
+                    while not started.is_set() and time.monotonic() < deadline:
+                        root.update()
+                        time.sleep(0.01)
+                    self.assertTrue(started.is_set())
+                    if change == "metadata":
+                        window.sqlite_catalog.update_texture_fields(
+                            "candidate", {"description": "Concurrent edit"},
+                        )
+                    elif change == "reference":
+                        entry = next(item for item in controls if isinstance(item, app.ttk.Entry))
+                        entry.insert("end", " changed")
+                    else:
+                        next(
+                            item for item in controls if isinstance(item, app.ttk.Button)
+                            and item.cget("text") == "Cancel search"
+                        ).invoke()
+                    release.set()
+                    deadline = time.monotonic() + 3
+                    while expected not in search_status() and time.monotonic() < deadline:
+                        root.update()
+                        time.sleep(0.01)
+                    self.assertIn(expected, search_status())
+                    self.assertEqual(len(table.get_children()), 1)
+                    if change == "reference":
+                        entry.delete(0, "end")
+                        entry.insert(0, str(path))
+
+    def test_reverse_search_generates_missing_fingerprints_then_refreshes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "shared.png"
+            Image.new("RGBA", (20, 20), (55, 130, 190, 255)).save(path)
+            try:
+                root = app.tk.Tk()
+            except app.tk.TclError as error:
+                self.skipTest(f"Tk display is unavailable: {error}")
+            root.withdraw()
+            window = app.TextureDatabaseApp(root)
+            self.addCleanup(root.destroy)
+            self.addCleanup(window._stop_thumbnail_workers)
+            self.addCleanup(window._sqlite_working_directory.cleanup)
+            self.addCleanup(window.sqlite_catalog.close)
+            window.sqlite_catalog.import_records([
+                {
+                    "id": "reference", "game": "Example", "game_serial": "SLUS-12345",
+                    "file_name": "reference.png", "pcsx2_identifier": "reference-target",
+                    "pcsx2_identifier_explicit": True, "source_kind": "dump",
+                    "path": str(path),
+                },
+                {
+                    "id": "candidate", "game": "Example", "game_serial": "SLUS-12345",
+                    "file_name": "candidate.png", "pcsx2_identifier": "candidate-target",
+                    "pcsx2_identifier_explicit": True, "source_kind": "replacement",
+                    "path": str(path),
+                },
+            ])
+            window._selected_texture_ids = {"reference"}
+            window.open_reverse_image_search()
+            search_dialog = next(
+                child for child in root.winfo_children()
+                if isinstance(child, app.tk.Toplevel)
+                and child.title() == "Local reverse image search"
+            )
+
+            def widgets(parent):
+                for child in parent.winfo_children():
+                    yield child
+                    yield from widgets(child)
+
+            controls = list(widgets(search_dialog))
+            next(
+                item for item in controls
+                if isinstance(item, app.ttk.Button)
+                and item.cget("text") == "Use selected texture"
+            ).invoke()
+            next(
+                item for item in controls
+                if isinstance(item, app.ttk.Button) and item.cget("text") == "Search"
+            ).invoke()
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                root.update()
+                if any(
+                    isinstance(item, app.ttk.Label)
+                    and "No indexed candidates" in item.cget("text")
+                    for item in widgets(search_dialog)
+                ):
+                    break
+                time.sleep(0.01)
+            self.assertTrue(any(
+                isinstance(item, app.ttk.Label)
+                and "Generate fingerprints" in item.cget("text")
+                for item in widgets(search_dialog)
+            ))
+            next(
+                item for item in controls if isinstance(item, app.ttk.Button)
+                and item.cget("text") == "Generate fingerprints…"
+            ).invoke()
+            fingerprint_dialog = next(
+                child for child in root.winfo_children()
+                if isinstance(child, app.tk.Toplevel)
+                and child.title() == "Generate image fingerprints"
+            )
+            fingerprint_controls = list(widgets(fingerprint_dialog))
+            next(
+                item for item in fingerprint_controls
+                if isinstance(item, app.ttk.Radiobutton)
+                and item.cget("text") == "All available local catalog images"
+            ).invoke()
+            next(
+                item for item in fingerprint_controls
+                if isinstance(item, app.ttk.Button) and item.cget("text") == "Generate"
+            ).invoke()
+
+            deadline = time.monotonic() + 12
+            table = next(
+                item for item in controls if isinstance(item, app.ttk.Treeview)
+            )
+            while not table.get_children() and time.monotonic() < deadline:
+                root.update()
+                time.sleep(0.01)
+            self.assertEqual(len(table.get_children()), 1)
+            self.assertEqual(
+                table.item(table.get_children()[0], "values")[3].split(" · ")[0],
+                "candidate-target",
+            )
+            self.assertEqual(len(window.sqlite_catalog.image_fingerprints("candidate")), 6)
+
+    def test_selected_fingerprint_generation_runs_off_the_tk_thread(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "selected.png"
+            Image.new("RGBA", (16, 16), (90, 20, 140, 180)).save(path)
+            try:
+                root = app.tk.Tk()
+            except app.tk.TclError as error:
+                self.skipTest(f"Tk display is unavailable: {error}")
+            root.withdraw()
+            window = app.TextureDatabaseApp(root)
+            self.addCleanup(root.destroy)
+            self.addCleanup(window._stop_thumbnail_workers)
+            self.addCleanup(window._sqlite_working_directory.cleanup)
+            self.addCleanup(window.sqlite_catalog.close)
+            window.sqlite_catalog.import_records([{
+                "id": "selected", "game": "Example", "game_serial": "SLUS-12345",
+                "file_name": "selected.png", "pcsx2_identifier": "selected-target",
+                "pcsx2_identifier_explicit": True, "path": str(path),
+                "source_kind": "replacement",
+            }])
+            window._selected_texture_ids = {"selected"}
+            window.generate_missing_fingerprints()
+            dialog = next(
+                child for child in root.winfo_children()
+                if isinstance(child, app.tk.Toplevel)
+                and child.title() == "Generate image fingerprints"
+            )
+
+            def widgets(parent):
+                for child in parent.winfo_children():
+                    yield child
+                    yield from widgets(child)
+
+            controls = list(widgets(dialog))
+            next(
+                item for item in controls
+                if isinstance(item, app.ttk.Button) and item.cget("text") == "Generate"
+            ).invoke()
+            timer_ticks = []
+            tick_after = {"id": None}
+
+            def tick():
+                timer_ticks.append(time.monotonic())
+                if dialog.winfo_exists():
+                    tick_after["id"] = dialog.after(5, tick)
+
+            dialog.after(5, tick)
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                root.update()
+                status_text = next(
+                    item.cget("text") for item in widgets(dialog)
+                    if isinstance(item, app.ttk.Label)
+                    and item.cget("text").startswith("Done ·")
+                ) if any(
+                    isinstance(item, app.ttk.Label)
+                    and item.cget("text").startswith("Done ·")
+                    for item in widgets(dialog)
+                ) else ""
+                if status_text:
+                    break
+                time.sleep(0.01)
+
+            self.assertTrue(status_text)
+            self.assertGreater(len(timer_ticks), 1)
+            self.assertEqual(len(window.sqlite_catalog.image_fingerprints("selected")), 6)
+            if tick_after["id"]:
+                dialog.after_cancel(tick_after["id"])
