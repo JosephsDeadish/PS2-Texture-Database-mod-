@@ -2385,10 +2385,19 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.window._scan_phase = "scanning"
         self.window._scan_cancel_event = threading.Event()
         self.window._set_scan_activity("Scanning… processed 42 supported files.")
-        self.window._open_workspace_overview()
-        self.root.update()
-        self.assertTrue(self.window._scan_activity_frame.winfo_viewable())
-        self.assertIn("42", self.window._scan_activity_text.get())
+        for navigate in (
+            self.window._open_workspace_overview,
+            self.window._open_review_center,
+            self.window.open_game_library,
+            self.window.open_encyclopedia,
+            self.window._navigate_textures,
+        ):
+            navigate()
+            self.root.update()
+            self.assertTrue(
+                self.window._scan_activity_frame.winfo_viewable(), navigate.__name__,
+            )
+            self.assertIn("42", self.window._scan_activity_text.get())
         self.window._scan_activity_cancel.invoke()
         self.assertTrue(self.window._scan_cancel_event.is_set())
         self.assertIn("disabled", self.window._scan_activity_cancel.state())

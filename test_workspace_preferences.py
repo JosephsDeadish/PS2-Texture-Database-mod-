@@ -162,6 +162,18 @@ class ResponsiveWindowGuiTests(unittest.TestCase):
         self.addCleanup(cleanup_window)
         self.root.update()
 
+    def test_destroyed_toolbar_cancels_pending_idle_reflow(self):
+        toolbar = app.ttk.Frame(self.root)
+        toolbar.pack()
+        app.ttk.Button(toolbar, text="Action").pack()
+        self.window._bind_responsive_toolbar(toolbar)
+        pending = set(toolbar._owned_after_ids)
+        self.assertTrue(pending)
+        toolbar.destroy()
+        self.root.update_idletasks()
+        remaining = set(self.root.tk.call("after", "info"))
+        self.assertFalse(pending & remaining)
+
     def test_theme_updates_secondary_windows_and_classic_tk_widgets(self):
         self.window.dark_mode.set(False)
         self.window._apply_theme()
