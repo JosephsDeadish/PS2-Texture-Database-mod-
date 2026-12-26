@@ -48,9 +48,12 @@ separately.
   Selected single-target decisions remain synchronous.
 - The reported manual-cover test fixture omission is fixed by initializing
   `_cover_thumbnail_deferred`; cover assignment behavior and assertions are
-  unchanged. These changes complete the identified background Review Center
-  operations, not the broader workspace overhaul. External Mod Manager
-  interoperability, the Tk lifecycle/finalizer defect, native Windows, and
+  unchanged. Tk-thread shutdown waits for save/query/background SQLite workers
+  are now bounded, and temporary working directories are cleaned only after
+  surviving readers/savers exit. A stalled-query shutdown regression passed.
+  Intermittent Tk finalizer warnings remain open. These changes complete the
+  identified background Review Center operations, not the broader workspace
+  overhaul. External Mod Manager interoperability, native Windows, and
   real-catalog acceptance remain open. Local favorites and recent paths were
   not changed.
 - Community merge confirmation and completion now summarize explicit
@@ -203,6 +206,8 @@ real-catalog and application-wide acceptance remain open.
   attribution through the atomic merge.
 - [x] Summarize user-selected encyclopedia field-level merge choices in both
   the final confirmation and completion report.
+- [x] Distinguish an empty texture catalog from an active search/filter with
+  no matches and point to Clear filters without resetting the current scope.
 - [ ] Verify portable database interoperability with the separate PS2 Texture
   and Mod Manager using representative real contributions.
 - [x] Complete the identified eligible bulk Review Center operations without
@@ -246,6 +251,9 @@ real-catalog and application-wide acceptance remain open.
   multiple PCSX2 installations, manual overrides, and guided first scans.
 - [ ] Investigate Tk thread lifecycle warnings and the full-suite monitoring
   teardown stall; retain all existing test assertions.
+- [x] Bound GUI-thread joins during shutdown and defer SQLite working-directory
+  cleanup until any surviving readers or savers finish; retain investigation
+  of intermittent Tk finalizer warnings.
 - [ ] Inspect populated layouts and capture screenshots in both themes at
   1280×720 and 1920×1080, plus narrow windows; verify native Windows DPI and
   real-catalog workflows before release.

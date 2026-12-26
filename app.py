@@ -2260,6 +2260,21 @@ class TextureDatabaseApp:
             worker for filename, worker in getattr(self, "_scan_evidence_workers", ())
             if _same_report_path(Path(filename).parent, directory_path) and worker.is_alive()
         )
+        query_task = getattr(self, "_sqlite_query_task", None)
+        query_thread = query_task.get("thread") if query_task is not None else None
+        if (
+            isinstance(query_thread, threading.Thread) and query_thread.is_alive()
+            and _same_report_path(Path(query_task["filename"]).parent, directory_path)
+        ):
+            background_threads.append(query_thread)
+        save_thread = getattr(self, "_save_thread", None)
+        save_filename = getattr(catalog, "filename", None)
+        if (
+            isinstance(save_thread, threading.Thread) and save_thread.is_alive()
+            and save_filename
+            and _same_report_path(Path(save_filename).parent, directory_path)
+        ):
+            background_threads.append(save_thread)
         for thread_attribute, filename_attribute in (
             ("_scan_folder_thread", "_scan_cache_filename"),
             ("_scan_integration_thread", None),
@@ -2287,16 +2302,7 @@ class TextureDatabaseApp:
                 daemon=True,
             ).start()
             return
-        task = getattr(self, "_sqlite_query_task", None)
-        if (
-            task is not None
-            and task["thread"].is_alive()
-            and catalog is not None
-            and _same_report_path(Path(task["filename"]).parent, directory_path)
-        ):
-            self._sqlite_retired_working_directories.append((task["thread"], directory))
-        else:
-            directory.cleanup()
+        directory.cleanup()
 
     def _stop_sqlite_background_tasks(
         self, filename: str | Path | None = None, *, wait: bool = False,
@@ -2326,8 +2332,9 @@ class TextureDatabaseApp:
                 and isinstance(thread, threading.Thread) and thread.is_alive()
             ):
                 threads.append(thread)
+        deadline = time.monotonic() + 0.5
         for thread in threads:
-            thread.join()
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
 
     def _schedule_sqlite_query_poll(self) -> None:
         if self._sqlite_query_poll_after is None and not self._sqlite_query_shutting_down:
@@ -2634,12 +2641,13 @@ class TextureDatabaseApp:
         save_thread = getattr(self, "_save_thread", None)
         if save_thread is not None and save_thread.is_alive():
             self._save_cancel.set()
-            save_thread.join()
+            save_thread.join(timeout=0.5)
         query_task = self._sqlite_query_task
         query_thread = query_task.get("thread") if query_task is not None else None
         if query_thread is not None and query_thread.is_alive():
-            query_thread.join()
-        self._sqlite_query_task = None
+            query_thread.join(timeout=0.5)
+        if query_thread is None or not query_thread.is_alive():
+            self._sqlite_query_task = None
         while True:
             try:
                 self._sqlite_query_results.get_nowait()
@@ -2742,18 +2750,27 @@ class TextureDatabaseApp:
             self._remove_scan_review_database(filename)
         temporary = getattr(self, "_sqlite_working_directory", None)
         self._defer_sqlite_directory_cleanup(temporary, database)
-        workers = {worker for worker, _directory in self._sqlite_retired_working_directories}
-        for worker in workers:
-            if worker.is_alive() and worker is not query_thread:
-                worker.join()
-        for worker, directory in self._sqlite_retired_working_directories:
-            if not worker.is_alive():
-                directory.cleanup()
-        self._sqlite_retired_working_directories = [
-            (worker, directory)
-            for worker, directory in self._sqlite_retired_working_directories
-            if worker.is_alive()
-        ]
+        self._sqlite_query_task = None
+        retired_directories = self._sqlite_retired_working_directories
+        self._sqlite_retired_working_directories = []
+        if retired_directories:
+            def cleanup_retired_directories() -> None:
+                directories_by_worker: dict[
+                    threading.Thread, list[tempfile.TemporaryDirectory[str]]
+                ] = {}
+                for worker, directory in retired_directories:
+                    directories_by_worker.setdefault(worker, []).append(directory)
+                for worker, directories in directories_by_worker.items():
+                    if worker.is_alive():
+                        worker.join()
+                    for directory in directories:
+                        directory.cleanup()
+
+            threading.Thread(
+                target=cleanup_retired_directories,
+                name="sqlite-retired-workdir-cleanup",
+                daemon=True,
+            ).start()
 
     def _ensure_thumbnail_workers(self) -> None:
         if self._thumbnail_threads or self._thumbnail_stop.is_set():

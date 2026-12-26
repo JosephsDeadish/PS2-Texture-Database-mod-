@@ -30,10 +30,15 @@ catalog with no results and directs users to Clear filters without resetting
 their selections. Community merge confirmation and completion report the
 selected encyclopedia field decisions by field, distinguishing keep-existing,
 use-incoming, and combine counts; fields without a choice retain their existing
-values. On this runner, Python Tkinter was restored from temporary Ubuntu
-packages outside the checkout and the pinned Pillow requirement was installed;
+values. Python Tkinter was restored from temporary Ubuntu packages outside the
+checkout and the pinned Pillow requirement was installed. Under Xvfb,
 `test_table_paging` passed **11 tests**, `test_community_workflow_gui` passed
-**12 tests**, and the portable manifest v1 fixture test passed. This is
+**12 tests**, the semantic-dialog destruction regression passed, and the
+portable manifest v1 fixture test passed. A stalled SQLite query shutdown test
+also passed: the GUI-thread wait returned promptly and the temporary working
+directory remained until both held reader and saver workers exited, then was
+cleaned. The manual-cover fixture regression passed under Xvfb with unchanged
+cover assertions. This is
 Linux/Xvfb evidence only, not native Windows or real Mod Manager acceptance.
 
 Filtered conflict decisions now apply in a cancellable writer transaction
@@ -48,15 +53,16 @@ passed. `test_review_center_corrections.ReviewCorrectionWorkerTests.test_classif
 and `test_semantic_folder_review.SemanticFolderReviewTests.test_cancellation_after_semantic_progress_rolls_back_confirmation_and_rejection`
 also passed.
 
-The manual-cover regression fixture now initializes
-`_cover_thumbnail_deferred`; no cover implementation or assertion was changed.
-Its focused test passed with test-only dialog adapters because this runner has
-no Python Tkinter module. The changed backend tests and manifest-v1 fixture,
-round-trip, unsupported-version, and release-scope tests passed. The runner
-also lacks Tkinter, so rendered GUI, event-loop responsiveness, and shutdown
-ownership could not be revalidated here. No native Windows, large real-catalog,
-or full-suite result is claimed. The broader workspace overhaul, external Mod
-Manager acceptance, and the known Tk finalization defect remain open.
+The manual-cover regression fixture initializes `_cover_thumbnail_deferred`;
+no cover implementation or assertion was changed. Its focused test passed
+under the restored Xvfb runtime. The earlier checkpoint ran without Tkinter;
+the current session restored Tk/Pillow from temporary packages outside the
+checkout and reran focused GUI workflows. Shutdown now bounds GUI-thread waits
+for save/query/background SQLite workers and defers temporary-directory
+removal until surviving readers exit. This does not establish resolution of
+intermittent Tk finalizer warnings. No native Windows, large real-catalog, or
+full-suite result is claimed. The broader workspace overhaul and external Mod
+Manager acceptance remain open.
 Directory favorites and recent paths were preserved.
 
 Scan recognition review now offers paginated navigation to committed textures,
@@ -258,8 +264,11 @@ organization, sharing, and Settings layout acceptance remains outstanding.
 - [ ] Verify keyboard access, readable controls, scrolling, dialogs, adjustable
   panels, background progress and cancellation at 1280×720, 1920×1080 and
   narrow window sizes; capture representative screenshots.
-- [ ] Investigate the monitoring teardown stall and Tk lifecycle warnings;
-  rerun the full suite without removing or weakening tests.
+- [x] Bound GUI-thread waits for background SQLite work and defer temporary
+  working-directory cleanup until surviving workers finish; focused stalled
+  query shutdown regression passed.
+- [ ] Investigate the monitoring teardown stall and remaining Tk finalizer
+  warnings; rerun the full suite without removing or weakening tests.
 - [ ] Repeat acceptance on native Windows at representative DPI settings and
   against copies of the reported real catalogs. Linux/Xvfb evidence is not
   Windows acceptance.
@@ -288,8 +297,11 @@ organization, sharing, and Settings layout acceptance remains outstanding.
   guidance in the reviewed merge confirmation and completion summary.
 - [ ] Verify portable interchange against the separate PS2 Texture and Mod
   Manager using real contributions and consumer-side acceptance tests.
-- [ ] Complete more eligible asynchronous bulk-review operations and continue
-  diagnosing intermittent Tk finalizer/lifecycle failures.
+- [x] Complete background confirmation/correction/rejection for the identified
+  file-backed source, semantic-folder, and image-classification reviews, plus
+  bounded filtered conflict decisions with cancellation and streamed undo.
+- [ ] Continue diagnosing intermittent Tk finalizer/lifecycle failures and
+  other specialized review types not covered by those operations.
 - [x] Apply selected-texture and local-directory organization searches in
   SQLite before paging, with filtered counts and page results.
 - [x] Present game-library cards title-first with serial, region, revision and
@@ -648,7 +660,7 @@ user-authored documentation.
 | 9. Documentation accuracy | Separate undocumented, suggested, partial, and confirmed states; do not count generated names/folder descriptions as documentation; distinguish targets, versions, backups, missing files, and conflicts. | **In progress.** New generated text is marked as a suggestion and excluded from documented counts. The new existing-catalog repair center finds legacy generated descriptions only by exact folder/filename match; users explicitly mark them as suggestions without changing their text. Source corrections are reviewed separately, stale-checked, applied transactionally, and undoable; they update only the active local version. Richer partial/confirmed states and consistent status labels in every workspace remain open. |
 | 10. Cover artwork | Match serial+CRC and serial-only covers; discover redirected/custom PCSX2 roots; provide assignment, refresh/counts/errors, and explicit optional GameTDB/xlenore downloads. | **Partial.** Exact serial/CRC artwork now takes precedence across extensions over serial-only fallbacks, using case-insensitive filenames and normalized serial variants. A shared asynchronous lookup supplies library, overview, game encyclopedia and recent-game artwork; overview diagnostics show requested serial/CRC, chosen match, missing paths, and example unmatched files. Multiple profiles and effective configured paths remain supported, with validated manual assignment and user-initiated downloads. Synthetic tests include mixed-case PCSX2 CRC filenames and simulated redirected Documents/OneDrive. Actual Windows installations, external drives, real artwork, automatic refresh in every workspace, and real-catalog acceptance remain unverified. |
 | 11. Scanning and performance | Keep progress/cancel accessible in every workspace; expose meaningful stages and counts; preserve staged/committed safety and responsiveness on 217,000+ files. | **Partial.** Skip summaries distinguish filter exclusions, unreadable/invalid files, duplicates, and database integration skips. A late cancel no longer makes a subsequent integration error claim rollback; regression coverage exercises this path. Scan and fingerprint jobs remain visible globally; monitoring-file recognition and file organization now report progress and expose cancellation through the shared activity strip. Other background tasks, a real 217,000-file Windows run, and measured responsiveness remain open. |
-| 12. Review workflows | Consolidate serial/source/documentation/semantic/LOD/conflict/missing-file work into a paginated, previewable queue with bulk decisions and undo/redo. | **Partial.** Searchable SQLite pages now include serial gaps, missing preferred images with distinct no-version/alternate-version queues, LOD-review-ready textures, duplicate-target groups, file-version conflict candidates, image-content suggestions and existing documentation/classification sources. Selected records route directly to serial assignment, file relinking, local-version review, LOD review, duplicate-target review and filename-filtered conflict review. Image confirmations revalidate current local-file fingerprints; explicit reconsideration refreshes evidence and preserves fingerprint-specific rejection history. Missing-file sources are disjoint in the all-sources view and stale actions are disabled while pages reload. Hash-guarded conflict decisions remain in the specialized workspace. Universal bulk confirmation/correction/rejection and undo/redo across all specialized review types remain open. Real-catalog use, native Windows acceptance and large-catalog latency remain unverified. |
+| 12. Review workflows | Consolidate serial/source/documentation/semantic/LOD/conflict/missing-file work into a paginated, previewable queue with bulk decisions and undo/redo. | **Partial.** Searchable SQLite pages now include serial gaps, missing preferred images with distinct no-version/alternate-version queues, LOD-review-ready textures, duplicate-target groups, file-version conflict candidates, image-content suggestions and existing documentation/classification sources. Selected records route directly to serial assignment, file relinking, local-version review, LOD review, duplicate-target review and filename-filtered conflict review. Image confirmations revalidate current local-file fingerprints; explicit reconsideration refreshes evidence and preserves fingerprint-specific rejection history. Identified file-backed source, semantic-folder and image-classification bulk decisions, plus bounded filtered conflict decisions, now use background writers with cancellation, stale-evidence checks and streamed undo. Missing-file sources are disjoint in the all-sources view and stale actions are disabled while pages reload. Other specialized review types, real-catalog use, native Windows acceptance and large-catalog latency remain open. |
 | 13. Existing tools | Make reverse search, monitoring, inspector, atlas, and file organization understandable, copyable, previewable, and safe. | **Partial.** Reverse search explains missing indexed candidates and connects cancellable, scoped fingerprint generation to an automatic refreshed search; this path passes an end-to-end synthetic GUI regression. The texture inspector now separates local source/version and image evidence from collapsible documentation and copyable advanced identifiers, with in-context documentation edit/refresh and LOD review actions. Monitoring recognition and organization progress join the shared activity strip. Full secondary-workspace layout/context/empty-state acceptance, native themes, guided organization previews, and diagnostic copying remain open. |
 | 14. Database and sharing | Keep SQLite authoritative; explain backup/report/legacy export/portable contributions; preserve versions and metadata without switching active DB or leaking private paths/images. | **Partial.** SQLite catalog and metadata-only portable manifest contract are documented and tested. Real large-catalog legacy export/import memory, format fidelity, active-database behavior, and complete interoperability acceptance remain open. |
 | 15. Integrated validation | Exercise realistic populated multi-game/release catalogs, nested/duplicate/backup files, LODs, missing images, long names, and serial+CRC covers; capture native Windows layouts/themes/DPI. | **Open.** Existing synthetic GUI/database tests and screenshots cover subsets. They do not replace the reported real-catalog workflows. Native Windows DPI at 100%, 125%, and 150% remains unverified. |

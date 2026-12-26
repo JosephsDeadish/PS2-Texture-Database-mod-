@@ -4132,26 +4132,69 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.assertTrue(self.window._sqlite_query_results.empty())
         self.window._cleanup_working_database()
 
-    def test_stopping_catalog_readers_never_joins_on_the_gui_thread(self):
-        class UnjoinableThread:
-            def is_alive(self):
-                return True
-
-            def join(self):
-                raise AssertionError("Catalog reader joins must not block Tk.")
-
+    def test_stopping_catalog_readers_uses_a_bounded_gui_thread_wait(self):
+        release_worker = threading.Event()
+        worker = threading.Thread(target=release_worker.wait, daemon=True)
+        worker.start()
         task = {
             "filename": str(self.window.sqlite_catalog.filename),
-            "kind": "conflict_review",
-            "thread": UnjoinableThread(),
+            "kind": "catalog_reader",
+            "thread": worker,
             "connection": None,
         }
         self.window._sqlite_background_tasks.append(task)
+        started = time.monotonic()
         self.window._stop_sqlite_background_tasks(
             self.window.sqlite_catalog.filename, wait=True,
         )
+        elapsed = time.monotonic() - started
         self.assertTrue(task["closed"])
+        self.assertTrue(worker.is_alive())
+        self.assertLess(elapsed, 1.5)
+        release_worker.set()
+        worker.join(timeout=2)
+        self.assertFalse(worker.is_alive())
         self.window._sqlite_background_tasks.remove(task)
+
+    def test_shutdown_defers_working_directory_cleanup_for_a_stalled_query(self):
+        query_started = threading.Event()
+        release_query = threading.Event()
+        release_save = threading.Event()
+        save_worker = threading.Thread(target=release_save.wait, daemon=True)
+        save_worker.start()
+        self.window._save_thread = save_worker
+        self.window._save_cancel = threading.Event()
+        original_query_page = app.SQLiteCatalog.query_page
+        working_directory = self.window._sqlite_working_directory
+
+        def blocked_query(reader, **options):
+            query_started.set()
+            release_query.wait()
+            return original_query_page(reader, **options)
+
+        with patch.object(app.SQLiteCatalog, "query_page", blocked_query):
+            self.window.refresh()
+            self._pump_until(query_started.is_set)
+            query_task = self.window._sqlite_query_task
+            query_thread = query_task["thread"]
+            started = time.monotonic()
+            self.window._cleanup_working_database()
+        self.assertLess(time.monotonic() - started, 3.0)
+        self.assertTrue(query_thread.is_alive())
+        self.assertTrue(save_worker.is_alive())
+        self.assertTrue(Path(working_directory.name).exists())
+
+        release_query.set()
+        query_thread.join(timeout=3)
+        self.assertFalse(query_thread.is_alive())
+        self.assertTrue(Path(working_directory.name).exists())
+        release_save.set()
+        save_worker.join(timeout=3)
+        self.assertFalse(save_worker.is_alive())
+        deadline = time.monotonic() + 3
+        while Path(working_directory.name).exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertFalse(Path(working_directory.name).exists())
 
     def test_shutdown_joins_thumbnail_workers_and_prevents_restart(self):
         self.window._ensure_thumbnail_workers()
