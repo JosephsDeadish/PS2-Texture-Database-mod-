@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import configparser
+import heapq
 import io
 import os
 import re
@@ -320,6 +321,12 @@ def _cover_directory_entries(directory: Path) -> dict[str, tuple[Path, ...]]:
     return index
 
 
+def clear_cover_directory_cache() -> None:
+    """Force the next local lookup to re-read directory entries."""
+    with _COVER_DIRECTORY_CACHE_LOCK:
+        _COVER_DIRECTORY_CACHE.clear()
+
+
 def find_cover(
     covers_directory: str | os.PathLike[str],
     title: str,
@@ -342,6 +349,57 @@ def find_cover(
             except (OSError, ValueError):
                 continue
     return None
+
+
+def cover_match_diagnostics(
+    covers_directory: str | os.PathLike[str], title: str, serial: str, crc: str = "",
+) -> str:
+    """Explain one release's local lookup without modifying the cover directory."""
+    directory = Path(covers_directory).expanduser()
+    normalized = normalize_serial(serial)
+    crc_match = re.fullmatch(r"(?:0[xX])?([0-9A-Fa-f]{8})", str(crc or "").strip())
+    normalized_crc = crc_match.group(1).upper() if crc_match else ""
+    try:
+        entries = _cover_directory_entries(directory)
+    except (OSError, ValueError) as error:
+        return (
+            f"Cover directory: {directory}\n"
+            f"Directory unavailable or unreadable: {error}\n"
+            "Choose the effective PCSX2 cover folder or re-detect a profile."
+        )
+    match = find_cover(directory, title, serial, crc)
+    explanation = [
+        f"Cover directory: {directory}",
+        f"Release serial: {normalized or 'unavailable or invalid'}",
+        f"Release CRC: {normalized_crc or 'unavailable or invalid'}",
+    ]
+    if match is not None:
+        stem = match.stem.casefold()
+        crc_stems = {
+            f"{item}_{normalized_crc}".casefold()
+            for item in _serial_stems(serial)
+        } if normalized_crc else set()
+        if stem in crc_stems:
+            kind = "exact serial and CRC"
+        elif stem in {item.casefold() for item in _serial_stems(serial)}:
+            kind = "serial-only fallback"
+        else:
+            kind = "title fallback"
+        explanation.append(f"Matched {kind}: {match.name}")
+    else:
+        explanation.append("No valid matching local artwork was found.")
+    candidate_names = {candidate.name.casefold() for candidate in cover_candidates(title, serial, crc)}
+    unmatched_count = sum(
+        len(paths) for name, paths in entries.items() if name not in candidate_names
+    )
+    unmatched = heapq.nsmallest(
+        5, (path.name for name, paths in entries.items() if name not in candidate_names
+            for path in paths), key=str.casefold,
+    )
+    explanation.append(f"Other supported filenames: {unmatched_count:,}")
+    if unmatched:
+        explanation.append("Examples not matched to this release: " + ", ".join(unmatched))
+    return "\n".join(explanation)
 
 
 def validate_cover_bytes(data: bytes, *, filename: str = "cover") -> str:

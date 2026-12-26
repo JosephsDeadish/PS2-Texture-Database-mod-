@@ -11,6 +11,7 @@ from pcsx2_covers import (
     DEFAULT_2D_SOURCE,
     DEFAULT_3D_SOURCE,
     assign_cover,
+    cover_match_diagnostics,
     covers_directory_for_config,
     discover_installations,
     download_cover,
@@ -212,6 +213,19 @@ class Pcsx2CoverTests(unittest.TestCase):
             self.assertEqual(find_cover(covers, "", "SCES-50003", "7A51F86E"), exact)
             exact.unlink()
             self.assertEqual(find_cover(covers, "", "SCES-50003", "7A51F86E"), serial_cover)
+
+    def test_diagnostics_identify_release_matches_and_unmatched_filenames(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            covers = Path(temporary)
+            (covers / "sces-50003_7a51f86e.PNG").write_bytes(png_bytes())
+            (covers / "SCES-50003_12345678.png").write_bytes(png_bytes())
+            detail = cover_match_diagnostics(covers, "Example", "sces_500.03", "7a51f86e")
+            self.assertIn("Release serial: SCES-50003", detail)
+            self.assertIn("Release CRC: 7A51F86E", detail)
+            self.assertIn("Matched exact serial and CRC: sces-50003_7a51f86e.PNG", detail)
+            self.assertIn("SCES-50003_12345678.png", detail)
+            missing = cover_match_diagnostics(covers / "missing", "", "", "")
+            self.assertIn("Directory unavailable or unreadable", missing)
 
     def test_pcxs2_lookup_extensions_precede_filename_specificity(self):
         with tempfile.TemporaryDirectory() as temporary:

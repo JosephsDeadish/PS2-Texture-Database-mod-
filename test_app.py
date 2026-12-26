@@ -5,6 +5,7 @@ import errno
 import hashlib
 import json
 import os
+import queue
 import sqlite3
 import struct
 import sys
@@ -1311,6 +1312,46 @@ class MergePreviewTests(unittest.TestCase):
 
 
 class BackgroundScanTests(unittest.TestCase):
+    def test_cover_workers_do_not_drop_results_when_queue_is_full(self):
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        window._cover_thumbnail_workers = []
+        window._cover_thumbnail_stop = threading.Event()
+        window._cover_thumbnail_requests = queue.Queue()
+        window._cover_thumbnail_results = queue.Queue(maxsize=1)
+        window._cover_thumbnail_results.put(("existing",))
+        window._cover_thumbnail_requests.put((1, "game", "", "", "", "/missing", 48))
+        try:
+            window._ensure_game_cover_workers()
+            deadline = time.monotonic() + 2
+            while window._cover_thumbnail_requests.qsize() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(window._cover_thumbnail_results.get(timeout=2), ("existing",))
+            result = window._cover_thumbnail_results.get(timeout=2)
+            self.assertEqual(result[:2], (1, "game"))
+        finally:
+            window._cover_thumbnail_stop.set()
+            for worker in window._cover_thumbnail_workers:
+                worker.join(timeout=2)
+                self.assertFalse(worker.is_alive())
+
+    def test_cover_diagnostics_accept_missing_serial_and_show_selected_profile(self):
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        database = Mock()
+        database.connection.execute.return_value.fetchone.return_value = {
+            "title": "Game", "disc_serial": None, "executable_crc": None,
+        }
+        window._active_sqlite_catalog = Mock(return_value=database)
+        window._game_overview_release_id = "release"
+        window._pcsx2_cover_directory = Path("/missing/covers")
+        window._pcsx2_selected_config = "/profile/PCSX2.ini"
+        window.root = Mock()
+        with patch("app.messagebox") as dialogs, patch(
+            "app.cover_match_diagnostics", return_value="Directory unavailable",
+        ) as diagnose:
+            window._show_game_cover_diagnostics()
+        diagnose.assert_called_once_with(Path("/missing/covers"), "Game", "", "")
+        self.assertIn("/profile/PCSX2.ini", dialogs.showinfo.call_args.args[1])
+
     def setUp(self):
         self.window = TextureDatabaseApp.__new__(TextureDatabaseApp)
         self.window.catalog = TextureCatalog([{
@@ -3293,7 +3334,8 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         database.import_records([
             self.record(
                 id="spyro-game", game="Spyro: A Hero's Tail",
-                game_serial="SLUS-20912", region="NTSC-U", path=str(spyro_image),
+                game_serial="SLUS-20912", executable_crc="7A51F86E",
+                region="NTSC-U", path=str(spyro_image),
                 file_name="spyro.png", description="Spyro body", related=[],
             ),
             self.record(
@@ -3328,6 +3370,8 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         ):
             with Image.new("RGB", (160, 220), color) as cover:
                 cover.save(cover_directory / cover_name, format="JPEG")
+        exact_cover = cover_directory / "slus-20912_7a51f86e.PNG"
+        write_test_png(exact_cover)
         self.window._pcsx2_cover_directory = cover_directory
         self.window._workspace_nav_buttons["Games"].invoke()
         self.root.update()
@@ -3338,6 +3382,8 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             if item["title"] == "Spyro: A Hero's Tail"
         )
         self.window.open_game_overview(game["id"])
+        self._pump_until(lambda: game["id"] in self.window._cover_card_images)
+        self.assertEqual(self.window._cover_card_signatures[game["id"]][0], str(exact_cover))
         self.root.update()
         self._acceptance_screenshot("game-page")
         self.assertTrue(self.window._game_overview_frame.winfo_ismapped())
@@ -3346,6 +3392,8 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             max(100, self.window._game_overview_title_label.master.winfo_width() - 24),
         )
         self.window._overview_open_encyclopedia()
+        self._pump_until(lambda: game["id"] in self.window._cover_card_images)
+        self.assertEqual(self.window._cover_card_signatures[game["id"]][0], str(exact_cover))
         self.root.update()
         self.assertEqual(self.window._game_browse_title.get(), game["title"])
         self.assertEqual(
@@ -3396,6 +3444,15 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             {item["id"] for item in self.window._encyclopedia_entities}, {farm},
         )
         self.assertEqual(self.window._encyclopedia_collection.get_children(), ())
+        self.window._open_workspace_overview()
+        self._pump_until(lambda: len(self.window._cover_card_images) == 2)
+        self.assertEqual(
+            self.window._cover_card_signatures[
+                next(item["id"] for item in self.window._recent_games
+                     if item["title"] == "Spyro: A Hero's Tail")
+            ][0],
+            str(exact_cover),
+        )
 
     def test_save_is_responsive_retains_undo_and_detects_concurrent_changes(self):
         database = self.window.sqlite_catalog

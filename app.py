@@ -66,6 +66,8 @@ from pcsx2_covers import (
     DEFAULT_3D_SOURCE,
     MAX_COVER_BYTES,
     assign_cover,
+    clear_cover_directory_cache,
+    cover_match_diagnostics,
     discover_installations,
     download_cover,
     find_cover,
@@ -5596,6 +5598,12 @@ class TextureDatabaseApp:
             command=self._assign_selected_game_cover,
         )
         self._overview_assign_cover_button.pack(side="left", padx=5)
+        ttk.Button(
+            overview_secondary_actions, text="Cover diagnostics…",
+            command=self._show_game_cover_diagnostics,
+        ).pack(side="left", padx=5)
+        self._bind_responsive_toolbar(overview_primary_actions, minimum_cell_width=120)
+        self._bind_responsive_toolbar(overview_secondary_actions, minimum_cell_width=140)
         self._attach_tooltip(
             self._overview_download_cover_button,
             "Download optional cover artwork to the selected PCSX2 cover folder.",
@@ -7668,10 +7676,17 @@ class TextureDatabaseApp:
 
         for child in self._overview_recent_games.winfo_children():
             child.destroy()
+        self._cover_thumbnail_generation += 1
+        generation = self._cover_thumbnail_generation
+        self._cover_card_labels.clear()
+        self._cover_card_images.clear()
+        self._cover_card_signatures.clear()
+        self._cover_thumbnail_pending.clear()
         visible_recent: list[dict[str, str]] = []
         for item in self._recent_games:
             release = connection.execute(
-                "SELECT id,title,disc_serial FROM games WHERE id=?", (item["id"],)
+                """SELECT id,title,disc_serial,executable_crc
+                   FROM games WHERE id=?""", (item["id"],)
             ).fetchone()
             if (
                 release is None or release["title"] != item["title"]
@@ -7682,12 +7697,18 @@ class TextureDatabaseApp:
             label = release["title"]
             if release["disc_serial"]:
                 label += f"  ·  {release['disc_serial']}"
+            row = ttk.Frame(self._overview_recent_games, style="Card.TFrame")
+            row.pack(fill="x", pady=2)
+            cover = ttk.Label(row, text="No cover", style="CardHint.TLabel")
+            cover.pack(side="left", padx=(0, 6))
+            self._cover_card_labels[str(release["id"])] = cover
             ttk.Button(
-                self._overview_recent_games, text=label,
+                row, text=label,
                 command=lambda release_id=release["id"]: self.open_game_encyclopedia(
                     release_id
                 ),
-            ).pack(fill="x", pady=2)
+            ).pack(side="left", fill="x", expand=True)
+            self._queue_game_cover_preview(dict(release), generation, size=48)
         if not visible_recent:
             ttk.Label(
                 self._overview_recent_games, text="Explore a game to see it here.",
@@ -10287,9 +10308,12 @@ class TextureDatabaseApp:
                 except (OSError, ValueError, Image.DecompressionBombError):
                     result = (generation, game_id, None, None, None)
                 try:
-                    results.put_nowait(result)
-                except queue.Full:
-                    pass
+                    while not stop.is_set():
+                        try:
+                            results.put(result, timeout=0.2)
+                            break
+                        except queue.Full:
+                            continue
                 finally:
                     requests.task_done()
 
@@ -10302,14 +10326,17 @@ class TextureDatabaseApp:
         for thread in self._cover_thumbnail_workers:
             thread.start()
 
-    def _queue_game_cover_preview(self, game: dict[str, Any], generation: int) -> None:
+    def _queue_game_cover_preview(
+        self, game: dict[str, Any], generation: int, *, size: int | None = None,
+    ) -> None:
         if self._pcsx2_cover_directory is None:
             return
+        size = self._cover_size if size is None else size
         game_id = str(game["id"])
         if game_id in self._cover_thumbnail_pending:
             return
         previous = self._cover_card_signatures.get(game_id)
-        if previous:
+        if previous and previous[3] == size:
             cache_key = tuple(previous[:4])
             cached = self._cover_thumbnail_cache.get(cache_key)
             if cached is not None:
@@ -10330,7 +10357,7 @@ class TextureDatabaseApp:
             generation, game_id, str(game["title"]),
             str(game.get("disc_serial") or ""),
             str(game.get("executable_crc") or ""),
-            str(self._pcsx2_cover_directory), self._cover_size,
+            str(self._pcsx2_cover_directory), size,
         )
         try:
             self._cover_thumbnail_requests.put_nowait(task)
@@ -10431,6 +10458,7 @@ class TextureDatabaseApp:
             self._schedule_game_library_artwork_refresh()
 
     def _refresh_game_library_artwork(self) -> None:
+        clear_cover_directory_cache()
         if not self._browsing_game_library:
             return
         self._game_library_dir_signature = None
@@ -10568,6 +10596,7 @@ class TextureDatabaseApp:
                 Path(textures).expanduser() if textures else None
             )
             self._game_library_dir_signature = None
+            clear_cover_directory_cache()
             self._save_workspace_preferences()
             if self._browsing_game_library:
                 self._refresh_game_library_artwork()
@@ -10837,6 +10866,10 @@ class TextureDatabaseApp:
             dialog.destroy()
             if self._browsing_game_library:
                 self._refresh_game_library_artwork()
+            elif self._game_overview_release_id and self._game_overview_frame.winfo_ismapped():
+                self.open_game_overview(
+                    self._game_overview_release_id, _record_navigation=False,
+                )
 
         ttk.Button(buttons, text="Save", command=save).pack(side="right")
         ttk.Button(buttons, text="Cancel", command=dialog.destroy).pack(
@@ -10856,6 +10889,29 @@ class TextureDatabaseApp:
         ).fetchone()
         if game is not None:
             self._start_cover_downloads([dict(game)])
+
+    def _show_game_cover_diagnostics(self) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None or not self._game_overview_release_id:
+            return
+        game = database.connection.execute(
+            "SELECT title,disc_serial,executable_crc FROM games WHERE id=?",
+            (self._game_overview_release_id,),
+        ).fetchone()
+        if game is None:
+            return
+        directory = self._pcsx2_cover_directory
+        if directory is None:
+            detail = "No cover directory is configured. Choose a PCSX2 profile or folder."
+        else:
+            detail = cover_match_diagnostics(
+                directory, game["title"] or "", game["disc_serial"] or "",
+                game["executable_crc"] or "",
+            )
+        selected_config = getattr(self, "_pcsx2_selected_config", "")
+        if selected_config:
+            detail = f"Selected PCSX2 configuration: {selected_config}\n\n{detail}"
+        messagebox.showinfo("PCSX2 cover diagnostics", detail, parent=self.root)
 
     def _assign_selected_game_cover(self) -> None:
         release_id = self._game_overview_release_id
@@ -10918,6 +10974,7 @@ class TextureDatabaseApp:
             return
 
         self._game_library_dir_signature = None
+        clear_cover_directory_cache()
         self._cover_thumbnail_generation += 1
         self._cover_card_labels = {release_id: self._game_overview_cover}
         self._cover_card_images.clear()
@@ -11321,6 +11378,7 @@ class TextureDatabaseApp:
         self._cover_card_labels = {release_id: self._game_overview_cover}
         self._cover_card_images.clear()
         self._cover_card_signatures.clear()
+        self._cover_thumbnail_pending.clear()
         self._game_overview_cover.configure(
             image="", text=COVER_PLACEHOLDER_TEXT,
         )
@@ -11375,7 +11433,8 @@ class TextureDatabaseApp:
         if database is None:
             return
         release = database.connection.execute(
-            "SELECT id,title,disc_serial,region,revision FROM games WHERE id=?", (release_id,)
+            """SELECT id,title,disc_serial,executable_crc,region,revision
+               FROM games WHERE id=?""", (release_id,)
         ).fetchone()
         if release is None:
             return
@@ -11415,6 +11474,13 @@ class TextureDatabaseApp:
                 f"Revision {release['revision']}" if release["revision"] else "",
             ) if value
         ) or "Release details unavailable")
+        self._cover_thumbnail_generation += 1
+        self._cover_card_labels = {release_id: self._game_browse_cover}
+        self._cover_card_images.clear()
+        self._cover_card_signatures.clear()
+        self._cover_thumbnail_pending.clear()
+        self._game_browse_cover.configure(image="", text=COVER_PLACEHOLDER_TEXT)
+        self._queue_game_cover_preview(dict(release), self._cover_thumbnail_generation, size=72)
         self._game_browse_header.pack(
             fill="x", before=self._encyclopedia_searchbar,
         )
@@ -12190,17 +12256,24 @@ class TextureDatabaseApp:
         ]
 
         self._game_browse_header = ttk.Frame(window, padding=(8, 8, 8, 0))
+        self._game_browse_cover = ttk.Label(
+            self._game_browse_header, text=COVER_PLACEHOLDER_TEXT,
+            style="Hint.TLabel", anchor="center",
+        )
+        self._game_browse_cover.pack(side="left", padx=(0, 10))
+        game_details = ttk.Frame(self._game_browse_header)
+        game_details.pack(side="left", fill="x", expand=True)
         self._game_browse_title = tk.StringVar()
         self._game_browse_release = tk.StringVar()
         ttk.Label(
-            self._game_browse_header, textvariable=self._game_browse_title,
+            game_details, textvariable=self._game_browse_title,
             font=("TkDefaultFont", 15, "bold"),
         ).pack(anchor="w")
         ttk.Label(
-            self._game_browse_header, textvariable=self._game_browse_release,
+            game_details, textvariable=self._game_browse_release,
             style="Hint.TLabel",
         ).pack(anchor="w")
-        game_actions = ttk.Frame(self._game_browse_header)
+        game_actions = ttk.Frame(game_details)
         game_actions.pack(fill="x", pady=(4, 0))
         ttk.Button(
             game_actions, text="All textures",
