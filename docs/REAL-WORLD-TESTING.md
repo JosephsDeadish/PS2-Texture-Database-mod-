@@ -112,6 +112,15 @@ correction exceptions and other bulk decisions remain open, as do the
 monitoring, community-interoperability, and application-wide UX milestones.
 Native Windows/DPI and real-catalog acceptance were not performed.
 
+Additional Linux/Xvfb runs reported **108 GUI integration tests: 6 errors,
+1 failure**, and **61 version/identity/missing-serial tests: 1 failure**.
+The errors comprise two missing test-image parent directories and four empty
+encyclopedia pane insertion errors; the GUI assertion expects older hierarchy
+preview text, and the other assertion concerns missing-serial selection.
+Representative tests for all four failure types also failed on an unmodified
+`a884ac3` snapshot. These baseline failures remain unresolved; the runs are
+not full-suite or Windows acceptance.
+
 Live Monitoring presents per-event local preview, source/release context,
 unambiguous catalog record, saved file-version classification and entity links,
 with direct navigation to the catalog inspector, saved-version review, and

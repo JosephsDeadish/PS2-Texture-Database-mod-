@@ -224,6 +224,14 @@ community import/merge interoperability, and application-wide UX milestones
 remain open. Native Windows/DPI and real-catalog acceptance have not been
 performed for these changes.
 
+Additional Linux/Xvfb validation ran 108 SQLite GUI integration tests with
+six errors and one failure: two tests could not create PNGs in missing parent
+directories, four hit an empty encyclopedia paned-window insertion, and one
+expected older hierarchy-preview text. A separate 61-test version/identity/
+missing-serial run had one missing-serial selection failure. Representative
+tests for each failure type also failed on the unmodified `a884ac3` baseline;
+they remain unresolved and are not acceptance evidence.
+
 Live Monitoring shows a local preview and per-event source, release, catalog
 target, saved-version and entity-link evidence. It directly opens the matched
 texture, its saved-version review, or the selected entity in the Encyclopedia;
