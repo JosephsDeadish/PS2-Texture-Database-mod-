@@ -5072,6 +5072,148 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             "suggested",
         )
 
+    def test_encyclopedia_folder_evidence_can_be_corrected_rejected_and_undone(self):
+        database = self.window.sqlite_catalog
+        image_path = Path(self.temporary.name) / "Characters" / "Sly" / "Head" / "a.png"
+        write_test_png(image_path)
+        database.import_records([
+            self.record(
+                id="folder-evidence-gui", path=str(image_path),
+                file_name="a.png", folder="Characters/Sly/Head/Interior",
+                related=[],
+            ),
+        ])
+        entity_id = database.create_entity("Test Room", "Room")
+        database.associate_texture("folder-evidence-gui", entity_id)
+        self.window.open_encyclopedia()
+        self.window._encyclopedia_open_entity(entity_id)
+        self.window._encyclopedia_collection.selection_set("folder-evidence-gui")
+        self.window._encyclopedia_texture_selected()
+
+        tree = self.window._encyclopedia_folder_suggestion_tree
+        labels = [tree.item(iid, "values") for iid in tree.get_children()]
+        self.assertTrue(any("Characters" in values[1] for values in labels))
+        self.assertNotIn(str(self.temporary.name), repr(labels))
+        index = next(
+            index for index, suggestion
+            in enumerate(self.window._encyclopedia_folder_suggestion_rows)
+            if suggestion["folder_component"] == "Characters"
+        )
+        tree.selection_set(str(index))
+        corrected_category = next(
+            label for label, identifier in self.window._encyclopedia_category_ids.items()
+            if identifier == "builtin:objects"
+        )
+        self.window._encyclopedia_folder_suggestion_category.set(corrected_category)
+        self.window._encyclopedia_folder_suggestion_entity.set("Sly")
+        self.window._encyclopedia_folder_suggestion_type.set("Character")
+        self.window._encyclopedia_folder_suggestion_role.set("Head")
+        self.window._encyclopedia_folder_suggestion_usage.set("Interior")
+        with patch("app.messagebox") as dialogs:
+            dialogs.askyesno.return_value = True
+            self.window._encyclopedia_apply_folder_suggestion_decision("confirm")
+
+        self.assertEqual(
+            database.connection.execute(
+                "SELECT confirmation_status FROM texture_categories "
+                "WHERE texture_id=? AND category_id='builtin:objects'",
+                ("folder-evidence-gui",),
+            ).fetchone()["confirmation_status"],
+            "confirmed",
+        )
+        self.assertEqual(
+            database.connection.execute(
+                """SELECT COUNT(*) FROM semantic_folder_rejections
+                   WHERE texture_id=? AND category_id='builtin:characters'""",
+                ("folder-evidence-gui",),
+            ).fetchone()[0],
+            1,
+        )
+        association = database.connection.execute(
+            """SELECT r.name,a.usage_context FROM texture_entity_associations a
+               JOIN texture_roles r ON r.id=a.role_id
+               JOIN entities e ON e.id=a.entity_id
+               WHERE a.texture_id=? AND e.name='Sly'""",
+            ("folder-evidence-gui",),
+        ).fetchone()
+        self.assertEqual(tuple(association), ("Head", "Interior"))
+        self.window.undo_catalog_change()
+        self.assertIsNone(database.connection.execute(
+            "SELECT 1 FROM texture_categories WHERE texture_id=? "
+            "AND category_id='builtin:objects'",
+            ("folder-evidence-gui",),
+        ).fetchone())
+        self.assertEqual(database.semantic_folder_suggestions_for_texture(
+            "folder-evidence-gui",
+        )[index]["category_id"], "builtin:characters")
+
+        with patch("app.messagebox") as dialogs:
+            dialogs.askyesno.return_value = True
+            self.window._encyclopedia_load_recognition_evidence()
+            tree.selection_set(str(index))
+            self.window._encyclopedia_apply_folder_suggestion_decision("reject")
+        self.assertNotIn(
+            "builtin:characters",
+            {
+                item["category_id"]
+                for item in database.semantic_folder_suggestions_for_texture(
+                    "folder-evidence-gui",
+                )
+            },
+        )
+        self.window.undo_catalog_change()
+        self.assertIn(
+            "builtin:characters",
+            {
+                item["category_id"]
+                for item in database.semantic_folder_suggestions_for_texture(
+                    "folder-evidence-gui",
+                )
+            },
+        )
+
+    def test_encyclopedia_entity_cards_show_bounded_local_examples(self):
+        database = self.window.sqlite_catalog
+        image_path = Path(self.temporary.name) / "textures" / "character.png"
+        write_test_png(image_path)
+        database.import_records([
+            self.record(
+                id="entity-card-texture", path=str(image_path),
+                file_name="character.png", folder="Characters", related=[],
+            ),
+        ])
+        entity_id = database.create_entity("Sly Cooper", "Character")
+        database.associate_texture(
+            "entity-card-texture", entity_id, role="Portrait",
+            confirmation_status="confirmed",
+        )
+        self.window.open_encyclopedia()
+        self.window._encyclopedia_search_var.set("Sly Cooper")
+        self.window._encyclopedia_search(reset=True)
+        self.window._encyclopedia_toggle_entity_cards()
+        self._pump_until(
+            lambda: self.window._gallery_cards.get(("entity-cards", entity_id), {})
+            .get("image") is not None,
+        )
+        card = self.window._gallery_cards[("entity-cards", entity_id)]
+        self.assertEqual(
+            self.window._gallery_entries["entity-cards"][entity_id][
+                "representative_texture_id"
+            ],
+            "entity-card-texture",
+        )
+        labels = [
+            widget.cget("text") for widget in card["frame"].winfo_children()
+            if isinstance(widget, app.ttk.Label)
+        ]
+        self.assertTrue(any("Sly Cooper" in label for label in labels))
+        self.assertTrue(any("Character" in label for label in labels))
+        self.assertTrue(any("confirmed documentation" in label for label in labels))
+        self.window._gallery_card_click(
+            "entity-cards", entity_id, SimpleNamespace(state=0),
+        )
+        self.assertEqual(self.window._encyclopedia_entity_id, entity_id)
+
     def test_encyclopedia_documentation_edits_only_linked_selection(self):
         database = self.window.sqlite_catalog
         database.import_records([

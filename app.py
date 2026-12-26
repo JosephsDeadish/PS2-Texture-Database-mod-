@@ -1955,13 +1955,13 @@ class TextureDatabaseApp:
         self._gallery_cards: dict[tuple[str, str], dict[str, Any]] = {}
         self._gallery_checkerboards: dict[tuple[int, bool], Any] = {}
         self._gallery_thumbnail_visible: dict[str, set[str]] = {
-            "main": set(), "entity": set(),
+            "main": set(), "entity": set(), "entity-cards": set(),
         }
         self._gallery_visibility_after: dict[str, str] = {}
         self._thumbnail_generations = {
             "main": 0, "entity": 0, "coverage": 0,
             "main-detail": 0, "entity-detail": 0, "review-center": 0,
-            "hierarchy-detail": 0,
+            "hierarchy-detail": 0, "entity-cards": 0,
         }
         self._semantic_review_preview_targets: dict[str, dict[str, Any]] = {}
         self._thumbnail_tasks: queue.Queue[tuple[Any, ...] | None] = queue.Queue(
@@ -1977,11 +1977,11 @@ class TextureDatabaseApp:
         self._thumbnail_pending: dict[str, set[str]] = {
             "main": set(), "entity": set(), "coverage": set(),
             "main-detail": set(), "entity-detail": set(), "review-center": set(),
-            "hierarchy-detail": set(),
+            "hierarchy-detail": set(), "entity-cards": set(),
         }
         self._preview_messages: dict[str, str] = {}
         self._gallery_entries: dict[str, dict[str, dict[str, Any]]] = {
-            "main": {}, "entity": {}, "coverage": {},
+            "main": {}, "entity": {}, "coverage": {}, "entity-cards": {},
         }
         self._gallery_entity_view = self.view_mode == "gallery"
         self._sqlite_game_filters: dict[str, tuple[str, str]] = {}
@@ -3136,12 +3136,14 @@ class TextureDatabaseApp:
         parent = getattr(
             self,
             "main_gallery_contents" if context == "main"
+            else "_encyclopedia_entity_cards_contents" if context == "entity-cards"
             else "_encyclopedia_gallery_contents",
             None,
         )
         canvas = getattr(
             self,
             "main_gallery_canvas" if context == "main"
+            else "_encyclopedia_entity_cards_canvas" if context == "entity-cards"
             else "_encyclopedia_gallery_canvas",
             None,
         )
@@ -3343,7 +3345,10 @@ class TextureDatabaseApp:
                 "preview_attempted": False,
             }
             self._draw_gallery_checkerboard(card)
-            title = _texture_display_title(row)
+            title = (
+                row.get("entity_name", "Unnamed entity")
+                if context == "entity-cards" else _texture_display_title(row)
+            )
             name_label = ttk.Label(
                 frame, text=title, width=max(16, (size + 32) // 7),
                 anchor="center", justify="center", wraplength=size + 32,
@@ -3351,10 +3356,19 @@ class TextureDatabaseApp:
             )
             name_label.pack(fill="x")
             file_label = ttk.Label(
-                frame, text=str(row.get("file_name") or ""), anchor="center",
+                frame, text=(
+                    " · ".join(filter(None, (
+                        row.get("game", ""),
+                        row.get("game_serial", ""),
+                        row.get("region", ""),
+                        f"Rev {row['revision']}" if row.get("revision") else "",
+                    )))
+                    if context == "entity-cards"
+                    else str(row.get("file_name") or "")
+                ), anchor="center",
                 justify="center", wraplength=size + 32, style="Gallery.TLabel",
             )
-            if self.show_gallery_metadata:
+            if self.show_gallery_metadata or context == "entity-cards":
                 file_label.pack(fill="x")
             width, height = row.get("width"), row.get("height")
             dimension_label = f"{width}×{height}" if width and height else "Unknown dimensions"
@@ -3367,6 +3381,25 @@ class TextureDatabaseApp:
                 "dump": "Original / dump",
                 "replacement": "Replacement",
             }.get(source_kind, "Source type unknown")
+            if context == "entity-cards":
+                version_detail = f"{row.get('local_version_count', 0)} local version(s)"
+                version_kinds = []
+                if row.get("original_version_count"):
+                    version_kinds.append(
+                        f"{row['original_version_count']} original"
+                    )
+                if row.get("replacement_version_count"):
+                    version_kinds.append(
+                        f"{row['replacement_version_count']} replacement"
+                    )
+                if version_kinds:
+                    version_detail += " · " + ", ".join(version_kinds)
+                source_label = (
+                    f"Example · {source_label} · "
+                    f"{version_detail}"
+                )
+                if row.get("lod_family_count"):
+                    source_label += " · LOD family"
             if row.get("variant_of") or row.get("gallery_is_variant"):
                 source_label += " · Variant"
             source = ttk.Label(
@@ -3391,13 +3424,28 @@ class TextureDatabaseApp:
                 role_line = " · ".join(filter(None, (summary, usages))) or "No role or usage recorded"
                 association_line = "Direct association" if row.get("direct_association") else "Nested association"
                 info.configure(text=f"{dimension_label} · {alpha_label}\n{association_line}")
+            elif context == "entity-cards":
+                role_line = (
+                    f"{row.get('entity_type') or 'Entity'} · "
+                    f"{row.get('texture_count', 0):,} linked texture(s) · "
+                    f"{row.get('confirmation_status', 'unverified')} documentation"
+                )
+                info.configure(
+                    text=(
+                        f"{dimension_label} · {alpha_label}\n"
+                        f"Representative example from {row.get('game') or 'this catalog'}"
+                    )
+                )
             else:
                 role_line = " · ".join(filter(None, (summary, usages))) or "No role or usage recorded"
             role_label = ttk.Label(
                 frame, text=role_line, anchor="center", justify="center",
                 wraplength=size + 32, style="Gallery.TLabel",
             )
-            if (self.show_gallery_metadata or context == "entity") and role_line:
+            if (
+                self.show_gallery_metadata
+                or context in ("entity", "entity-cards")
+            ) and role_line:
                 role_label.pack(fill="x")
             metadata = row.get("metadata") or {}
             has_authored_description = bool(
@@ -3413,12 +3461,18 @@ class TextureDatabaseApp:
                 or metadata.get("display_name")
             )
             has_local_file = Path(str(row.get("path") or "")).is_file()
-            status_text = (
-                "Documented" if has_documentation
-                else "Suggested · folder / filename" if row.get("description")
-                else "Needs documentation"
-            )
-            status_text += "  ·  Local" if has_local_file else "  ·  Missing"
+            if context == "entity-cards":
+                status_text = (
+                    f"Documentation: {row.get('confirmation_status', 'unverified')} · "
+                    f"{'Local preview' if has_local_file else 'No local preview'}"
+                )
+            else:
+                status_text = (
+                    "Documented" if has_documentation
+                    else "Suggested · folder / filename" if row.get("description")
+                    else "Needs documentation"
+                )
+                status_text += "  ·  Local" if has_local_file else "  ·  Missing"
             status = ttk.Label(
                 frame, text=status_text, anchor="center", justify="center",
                 wraplength=size + 32, style="Gallery.TLabel",
@@ -3438,6 +3492,16 @@ class TextureDatabaseApp:
             for widget in (
                 frame, image_canvas, name_label, file_label, source, info, role_label, status,
             ):
+                if context == "entity-cards":
+                    widget.bind(
+                        "<Button-1>",
+                        lambda _event, item=texture_id: self._encyclopedia_open_entity(item),
+                    )
+                    widget.bind(
+                        "<Double-Button-1>",
+                        lambda _event, item=texture_id: self._encyclopedia_open_entity(item),
+                    )
+                    continue
                 if context == "main":
                     widget.bind("<MouseWheel>", self._gallery_mousewheel)
                     widget.bind(
@@ -3617,6 +3681,9 @@ class TextureDatabaseApp:
         )
 
     def _gallery_card_click(self, context: str, texture_id: str, event: Any) -> None:
+        if context == "entity-cards":
+            self._encyclopedia_open_entity(texture_id)
+            return
         if context == "entity":
             if self._encyclopedia_collection.exists(texture_id):
                 table = self._encyclopedia_collection
@@ -3828,6 +3895,8 @@ class TextureDatabaseApp:
             self.refresh()
         if self._gallery_entity_view and getattr(self, "_encyclopedia_entity_id", None):
             self._encyclopedia_load_collection(reset=True)
+        if getattr(self, "_encyclopedia_entity_cards_visible", False):
+            self._encyclopedia_render_entity_cards()
 
     @staticmethod
     def _file_signature(path: Path) -> tuple[str, str]:
@@ -11629,11 +11698,13 @@ class TextureDatabaseApp:
             return
         existing = getattr(self, "_encyclopedia_window", None)
         if existing is not None and existing.winfo_exists():
+            self._encyclopedia_database = database
             self._show_encyclopedia_workspace()
             return
 
         window = ttk.Frame(self.root)
         self._encyclopedia_window = window
+        self._encyclopedia_database = database
         self._show_encyclopedia_workspace()
         self._encyclopedia_entity_id = None
         self._encyclopedia_entity_offset = 0
@@ -11793,11 +11864,34 @@ class TextureDatabaseApp:
             style="Hint.TLabel",
         ).pack(side="right")
         self._encyclopedia_browse_mode = "search"
+        self._encyclopedia_entity_cards_visible = False
         self._encyclopedia_browse_mode_button = ttk.Button(
             listing_heading, text="Hierarchy",
             command=self._encyclopedia_toggle_hierarchy,
         )
         self._encyclopedia_browse_mode_button.pack(side="right", padx=(0, 8))
+        self._encyclopedia_entity_cards_button = ttk.Button(
+            listing_heading, text="Cards",
+            command=self._encyclopedia_toggle_entity_cards,
+        )
+        self._encyclopedia_entity_cards_button.pack(side="right", padx=(0, 4))
+        self._encyclopedia_card_size_value = tk.StringVar(
+            value=f"{self.thumbnail_size}px",
+        )
+        self._encyclopedia_card_size_label = ttk.Label(
+            listing_heading, textvariable=self._encyclopedia_card_size_value,
+            style="Hint.TLabel",
+        )
+        self._encyclopedia_card_size_scale = ttk.Scale(
+            listing_heading, from_=min(THUMBNAIL_SIZE_OPTIONS),
+            to=max(THUMBNAIL_SIZE_OPTIONS),
+            command=self._change_encyclopedia_card_size, length=86,
+        )
+        self._encyclopedia_card_size_scale.set(self.thumbnail_size)
+        self._attach_tooltip(
+            self._encyclopedia_card_size_scale,
+            "Adjust representative local preview size in entity cards.",
+        )
         self._attach_tooltip(
             self._encyclopedia_browse_mode_button,
             "Browse games and releases by category, or expand the current entity search.",
@@ -11837,6 +11931,53 @@ class TextureDatabaseApp:
         ttk.Button(
             entity_paging, text="→", command=lambda: self._encyclopedia_search(page_delta=1)
         ).pack(side="right")
+        entity_cards_frame = ttk.Frame(listing)
+        self._encyclopedia_entity_cards_frame = entity_cards_frame
+        entity_cards_canvas = tk.Canvas(
+            entity_cards_frame, highlightthickness=0, borderwidth=0,
+            background="#171c24" if self.dark_mode.get() else "#f4f6fa",
+        )
+        self._encyclopedia_entity_cards_canvas = entity_cards_canvas
+        entity_cards_scroll = ttk.Scrollbar(
+            entity_cards_frame, orient="vertical",
+            command=entity_cards_canvas.yview,
+        )
+        entity_cards_canvas.configure(
+            yscrollcommand=lambda first, last: self._gallery_scroll_changed(
+                "entity-cards", entity_cards_scroll, first, last,
+            ),
+        )
+        entity_cards_scroll.pack(side="right", fill="y")
+        entity_cards_canvas.pack(side="left", fill="both", expand=True)
+        self._encyclopedia_entity_cards_contents = ttk.Frame(
+            entity_cards_canvas, padding=4,
+        )
+        self._encyclopedia_entity_cards_window = entity_cards_canvas.create_window(
+            0, 0, anchor="nw", window=self._encyclopedia_entity_cards_contents,
+        )
+        entity_cards_canvas.bind(
+            "<Configure>",
+            lambda event: entity_cards_canvas.itemconfigure(
+                self._encyclopedia_entity_cards_window, width=event.width,
+            ),
+        )
+        self._encyclopedia_entity_cards_contents.bind(
+            "<Configure>",
+            lambda event: self._gallery_parent_configured(
+                event, "entity-cards", self._encyclopedia_entity_cards_contents,
+                entity_cards_canvas,
+            ),
+        )
+        entity_cards_canvas.bind(
+            "<MouseWheel>",
+            lambda event: self._gallery_mousewheel(event, entity_cards_canvas),
+        )
+        entity_cards_canvas.bind(
+            "<Button-4>", lambda _event: entity_cards_canvas.yview_scroll(-1, "units"),
+        )
+        entity_cards_canvas.bind(
+            "<Button-5>", lambda _event: entity_cards_canvas.yview_scroll(1, "units"),
+        )
         self._encyclopedia_hierarchy_frame = ttk.Frame(listing)
         hierarchy_preview_frame = ttk.LabelFrame(
             self._encyclopedia_hierarchy_frame, text="Local example",
@@ -12359,6 +12500,127 @@ class TextureDatabaseApp:
             wraplength=700,
         ).pack(fill="x", pady=(3, 0))
         self._encyclopedia_image_suggestion_rows = []
+        folder_review = ttk.LabelFrame(
+            recognition, text="Folder classification suggestions", padding=4,
+        )
+        folder_review.pack(fill="x", pady=(5, 0))
+        self._encyclopedia_folder_suggestion_tree = ttk.Treeview(
+            folder_review,
+            columns=("category", "evidence", "associations"),
+            show="headings", selectmode="extended", height=3,
+        )
+        for column, label, width in (
+            ("category", "Suggested category", 150),
+            ("evidence", "Folder evidence", 210),
+            ("associations", "Entity · role · usage", 220),
+        ):
+            self._encyclopedia_folder_suggestion_tree.heading(column, text=label)
+            self._encyclopedia_folder_suggestion_tree.column(
+                column, width=width, minwidth=70, stretch=True,
+            )
+        folder_tree_scroll = ttk.Scrollbar(
+            folder_review, orient="vertical",
+            command=self._encyclopedia_folder_suggestion_tree.yview,
+        )
+        self._encyclopedia_folder_suggestion_tree.configure(
+            yscrollcommand=folder_tree_scroll.set,
+        )
+        self._encyclopedia_folder_suggestion_tree.pack(
+            side="left", fill="x", expand=True,
+        )
+        folder_tree_scroll.pack(side="right", fill="y")
+        self._encyclopedia_folder_suggestion_tree.bind(
+            "<<TreeviewSelect>>", self._encyclopedia_folder_suggestion_selected,
+        )
+        self._bind_copy_menu(self._encyclopedia_folder_suggestion_tree)
+        edit_folder = ttk.Frame(folder_review)
+        edit_folder.pack(fill="x", pady=(4, 0))
+        self._encyclopedia_folder_suggestion_category = tk.StringVar()
+        ttk.Label(edit_folder, text="Category").pack(side="left")
+        self._encyclopedia_folder_suggestion_category_picker = ttk.Combobox(
+            edit_folder,
+            textvariable=self._encyclopedia_folder_suggestion_category,
+            values=list(self._encyclopedia_category_ids),
+            state="readonly", width=20,
+        )
+        self._encyclopedia_folder_suggestion_category_picker.pack(
+            side="left", padx=(3, 6),
+        )
+        self._encyclopedia_folder_suggestion_entity = tk.StringVar()
+        entity_hint_entry = ttk.Entry(
+            edit_folder, textvariable=self._encyclopedia_folder_suggestion_entity,
+            width=16,
+        )
+        entity_hint_entry.pack(side="left", padx=2)
+        self._encyclopedia_folder_suggestion_type = tk.StringVar()
+        entity_type_picker = ttk.Combobox(
+            edit_folder,
+            textvariable=self._encyclopedia_folder_suggestion_type,
+            values=self._encyclopedia_entity_types, width=13,
+        )
+        entity_type_picker.pack(side="left", padx=2)
+        self._encyclopedia_folder_suggestion_role = tk.StringVar()
+        role_hint_picker = ttk.Combobox(
+            edit_folder,
+            textvariable=self._encyclopedia_folder_suggestion_role,
+            values=self._encyclopedia_roles, width=12,
+        )
+        role_hint_picker.pack(side="left", padx=2)
+        self._encyclopedia_folder_suggestion_usage = tk.StringVar()
+        usage_hint_entry = ttk.Entry(
+            edit_folder,
+            textvariable=self._encyclopedia_folder_suggestion_usage,
+            width=18,
+        )
+        usage_hint_entry.pack(side="left", fill="x", expand=True, padx=2)
+        self._attach_tooltip(
+            entity_hint_entry,
+            "Correct or clear a folder-derived entity name before confirming.",
+        )
+        self._attach_tooltip(
+            entity_type_picker,
+            "Choose a contextual type such as character, creature, object, building, room, or location.",
+        )
+        self._attach_tooltip(
+            role_hint_picker, "Correct the suggested texture role before confirming.",
+        )
+        self._attach_tooltip(
+            usage_hint_entry,
+            "Correct a location or usage context; semicolon-separated contexts are supported.",
+        )
+        folder_actions = ttk.Frame(folder_review)
+        folder_actions.pack(fill="x", pady=(3, 0))
+        self._encyclopedia_open_suggested_entity_button = ttk.Button(
+            folder_actions, text="Open exact entity",
+            command=self._encyclopedia_open_suggested_entity,
+            state="disabled",
+        )
+        self._encyclopedia_open_suggested_entity_button.pack(side="left")
+        self._encyclopedia_folder_confirm_button = ttk.Button(
+            folder_actions, text="Confirm / correct selected",
+            command=lambda: self._encyclopedia_apply_folder_suggestion_decision(
+                "confirm",
+            ),
+            state="disabled",
+        )
+        self._encyclopedia_folder_confirm_button.pack(side="left", padx=4)
+        self._encyclopedia_folder_reject_button = ttk.Button(
+            folder_actions, text="Reject selected",
+            command=lambda: self._encyclopedia_apply_folder_suggestion_decision(
+                "reject",
+            ),
+            state="disabled",
+        )
+        self._encyclopedia_folder_reject_button.pack(side="left")
+        self._encyclopedia_folder_suggestion_status = tk.StringVar(
+            value="Select a linked texture to review folder evidence.",
+        )
+        ttk.Label(
+            folder_actions,
+            textvariable=self._encyclopedia_folder_suggestion_status,
+            style="Hint.TLabel", wraplength=700,
+        ).pack(side="left", fill="x", expand=True, padx=(6, 0))
+        self._encyclopedia_folder_suggestion_rows = []
         self._encyclopedia_role = tk.StringVar(value="Unspecified")
         self._encyclopedia_usage = tk.StringVar()
         association_tools = ttk.Frame(collection_frame)
@@ -12783,13 +13045,95 @@ class TextureDatabaseApp:
             f"{self._encyclopedia_entity_offset + 1 if total else 0}–"
             f"{min(self._encyclopedia_entity_offset + len(rows), total)} of {total:,}"
         )
+        if self._encyclopedia_entity_cards_visible:
+            self._encyclopedia_render_entity_cards(rows)
         self._encyclopedia_refresh_hierarchy_roots(rows)
         self._encyclopedia_update_related_choices()
+
+    def _encyclopedia_render_entity_cards(
+        self, entities: list[dict[str, Any]] | None = None,
+    ) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            return
+        entities = (
+            getattr(self, "_encyclopedia_entities", [])
+            if entities is None else entities
+        )
+        release_id = self._encyclopedia_release_filter_ids.get(
+            self._encyclopedia_release_filter.get()
+        )
+        try:
+            cards = database.encyclopedia_entity_card_examples(
+                [entity["id"] for entity in entities], release_id=release_id,
+            )
+        except (ValueError, sqlite3.DatabaseError) as error:
+            self.status.set(f"Entity cards unavailable: {error}")
+            return
+        self._render_gallery(
+            "entity-cards", self._encyclopedia_entity_cards_contents, cards,
+        )
+
+    def _encyclopedia_change_card_size(self, value: Any = None) -> None:
+        try:
+            requested = float(
+                self._encyclopedia_card_size_scale.get()
+                if value is None else value
+            )
+        except (TypeError, ValueError, tk.TclError):
+            return
+        size = min(THUMBNAIL_SIZE_OPTIONS, key=lambda option: abs(option - requested))
+        self._encyclopedia_card_size_value.set(f"{size}px")
+        self.thumbnail_size_picker.set(size)
+        self._change_thumbnail_size(size)
+
+    def _encyclopedia_toggle_entity_cards(self) -> None:
+        if self._encyclopedia_browse_mode != "search":
+            return
+        self._encyclopedia_entity_cards_visible = (
+            not self._encyclopedia_entity_cards_visible
+        )
+        self._encyclopedia_cancel_entity_cards()
+        if self._encyclopedia_entity_cards_visible:
+            self._encyclopedia_list.pack_forget()
+            self._encyclopedia_entity_paging.pack(
+                fill="x", before=self._encyclopedia_entity_cards_frame, pady=(4, 0),
+            )
+            self._encyclopedia_entity_cards_frame.pack(fill="both", expand=True)
+            self._encyclopedia_card_size_scale.pack(side="right", padx=(0, 3))
+            self._encyclopedia_card_size_label.pack(side="right", padx=(0, 4))
+            self._encyclopedia_entity_cards_button.configure(text="List")
+            self._encyclopedia_render_entity_cards()
+        else:
+            self._encyclopedia_entity_cards_frame.pack_forget()
+            self._encyclopedia_entity_paging.pack(
+                fill="x", before=self._encyclopedia_list, pady=(4, 0),
+            )
+            self._encyclopedia_list.pack(fill="both", expand=True)
+            self._encyclopedia_card_size_scale.pack_forget()
+            self._encyclopedia_card_size_label.pack_forget()
+            self._encyclopedia_entity_cards_button.configure(text="Cards")
+
+    def _encyclopedia_cancel_entity_cards(self) -> None:
+        if not hasattr(self, "_thumbnail_generations"):
+            return
+        self._cancel_thumbnail_requests("entity-cards")
+        for key in [
+            key for key in self._gallery_cards if key[0] == "entity-cards"
+        ]:
+            self._gallery_cards.pop(key)["frame"].destroy()
+        self._gallery_entries["entity-cards"] = {}
+        self._encyclopedia_entity_cards_contents.configure(height=1)
 
     def _encyclopedia_toggle_hierarchy(self) -> None:
         if getattr(self, "_encyclopedia_browse_mode", "search") == "search":
             self._encyclopedia_entity_paging.pack_forget()
-            self._encyclopedia_list.pack_forget()
+            if self._encyclopedia_entity_cards_visible:
+                self._encyclopedia_entity_cards_frame.pack_forget()
+                self._encyclopedia_card_size_scale.pack_forget()
+                self._encyclopedia_card_size_label.pack_forget()
+            else:
+                self._encyclopedia_list.pack_forget()
             self._encyclopedia_hierarchy_frame.pack(fill="both", expand=True)
             self._encyclopedia_browse_mode = "hierarchy"
             self._encyclopedia_browse_mode_button.configure(text="Search results")
@@ -12802,9 +13146,20 @@ class TextureDatabaseApp:
         else:
             self._cancel_thumbnail_requests("hierarchy-detail")
             self._encyclopedia_hierarchy_frame.pack_forget()
-            self._encyclopedia_list.pack(fill="both", expand=True)
+            if self._encyclopedia_entity_cards_visible:
+                self._encyclopedia_entity_cards_frame.pack(fill="both", expand=True)
+                self._encyclopedia_card_size_scale.pack(side="right", padx=(0, 3))
+                self._encyclopedia_card_size_label.pack(side="right", padx=(0, 4))
+            else:
+                self._encyclopedia_list.pack(fill="both", expand=True)
             self._encyclopedia_entity_paging.pack(
-                fill="x", before=self._encyclopedia_list, pady=(4, 0),
+                fill="x",
+                before=(
+                    self._encyclopedia_entity_cards_frame
+                    if self._encyclopedia_entity_cards_visible
+                    else self._encyclopedia_list
+                ),
+                pady=(4, 0),
             )
             self._encyclopedia_browse_mode = "search"
             self._encyclopedia_browse_mode_button.configure(text="Hierarchy")
@@ -13077,7 +13432,10 @@ class TextureDatabaseApp:
                     or category["texture_count"]
                 ),
                 category_id=category["id"], release_id=release_id,
-                identity=identity, texture_count=category["texture_count"],
+                identity=identity, category_name=category["name"],
+                texture_count=category["texture_count"],
+                entity_count=category["entity_count"],
+                child_count=category["child_count"],
             )
         next_offset = offset + len(rows)
         if next_offset < total:
@@ -13386,9 +13744,21 @@ class TextureDatabaseApp:
             )
             self._set_preview_canvas_text(canvas, "No preview")
             return
-        self._encyclopedia_hierarchy_preview_note.set(
-            "Example from this release or a nested collection; not an identity decision."
-        )
+        if kind == "category":
+            label = node.get("category_name", "Category")
+            counts = (
+                f"{node.get('texture_count', 0):,} direct textures · "
+                f"{node.get('entity_count', 0):,} entities · "
+                f"{node.get('child_count', 0):,} nested categories"
+            )
+            self._encyclopedia_hierarchy_preview_note.set(
+                f"{label} · {counts}\nRepresentative local example; not an identity decision."
+            )
+        else:
+            self._encyclopedia_hierarchy_preview_note.set(
+                "Representative local example from this entity or a nested location; "
+                "not an identity decision."
+            )
         self._encyclopedia_hierarchy_preview_id = example["id"]
         self._queue_local_preview(
             "hierarchy-detail", example["id"], Path(example["local_path"]), 80,
@@ -18053,11 +18423,21 @@ class TextureDatabaseApp:
         self._encyclopedia_image_suggestion_rows = []
         self._encyclopedia_image_suggestion_picker.set("")
         self._encyclopedia_image_suggestion_picker.configure(values=[])
+        self._encyclopedia_folder_suggestion_rows = []
+        self._encyclopedia_folder_suggestion_tree.delete(
+            *self._encyclopedia_folder_suggestion_tree.get_children(),
+        )
         self._encyclopedia_image_evidence_status.set(
             "Select a linked texture to review recognition evidence."
         )
+        self._encyclopedia_folder_suggestion_status.set(
+            "Select a linked texture to review folder evidence."
+        )
         self._encyclopedia_image_confirm_button.configure(state="disabled")
         self._encyclopedia_image_reject_button.configure(state="disabled")
+        self._encyclopedia_folder_confirm_button.configure(state="disabled")
+        self._encyclopedia_folder_reject_button.configure(state="disabled")
+        self._encyclopedia_open_suggested_entity_button.configure(state="disabled")
         if database is None or texture_id is None:
             self._encyclopedia_folder_evidence.set("No texture selected.")
             return
@@ -18076,6 +18456,7 @@ class TextureDatabaseApp:
             f"folder hint: {folder_hint or 'no match'} "
             "(folder names are clues, not confirmed usage)"
         )
+        self._encyclopedia_load_folder_suggestions(database, texture_id)
         self._encyclopedia_image_suggestion_rows = (
             database.image_content_suggestions(texture_id)
         )
@@ -18106,6 +18487,217 @@ class TextureDatabaseApp:
                 "No saved image suggestions. Suggestions are review-only and do not "
                 "identify an entity."
             )
+
+    def _encyclopedia_load_folder_suggestions(
+        self, database: SQLiteCatalog, texture_id: str,
+    ) -> None:
+        try:
+            suggestions = database.semantic_folder_suggestions_for_texture(
+                texture_id, rules=getattr(self, "_semantic_folder_rules", ()),
+            )
+        except (ValueError, sqlite3.DatabaseError) as error:
+            self._encyclopedia_folder_suggestion_status.set(
+                f"Folder evidence unavailable: {error}"
+            )
+            return
+        categories = {
+            item["id"]: item["name"] for item in database.categories()
+        }
+        self._encyclopedia_folder_suggestion_rows = suggestions
+        for index, suggestion in enumerate(suggestions):
+            iid = str(index)
+            self._encyclopedia_folder_suggestion_tree.insert(
+                "", "end", iid=iid,
+                values=(
+                    categories.get(suggestion["category_id"], suggestion["category_id"]),
+                    suggestion.get("evidence") or suggestion.get("folder_component", ""),
+                    " · ".join(filter(None, (
+                        suggestion.get("entity_name", ""),
+                        suggestion.get("role", ""),
+                        suggestion.get("usage_context", ""),
+                    ))) or "Category only",
+                ),
+            )
+        self._encyclopedia_folder_suggestion_status.set(
+            f"{len(suggestions)} folder suggestion(s) for this texture; "
+            "labels are evidence, not identity."
+            if suggestions else
+            "No unreviewed folder suggestions for this texture."
+        )
+        if suggestions:
+            first = self._encyclopedia_folder_suggestion_tree.get_children()[0]
+            self._encyclopedia_folder_suggestion_tree.selection_set(first)
+            self._encyclopedia_folder_suggestion_selected()
+
+    def _encyclopedia_folder_suggestion_selected(self, _event: Any = None) -> None:
+        selection = self._encyclopedia_folder_suggestion_tree.selection()
+        self._encyclopedia_folder_suggestion_category.set("")
+        self._encyclopedia_folder_suggestion_entity.set("")
+        self._encyclopedia_folder_suggestion_type.set("")
+        self._encyclopedia_folder_suggestion_role.set("")
+        self._encyclopedia_folder_suggestion_usage.set("")
+        if not selection:
+            self._encyclopedia_folder_confirm_button.configure(state="disabled")
+            self._encyclopedia_folder_reject_button.configure(state="disabled")
+            self._encyclopedia_open_suggested_entity_button.configure(state="disabled")
+            return
+        suggestions = self._encyclopedia_folder_suggestion_rows
+        indices = [
+            int(iid) for iid in selection
+            if iid.isdigit() and int(iid) < len(suggestions)
+        ]
+        if not indices:
+            return
+        suggestion = suggestions[indices[0]]
+        category_label = next(
+            (label for label, identifier in self._encyclopedia_category_ids.items()
+             if identifier == suggestion["category_id"]),
+            "",
+        )
+        self._encyclopedia_folder_suggestion_category.set(category_label)
+        self._encyclopedia_folder_suggestion_entity.set(
+            suggestion.get("entity_name", ""),
+        )
+        self._encyclopedia_folder_suggestion_type.set(
+            suggestion.get("entity_type", ""),
+        )
+        self._encyclopedia_folder_suggestion_role.set(
+            suggestion.get("role", ""),
+        )
+        self._encyclopedia_folder_suggestion_usage.set(
+            suggestion.get("usage_context", ""),
+        )
+        self._encyclopedia_folder_confirm_button.configure(state="normal")
+        self._encyclopedia_folder_reject_button.configure(state="normal")
+        self._encyclopedia_open_suggested_entity_button.configure(
+            state=(
+                "normal" if suggestion.get("entity_name")
+                and suggestion.get("entity_type") else "disabled"
+            ),
+        )
+
+    def _encyclopedia_apply_folder_suggestion_decision(self, decision: str) -> None:
+        if decision not in ("confirm", "reject"):
+            return
+        database = self._active_sqlite_catalog()
+        if database is None or database is not getattr(
+            self, "_encyclopedia_database", database,
+        ):
+            return
+        texture_id = self._encyclopedia_evidence_texture_id
+        indices = [
+            int(iid) for iid in self._encyclopedia_folder_suggestion_tree.selection()
+            if iid.isdigit()
+            and int(iid) < len(self._encyclopedia_folder_suggestion_rows)
+        ]
+        if not texture_id or not indices:
+            return
+        suggestions = [
+            dict(self._encyclopedia_folder_suggestion_rows[index])
+            for index in indices
+        ]
+        if decision == "confirm":
+            category_id = self._encyclopedia_category_ids.get(
+                self._encyclopedia_folder_suggestion_category.get(),
+            )
+            if category_id is None:
+                messagebox.showinfo(
+                    "Choose a category",
+                    "Select a valid category before confirming the folder evidence.",
+                    parent=self.root,
+                )
+                return
+            entity_name = self._encyclopedia_folder_suggestion_entity.get().strip()
+            entity_type = self._encyclopedia_folder_suggestion_type.get().strip()
+            if bool(entity_name) != bool(entity_type):
+                messagebox.showinfo(
+                    "Complete the entity classification",
+                    "Enter both an entity name and type, or clear both fields.",
+                    parent=self.root,
+                )
+                return
+            for suggestion in suggestions:
+                old_category = suggestion["category_id"]
+                suggestion["category_id"] = category_id
+                if old_category != category_id:
+                    suggestion["rejected_category_id"] = old_category
+                suggestion["entity_name"] = entity_name
+                suggestion["entity_type"] = entity_type
+                suggestion["role"] = self._encyclopedia_folder_suggestion_role.get().strip()
+                suggestion["usage_context"] = (
+                    self._encyclopedia_folder_suggestion_usage.get().strip()
+                )
+        verb = "confirm" if decision == "confirm" else "reject"
+        if not messagebox.askyesno(
+            f"{verb.title()} folder evidence",
+            f"{verb.title()} {len(suggestions):,} selected folder suggestion(s)? "
+            "The decision is stored in this catalog and can be undone.",
+            parent=self.root,
+        ):
+            return
+        token = database.create_catalog_undo_capture()
+        try:
+            changed = (
+                database.accept_semantic_folder_suggestions(suggestions)
+                if decision == "confirm"
+                else database.reject_semantic_folder_suggestions(suggestions)
+            )
+        except (ValueError, sqlite3.DatabaseError) as error:
+            database.discard_catalog_undo_capture(token)
+            messagebox.showerror(
+                "Folder evidence decision failed", str(error), parent=self.root,
+            )
+            self._encyclopedia_load_recognition_evidence()
+            return
+        if not changed:
+            database.discard_catalog_undo_capture(token)
+            self._encyclopedia_load_recognition_evidence()
+            self._encyclopedia_folder_suggestion_status.set(
+                "No change was recorded; refresh the selected texture's evidence."
+            )
+            return
+        self._push_sqlite_catalog_capture(
+            f"{verb.title()} encyclopedia folder suggestions", token,
+        )
+        self.refresh()
+        self._encyclopedia_load_recognition_evidence()
+        self._encyclopedia_folder_suggestion_status.set(
+            f"{verb.title()}ed {len(suggestions):,} selected folder suggestion(s). "
+            "Use Undo or Redo to reverse or restore this catalog decision."
+        )
+
+    def _encyclopedia_open_suggested_entity(self) -> None:
+        name = self._encyclopedia_folder_suggestion_entity.get().strip()
+        entity_type = self._encyclopedia_folder_suggestion_type.get().strip()
+        texture_id = self._encyclopedia_evidence_texture_id
+        database = self._active_sqlite_catalog()
+        if not database or not texture_id or not name or not entity_type:
+            return
+        texture = database.get_texture(texture_id)
+        if texture is None:
+            return
+        release_id = texture.get("game_id")
+        matches, _total = database.search_entities(
+            name, release_id=release_id, limit=100, offset=0,
+        )
+        exact = [
+            item for item in matches
+            if item["name"].casefold() == name.casefold()
+            and item["entity_type"].casefold() == entity_type.casefold()
+        ]
+        if len(exact) == 1:
+            self._encyclopedia_open_entity(exact[0]["id"])
+            return
+        messagebox.showinfo(
+            "Entity requires review",
+            (
+                "More than one exact-release entity matches this folder evidence."
+                if exact else
+                "No exact-release entity matches this folder evidence yet. "
+                "Review the name and type before confirming it."
+            ),
+            parent=self.root,
+        )
 
     def _encyclopedia_image_suggestion_selected(self, _event: Any = None) -> None:
         index = self._encyclopedia_image_suggestion_picker.current()

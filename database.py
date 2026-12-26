@@ -5046,6 +5046,100 @@ class SQLiteCatalog:
         next_cursor = (rows[-1]["local_path_key"], rows[-1]["id"]) if more else None
         return suggestions, next_cursor
 
+    def semantic_folder_suggestions_for_texture(
+        self, texture_id: str, *, rules: Iterable[dict[str, str]] = (),
+        limit: int = 100,
+    ) -> list[dict[str, str]]:
+        """Return bounded folder-label evidence for one texture without exposing local paths."""
+        if not isinstance(texture_id, str) or not texture_id or not 1 <= limit <= 200:
+            raise ValueError("Choose a texture and a suggestion limit of 1–200.")
+        texture = self.connection.execute(
+            """SELECT t.folder,g.disc_serial,t.game_id
+               FROM textures t JOIN games g ON g.id=t.game_id WHERE t.id=?""",
+            (texture_id,),
+        ).fetchone()
+        if texture is None or not texture["folder"]:
+            return []
+        try:
+            folder = _clean_folder(texture["folder"])
+        except ValueError:
+            return []
+        components = [
+            component.strip() for component in re.split(r"[/\\]", folder)
+            if 0 < len(component.strip()) <= 120
+            and not any(ord(char) < 32 for char in component)
+        ][:32]
+        if not components:
+            return []
+        versions = self.connection.execute(
+            """SELECT id,local_path_key,local_path FROM texture_file_versions
+               WHERE texture_id=? AND available=1
+               ORDER BY local_path_key,id LIMIT 100""",
+            (texture_id,),
+        )
+        candidates: list[dict[str, str]] = []
+        semantic_rules = list(rules)
+        game_context = {
+            "game_serial": texture["disc_serial"],
+            "release_id": texture["game_id"],
+        }
+        for version in versions:
+            if not self._file_available(version["local_path"]):
+                continue
+            for suggestion in _reviewable_folder_suggestions(
+                components, semantic_rules, game_context,
+            ):
+                candidates.append({
+                    **suggestion,
+                    "texture_id": texture_id,
+                    "version_id": version["id"],
+                    "path_key": version["local_path_key"],
+                    "folder_label": folder,
+                    "file_name": Path(version["local_path"]).name,
+                    "relative_folder": folder,
+                    "game_id": texture["game_id"],
+                })
+                if len(candidates) >= limit * 2:
+                    break
+            if len(candidates) >= limit * 2:
+                break
+        if not candidates:
+            return []
+        filtered: list[dict[str, str]] = []
+        seen = set()
+        for item in candidates:
+            identity = (
+                item["version_id"], item["category_id"], item["folder_component"],
+            )
+            if identity in seen:
+                continue
+            seen.add(identity)
+            if not self.connection.execute(
+                "SELECT 1 FROM categories WHERE id=?", (item["category_id"],)
+            ).fetchone():
+                continue
+            if self.connection.execute(
+                """SELECT 1 FROM texture_categories
+                   WHERE texture_id=? AND category_id=?
+                     AND confirmation_status='confirmed'""",
+                (texture_id, item["category_id"]),
+            ).fetchone():
+                continue
+            if self.connection.execute(
+                """SELECT 1 FROM semantic_folder_rejections
+                   WHERE texture_id=? AND version_id=? AND category_id=?
+                     AND folder_component=? AND path_key=?""",
+                (
+                    texture_id, item["version_id"], item["category_id"],
+                    item["folder_component"], item["path_key"],
+                ),
+            ).fetchone():
+                continue
+            filtered.append(item)
+            if len(filtered) >= limit:
+                break
+        return filtered
+
     def semantic_folder_suggestion_count(
         self, root: str | Path, *, rules: Iterable[dict[str, str]] = (),
         query: str = "", cancel_event: Any | None = None,
@@ -5086,17 +5180,38 @@ class SQLiteCatalog:
                     raise ValueError("A selected folder suggestion is malformed.")
                 categories.add((texture_id, category_id))
                 version = connection.execute(
-                    """SELECT t.game_id FROM texture_file_versions v
+                    """SELECT t.game_id,t.folder FROM texture_file_versions v
                        JOIN textures t ON t.id=v.texture_id
                        WHERE v.id=? AND v.texture_id=? AND v.local_path_key=?""",
                     (version_id, texture_id, path_key),
                 ).fetchone()
                 if version is None:
                     raise ValueError("A selected local version changed; refresh the review.")
+                if (
+                    item.get("folder_label") is not None
+                    and item["folder_label"] != version["folder"]
+                ):
+                    raise ValueError("Folder evidence changed; refresh the review.")
                 if not connection.execute(
                     "SELECT 1 FROM categories WHERE id=?", (category_id,)
                 ).fetchone():
                     raise ValueError("A selected category no longer exists.")
+                rejected_category_id = item.get("rejected_category_id")
+                if rejected_category_id and rejected_category_id != category_id:
+                    if not connection.execute(
+                        "SELECT 1 FROM categories WHERE id=?",
+                        (rejected_category_id,),
+                    ).fetchone():
+                        raise ValueError("The corrected-from category no longer exists.")
+                    connection.execute(
+                        """INSERT OR IGNORE INTO semantic_folder_rejections(
+                               texture_id,version_id,category_id,folder_component,path_key
+                           ) VALUES(?,?,?,?,?)""",
+                        (
+                            texture_id, version_id, rejected_category_id,
+                            component, path_key,
+                        ),
+                    )
                 name = item.get("entity_name", "")
                 entity_type = item.get("entity_type", "")
                 if bool(name) != bool(entity_type):
@@ -5260,12 +5375,19 @@ class SQLiteCatalog:
                 component = str(item["folder_component"])
                 path_key = str(item["path_key"])
                 version = connection.execute(
-                    """SELECT local_path_key,local_path FROM texture_file_versions
-                       WHERE id=? AND texture_id=?""",
+                    """SELECT v.local_path_key,v.local_path,t.folder
+                       FROM texture_file_versions v
+                       JOIN textures t ON t.id=v.texture_id
+                       WHERE v.id=? AND v.texture_id=?""",
                     (version_id, texture_id),
                 ).fetchone()
                 if version is None or version["local_path_key"] != path_key:
                     raise ValueError("A selected local version changed; refresh the review.")
+                if (
+                    item.get("folder_label") is not None
+                    and item["folder_label"] != version["folder"]
+                ):
+                    raise ValueError("Folder evidence changed; refresh the review.")
                 if not connection.execute(
                     "SELECT 1 FROM categories WHERE id=?", (category_id,)
                 ).fetchone():
@@ -5275,7 +5397,7 @@ class SQLiteCatalog:
                         version["local_path"].replace("\\", "/")
                     ).split("/") if part
                 ][:-1]
-                if component not in directories:
+                if item.get("folder_label") is None and component not in directories:
                     raise ValueError("A selected folder label changed; refresh the review.")
                 rejected += connection.execute(
                     """INSERT OR IGNORE INTO semantic_folder_rejections(
@@ -8572,6 +8694,128 @@ class SQLiteCatalog:
                 if self._file_available(row["local_path"]):
                     return {"id": row["id"], "local_path": row["local_path"]}
         return None
+
+    def encyclopedia_entity_card_examples(
+        self, entity_ids: Iterable[str], *, release_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return one available, release-scoped local example for each bounded entity page."""
+        if isinstance(entity_ids, (str, bytes)):
+            raise ValueError("Choose a bounded page of entity IDs.")
+        identifiers = tuple(dict.fromkeys(entity_ids))
+        if len(identifiers) > 100 or any(
+            not isinstance(identifier, str) or not identifier
+            for identifier in identifiers
+        ):
+            raise ValueError("Entity card pages must contain at most 100 valid IDs.")
+        if release_id is not None and (
+            not isinstance(release_id, str) or not release_id
+            or not self.connection.execute(
+                "SELECT 1 FROM games WHERE id=?", (release_id,)
+            ).fetchone()
+        ):
+            raise ValueError("Choose a valid game release for entity cards.")
+        if not identifiers:
+            return []
+        requested = ",".join("(?)" for _ in identifiers)
+        rows = self.connection.execute(
+            f"""WITH RECURSIVE requested(id) AS (VALUES {requested}),
+                    entity_scope(root_id,id) AS (
+                        SELECT id,id FROM requested
+                        UNION
+                        SELECT scope.root_id,r.source_entity_id
+                        FROM entity_scope scope
+                        JOIN entity_relationships r
+                          ON r.target_entity_id=scope.id
+                        JOIN entity_relation_types rt
+                          ON rt.name=r.relation_type AND rt.hierarchical=1
+                    ),
+                    entity_counts AS (
+                        SELECT scope.root_id,COUNT(DISTINCT a.texture_id) AS texture_count
+                        FROM entity_scope scope
+                        JOIN texture_entity_associations a ON a.entity_id=scope.id
+                        JOIN textures t ON t.id=a.texture_id
+                        WHERE (? IS NULL OR t.game_id=?)
+                        GROUP BY scope.root_id
+                    ),
+                    ranked AS (
+                        SELECT scope.root_id,t.id AS texture_id,t.local_path,
+                               t.pcsx2_filename,t.description,t.metadata_json,
+                               t.source_kind,t.width,t.height,t.alpha,
+                               g.title AS game,g.disc_serial AS game_serial,
+                               g.region,g.revision,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY scope.root_id
+                                   ORDER BY (scope.id=scope.root_id) DESC,
+                                            (a.confirmation_status='confirmed') DESC,
+                                            g.title COLLATE NOCASE,g.disc_serial,
+                                            g.executable_crc,g.region,g.revision,
+                                            t.pcsx2_filename COLLATE NOCASE,t.id
+                               ) AS example_rank
+                        FROM entity_scope scope
+                        JOIN texture_entity_associations a ON a.entity_id=scope.id
+                        JOIN textures t ON t.id=a.texture_id
+                        JOIN games g ON g.id=t.game_id
+                        WHERE t.local_path!=''
+                          AND catalog_file_available(t.local_path)=1
+                          AND (? IS NULL OR t.game_id=?)
+                          AND (? IS NULL OR EXISTS(
+                              SELECT 1 FROM entity_games eg
+                              WHERE eg.entity_id=scope.root_id AND eg.game_id=?
+                          ))
+                    )
+                SELECT e.id,e.name AS entity_name,et.name AS entity_type,
+                       e.confirmation_status,
+                       COALESCE(entity_counts.texture_count,0) AS texture_count,
+                       ranked.texture_id AS representative_texture_id,
+                       ranked.local_path AS path,
+                       ranked.pcsx2_filename AS file_name,
+                       ranked.description,ranked.metadata_json,
+                       ranked.source_kind,ranked.width,ranked.height,ranked.alpha,
+                       ranked.game,ranked.game_serial,ranked.region,ranked.revision,
+                       (SELECT COUNT(*) FROM texture_file_versions v
+                        WHERE v.texture_id=ranked.texture_id) AS local_version_count,
+                       (SELECT COUNT(*) FROM texture_file_versions v
+                        WHERE v.texture_id=ranked.texture_id
+                          AND v.classification='original') AS original_version_count,
+                       (SELECT COUNT(*) FROM texture_file_versions v
+                        WHERE v.texture_id=ranked.texture_id
+                          AND v.classification='replacement') AS replacement_version_count,
+                       (SELECT COUNT(DISTINCT a.entity_id)
+                        FROM texture_entity_associations a
+                        JOIN entities lod ON lod.id=a.entity_id
+                        JOIN entity_types lt ON lt.id=lod.entity_type_id
+                        WHERE a.texture_id=ranked.texture_id
+                          AND lt.name='LOD family' COLLATE NOCASE
+                       ) AS lod_family_count
+                FROM requested
+                JOIN entities e ON e.id=requested.id
+                JOIN entity_types et ON et.id=e.entity_type_id
+                LEFT JOIN entity_counts ON entity_counts.root_id=e.id
+                LEFT JOIN ranked ON ranked.root_id=e.id AND ranked.example_rank=1
+                ORDER BY e.name COLLATE NOCASE,e.id""",
+            (
+                *identifiers,
+                release_id, release_id,
+                release_id, release_id, release_id, release_id,
+            ),
+        )
+        results = []
+        for raw in rows:
+            row = dict(raw)
+            row["id"] = row["entity_id"] = row.pop("id")
+            row["metadata"] = json.loads(row.pop("metadata_json") or "{}")
+            row["file_name"] = row.get("file_name") or ""
+            row["path"] = row.get("path") or ""
+            row["local_version_count"] = int(row.get("local_version_count") or 0)
+            row["original_version_count"] = int(
+                row.get("original_version_count") or 0
+            )
+            row["replacement_version_count"] = int(
+                row.get("replacement_version_count") or 0
+            )
+            row["lod_family_count"] = int(row.get("lod_family_count") or 0)
+            results.append(row)
+        return results
 
     def encyclopedia_categories_page(
         self, release_id: str, *, parent_category_id: str | None = None,

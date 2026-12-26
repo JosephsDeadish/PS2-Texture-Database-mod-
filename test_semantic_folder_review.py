@@ -120,6 +120,111 @@ class SemanticFolderReviewTests(unittest.TestCase):
         ).fetchall()
         self.assertIn(("builtin:effects", "confirmed"), {tuple(row) for row in rows})
 
+    def test_per_texture_folder_evidence_is_path_private_correctable_and_persistent(self):
+        texture_id = self.scan(
+            "Characters/Sly/Head/Interior/a.png", "orange", "SCUS-97464",
+        )
+        suggestions = self.catalog.semantic_folder_suggestions_for_texture(texture_id)
+        character = next(
+            item for item in suggestions
+            if item["folder_component"] == "Characters"
+        )
+        self.assertEqual(character["category_id"], "builtin:characters")
+        self.assertEqual(character["entity_name"], "Sly")
+        self.assertEqual(character["entity_type"], "Character")
+        self.assertEqual(character["role"], "Head")
+        self.assertEqual(character["usage_context"], "head; interior")
+        self.assertEqual(character["folder_label"], "Characters/Sly/Head/Interior")
+        self.assertNotIn("local_path", character)
+        self.assertNotIn(str(self.root), character["folder_label"])
+        self.assertNotIn(str(self.root), character["evidence"])
+
+        corrected = {
+            **character,
+            "category_id": "builtin:objects",
+            "rejected_category_id": character["category_id"],
+        }
+        self.assertEqual(
+            self.catalog.accept_semantic_folder_suggestions([corrected]), 1,
+        )
+        remaining = self.catalog.semantic_folder_suggestions_for_texture(texture_id)
+        self.assertNotIn(
+            "builtin:characters", {item["category_id"] for item in remaining},
+        )
+        self.assertEqual(
+            self.catalog.connection.execute(
+                "SELECT confirmation_status FROM texture_categories "
+                "WHERE texture_id=? AND category_id='builtin:objects'",
+                (texture_id,),
+            ).fetchone()["confirmation_status"],
+            "confirmed",
+        )
+        entity = self.catalog.connection.execute(
+            "SELECT e.name,et.name AS type FROM entities e "
+            "JOIN entity_types et ON et.id=e.entity_type_id "
+            "JOIN entity_games eg ON eg.entity_id=e.id WHERE eg.game_id=?",
+            (corrected["game_id"],),
+        ).fetchone()
+        self.assertEqual((entity["name"], entity["type"]), ("Sly", "Character"))
+        self.assertEqual(
+            {
+                tuple(row) for row in self.catalog.connection.execute(
+                    """SELECT r.name,a.usage_context
+                       FROM texture_entity_associations a
+                       JOIN texture_roles r ON r.id=a.role_id
+                       WHERE a.texture_id=?""",
+                    (texture_id,),
+                )
+            },
+            {("Head", "head"), ("Head", "interior")},
+        )
+
+    def test_per_texture_folder_rejection_uses_virtual_folder_evidence(self):
+        texture_id = self.scan("Locations/Dragon Shores/Rooms/Kitchen/a.png", "purple")
+        suggestion = self.catalog.semantic_folder_suggestions_for_texture(texture_id)[0]
+        self.assertEqual(
+            self.catalog.reject_semantic_folder_suggestions([suggestion]), 1,
+        )
+        self.assertNotIn(
+            suggestion["folder_component"],
+            {
+                item["folder_component"]
+                for item in self.catalog.semantic_folder_suggestions_for_texture(texture_id)
+            },
+        )
+        self.catalog.update_texture_fields(texture_id, {"folder": "Locations/Changed"})
+        with self.assertRaisesRegex(ValueError, "Folder evidence changed"):
+            self.catalog.accept_semantic_folder_suggestions([suggestion])
+
+    def test_entity_card_examples_are_batched_release_scoped_and_hierarchical(self):
+        texture_id = self.scan("Buildings/Farm/Rooms/Kitchen/a.png", "blue")
+        game_id = self.catalog.connection.execute(
+            "SELECT game_id FROM textures WHERE id=?", (texture_id,),
+        ).fetchone()["game_id"]
+        parent = self.catalog.create_entity("Farm", "Building", game_id=game_id)
+        room = self.catalog.create_entity("Kitchen", "Room", game_id=game_id)
+        unrelated = self.catalog.create_entity("Nearby", "Location", game_id=game_id)
+        self.catalog.add_entity_relationship(room, parent, "part of")
+        self.catalog.add_entity_relationship(unrelated, parent, "near")
+        self.catalog.associate_texture(texture_id, room, role="Wall")
+
+        cards = self.catalog.encyclopedia_entity_card_examples(
+            [parent, room, unrelated], release_id=game_id,
+        )
+        by_id = {row["id"]: row for row in cards}
+        self.assertEqual(by_id[parent]["representative_texture_id"], texture_id)
+        self.assertEqual(by_id[room]["representative_texture_id"], texture_id)
+        self.assertIsNone(by_id[unrelated]["representative_texture_id"])
+        self.assertEqual(by_id[parent]["entity_name"], "Farm")
+        self.assertEqual(by_id[parent]["entity_type"], "Building")
+        self.assertEqual(by_id[parent]["texture_count"], 1)
+        self.assertEqual(by_id[room]["texture_count"], 1)
+        self.assertEqual(by_id[room]["local_version_count"], 1)
+        with self.assertRaisesRegex(ValueError, "valid game release"):
+            self.catalog.encyclopedia_entity_card_examples(
+                [parent], release_id="not-a-release",
+            )
+
     def test_sly_folder_rejection_survives_reopen(self):
         filename = Path(self.directory.name) / "sly.sqlite"
         persistent = SQLiteCatalog(filename)
