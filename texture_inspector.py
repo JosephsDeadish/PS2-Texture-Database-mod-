@@ -7,7 +7,7 @@ import sqlite3
 import tempfile
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from PIL import Image, ImageTk
 import tkinter as tk
@@ -921,9 +921,13 @@ class FileVersionReviewWindow:
     distinct version records. Refresh reloads catalog evidence.
     """
 
-    def __init__(self, parent: tk.Misc, database: Any, texture_id: str) -> None:
+    def __init__(
+        self, parent: tk.Misc, database: Any, texture_id: str, *,
+        classification_callback: Callable[..., None] | None = None,
+    ) -> None:
         self.database = database
         self.texture_id = texture_id
+        self.classification_callback = classification_callback
         self.window = tk.Toplevel(parent)
         self.window.title("Local file-version review")
         self.window.geometry("1100x700")
@@ -1137,7 +1141,8 @@ class FileVersionReviewWindow:
                 self.status.set(f"Could not confirm classification: {error}")
                 return
             try:
-                self.database.set_file_version_classification(
+                apply = self.classification_callback or self.database.set_file_version_classification
+                apply(
                     self.texture_id, version_id, expected=expected,
                     verified_signature=signature, **values,
                 )

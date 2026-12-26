@@ -5813,6 +5813,8 @@ class TextureDatabaseApp:
                 "All indexed queues", "Documentation gaps",
                 "Unconfirmed classifications", "Catalog corrections",
                 "Folder category suggestions", "Image-content suggestions",
+                "Rejected image suggestions", "Missing game serials",
+                "Missing local images",
             ),
             state="readonly", width=18,
         )
@@ -5950,6 +5952,19 @@ class TextureDatabaseApp:
             state="disabled",
         )
         self._review_center_versions_button.pack(side="left", padx=(4, 0))
+        self._review_center_document_selected_button = ttk.Button(
+            queue_item_actions, text="Document selected…",
+            command=self._review_center_document_selected,
+            state="disabled",
+        )
+        self._review_center_document_selected_button.pack(side="left", padx=(4, 0))
+        self._review_center_item_lod_button = ttk.Button(
+            queue_item_actions, text="Compare LODs…",
+            command=self._review_center_open_lod,
+            state="disabled",
+        )
+        self._review_center_item_lod_button.pack(side="left", padx=(4, 0))
+        self._bind_responsive_toolbar(queue_item_actions, minimum_cell_width=165)
         self._review_center_decision_buttons = ttk.Frame(queue_details)
         self._review_center_decision_buttons.grid(
             row=4, column=0, sticky="ew", pady=(5, 0),
@@ -8093,15 +8108,19 @@ class TextureDatabaseApp:
             "Catalog corrections": "corrections",
             "Folder category suggestions": "semantic",
             "Image-content suggestions": "image_content",
+            "Rejected image suggestions": "image_rejected",
+            "Missing game serials": "missing_serial",
+            "Missing local images": "missing_image",
         }.get(label, "all")
 
     def _review_center_fetch_source(
         self, database: SQLiteCatalog, source: str, query: str,
         limit: int, offset: int,
     ) -> tuple[list[dict[str, Any]], int]:
-        if source == "image_content":
+        if source in ("image_content", "image_rejected"):
             result = database.query_image_content_suggestions(
-                status="suggested", query=query, offset=offset, limit=limit,
+                status="rejected" if source == "image_rejected" else "suggested",
+                query=query, offset=offset, limit=limit,
             )
             rows = result["rows"]
             return [
@@ -8114,6 +8133,12 @@ class TextureDatabaseApp:
                 query=query, correction_filter="all",
                 folder_rules=getattr(self, "_folder_classification_rules", ()),
                 limit=limit, offset=offset,
+            )
+        if source in ("missing_serial", "missing_image"):
+            return database.query_page(
+                query=query, review_missing=("local_image",) if source == "missing_image" else (),
+                missing_serial_only=source == "missing_serial",
+                sort_column="game", limit=limit, offset=offset,
             )
         missing = (
             ("name", "description", "category", "entity", "role", "local_image")
@@ -8139,7 +8164,12 @@ class TextureDatabaseApp:
             rows, total = self._review_center_fetch_source(
                 database, source, query, limit, offset,
             )
-            source_label = dict(sources)[source]
+            source_label = {
+                **dict(sources),
+                "image_rejected": "Rejected image suggestion",
+                "missing_serial": "Missing game serial",
+                "missing_image": "Missing local image",
+            }[source]
             return [
                 dict(row, review_kind=source_label, review_source=source)
                 for row in rows
@@ -8329,11 +8359,15 @@ class TextureDatabaseApp:
                 hint = hint or "Review correction"
             elif row["review_source"] == "unconfirmed":
                 hint = "Confirm suggested classification"
-            elif row["review_source"] == "image_content":
+            elif row["review_source"] in ("image_content", "image_rejected"):
                 hint = (
                     f"Suggest: {row.get('category_name') or row.get('category_id')}"
                     f" · {row.get('confidence', 0):.0%} heuristic"
                 )
+            elif row["review_source"] == "missing_serial":
+                hint = "Game release has no recorded serial"
+            elif row["review_source"] == "missing_image":
+                hint = "Preferred local image is unavailable"
             else:
                 hint = "One or more documentation fields are missing"
             self._review_center_table.insert(
@@ -8467,18 +8501,26 @@ class TextureDatabaseApp:
         semantic_batch = (
             bool(selected_rows)
             and len({item["review_source"] for item in selected_rows}) == 1
-            and selected_rows[0]["review_source"] in ("semantic", "image_content")
+            and selected_rows[0]["review_source"] in (
+                "semantic", "image_content", "image_rejected",
+            )
         )
         self._review_center_confirm_button.configure(
             state="normal" if semantic_batch else "disabled",
         )
         self._review_center_reject_button.configure(
-            state="normal" if semantic_batch else "disabled",
+            state=(
+                "normal" if semantic_batch
+                and selected_rows[0]["review_source"] != "image_rejected"
+                else "disabled"
+            ),
         )
         self._review_center_mark_suggestion_button.configure(state="disabled")
         self._review_center_use_folder_source_button.configure(state="disabled")
         self._review_center_open_button.configure(state="disabled")
         self._review_center_versions_button.configure(state="disabled")
+        self._review_center_document_selected_button.configure(state="disabled")
+        self._review_center_item_lod_button.configure(state="disabled")
         self._cancel_thumbnail_requests("review-center")
         self._review_center_preview_image = None
         if row is None:
@@ -8494,6 +8536,8 @@ class TextureDatabaseApp:
             return
         self._review_center_open_button.configure(state="normal")
         self._review_center_versions_button.configure(state="normal")
+        self._review_center_document_selected_button.configure(state="normal")
+        self._review_center_item_lod_button.configure(state="normal")
         detail = (
             f"{row['review_kind']} · {row.get('game', 'Unknown game')} "
             f"({row.get('game_serial') or row.get('disc_serial') or 'no serial'})\n"
@@ -8513,11 +8557,12 @@ class TextureDatabaseApp:
             ):
                 if row.get(key):
                     detail += f"\nSuggested {label.lower()}: {row[key]}"
-        elif row["review_source"] == "image_content":
+        elif row["review_source"] in ("image_content", "image_rejected"):
             detail += (
                 f"\nSuggested category: "
                 f"{row.get('category_name') or row.get('category_id')}"
                 f"\nHeuristic confidence: {row.get('confidence', 0):.3f}"
+                f"\nDecision: {row.get('status') or 'suggested'}"
                 f"\nEvidence: {'; '.join(row.get('evidence', ())) or '—'}"
             )
             for label, key in (
@@ -8526,6 +8571,16 @@ class TextureDatabaseApp:
             ):
                 if row.get(key):
                     detail += f"\nFolder hint for {label.lower()}: {row[key]}"
+        elif row["review_source"] == "missing_serial":
+            detail += (
+                "\nThe serial is missing. Open the texture and use the game serial "
+                "assignment workflow after checking the exact release."
+            )
+        elif row["review_source"] == "missing_image":
+            detail += (
+                "\nThe preferred local image is unavailable. Review local versions "
+                "or open the texture to locate a file; documentation is retained."
+            )
         elif row["review_source"] == "corrections":
             detail += (
                 f"\nSelected: {len(selected_rows):,} item(s)"
@@ -8580,8 +8635,9 @@ class TextureDatabaseApp:
         if (
             database is None or database is not self._review_center_database
             or not suggestions
-            or source not in ("semantic", "image_content")
+            or source not in ("semantic", "image_content", "image_rejected")
             or any(item["review_source"] != source for item in suggestions)
+            or (source == "image_rejected" and decision != "confirm")
         ):
             return
         verb = "confirm" if decision == "confirm" else "reject"
@@ -8592,6 +8648,8 @@ class TextureDatabaseApp:
             "This decision is saved in the catalog and can be undone.",
             parent=self.root,
         ):
+            return
+        if self._active_sqlite_catalog() is not database:
             return
         token = database.create_catalog_undo_capture()
         try:
@@ -8604,6 +8662,23 @@ class TextureDatabaseApp:
             else:
                 review_status = "confirmed" if decision == "confirm" else "rejected"
                 with database.transaction():
+                    for item in suggestions:
+                        current = next(
+                            (row for row in database.image_content_suggestions(
+                                item["texture_id"]
+                            ) if row["category_id"] == item["category_id"]),
+                            None,
+                        )
+                        keys = (
+                            "status", "confidence", "evidence", "role",
+                            "usage_context", "entity_name", "entity_type", "detail_source",
+                        )
+                        if current is None or any(
+                            current.get(key) != item.get(key) for key in keys
+                        ):
+                            raise ValueError(
+                                "Image suggestion evidence changed; refresh the review."
+                            )
                     changed = sum(
                         bool(database.review_image_content_suggestion(
                             item["texture_id"], item["category_id"],
@@ -8661,6 +8736,16 @@ class TextureDatabaseApp:
         if row is not None:
             self.open_texture_by_id(row["id"])
 
+    def _review_center_document_selected(self) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None or database is not self._review_center_database:
+            return
+        texture_ids = list(dict.fromkeys(
+            row["id"] for row in self._review_center_selected_rows() if row.get("id")
+        ))
+        if texture_ids:
+            self.open_quick_documentation(texture_ids=texture_ids)
+
     def _review_center_open_versions(self) -> None:
         row = self._review_center_selected_row()
         database = self._active_sqlite_catalog()
@@ -8668,7 +8753,24 @@ class TextureDatabaseApp:
             row is not None and database is not None
             and database is self._review_center_database
         ):
-            FileVersionReviewWindow(self.root, database, row["id"])
+            def confirm_version(texture_id: str, version_id: str, **fields: Any) -> None:
+                if self._active_sqlite_catalog() is not database:
+                    raise ValueError("The active catalog changed; reopen version review.")
+                token = database.create_catalog_undo_capture()
+                try:
+                    database.set_file_version_classification(
+                        texture_id, version_id, **fields,
+                    )
+                except (sqlite3.Error, OSError, ValueError):
+                    database.discard_catalog_undo_capture(token)
+                    raise
+                self._push_sqlite_catalog_capture("Confirm local version", token)
+                self._review_center_refresh_history_buttons()
+                self.refresh()
+
+            FileVersionReviewWindow(
+                self.root, database, row["id"], classification_callback=confirm_version,
+            )
 
     def _review_center_undo(self) -> None:
         if not getattr(self, "_sqlite_undo_history", ()):
