@@ -18,12 +18,16 @@ effects, and Return opens the selected texture from the queue. In-memory
 catalogs retain the existing synchronous path.
 
 On Linux/Xvfb with temporary Tk/Pillow support,
-`python -m unittest -v test_review_center_corrections` passed **20 tests**,
+`python -m unittest -v test_review_center_corrections` passed **21 tests**,
 including rendered selection, a responsive event-loop heartbeat, background
-commit and undo/redo, cancellation after undo transfer, rollback after
-progress, and stale-folder rejection. Five additional focused database
-correction/migration tests passed. No native Windows, large real-catalog, or
-full-suite validation was performed. Semantic/image and conflict-review bulk
+commit and undo/redo of both source updates and persistent rejection,
+preservation of confirmed version classification, cancellation after undo
+transfer, rollback after progress, and stale-folder rejection. Five additional
+focused database correction/migration tests passed. A separate 25-test
+background-scan/Review Center count run had one unrelated error: the
+manual-cover test fixture lacks `_cover_thumbnail_deferred`; the remaining
+24 passed. No native Windows, large real-catalog, or full-suite validation was
+performed. Semantic/image and conflict-review bulk
 operations are not yet backgrounded; other workspace improvements, external
 Mod Manager interoperability, and the known Tk finalization defect remain
 open. Directory favorites and recent paths were preserved.

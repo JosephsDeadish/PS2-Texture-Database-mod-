@@ -369,6 +369,51 @@ class ReviewCenterCorrectionTests(unittest.TestCase):
 
 
 class ReviewCenterCorrectionGuiTests(unittest.TestCase):
+    def test_background_rejection_is_persistent_and_undoable(self):
+        with patch("app._read_workspace_preferences", return_value={}), \
+             patch("app._write_workspace_preferences"):
+            try:
+                root = app.tk.Tk()
+            except app.tk.TclError as error:
+                self.skipTest(f"Tk display unavailable: {error}")
+            window = None
+            try:
+                root.withdraw()
+                window = TextureDatabaseApp(root)
+                catalog = window.sqlite_catalog
+                catalog.import_records([{
+                    "id": "alpha", "game": "Example", "game_serial": "SLUS-12345",
+                    "file_name": "alpha.png", "source_kind": "",
+                    "folder": "Dumps Not Organized/Characters",
+                    "description": "Dumps Not Organized / Characters / alpha",
+                }])
+                rows, _ = window._review_center_page(
+                    catalog, "corrections", "", 50, 0,
+                )
+                window._review_center_database = catalog
+                with patch("app.messagebox.askyesno", return_value=True), \
+                     patch.object(window, "refresh"), \
+                     patch.object(window, "_review_center_load_page"):
+                    window._review_center_apply_correction("reject", rows)
+                    deadline = time.monotonic() + 10
+                    while window._bulk_edit_active and time.monotonic() < deadline:
+                        root.update()
+                        time.sleep(0.01)
+                    self.assertFalse(window._bulk_edit_active)
+                count = lambda: catalog.connection.execute(
+                    "SELECT count(*) FROM catalog_correction_exceptions"
+                ).fetchone()[0]
+                self.assertEqual(count(), 2)
+                token = window._sqlite_undo_history[-1][2]["token"]
+                catalog.apply_catalog_undo_capture(token, undo=True)
+                self.assertEqual(count(), 0)
+                catalog.apply_catalog_undo_capture(token, undo=False)
+                self.assertEqual(count(), 2)
+            finally:
+                if window is not None:
+                    window._cleanup_working_database()
+                root.destroy()
+
     def test_queue_shows_rejection_and_documents_selected_texture(self):
         with patch("app._read_workspace_preferences", return_value={}), \
              patch("app._write_workspace_preferences"):
@@ -438,6 +483,17 @@ class ReviewCenterCorrectionGuiTests(unittest.TestCase):
                     }
                     for texture_id in ("alpha", "beta")
                 ])
+                catalog.connection.execute(
+                    "UPDATE textures SET local_path_key='local.png' WHERE id='alpha'"
+                )
+                catalog.connection.execute(
+                    """INSERT INTO texture_file_versions
+                       (id, texture_id, local_path, local_path_key, classification,
+                        classification_status)
+                       VALUES ('version', 'alpha', 'local.png', 'local.png',
+                               'replacement', 'confirmed')"""
+                )
+                catalog.connection.commit()
                 rows, total = window._review_center_page(
                     catalog, "corrections", "", 50, 0,
                 )
@@ -463,6 +519,11 @@ class ReviewCenterCorrectionGuiTests(unittest.TestCase):
                     self.assertTrue(heartbeat)
                 self.assertEqual(catalog.get_texture("alpha")["source_kind"], "dump")
                 self.assertEqual(catalog.get_texture("beta")["source_kind"], "dump")
+                version = catalog.connection.execute(
+                    "SELECT classification,classification_status "
+                    "FROM texture_file_versions WHERE id='version'"
+                ).fetchone()
+                self.assertEqual(tuple(version), ("replacement", "confirmed"))
                 self.assertTrue(window._sqlite_undo_history)
                 token = window._sqlite_undo_history[-1][2]["token"]
                 catalog.apply_catalog_undo_capture(token, undo=True)

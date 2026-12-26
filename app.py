@@ -24029,8 +24029,8 @@ class TextureDatabaseApp:
     def open_database(self) -> None:
         if getattr(self, "_bulk_edit_active", False):
             messagebox.showinfo(
-                "Bulk edit in progress",
-                "Wait for the current bulk edit to finish or cancel before opening another database.",
+                "Bulk operation in progress",
+                "Wait for the current bulk operation to finish or cancel before opening another database.",
                 parent=self.root,
             )
             return
@@ -25485,8 +25485,8 @@ class TextureDatabaseApp:
     def close(self) -> None:
         if getattr(self, "_bulk_edit_active", False):
             messagebox.showinfo(
-                "Bulk edit in progress",
-                "Cancel the active bulk edit and wait for its transaction to roll back before closing.",
+                "Bulk operation in progress",
+                "Cancel the active bulk operation and wait for its transaction to roll back before closing.",
                 parent=self.root,
             )
             return
