@@ -198,6 +198,28 @@ class GlobalFingerprintActivityTests(unittest.TestCase):
         self.window._set_fingerprint_activity("organization", "", None)
         self.assertFalse(self.window._scan_activity_frame.winfo_manager())
 
+    def test_concurrent_jobs_keep_progress_and_cancel_the_selected_operation(self):
+        first_cancel = threading.Event()
+        second_cancel = threading.Event()
+        self.window._set_fingerprint_activity(
+            "first-job", "Import · 2/5", first_cancel.set,
+            cancel_label="Cancel import",
+        )
+        self.window._set_fingerprint_activity(
+            "second-job", "Export · 3/8", second_cancel.set,
+            cancel_label="Cancel export",
+        )
+        self.assertIn("Import · 2/5", self.window._scan_activity_text.get())
+        self.assertIn("Export · 3/8", self.window._scan_activity_text.get())
+        self.window._scan_activity_selection.set("Export · 3/8")
+        self.window._select_scan_activity()
+        self.assertEqual(self.window._scan_activity_cancel.cget("text"), "Cancel export")
+        self.window._scan_activity_cancel.invoke()
+        self.assertFalse(first_cancel.is_set())
+        self.assertTrue(second_cancel.is_set())
+        self.window._set_fingerprint_activity("first-job", "", None)
+        self.window._set_fingerprint_activity("second-job", "", None)
+
     def test_category_suggestion_phase_stays_visible_and_cancellable(self):
         entered = threading.Event()
         release = threading.Event()

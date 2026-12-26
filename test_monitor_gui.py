@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import app
-from pcsx2_monitor import MonitoredDirectory
+from pcsx2_monitor import MonitorEvent, MonitoredDirectory
 
 
 @unittest.skipIf(app.tk is None, "Tkinter is unavailable")
@@ -51,6 +51,55 @@ class MonitoringGuiTests(unittest.TestCase):
         self.assertIn("Live PCSX2 texture monitoring", titles)
         self.assertIn("Replacement target coverage", titles)
         self.assertEqual(self.window.sqlite_catalog.coverage_summary()["target_count"], 0)
+
+    def test_monitor_history_filters_and_reviews_the_selected_pending_file(self):
+        directory = Path(self.temporary.name) / "review"
+        directory.mkdir()
+        first_path = directory / "first.png"
+        second_path = directory / "second.png"
+        first_path.write_bytes(b"first")
+        second_path.write_bytes(b"second")
+        self.window._monitor_pending_reviews.extend((str(first_path), str(second_path)))
+        for path in (first_path, second_path):
+            self.window._monitor_activity.append((
+                MonitorEvent(
+                    kind="created", root=str(directory), path=str(path),
+                    detected_at=time.time(),
+                ),
+                "Recognition complete",
+            ))
+        self.window.open_monitoring_workspace()
+        state = self.window._monitor_workspace
+        self.window._poll_monitor_workspace()
+        state["event_query"].set("second.png")
+        self.window._poll_monitor_workspace()
+        visible = list(state["selected_events"].values())
+        self.assertEqual([event.path for event in visible], [str(second_path)])
+        state["event_query"].set("")
+        state["event_status"].set("Review queued")
+        self.window._poll_monitor_workspace()
+        table = state["events"]
+        selected_id = next(
+            key for key, event in state["selected_events"].items()
+            if event.path == str(second_path)
+        )
+        table.selection_set(selected_id)
+        widgets = [state["dialog"]]
+        review_button = None
+        while widgets:
+            widget = widgets.pop()
+            if (
+                isinstance(widget, app.ttk.Button)
+                and widget.cget("text") == "Open review queue"
+            ):
+                review_button = widget
+                break
+            widgets.extend(widget.winfo_children())
+        self.assertIsNotNone(review_button)
+        with patch.object(self.window, "_show_scan_review_dialog") as show_review:
+            review_button.invoke()
+        show_review.assert_called_once_with(str(second_path))
+        self.assertEqual(list(self.window._monitor_pending_reviews), [str(first_path)])
 
     def test_stable_monitored_file_uses_existing_recognition_and_review_queue(self):
         directory = Path(self.temporary.name) / "replacement-textures"

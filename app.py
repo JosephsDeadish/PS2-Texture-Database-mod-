@@ -5144,6 +5144,17 @@ class TextureDatabaseApp:
             self._scan_activity_frame, textvariable=self._scan_activity_text,
             style="Card.TLabel",
         )
+        self._scan_activity_selection = tk.StringVar()
+        self._scan_activity_picker = ttk.Combobox(
+            self._scan_activity_frame, textvariable=self._scan_activity_selection,
+            state="disabled", width=38,
+        )
+        self._scan_activity_picker.pack(side="left", padx=8)
+        self._scan_activity_picker.bind(
+            "<<ComboboxSelected>>", lambda _event: self._select_scan_activity(),
+        )
+        self._scan_activity_selected_key: object | None = None
+        self._scan_activity_picker_keys: dict[str, object] = {}
         self._scan_activity_cancel = ttk.Button(
             self._scan_activity_frame, text="Cancel scan", command=self.cancel_scan,
         )
@@ -5152,6 +5163,10 @@ class TextureDatabaseApp:
         self._attach_tooltip(
             self._scan_activity_cancel,
             "Cancel the indicated operation after the current step finishes.",
+        )
+        self._attach_tooltip(
+            self._scan_activity_picker,
+            "Choose which active operation the adjacent Cancel button targets.",
         )
 
         self._universal_search_frame = ttk.Frame(self.root, padding=10)
@@ -13427,6 +13442,41 @@ class TextureDatabaseApp:
         state["events"] = events
         state["selected_events"] = {}
         events.bind("<Double-1>", lambda _event: self._open_monitored_event(events))
+        event_filters = ttk.Frame(events_frame)
+        event_filters.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        event_kind = tk.StringVar(value="All activity")
+        event_status = tk.StringVar(value="All statuses")
+        event_query = tk.StringVar(value="")
+        state.update({
+            "event_kind": event_kind, "event_status": event_status,
+            "event_query": event_query,
+        })
+        ttk.Label(event_filters, text="Activity").pack(side="left")
+        kind_picker = ttk.Combobox(
+            event_filters, textvariable=event_kind, state="readonly", width=14,
+            values=("All activity", "Created", "Modified", "Renamed", "Removed"),
+        )
+        kind_picker.pack(side="left", padx=(5, 10))
+        ttk.Label(event_filters, text="Status").pack(side="left")
+        status_picker = ttk.Combobox(
+            event_filters, textvariable=event_status, state="readonly", width=18,
+            values=("All statuses", "Pending recognition", "Review queued", "Errors", "Completed"),
+        )
+        status_picker.pack(side="left", padx=(5, 10))
+        ttk.Label(event_filters, text="Path / details").pack(side="left")
+        query_entry = ttk.Entry(event_filters, textvariable=event_query, width=30)
+        query_entry.pack(side="left", fill="x", expand=True, padx=(5, 0))
+        self._attach_tooltip(
+            query_entry, "Filter recent monitoring activity by local path, game, or outcome."
+        )
+        empty_events = ttk.Label(
+            events_frame, text="No monitoring activity yet. Start monitoring a local directory.",
+            style="Hint.TLabel",
+        )
+        empty_events.grid(row=2, column=0, columnspan=2, sticky="w", pady=(5, 0))
+        state["empty_events"] = empty_events
+        for variable in (event_kind, event_status, event_query):
+            variable.trace_add("write", lambda *_args: self._schedule_monitor_poll())
 
         controls = ttk.Frame(dialog, padding=(10, 0, 10, 10))
         controls.grid(row=3, column=0, sticky="ew")
@@ -13607,13 +13657,23 @@ class TextureDatabaseApp:
                 messagebox.showerror("Could not stop monitoring", str(error), parent=dialog)
 
         def open_review() -> None:
-            filename = self._take_monitor_review()
+            selection = events.selection()
+            event = state.get("selected_events", {}).get(selection[0]) if selection else None
+            pending = self._monitor_pending_reviews
+            filename = None
+            if event is not None and event.path in pending and Path(event.path).is_file():
+                pending.remove(event.path)
+                self._monitor_pending_review = pending[0] if pending else None
+                filename = event.path
+            if filename is None:
+                filename = self._take_monitor_review()
             if filename:
                 self._show_scan_review_dialog(filename)
             else:
                 messagebox.showinfo(
                     "No pending review",
-                    "No newly discovered or uncertain monitored files are waiting for review.",
+                    "Select an event marked for review, or wait for newly discovered or uncertain "
+                    "files to finish recognition.",
                     parent=dialog,
                 )
 
@@ -13845,13 +13905,49 @@ class TextureDatabaseApp:
                                     values=(release, item.classification, item.root),
                                 )
                     event_table = state["events"]
+                    previous_selection = event_table.selection()
+                    selected_event = (
+                        state["selected_events"].get(previous_selection[0])
+                        if previous_selection else None
+                    )
+                    selected_pair = (
+                        selected_event,
+                        state.get("selected_event_outcomes", {}).get(previous_selection[0]),
+                    ) if selected_event is not None else None
                     for child in event_table.get_children():
                         event_table.delete(child)
                     state["selected_events"] = {}
+                    state["selected_event_outcomes"] = {}
                     activity = list(self._monitor_activity)[-100:]
+                    pending_review_paths = set(self._monitor_pending_reviews)
+                    kind_filter = state["event_kind"].get()
+                    status_filter = state["event_status"].get()
+                    query_filter = state["event_query"].get().strip().casefold()
+                    visible_count = 0
                     for index, (event, outcome) in enumerate(reversed(activity)):
+                        if kind_filter != "All activity" and event.kind.casefold() != kind_filter.casefold():
+                            continue
+                        is_pending = "Pending recognition" in outcome
+                        is_review = event.path in pending_review_paths
+                        is_error = any(
+                            marker in outcome.casefold()
+                            for marker in ("error", "failed", "warning")
+                        )
+                        if (
+                            (status_filter == "Pending recognition" and not is_pending)
+                            or (status_filter == "Review queued" and not is_review)
+                            or (status_filter == "Errors" and not is_error)
+                            or (status_filter == "Completed" and (is_pending or is_error))
+                        ):
+                            continue
+                        searchable = " ".join((
+                            event.path, event.game_title, event.game_serial, outcome,
+                        )).casefold()
+                        if query_filter and query_filter not in searchable:
+                            continue
+                        row_id = str(index)
                         event_table.insert(
-                            "", "end", iid=str(index),
+                            "", "end", iid=row_id,
                             values=(
                                 time.strftime("%H:%M:%S", time.localtime(event.detected_at)),
                                 f"{event.kind.title()} · {outcome}",
@@ -13859,7 +13955,24 @@ class TextureDatabaseApp:
                                 event.path,
                             ),
                         )
-                        state["selected_events"][str(index)] = event
+                        pair = (event, outcome)
+                        state["selected_events"][row_id] = event
+                        state["selected_event_outcomes"][row_id] = outcome
+                        visible_count += 1
+                        if pair == selected_pair:
+                            event_table.selection_set(row_id)
+                    empty_events.configure(
+                        text=(
+                            "No monitoring activity yet. Start monitoring a local directory."
+                            if not activity else
+                            "No events match these filters. Clear or broaden the activity, status, "
+                            "or path filter."
+                        ),
+                    )
+                    if visible_count:
+                        empty_events.grid_remove()
+                    else:
+                        empty_events.grid()
                     if self._directory_monitor.running:
                         monitor_status = "Paused" if self._directory_monitor.paused else "Monitoring"
                     else:
@@ -13924,10 +14037,12 @@ class TextureDatabaseApp:
             self._set_current_main_selection((row["texture_id"],))
             self.on_select()
             return
-        if self._monitor_pending_review:
-            filename = self._take_monitor_review()
-            if filename:
-                self._show_scan_review_dialog(filename)
+        if event.path in self._monitor_pending_reviews and Path(event.path).is_file():
+            self._monitor_pending_reviews.remove(event.path)
+            self._monitor_pending_review = (
+                self._monitor_pending_reviews[0] if self._monitor_pending_reviews else None
+            )
+            self._show_scan_review_dialog(event.path)
 
     def open_texture_coverage(self, *, release_id: str | None = None) -> None:
         database = self._active_sqlite_catalog()
@@ -23751,23 +23866,54 @@ class TextureDatabaseApp:
             activities.pop(key, None)
         self._render_scan_activity()
 
+    def _select_scan_activity(self) -> None:
+        selected = self._scan_activity_selection.get()
+        self._scan_activity_selected_key = self._scan_activity_picker_keys.get(selected)
+        self._render_scan_activity()
+
     def _render_scan_activity(self) -> None:
         frame = getattr(self, "_scan_activity_frame", None)
         if frame is None:
             return
         scan_text, scan_cancel = getattr(self, "_scan_activity_state", ("", True))
         activities = getattr(self, "_fingerprint_activities", {})
-        texts = ([scan_text] if scan_text else []) + [
-            item["text"] for item in activities.values()
-        ]
-        cancel = self.cancel_scan if scan_text and scan_cancel else None
-        cancel_label = "Cancel scan"
-        if cancel is None:
-            for item in activities.values():
-                if item["cancel"] is not None:
-                    cancel = item["cancel"]
-                    cancel_label = item.get("cancel_label", "Cancel fingerprinting")
-                    break
+        jobs = []
+        if scan_text:
+            jobs.append((
+                "scan", scan_text, self.cancel_scan if scan_cancel else None, "Cancel scan",
+            ))
+        jobs.extend(
+            (key, item["text"], item["cancel"],
+             item.get("cancel_label", "Cancel fingerprinting"))
+            for key, item in activities.items()
+        )
+        texts = [job[1] for job in jobs]
+        labels: list[str] = []
+        picker_keys: dict[str, object] = {}
+        for key, text, _cancel, _cancel_label in jobs:
+            label = text if len(text) <= 72 else text[:69] + "…"
+            if label in picker_keys:
+                label = f"{label} ({len(labels) + 1})"
+            labels.append(label)
+            picker_keys[label] = key
+        selected_key = getattr(self, "_scan_activity_selected_key", None)
+        active_keys = {job[0] for job in jobs}
+        if selected_key not in active_keys:
+            selected_key = next(
+                (job[0] for job in jobs if job[2] is not None),
+                jobs[0][0] if jobs else None,
+            )
+        selected_job = next((job for job in jobs if job[0] == selected_key), None)
+        self._scan_activity_selected_key = selected_key
+        picker = getattr(self, "_scan_activity_picker", None)
+        if picker is not None:
+            self._scan_activity_picker_keys = picker_keys
+            picker.configure(values=labels, state="readonly" if labels else "disabled")
+            picker.set(next(
+                (label for label, key in picker_keys.items() if key == selected_key), "",
+            ))
+        cancel = selected_job[2] if selected_job is not None else None
+        cancel_label = selected_job[3] if selected_job is not None else "Cancel scan"
         self._scan_activity_text.set("  |  ".join(texts))
         self._scan_activity_cancel.configure(
             text=cancel_label, command=cancel or (lambda: None),
