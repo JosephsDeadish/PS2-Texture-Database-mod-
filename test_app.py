@@ -395,7 +395,11 @@ class TextureCatalogTests(unittest.TestCase):
             window.root = Mock()
             dialogs = SimpleNamespace(asksaveasfilename=Mock(return_value=str(output)))
             messages = SimpleNamespace(showinfo=Mock(), showerror=Mock())
-            with patch.object(app, "filedialog", dialogs), patch.object(app, "messagebox", messages):
+            with (
+                patch.object(app, "filedialog", dialogs),
+                patch.object(app, "messagebox", messages),
+                patch.object(window, "_choose_contribution_export_scope", return_value={}),
+            ):
                 window.export_contribution()
 
             content = output.read_text(encoding="utf-8")
@@ -1771,7 +1775,7 @@ class ReviewCenterQueueTests(unittest.TestCase):
             "linked-texture": {"id": "linked-texture"},
         }
 
-        with patch("app.FileVersionReviewWindow") as review_window:
+        with patch.object(app, "FileVersionReviewWindow", create=True) as review_window:
             window._encyclopedia_review_selected_versions()
 
         review_window.assert_called_once_with(
@@ -1787,9 +1791,13 @@ class ReviewCenterQueueTests(unittest.TestCase):
         window._encyclopedia_collection_rows = {}
         window.open_lod_review = Mock()
 
+        showinfo = Mock()
         with (
-            patch("app.FileVersionReviewWindow") as review_window,
-            patch.object(app.messagebox, "showinfo") as showinfo,
+            patch.object(app, "FileVersionReviewWindow", create=True) as review_window,
+            patch.object(
+                app, "messagebox", SimpleNamespace(showinfo=showinfo),
+                create=True,
+            ),
         ):
             window._encyclopedia_review_selected_versions()
             window._encyclopedia_compare_selected_lods()
@@ -1866,6 +1874,44 @@ class ReviewCenterQueueTests(unittest.TestCase):
         window._review_center_open_lod()
 
         window.open_lod_review.assert_called_once_with("gallery-texture")
+
+    def test_review_center_opens_versions_for_the_selected_catalog_record(self):
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        database = Mock()
+        window.root = object()
+        window._active_sqlite_catalog = Mock(return_value=database)
+        window._review_center_database = database
+        window._review_center_selected_row = Mock(return_value={
+            "id": "review-texture",
+        })
+
+        with patch.object(app, "FileVersionReviewWindow", create=True) as review_window:
+            window._review_center_open_versions()
+
+        review_window.assert_called_once_with(
+            window.root, database, "review-texture",
+        )
+
+    def test_monitoring_event_opens_versions_only_for_its_current_catalog(self):
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        database = Mock()
+        window.root = object()
+        window._monitor_workspace = {
+            "database": database, "texture_id": "monitored-texture",
+        }
+        window._active_sqlite_catalog = Mock(return_value=database)
+        window._update_monitor_details = Mock()
+
+        with patch.object(app, "FileVersionReviewWindow", create=True) as review_window:
+            window._open_monitored_versions()
+
+        review_window.assert_called_once_with(
+            window.root, database, "monitored-texture",
+        )
+        window._active_sqlite_catalog.return_value = Mock()
+        with patch.object(app, "FileVersionReviewWindow", create=True) as review_window:
+            window._open_monitored_versions()
+        review_window.assert_not_called()
 
     def test_semantic_page_passes_search_to_database_and_keeps_empty_cursor(self):
         window = TextureDatabaseApp.__new__(TextureDatabaseApp)
@@ -2511,19 +2557,25 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
                 self.window._review_center_duplicate_targets_button,
                 self.window._review_center_lod_button,
                 self.window._review_center_conflict_button,
+                self.window._review_center_missing_files_button,
                 self.window._review_center_count_button,
+                self.window._review_center_versions_button,
             )},
             {
                 "Scan a folder…", "Review unconfirmed classifications",
                 "Review documentation gaps", "Review catalog corrections…",
                 "Review folder categories…", "Review duplicate-target candidates…",
                 "Select texture for LOD review",
-                "Review local file conflicts…", "Calculate counts",
+                "Review local file conflicts…", "Review missing local files",
+                "Review local versions…", "Calculate counts",
             },
         )
         with patch.object(self.window, "open_unclassified") as open_queue:
             self.window._review_center_unconfirmed_button.invoke()
         open_queue.assert_called_once_with(review_missing=("confirmation",))
+        with patch.object(self.window, "open_unclassified") as open_missing:
+            self.window._review_center_missing_files_button.invoke()
+        open_missing.assert_called_once_with(review_missing=("local_image",))
 
     @unittest.skipIf(app.tk is None, "Tkinter is unavailable")
     def test_review_center_table_has_one_standard_copy_binding_per_event(self):
@@ -3848,6 +3900,10 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         with (
             patch.object(app.filedialog, "asksaveasfilename", return_value=str(manifest)),
             patch.object(app.messagebox, "showinfo"),
+            patch.object(
+                self.window, "_choose_contribution_export_scope",
+                return_value={"texture_ids": ("exported",)},
+            ),
         ):
             self.window.export_contribution()
         manifest_text = manifest.read_text(encoding="utf-8")
@@ -6502,6 +6558,10 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         with (
             patch.object(app.filedialog, "asksaveasfilename", return_value=str(manifest)),
             patch.object(app.messagebox, "showinfo"),
+            patch.object(
+                self.window, "_choose_contribution_export_scope",
+                return_value={"texture_ids": ("shared",)},
+            ),
         ):
             self.window.export_contribution()
         self.assertNotIn(self.record()["path"], manifest.read_text(encoding="utf-8"))

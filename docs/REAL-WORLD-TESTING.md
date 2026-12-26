@@ -48,24 +48,25 @@ after a page-load failure.
 The focused Linux/Xvfb review suite passed 26 tests; review-type consolidation,
 universal undo/redo, and native Windows validation remain open.
 
-The encyclopedia now allows entity documentation-status edits and direct
-documentation of a selected linked texture. Its local preview can be shown or
-hidden, and explicit texture/atlas entity associations are paginated with
-confirmation and hidden-region status. Focused Linux/Xvfb runs passed 17 GUI
-and 13 encyclopedia/documentation tests. Representative entity cards,
-folder/image recognition evidence, and real Windows catalog acceptance remain
-unverified or unimplemented.
+The encyclopedia implementation now includes release-scoped entity cards for
+character, creature, object, building, and location types, plus paginated
+category/nested-collection cards. Cards show local representative previews
+when available, readable names, texture/entity/child counts, documentation
+status, and original/replacement/version/LOD indicators. Category cards open
+their existing release-scoped texture collection. Entity and category cards
+reuse the bounded local thumbnail worker/cache and size controls.
 
-The selected linked-texture panel now presents the catalog folder label, stored
-source kind, and folder-rule source hint, as well as saved image-content
-suggestions with confidence, evidence, and status. Suggested image categories
-can be confirmed or persistently rejected without leaving the encyclopedia;
-these category-only decisions use catalog undo/redo, and folder-derived
-entity/role/context hints are not automatically applied. A focused GUI
-regression now covers this flow, but its execution is pending because this
-runtime lacks Tkinter. Representative entity/location cards and
-inline semantic-folder suggestion review remain incomplete; no Windows or
-real-catalog acceptance is claimed.
+The selected linked-texture panel contains inline image and semantic-folder
+recognition evidence, with editable category/entity/type/role/usage suggestions.
+Users can confirm, correct, or reject multiple selected suggestions; corrections
+persist rejection of the original category, decisions are stored in SQLite,
+and catalog undo/redo reverses them. This does not make a folder label proof of
+identity. Database/API tests passed (35 semantic-folder tests, 117 database
+tests, and 25 UI-feature helper tests; the combined database/UI run passed
+142 tests). The new rendered GUI regressions
+were skipped because Tkinter is unavailable in this runtime. Thus the source
+implementation is in place, but native Windows, populated real-catalog,
+responsive/theme, DPI, and actual GUI interaction acceptance are not claimed.
 
 The local-version inspector and review table separately display recorded
 workflow state/confirmation and folder-name hints. Fixes also restore ttk
@@ -79,25 +80,30 @@ available linked texture; 15 focused hierarchy/query tests passed. These
 examples do not prove classification or guarantee that every collection has
 a thumbnail.
 
-The community hub explains current portable-export scope precedence and
-distinguishes metadata sharing from private backups and comparison reports.
-Four focused Linux/Xvfb GUI and import/export tests passed. Real contributions,
-native Windows layouts, and interoperability with the separate Mod Manager
-remain unvalidated in this session.
+Portable export now presents an interactive scope choice for selected textures,
+current release/game/folder, or the whole catalog. It previews count and sample
+metadata before export, while excluding image bytes and local paths. The
+142-test database/UI suite (including scope preview/export agreement) passed.
+Real contribution review on Windows and
+round-trip interoperability with the separate Mod Manager remain unvalidated.
 
 The Review Center supports a single undoable transaction for eligible selected
 generated-description or folder-source corrections, rejecting changed
 evidence and mixed ineligible selections. Ten focused correction tests passed;
-this is not yet unified bulk review for all suggestion types, and real-catalog
-and native Windows verification remain open.
+selected rows can now open local-version review, with a direct missing-file
+review shortcut. This is not yet unified bulk review for all suggestion types,
+and real-catalog and native Windows verification remain open.
 
-Live Monitoring now presents the selected event's local preview, source,
-release, catalog-version and entity links, with conservative navigation and
-refreshed context after file or catalog changes. Queued captures are discarded
-if canceled before integration, and previews lost on catalog switches are
-retried. Twenty-two focused monitoring tests passed. Recognition outcomes are
-aggregate batch results, not proof of per-file recognition; per-file evidence
-and real Windows validation remain open.
+Live Monitoring presents per-event local preview, source/release context,
+unambiguous catalog record, saved file-version classification and entity links,
+with direct navigation to the catalog inspector, saved-version review, and
+Encyclopedia. Pending recognition rows route to scan review; unknown or
+ambiguous paths are not guessed.
+Queued captures are discarded if canceled before integration, and previews lost
+on catalog switches are retried. Twenty-two focused monitoring tests passed.
+Recognition batch outcomes are still aggregate status, not conclusive per-file
+identity; richer candidate explanations, Windows validation, and populated
+real-catalog acceptance remain open.
 
 The first implementation slice compacts the Review Center, separates search
 and filtering controls, adds horizontal table scrolling and a scrollable

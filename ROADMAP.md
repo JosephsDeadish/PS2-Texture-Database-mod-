@@ -24,8 +24,9 @@ separately.
 ## Application-wide UI, GUI, UX and responsive layout overhaul
 
 This milestone improves the existing Tk workspaces incrementally without
-replacing SQLite or changing catalog semantics. Earlier recognition,
-encyclopedia, performance and real-catalog requirements remain open.
+replacing SQLite or changing catalog semantics. Encyclopedia milestone 1 now
+has entity/category cards and contextual recognition review; native Windows,
+real-catalog and application-wide acceptance remain open.
 
 - [ ] Establish consistent, accessible visual styles and light/dark themes
   across workspaces, dialogs and classic widgets.
@@ -143,24 +144,29 @@ Its focused Linux/Xvfb suite passed 26 tests. This does not yet consolidate
 every review type or provide universal bulk undo/redo; native Windows
 acceptance remains open.
 
-The encyclopedia now supports editing an entity's documentation status,
-documenting the selected linked texture, toggling its local preview, and
-paging explicit texture and atlas-region entity associations, including
-confirmation status and hidden-region labels. Focused Linux/Xvfb runs passed
-17 GUI and 13 encyclopedia/documentation tests. Previews still use a linked
-row, not representative entity cards; inline folder/image recognition
-evidence and native Windows and real-catalog acceptance remain open.
+The encyclopedia supports editing entity documentation status, documenting a
+selected linked texture, and paging explicit texture and atlas-region entity
+associations. Its current search-card view supplies release-scoped local
+examples for character, creature, object, building and location entity types,
+with hierarchical texture counts, documentation status, source/version and
+LOD indicators. A paginated category-card view shows representative local
+examples, direct texture/entity/nested-category counts, and opens the existing
+release-scoped texture collection. Entity and category cards reuse the
+viewport-bounded thumbnail queue/cache and the thumbnail-size control; list,
+hierarchy, and card views remain available.
 
-The selected linked-texture view now shows its catalog folder label, stored
-source kind, and any folder-rule source hint alongside saved image-content
-suggestions with category, confidence, evidence, and decision status. Users can
-confirm or persistently reject a selected image suggestion in context; the
-category-only decision uses the catalog undo/redo capture, and folder-derived
-entity/role/context hints remain evidence rather than automatic associations.
-The focused GUI regression covers the evidence display and confirm/reject
-undo/redo path. Representative entity/location collection cards, inline review
-of semantic folder category suggestions, execution of this new GUI regression,
-and native Windows/real-catalog acceptance remain open.
+The selected linked-texture evidence panel presents the catalog folder label,
+source kind, image-category evidence, and semantic-folder suggestions with
+editable category/entity/type/role/usage fields. Confirm/correct/reject works
+on multi-selection, persists rejection and correction exceptions in SQLite,
+and participates in catalog undo/redo. Folder-derived entity and usage hints
+remain review evidence until explicitly confirmed. The hierarchy continues to
+provide direct release/category/entity browsing and explicit parent/related
+entity navigation; examples are evidence, not identity claims. The 35-test
+semantic-folder suite, 117-test database suite and 25 portable-scope helper
+tests pass (142 combined). New GUI regressions are present but skipped
+here because Tkinter is unavailable. Native Windows, populated real-catalog,
+theme/DPI, and full GUI acceptance remain outstanding.
 
 The local-version inspector and review table now distinguish recorded workflow
 state and its confirmation status from folder-name hints. The inspector's
@@ -176,28 +182,34 @@ Fifteen focused hierarchy/query tests passed. These are examples rather than
 proof of identity; full coverage, image/folder recognition evidence, and real
 catalog and Windows acceptance remain open.
 
-The community hub now explains the actual portable-export scope precedence,
-metadata and attribution, conflict review, and the difference between a
-shareable manifest, a private full backup, and a comparison report. Four
-focused Linux/Xvfb community GUI and import/export tests passed. This is
-guidance for existing exchange, not a new interoperability format or full
-redesign of scope selection.
+The community hub continues to explain manifest metadata, attribution,
+conflict review, and the difference between a shareable manifest, private
+backup, and comparison report. Portable export now asks the user to choose
+selected textures, current release/game/folder, or the full catalog, and
+previews the included record count and a path-redacted sample before writing.
+`portable_manifest_scope_preview` uses the same release/folder scope semantics
+as export and does not include images or local paths. The combined 142-test
+database and UI-feature suites pass. No manifest schema changed; external PS2
+Texture and Mod Manager round-trip acceptance is still required.
 
 The Review Center can apply eligible generated-description and folder-source
 corrections to multiple selected records as one stale-checked, undoable
 transaction. It preserves confirmed version classifications and disables
-mixed or ineligible selections. Ten focused correction tests passed; other
-review types and universal bulk rejection/undo remain incomplete.
+mixed or ineligible selections. Selected queue records now open their local
+version review directly, and the tools menu exposes the existing missing-file
+documentation review. Ten focused correction tests passed; other review types
+and universal bulk rejection/undo remain incomplete.
 
-Live Monitoring now shows a local preview and contextual source, release,
-catalog-version and entity-link information for the selected event. Navigation
-requires an unambiguous path and release match; changed catalog/file state
-refreshes the details without repeatedly decoding unchanged images. Activity
-outcomes describe recognition batches rather than claiming per-file matches.
-Cancellation before integration now discards the queued capture, and previews
-discarded during catalog changes are retried. Twenty-two focused monitoring
-tests passed. Per-file recognition evidence, broader event distinctions, and
-Windows/real-catalog acceptance remain open.
+Live Monitoring shows a local preview and per-event source, release, catalog
+target, saved-version and entity-link evidence. It directly opens the matched
+texture, its saved-version review, or the selected entity in the Encyclopedia;
+pending recognition opens its specialized scan review. Navigation requires an
+unambiguous path and release match, and changed catalog/file state refreshes
+details without repeatedly decoding unchanged images. Aggregate batch outcomes
+are not treated as per-file identity. Cancellation before integration discards
+the queued capture, and previews lost on catalog changes are retried. Twenty-two
+focused monitoring tests passed; richer candidate explanations, broader event
+distinctions, Windows and real-catalog acceptance remain open.
 
 The encyclopedia entity workspace now exposes a paginated, searchable-context
 parent picker using only explicitly hierarchical relationships. This enables

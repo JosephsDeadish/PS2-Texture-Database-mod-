@@ -154,6 +154,82 @@ class SQLiteCatalogTests(unittest.TestCase):
         self.assertNotIn("texture_file_versions", payload)
         self.assertNotIn("texture data", payload)
 
+    def test_portable_manifest_scope_preview_matches_release_folder_and_selection(self):
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([
+                self.record(
+                    id="scope-selected", revision="1.00",
+                    folder="World/Trees/Forest",
+                    description=r"Seen at C:\Users\private\notes.txt",
+                ),
+                self.record(
+                    id="scope-other-folder", revision="1.00",
+                    folder="World/Buildings",
+                ),
+                self.record(
+                    id="scope-other-release", revision="2.00",
+                    folder="World/Trees/Forest",
+                ),
+            ])
+            release_id = catalog.connection.execute(
+                """SELECT id FROM games
+                   WHERE disc_serial='SLUS-12345' AND executable_crc='AB12CD34'
+                     AND region='NTSC-U' AND revision='1.00'"""
+            ).fetchone()["id"]
+
+            count, preview = catalog.portable_manifest_scope_preview(
+                game_ids=(release_id,), folders=("World/Trees",),
+            )
+
+            self.assertEqual(count, 1)
+            self.assertEqual([row["id"] for row in preview], ["scope-selected"])
+            self.assertNotIn(r"C:\Users\private", preview[0]["description"])
+            self.assertEqual(
+                catalog.portable_manifest_scope_preview(
+                    texture_ids=("scope-selected", "scope-other-folder"),
+                )[0],
+                2,
+            )
+            identity_count, identity_preview = catalog.portable_manifest_scope_preview(
+                game_identities=(("serial", "SLUS-12345"),),
+                limit=20,
+            )
+            self.assertEqual(identity_count, 3)
+            self.assertEqual(len(identity_preview), 3)
+            self.assertGreaterEqual(
+                catalog.portable_manifest_scope_preview()[0], 3,
+            )
+
+    def test_portable_manifest_entity_scope_previews_nested_associations_on_request(self):
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([
+                self.record(id="entity-parent-texture"),
+                self.record(id="entity-child-texture", revision="2.00"),
+                self.record(id="entity-unrelated-texture", revision="3.00"),
+            ])
+            parent = catalog.create_entity("Scope building", "Building")
+            child = catalog.create_entity("Scope room", "Room")
+            catalog.add_entity_relationship(child, parent, "part of")
+            catalog.associate_texture("entity-parent-texture", parent)
+            catalog.associate_texture("entity-child-texture", child)
+
+            direct_count, direct = catalog.portable_manifest_scope_preview(
+                entity_ids=(parent,),
+            )
+            nested_count, nested = catalog.portable_manifest_scope_preview(
+                entity_ids=(parent,), include_nested_entities=True,
+            )
+
+            self.assertEqual(
+                {row["id"] for row in direct}, {"entity-parent-texture"},
+            )
+            self.assertEqual(direct_count, 1)
+            self.assertEqual(
+                {row["id"] for row in nested},
+                {"entity-parent-texture", "entity-child-texture"},
+            )
+            self.assertEqual(nested_count, 2)
+
     def test_entity_manifest_export_is_scoped_and_metadata_only(self):
         with SQLiteCatalog(self.path) as catalog:
             catalog.import_records([

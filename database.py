@@ -16046,6 +16046,146 @@ class SQLiteCatalog:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
 
+    def portable_manifest_scope_preview(
+        self,
+        *,
+        game_identities: Iterable[tuple[str, str]] | None = None,
+        game_ids: Iterable[str] | None = None,
+        texture_ids: Iterable[str] | None = None,
+        folders: Iterable[str] | None = None,
+        entity_ids: Iterable[str] | None = None,
+        include_nested_entities: bool = False,
+        limit: int = 5,
+    ) -> tuple[int, list[dict[str, Any]]]:
+        """Count and preview metadata records for one portable contribution scope."""
+        if not 1 <= limit <= 20:
+            raise ValueError("Portable contribution previews must contain 1–20 records.")
+        game_identities = tuple(game_identities or ())
+        game_ids = tuple(game_ids or ())
+        texture_ids = tuple(texture_ids or ())
+        folders = tuple(folders or ())
+        entity_ids = tuple(entity_ids or ())
+        if any(not isinstance(value, str) or not value for value in (
+            *game_ids, *texture_ids, *folders, *entity_ids,
+        )):
+            raise ValueError("Portable contribution scopes contain an invalid identifier.")
+        if (
+            len(game_ids) > 100 or len(texture_ids) > 900
+            or len(folders) > 100 or len(entity_ids) > 100
+            or not isinstance(include_nested_entities, bool)
+        ):
+            raise ValueError("Portable contribution scopes exceed the supported size.")
+        if any(
+            not isinstance(identity, (tuple, list)) or len(identity) != 2
+            or identity[0] not in ("serial", "name")
+            or not isinstance(identity[1], str) or not identity[1]
+            for identity in game_identities
+        ):
+            raise ValueError("Portable contribution game identities are invalid.")
+        where: list[str] = []
+        parameters: list[Any] = []
+        cte = ""
+        cte_parameters: list[Any] = []
+        if entity_ids:
+            existing_entities = {
+                row["id"] for row in self.connection.execute(
+                "SELECT id FROM entities WHERE id IN ("
+                + ",".join("?" for _ in entity_ids) + ")",
+                entity_ids,
+                )
+            }
+            unknown_entity = next(
+                (identifier for identifier in entity_ids
+                 if identifier not in existing_entities),
+                None,
+            )
+            if unknown_entity:
+                raise ValueError(
+                    f"Unknown entity selected for export: {unknown_entity}."
+                )
+            cte = (
+                "WITH RECURSIVE scoped_entities(id) AS (VALUES "
+                + ",".join("(?)" for _ in entity_ids)
+                + ")"
+            )
+            cte_parameters.extend(entity_ids)
+            if include_nested_entities:
+                cte += """,
+                    nested_entities(id) AS (
+                        SELECT id FROM scoped_entities
+                        UNION
+                        SELECT r.source_entity_id FROM entity_relationships r
+                        JOIN nested_entities parent ON r.target_entity_id=parent.id
+                        JOIN entity_relation_types rt ON rt.name=r.relation_type
+                        WHERE rt.hierarchical=1
+                    )"""
+                entity_scope = "nested_entities"
+            else:
+                entity_scope = "scoped_entities"
+            where.append(
+                """t.id IN (
+                       SELECT a.texture_id FROM texture_entity_associations a
+                       WHERE a.entity_id IN (SELECT id FROM """
+                + entity_scope
+                + """)
+                       UNION
+                       SELECT ar.texture_id FROM atlas_regions ar
+                       JOIN atlas_region_entities are ON are.region_id=ar.id
+                       WHERE are.entity_id IN (SELECT id FROM """
+                + entity_scope + """)
+                   )"""
+            )
+        if texture_ids:
+            where.append("t.id IN (" + ",".join("?" for _ in texture_ids) + ")")
+            parameters.extend(texture_ids)
+        if game_ids:
+            where.append("t.game_id IN (" + ",".join("?" for _ in game_ids) + ")")
+            parameters.extend(game_ids)
+        if game_identities:
+            identities = []
+            for kind, value in game_identities:
+                identities.append(
+                    "(g.disc_serial=?)" if kind == "serial"
+                    else "(g.disc_serial='' AND g.title=?)"
+                )
+                parameters.append(value)
+            where.append("(" + " OR ".join(identities) + ")")
+        if folders:
+            folder_clauses = []
+            for folder in folders:
+                folder_clauses.append(
+                    "(t.folder=? OR substr(t.folder,1,length(?)+1)=?||'/')"
+                )
+                parameters.extend((folder, folder, folder))
+            where.append("(" + " OR ".join(folder_clauses) + ")")
+        clause = " WHERE " + " AND ".join(where) if where else ""
+        count = int(self.connection.execute(
+            cte + " SELECT COUNT(*) FROM textures t JOIN games g ON g.id=t.game_id"
+            + clause,
+            (*cte_parameters, *parameters),
+        ).fetchone()[0])
+        rows = self.connection.execute(
+            cte + """ SELECT t.id,t.pcsx2_filename AS file_name,t.pcsx2_identifier,
+                      g.title AS game,g.disc_serial AS game_serial,
+                      g.executable_crc,g.region,g.revision,
+                      t.folder,t.description
+               FROM textures t JOIN games g ON g.id=t.game_id"""
+            + clause
+            + """ ORDER BY g.title COLLATE NOCASE,g.disc_serial,
+                         g.executable_crc,g.region,g.revision,
+                         t.pcsx2_filename COLLATE NOCASE,t.id
+                 LIMIT ?""",
+            (*cte_parameters, *parameters, limit),
+        )
+        preview = [dict(row) for row in rows]
+        for row in preview:
+            for field in (
+                "file_name", "pcsx2_identifier", "game", "game_serial",
+                "folder", "description",
+            ):
+                row[field] = _portable(row.get(field) or "")
+        return count, preview
+
     def export_manifest(
         self,
         filename: str | Path,

@@ -5941,8 +5941,15 @@ class TextureDatabaseApp:
         self._review_center_open_button = ttk.Button(
             queue_item_actions, text="Open selected texture…",
             command=self._review_center_open_selected,
+            state="disabled",
         )
         self._review_center_open_button.pack(side="left")
+        self._review_center_versions_button = ttk.Button(
+            queue_item_actions, text="Review local versions…",
+            command=self._review_center_open_versions,
+            state="disabled",
+        )
+        self._review_center_versions_button.pack(side="left", padx=(4, 0))
         self._review_center_decision_buttons = ttk.Frame(queue_details)
         self._review_center_decision_buttons.grid(
             row=4, column=0, sticky="ew", pady=(5, 0),
@@ -6137,6 +6144,15 @@ class TextureDatabaseApp:
         )
         self._review_center_conflict_button.grid(
             row=2, column=1, sticky="ew", padx=3, pady=2,
+        )
+        self._review_center_missing_files_button = ttk.Button(
+            review_workflows, text="Review missing local files",
+            command=lambda: self.open_unclassified(
+                review_missing=("local_image",),
+            ),
+        )
+        self._review_center_missing_files_button.grid(
+            row=2, column=2, sticky="ew", padx=3, pady=2,
         )
         self._bind_responsive_toolbar(review_workflows, minimum_cell_width=230)
 
@@ -8462,6 +8478,7 @@ class TextureDatabaseApp:
         self._review_center_mark_suggestion_button.configure(state="disabled")
         self._review_center_use_folder_source_button.configure(state="disabled")
         self._review_center_open_button.configure(state="disabled")
+        self._review_center_versions_button.configure(state="disabled")
         self._cancel_thumbnail_requests("review-center")
         self._review_center_preview_image = None
         if row is None:
@@ -8476,6 +8493,7 @@ class TextureDatabaseApp:
         if database is None:
             return
         self._review_center_open_button.configure(state="normal")
+        self._review_center_versions_button.configure(state="normal")
         detail = (
             f"{row['review_kind']} · {row.get('game', 'Unknown game')} "
             f"({row.get('game_serial') or row.get('disc_serial') or 'no serial'})\n"
@@ -8642,6 +8660,15 @@ class TextureDatabaseApp:
         row = self._review_center_selected_row()
         if row is not None:
             self.open_texture_by_id(row["id"])
+
+    def _review_center_open_versions(self) -> None:
+        row = self._review_center_selected_row()
+        database = self._active_sqlite_catalog()
+        if (
+            row is not None and database is not None
+            and database is self._review_center_database
+        ):
+            FileVersionReviewWindow(self.root, database, row["id"])
 
     def _review_center_undo(self) -> None:
         if not getattr(self, "_sqlite_undo_history", ()):
@@ -14215,7 +14242,7 @@ class TextureDatabaseApp:
         dialog.rowconfigure(2, weight=1)
         state: dict[str, Any] = {
             "dialog": dialog, "directories": None, "events": None,
-            "status": None, "selected_events": {},
+            "status": None, "selected_events": {}, "database": database,
         }
         self._monitor_workspace = state
 
@@ -14280,7 +14307,7 @@ class TextureDatabaseApp:
         state.update({
             "preview": preview, "details": details, "entity_var": entity_var,
             "entity_picker": entity_picker, "entity_choices": {}, "detail_key": None,
-            "texture_id": None,
+            "texture_id": None, "versions_button": versions_button,
             "preview_context": f"semantic-review-monitor-{id(dialog)}",
         })
         context = state["preview_context"]
@@ -14297,6 +14324,11 @@ class TextureDatabaseApp:
             details_frame, text="Open selected entity",
             command=lambda: self._open_monitored_entity(),
         ).pack(anchor="w", pady=(4, 0))
+        versions_button = ttk.Button(
+            details_frame, text="Review saved versions…",
+            command=self._open_monitored_versions, state="disabled",
+        )
+        versions_button.pack(anchor="w", pady=(4, 0))
         events = ttk.Treeview(
             events_frame, columns=("time", "event", "release", "path"),
             show="headings", height=10, selectmode="browse",
@@ -15036,6 +15068,7 @@ class TextureDatabaseApp:
             return
         state["detail_key"] = key
         state["texture_id"] = None
+        state["versions_button"].configure(state="disabled")
         previous_entity = state["entity_var"].get()
         state["entity_choices"] = {}
         state["entity_var"].set("")
@@ -15075,6 +15108,7 @@ class TextureDatabaseApp:
                 texture_id = None
                 state["texture_id"] = None
         if texture_id:
+            state["versions_button"].configure(state="normal")
             lines.extend((
                 f"Catalog target: {record.get('pcsx2_identifier') or '(not specified)'}",
                 f"Saved version: {version['classification']} · source "
@@ -15119,6 +15153,17 @@ class TextureDatabaseApp:
         if entity_id:
             self.open_encyclopedia()
             self._encyclopedia_open_entity(entity_id)
+
+    def _open_monitored_versions(self) -> None:
+        state = self._monitor_workspace or {}
+        self._update_monitor_details()
+        texture_id = state.get("texture_id")
+        database = self._active_sqlite_catalog()
+        if (
+            texture_id and database is not None
+            and database is state.get("database")
+        ):
+            FileVersionReviewWindow(self.root, database, texture_id)
 
     def _open_monitored_event(self, table: Any) -> None:
         state = self._monitor_workspace or {}
@@ -23463,6 +23508,140 @@ class TextureDatabaseApp:
             return {"game_identities": (game_identity,)}
         return {}
 
+    def _choose_contribution_export_scope(
+        self,
+        database: SQLiteCatalog,
+        *,
+        selected_ids: tuple[str, ...],
+        folder: str,
+        release_id: str | None,
+        game_identity: tuple[str, str] | None,
+    ) -> dict[str, Any] | None:
+        options: dict[str, tuple[str, dict[str, Any]]] = {
+            "all": ("Entire catalog", {}),
+        }
+        if selected_ids and len(selected_ids) <= 900:
+            options["selected"] = (
+                f"Selected textures ({len(selected_ids):,})",
+                {"texture_ids": selected_ids},
+            )
+        if release_id:
+            options["release"] = (
+                "Current release", {"game_ids": (release_id,)},
+            )
+        elif game_identity:
+            options["game"] = (
+                "Current game identity (all releases)",
+                {"game_identities": (game_identity,)},
+            )
+        if folder not in ("All folders", UNFILED_LABEL):
+            folder_filters: dict[str, Any] = {"folders": (folder,)}
+            if release_id:
+                folder_filters["game_ids"] = (release_id,)
+            options["folder"] = (
+                "Current folder" if not release_id
+                else "Current folder in current release",
+                folder_filters,
+            )
+        encyclopedia_entity_id = getattr(self, "_encyclopedia_entity_id", None)
+        if encyclopedia_entity_id and database.get_entity(encyclopedia_entity_id):
+            options["entity"] = (
+                "Current Encyclopedia entity",
+                {"entity_ids": (encyclopedia_entity_id,)},
+            )
+        default = (
+            "selected" if "selected" in options else
+            "entity" if "entity" in options else
+            "folder" if "folder" in options else
+            "release" if "release" in options else
+            "game" if "game" in options else
+            "all"
+        )
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Choose contribution scope")
+        dialog.transient(self.root)
+        dialog.minsize(480, 360)
+        body = ttk.Frame(dialog, padding=14)
+        body.pack(fill="both", expand=True)
+        ttk.Label(
+            body, text="Choose what to share",
+            font=("TkDefaultFont", 13, "bold"),
+        ).pack(anchor="w")
+        ttk.Label(
+            body,
+            text="Portable contributions include documentation and classification "
+            "metadata, exact replacement identifiers, and supported entity/category "
+            "relationships. They never contain texture images, thumbnails, or local paths.",
+            wraplength=450, justify="left",
+        ).pack(anchor="w", pady=(5, 10))
+        selected = tk.StringVar(value=default)
+        include_nested = tk.BooleanVar(value=False)
+        preview = tk.StringVar(value="Choose a scope to preview its contents.")
+        result: dict[str, dict[str, Any] | None] = {"filters": None}
+
+        def update_preview() -> None:
+            filters = dict(options[selected.get()][1])
+            if selected.get() == "entity":
+                filters["include_nested_entities"] = include_nested.get()
+            try:
+                count, records = database.portable_manifest_scope_preview(**filters)
+            except (ValueError, sqlite3.Error) as error:
+                preview.set(f"Could not preview this scope: {error}")
+                continue_button.configure(state="disabled")
+                return
+            sample = [
+                f"• {row['game']} · {row['file_name']} · "
+                f"{row['pcsx2_identifier']}"
+                for row in records
+            ]
+            remaining = count - len(records)
+            text = f"{count:,} texture record(s) will be included."
+            if sample:
+                text += "\n\nSample:\n" + "\n".join(sample)
+                if remaining > 0:
+                    text += f"\n… and {remaining:,} more."
+            elif count == 0:
+                text += "\nThis scope is empty."
+            preview.set(text)
+            continue_button.configure(state="normal" if count else "disabled")
+
+        for key, (label, _filters) in options.items():
+            ttk.Radiobutton(
+                body, text=label, variable=selected, value=key,
+                command=update_preview,
+            ).pack(anchor="w", pady=1)
+        if "entity" in options:
+            ttk.Checkbutton(
+                body, text="Include nested locations/collections",
+                variable=include_nested, command=update_preview,
+            ).pack(anchor="w", padx=(18, 0), pady=(0, 4))
+        ttk.Label(
+            body, textvariable=preview, wraplength=450,
+            justify="left", style="Hint.TLabel",
+        ).pack(fill="both", expand=True, anchor="w", pady=(10, 8))
+
+        def accept() -> None:
+            filters = dict(options[selected.get()][1])
+            if selected.get() == "entity":
+                filters["include_nested_entities"] = include_nested.get()
+            result["filters"] = filters
+            dialog.destroy()
+
+        actions = ttk.Frame(body)
+        actions.pack(fill="x", pady=(8, 0))
+        ttk.Button(actions, text="Cancel", command=dialog.destroy).pack(side="right")
+        continue_button = ttk.Button(
+            actions, text="Continue", command=accept, state="disabled",
+        )
+        continue_button.pack(
+            side="right", padx=(0, 6),
+        )
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+        update_preview()
+        dialog.grab_set()
+        self.root.wait_window(dialog)
+        return result["filters"]
+
     def export_contribution(self) -> None:
         if not self._confirm_detail_draft():
             return
@@ -23489,10 +23668,6 @@ class TextureDatabaseApp:
             folder = self.folder_filter.get() if hasattr(self, "folder_filter") else "All folders"
             release_id = self._sqlite_release_filters.get(self.release_filter.get()) \
                 if database is not None and hasattr(self, "release_filter") else None
-            filters = self._contribution_export_filters(
-                selected_ids=selected_ids, folder=folder,
-                release_id=release_id, game_identity=identity,
-            )
             if database is None:
                 with tempfile.TemporaryDirectory(prefix="ps2tdb-export-") as temporary:
                     database_path = Path(temporary) / "catalog.ps2tdb"
@@ -23500,10 +23675,23 @@ class TextureDatabaseApp:
                         compatibility_database.import_records(
                             self.catalog.textures, self.catalog.folders
                         )
+                        filters = self._choose_contribution_export_scope(
+                            compatibility_database,
+                            selected_ids=selected_ids, folder=folder,
+                            release_id=release_id, game_identity=identity,
+                        )
+                        if filters is None:
+                            return
                         exported = compatibility_database.export_manifest(
                             filename, **filters,
                         )
             else:
+                filters = self._choose_contribution_export_scope(
+                    database, selected_ids=selected_ids, folder=folder,
+                    release_id=release_id, game_identity=identity,
+                )
+                if filters is None:
+                    return
                 exported = database.export_manifest(filename, **filters)
         except (OSError, ValueError, sqlite3.Error) as error:
             messagebox.showerror("Could not export contribution", str(error), parent=self.root)
