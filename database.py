@@ -6774,6 +6774,7 @@ class SQLiteCatalog:
             )
         ]
         explicit_order: list[tuple[int, dict[str, Any]]] = []
+        unordered_members: list[dict[str, Any]] = []
         for member in members:
             try:
                 metadata = json.loads(member.pop("association_metadata_json") or "{}")
@@ -6782,14 +6783,18 @@ class SQLiteCatalog:
             order = metadata.get("lod_order") if isinstance(metadata, dict) else None
             if isinstance(order, int) and not isinstance(order, bool) and order >= 0:
                 explicit_order.append((order, member))
-        if len(explicit_order) == len(members):
+            else:
+                unordered_members.append(member)
+        order_values = [order for order, _member in explicit_order]
+        if explicit_order and len(set(order_values)) == len(order_values):
             return [
-                member for _order, member in sorted(
-                    explicit_order, key=lambda item: (item[0], item[1]["id"]),
-                )
+                *(
+                    member for _order, member in sorted(
+                        explicit_order, key=lambda item: (item[0], item[1]["id"]),
+                    )
+                ),
+                *unordered_members,
             ]
-        for member in members:
-            member.pop("association_metadata_json", None)
         return members
 
     def save_lod_family(

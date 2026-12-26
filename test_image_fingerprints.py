@@ -675,6 +675,49 @@ class SQLiteImageFingerprintTests(unittest.TestCase):
                 merged.get_entity(family_id)["metadata"]["tags"],
                 ["stone arch", "exterior"],
             )
+            self.catalog.save_lod_family(
+                ("surface-hi", "surface-low"), "Stone arch LODs",
+                "Shared notes about the arch surface.",
+                family_id=family_id, category_ids=(family_category,),
+                tags=("stone arch", "exterior"),
+            )
+            with self.assertRaisesRegex(ValueError, "association conflict"):
+                merged.merge_from(self.catalog)
+
+    def test_lod_family_falls_back_when_saved_order_is_invalid(self):
+        high_path = self.root / "high-detail.png"
+        low_path = self.root / "low-detail.png"
+        Image.new("RGBA", (16, 16), (20, 60, 100, 255)).save(high_path)
+        Image.new("RGBA", (8, 8), (20, 60, 100, 255)).save(low_path)
+        self.add_texture("lod-high", high_path, target="lod-high")
+        self.add_texture("lod-low", low_path, target="lod-low")
+        family_id = self.catalog.save_lod_family(
+            ("lod-low", "lod-high"), "Invalid order fallback",
+        )
+
+        for texture_id in ("lod-low", "lod-high"):
+            self.catalog.associate_texture(
+                texture_id, family_id, role="LOD family member",
+                confirmation_status="confirmed", metadata={"lod_order": 0},
+            )
+
+        self.assertEqual(
+            [item["id"] for item in self.catalog.lod_family_members(family_id)],
+            ["lod-high", "lod-low"],
+        )
+
+        self.catalog.associate_texture(
+            "lod-low", family_id, role="LOD family member",
+            confirmation_status="confirmed", metadata={"lod_order": 0},
+        )
+        self.catalog.associate_texture(
+            "lod-high", family_id, role="LOD family member",
+            confirmation_status="confirmed", metadata={},
+        )
+        self.assertEqual(
+            [item["id"] for item in self.catalog.lod_family_members(family_id)],
+            ["lod-low", "lod-high"],
+        )
 
     def test_search_filters_by_game_release_role_and_paginates(self):
         paths = []

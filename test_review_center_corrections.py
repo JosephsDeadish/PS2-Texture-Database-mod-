@@ -135,7 +135,8 @@ class ReviewCenterCorrectionTests(unittest.TestCase):
         for name in (
             "_review_center_confirm_button", "_review_center_reject_button",
             "_review_center_mark_suggestion_button",
-            "_review_center_use_folder_source_button", "_review_center_open_button",
+            "_review_center_use_folder_source_button",
+            "_review_center_reject_correction_button", "_review_center_open_button",
             "_review_center_versions_button", "_review_center_document_selected_button",
             "_review_center_item_lod_button", "_review_center_assign_serial_button",
             "_review_center_relink_button", "_review_center_duplicate_button",
@@ -148,12 +149,18 @@ class ReviewCenterCorrectionTests(unittest.TestCase):
         window._review_center_selection_changed()
         window._review_center_mark_suggestion_button.configure.assert_called_with(state="normal")
         window._review_center_use_folder_source_button.configure.assert_called_with(state="normal")
+        window._review_center_reject_correction_button.configure.assert_called_with(
+            state="normal"
+        )
         self.assertIn("Selected: 2", window._review_center_detail.set.call_args.args[0])
 
         window._review_center_rows["b"] = dict(rows[1], review_source="documentation")
         window._review_center_selection_changed()
         window._review_center_mark_suggestion_button.configure.assert_called_with(state="disabled")
         window._review_center_use_folder_source_button.configure.assert_called_with(state="disabled")
+        window._review_center_reject_correction_button.configure.assert_called_with(
+            state="disabled"
+        )
         window._review_center_table.selection.return_value = ()
         window._review_center_selection_changed()
         window._review_center_open_button.configure.assert_called_with(state="disabled")

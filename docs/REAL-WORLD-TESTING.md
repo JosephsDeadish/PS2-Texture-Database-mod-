@@ -65,6 +65,35 @@ full-suite result is claimed. The broader workspace overhaul and external Mod
 Manager acceptance remain open.
 Directory favorites and recent paths were preserved.
 
+LOD-family editing now supports explicit member order with keyboard and button
+controls. Per-association order survives undo/redo, portable manifest v1
+round-trips, and same-order catalog merges. Partial order metadata preserves
+ranked members and appends unranked members by size; duplicate/malformed
+positions use the established size-based fallback. Conflicting orders from
+separate catalogs remain rejected as metadata conflicts rather than silently
+replacing one another. Image-suggestion generation is tracked as a cancellable
+SQLite worker; shutdown interrupts and waits boundedly, and user cancellation
+reports as cancellation instead of a database error.
+
+Focused Linux/Xvfb results: `python -m unittest test_image_fingerprints` —
+**32 passed**. The combined rendered run
+`xvfb-run -a python -m unittest test_reverse_image_search_gui
+test_app.SQLiteWorkingGuiIntegrationTests.test_shutdown_cancels_and_tracks_image_suggestion_generation
+test_app.TextureCatalogTests
+test_app.BackgroundScanTests.test_manual_cover_assignment_uses_selected_release_and_refreshes_artwork
+test_review_center_corrections test_semantic_folder_review`
+passed **104 tests**, including the manual-cover behavior, correction and
+semantic workflows, LOD editor, and worker shutdown. Syntax and whitespace
+checks passed. An exploratory
+`test_app` run executed 238 tests but reported eight errors; four involved an
+incorrectly placed Review Center button update in legacy export, which is now
+fixed and covered by the 39 passing catalog tests. The remaining errors came
+from Review Center test doubles that omit the current Tk `after` callback or
+semantic-root state; that broad module run was not repeated and no full-suite
+pass is claimed. Native Windows, real-catalog ordering
+acceptance, divergent-order merge resolution, and remaining Tk finalizer
+warnings remain open.
+
 Scan recognition review now offers paginated navigation to committed textures,
 saved entity/location associations (including atlas-region links), directly
 assigned texture categories, and LOD review. Links show their confirmation

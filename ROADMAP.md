@@ -56,6 +56,23 @@ separately.
   overhaul. External Mod Manager interoperability, native Windows, and
   real-catalog acceptance remain open. Local favorites and recent paths were
   not changed.
+- LOD-family members can now be manually reordered in the editor using buttons
+  or Alt+Up/Alt+Down. The order is stored on each exact texture association,
+  survives undo/redo, portable manifest round-trips, and same-order catalog
+  merges, and remains release-scoped. Legacy families retain their size-based
+  order; partial order metadata preserves ranked members and appends unranked
+  members by size, while duplicate/malformed positions fall back safely. The
+  editor describes the default highest-detail-to-lowest-detail direction.
+  Image-suggestion generation is now registered with SQLite background-task
+  shutdown, interrupted on close, and reports cancellation rather than failure
+  when SQLite stops cooperatively. Focused fingerprint/manifest and rendered
+  LOD/worker regressions pass under Linux/Xvfb. Conflicting manual orders from
+  separate catalogs remain explicit merge conflicts; field-level resolution,
+  native Windows, and populated-catalog acceptance remain open. A broader
+  `test_app` exploration found a misplaced correction-button update inside
+  legacy export; it was moved back to Review Center selection handling, and
+  the focused legacy catalog tests now pass. The earlier broad run is not a
+  full-suite pass.
 - Community merge confirmation and completion now summarize explicit
   encyclopedia field choices by field, including keep-existing, use-incoming,
   and combine counts; fields without a choice are called out as retained.

@@ -1190,14 +1190,6 @@ class TextureCatalog:
                 entry["file_name"].casefold(), entry["path"].casefold(), entry["id"],
             ),
         )
-        self._review_center_reject_correction_button.configure(
-            state=(
-                "normal" if all(
-                    self._review_center_correction_eligible(item, "reject")
-                    for item in selected_rows
-                ) else "disabled"
-            ),
-        )
         temporary = None
         try:
             with tempfile.NamedTemporaryFile(
@@ -9301,6 +9293,7 @@ class TextureDatabaseApp:
         )
         self._review_center_mark_suggestion_button.configure(state="disabled")
         self._review_center_use_folder_source_button.configure(state="disabled")
+        self._review_center_reject_correction_button.configure(state="disabled")
         self._review_center_open_button.configure(state="disabled")
         self._review_center_versions_button.configure(state="disabled")
         self._review_center_document_selected_button.configure(state="disabled")
@@ -9454,6 +9447,14 @@ class TextureDatabaseApp:
                 state=(
                     "normal" if all(
                         self._review_center_correction_eligible(item, "source")
+                        for item in selected_rows
+                    ) else "disabled"
+                ),
+            )
+            self._review_center_reject_correction_button.configure(
+                state=(
+                    "normal" if all(
+                        self._review_center_correction_eligible(item, "reject")
                         for item in selected_rows
                     ) else "disabled"
                 ),
@@ -19286,7 +19287,10 @@ class TextureDatabaseApp:
         family_panel.columnconfigure(1, weight=1)
         ttk.Label(
             family_panel,
-            text="Manual order is coarse to fine; legacy families retain size-based order.",
+            text=(
+                "Manual order runs from highest detail to lowest detail; "
+                "legacy families retain size-based order."
+            ),
             wraplength=660, justify="left",
         ).grid(row=3, column=0, columnspan=3, sticky="w", pady=(4, 0))
         ttk.Label(family_panel, text="Shared categories").grid(
