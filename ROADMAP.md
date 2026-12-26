@@ -53,6 +53,13 @@ separately.
   interoperability, the Tk lifecycle/finalizer defect, native Windows, and
   real-catalog acceptance remain open. Local favorites and recent paths were
   not changed.
+- Community merge confirmation and completion now summarize explicit
+  encyclopedia field choices by field, including keep-existing, use-incoming,
+  and combine counts; fields without a choice are called out as retained.
+  Texture workspace status now distinguishes an empty catalog from a populated
+  catalog with no current matches and points users to Clear filters without
+  changing their search. Focused Xvfb tests passed; platform and real-catalog
+  UI acceptance remain open.
 - Scan recognition review now navigates a successfully committed texture to
   its saved entity and location associations (including atlas-region links),
   direct texture categories, its texture documentation, and LOD review.
@@ -194,8 +201,10 @@ real-catalog and application-wide acceptance remain open.
 - [x] Resolve unsafe contributor attribution collisions interactively before
   backup, revalidate the complete mapping, and preserve revision/entity
   attribution through the atomic merge.
-- [ ] Improve contribution field-level merge summaries and verify portable
-  database interoperability with the separate PS2 Texture and Mod Manager.
+- [x] Summarize user-selected encyclopedia field-level merge choices in both
+  the final confirmation and completion report.
+- [ ] Verify portable database interoperability with the separate PS2 Texture
+  and Mod Manager using representative real contributions.
 - [x] Complete the identified eligible bulk Review Center operations without
   blocking Tk; continue investigating intermittent Tk lifecycle/finalizer
   failures.

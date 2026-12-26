@@ -25,6 +25,17 @@ fields are revalidated before the category-only change. The streamed undo
 capture is imported before commit; cancellation or stale evidence rolls back
 the whole operation. In-memory catalogs retain synchronous behavior.
 
+The texture workspace now distinguishes an empty catalog from a populated
+catalog with no results and directs users to Clear filters without resetting
+their selections. Community merge confirmation and completion report the
+selected encyclopedia field decisions by field, distinguishing keep-existing,
+use-incoming, and combine counts; fields without a choice retain their existing
+values. On this runner, Python Tkinter was restored from temporary Ubuntu
+packages outside the checkout and the pinned Pillow requirement was installed;
+`test_table_paging` passed **11 tests**, `test_community_workflow_gui` passed
+**12 tests**, and the portable manifest v1 fixture test passed. This is
+Linux/Xvfb evidence only, not native Windows or real Mod Manager acceptance.
+
 Filtered conflict decisions now apply in a cancellable writer transaction
 after a background snapshot of at most 25 undecided groups. The write
 revalidates each exact target signature/hash, the 32-version bound, and
@@ -273,8 +284,10 @@ organization, sharing, and Settings layout acceptance remains outstanding.
 - [x] Let users resolve unsafe contributor-ID mappings before backup; validate
   IDs against the full incoming/current catalogs and preserve attribution in
   the atomic merge.
+- [x] Include field-by-field encyclopedia resolution counts and retained-field
+  guidance in the reviewed merge confirmation and completion summary.
 - [ ] Verify portable interchange against the separate PS2 Texture and Mod
-  Manager, including field-level conflict explanations and real contributions.
+  Manager using real contributions and consumer-side acceptance tests.
 - [ ] Complete more eligible asynchronous bulk-review operations and continue
   diagnosing intermittent Tk finalizer/lifecycle failures.
 - [x] Apply selected-texture and local-directory organization searches in

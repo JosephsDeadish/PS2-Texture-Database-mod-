@@ -156,6 +156,7 @@ class TablePagingShortcutTkTests(unittest.TestCase):
     def test_empty_results_stay_on_first_page(self):
         self.window.catalog = TextureCatalog()
         self.window.refresh()
+        self.assertIn("Catalog is empty", self.window.status.get())
         for key in ("<Alt-Left>", "<Alt-Right>"):
             self.send_key(self.window.table, key)
             self.assertEqual(self.window.current_page, 1)
@@ -256,6 +257,7 @@ class ClearFiltersTkTests(unittest.TestCase):
         window = self.window
         window.catalog = TextureCatalog()
         window.refresh()
+        self.assertIn("Catalog is empty", window.status.get())
         with patch.object(window, "refresh", wraps=window.refresh) as refresh:
             window.clear_filters_button.invoke()
             window.clear_filters_button.invoke()
@@ -265,6 +267,14 @@ class ClearFiltersTkTests(unittest.TestCase):
         self.assertEqual((window.search_var.get(), window.game_filter.get(),
                           window.folder_filter.get(), window.dimension_filter.get()),
                          ("", "All games", "All folders", "All dimensions"))
+
+    def test_nonempty_catalog_with_zero_matches_suggests_clearing_filters(self):
+        window = self.window
+        window.search_var.set("no such texture")
+        self.root.update()
+        status = window.status.get()
+        self.assertIn("No matches", status)
+        self.assertIn("Clear filters", status)
 
 
 if __name__ == "__main__":

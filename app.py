@@ -21615,6 +21615,14 @@ class TextureDatabaseApp:
         ):
             self.status.set(text)
 
+    @staticmethod
+    def _empty_texture_result_hint(texture_count: int) -> str:
+        if not texture_count:
+            return (
+                " · Catalog is empty — scan a local texture folder or import metadata"
+            )
+        return " · No matches — use Clear filters or broaden the search"
+
     def refresh(self) -> None:
         selected_ids = self._current_main_selection()
         selected = selected_ids[0] if selected_ids else None
@@ -21715,7 +21723,9 @@ class TextureDatabaseApp:
         texture_status = (
             f"{len(self.catalog.textures)} textures · {len(games)} games · "
             f"{len(self.catalog.folders)} folders · {len(results)} matching"
-            + ("" if results else " · No matches — adjust the search or filters")
+            + ("" if results else self._empty_texture_result_hint(
+                len(self.catalog.textures)
+            ))
             + (" · Unsaved changes" if self.catalog.is_dirty else "")
             + (f" · {self.database_path}" if self.database_path else " · New database")
         )
@@ -21846,7 +21856,9 @@ class TextureDatabaseApp:
         texture_status = (
             f'{result["texture_count"]} textures · {len(games)} games · '
             f'{len(folders)} folders · {result_count} matching'
-            + ("" if result_count else " · No matches — adjust the search or filters")
+            + ("" if result_count else self._empty_texture_result_hint(
+                result["texture_count"]
+            ))
             + (" · Unsaved changes" if self._sqlite_dirty else "")
             + (f" · {self.database_path}" if self.database_path else " · New database")
         )
@@ -25251,6 +25263,46 @@ class TextureDatabaseApp:
             raise
         return counts, backup
 
+    @staticmethod
+    def _format_entity_field_resolution_summary(
+        entity_choices: dict[str, dict[str, Any]],
+    ) -> str:
+        labels = {
+            "entity_type_id": "Entity type",
+            "name": "Name",
+            "description": "Description",
+            "confirmation_status": "Review status",
+            "metadata_json": "Metadata",
+        }
+        action_labels = {
+            "current": "keep existing",
+            "incoming": "use incoming",
+            "combine": "combine",
+        }
+        counts: dict[str, dict[str, int]] = {}
+        for choice in entity_choices.values():
+            if choice.get("action") != "update":
+                continue
+            for field, action in choice.get("fields", {}).items():
+                if field not in labels or action not in action_labels:
+                    continue
+                counts.setdefault(field, {}).setdefault(action, 0)
+                counts[field][action] += 1
+        if not counts:
+            return "Entity field choices: none."
+        lines = ["Entity field choices (per resolved entity):"]
+        for field, label in labels.items():
+            actions = counts.get(field)
+            if not actions:
+                continue
+            choices = " · ".join(
+                f"{action_labels[action]} {actions[action]}"
+                for action in action_labels if actions.get(action)
+            )
+            lines.append(f"  {label}: {choices}")
+        lines.append("Unlisted fields keep their existing values.")
+        return "\n".join(lines)
+
     def _resolve_sqlite_contributor_conflicts(
         self,
         current: SQLiteCatalog,
@@ -26287,6 +26339,11 @@ class TextureDatabaseApp:
                     )
                     for action in ("keep", "update", "add", "skip")
                 }
+                entity_field_summary = (
+                    TextureDatabaseApp._format_entity_field_resolution_summary(
+                        entity_choices
+                    )
+                )
                 encyclopedia_counts = comparison.get("encyclopedia") or {}
                 texture_conflict_total = (
                     comparison.get("different_count", 0)
@@ -26316,6 +26373,7 @@ class TextureDatabaseApp:
                     f"{entity_action_counts['update']} update fields · "
                     f"{entity_action_counts['add']} keep both · "
                     f"{entity_action_counts['skip']} skip)\n"
+                    f"{entity_field_summary}\n"
                     "\n"
                     "Apply these choices? The source stays unchanged and a recoverable "
                     "catalog backup is created before applying the merge.",
@@ -26371,7 +26429,9 @@ class TextureDatabaseApp:
             f"Conflicting records detected: {comparison.get('different_count', 0)}\n"
             f"Contributor identities remapped: {len(contributor_mappings)}\n"
             f"Unresolved: {merge_counts['unresolved']}\n"
-            "Rejected: 0\n\n"
+            "Rejected: 0\n"
+            f"{TextureDatabaseApp._format_entity_field_resolution_summary(entity_choices)}"
+            "\n\n"
             f"Backup: {backup}",
             parent=self.root,
         )

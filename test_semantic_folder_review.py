@@ -1007,6 +1007,8 @@ class SemanticFolderReviewTests(unittest.TestCase):
             {tuple(row) for row in categories},
             {("builtin:objects", "confirmed"), ("builtin:effects", "confirmed")},
         )
+        self.scan("vehicles/helicopter/late-suggestion.png", "green")
+        refresh_button.invoke()
         tree.selection_set(tree.get_children()[0])
         completed_callbacks = []
         with patch.object(self.catalog, "filename", "fixture.sqlite"), patch.object(

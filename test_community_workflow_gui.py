@@ -273,6 +273,39 @@ class CommunityWorkflowGuiTests(unittest.TestCase):
         self.assertIn("Matching textures: 0", text)
         window.destroy()
 
+    def test_entity_field_resolution_summary_lists_each_explicit_choice(self):
+        summary = TextureDatabaseApp._format_entity_field_resolution_summary({
+            "entity-a": {
+                "action": "update",
+                "fields": {
+                    "description": "incoming",
+                    "name": "current",
+                    "metadata_json": "combine",
+                },
+            },
+            "entity-b": {
+                "action": "update",
+                "fields": {
+                    "description": "current",
+                    "metadata_json": "incoming",
+                },
+            },
+            "entity-c": {"action": "keep"},
+        })
+
+        self.assertEqual(
+            summary,
+            "Entity field choices (per resolved entity):\n"
+            "  Name: keep existing 1\n"
+            "  Description: keep existing 1 · use incoming 1\n"
+            "  Metadata: use incoming 1 · combine 1\n"
+            "Unlisted fields keep their existing values.",
+        )
+        self.assertEqual(
+            TextureDatabaseApp._format_entity_field_resolution_summary({}),
+            "Entity field choices: none.",
+        )
+
     def test_safe_remapping_keeps_existing_review_choices(self):
         preview = Mock()
         preview.winfo_exists.return_value = False
@@ -288,7 +321,15 @@ class CommunityWorkflowGuiTests(unittest.TestCase):
         catalog.connection.total_changes = 0
         catalog.connection.execute.return_value.fetchone.return_value = (1,)
         texture_choices = {"texture": {"action": "update"}}
-        entity_choices = {"entity": {"action": "keep"}}
+        entity_choices = {
+            "entity": {
+                "action": "update",
+                "fields": {
+                    "description": "incoming",
+                    "metadata_json": "combine",
+                },
+            },
+        }
         workflow = SimpleNamespace(
             root=self.root, _confirm_detail_draft=Mock(return_value=True),
             _active_sqlite_catalog=Mock(return_value=catalog),
@@ -304,11 +345,19 @@ class CommunityWorkflowGuiTests(unittest.TestCase):
         workflow.table.selection.return_value = ()
         with (
             patch("app.filedialog.askopenfilename", return_value="incoming"),
-            patch("app.messagebox.askyesno", return_value=True),
-            patch("app.messagebox.showinfo"),
+            patch("app.messagebox.askyesno", return_value=True) as confirm,
+            patch("app.messagebox.showinfo") as completed,
             patch.object(self.root, "wait_window"),
         ):
             TextureDatabaseApp._merge_sqlite_database(workflow)
+        confirm_text = "\n".join(call.args[1] for call in confirm.call_args_list)
+        self.assertIn("Description: use incoming 1", confirm_text)
+        self.assertIn("Metadata: combine 1", confirm_text)
+        self.assertIn(
+            "Entity field choices (per resolved entity):",
+            completed.call_args.args[1],
+        )
+        self.assertIn("Unlisted fields keep their existing values.", completed.call_args.args[1])
         workflow._merge_sqlite_import.assert_called_once_with(
             "incoming", texture_choices, entity_choices
         )
