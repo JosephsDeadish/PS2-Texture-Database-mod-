@@ -5443,37 +5443,53 @@ class TextureDatabaseApp:
         game_library_filters.pack(fill="x")
         game_library_actions = ttk.Frame(game_library_toolbar)
         game_library_actions.pack(fill="x", pady=(4, 0))
-        ttk.Label(game_library_filters, text="Cover size").pack(side="left")
+        cover_size_filter = ttk.Frame(game_library_filters)
+        ttk.Label(cover_size_filter, text="Cover size").pack(side="left")
         self._game_cover_size_var = tk.StringVar(value=str(self._cover_size))
         cover_size_picker = ttk.Combobox(
-            game_library_filters, textvariable=self._game_cover_size_var,
+            cover_size_filter, textvariable=self._game_cover_size_var,
             values=("112", "144", "180", "216"), state="readonly", width=5,
         )
         cover_size_picker.pack(side="left", padx=(5, 12))
         cover_size_picker.bind(
             "<<ComboboxSelected>>", self._change_game_cover_size,
         )
+        cover_size_filter.pack(side="left")
+        missing_cover_filter = ttk.Frame(game_library_filters)
         self._game_library_missing_var = tk.BooleanVar(value=False)
         self._game_library_missing_var.set(self._game_library_missing_covers)
         ttk.Checkbutton(
-            game_library_filters, text="Missing covers only",
+            missing_cover_filter, text="Missing covers only",
             variable=self._game_library_missing_var,
             command=self._toggle_game_library_missing_covers,
         ).pack(side="left")
+        missing_cover_filter.pack(side="left")
         self._game_documentation_var = tk.StringVar(
             value=self._game_documentation_filter,
         )
-        documentation_picker = ttk.Combobox(
-            game_library_filters, textvariable=self._game_documentation_var,
+        documentation_filter = ttk.Frame(game_library_filters)
+        ttk.Label(documentation_filter, text="Documentation").pack(
+            side="left", padx=(8, 4),
+        )
+        self._game_documentation_picker = ttk.Combobox(
+            documentation_filter, textvariable=self._game_documentation_var,
             values=(
                 "All games", "Needs documentation",
                 "No documentation", "Fully documented",
             ),
             state="readonly", width=20,
         )
-        documentation_picker.pack(side="left", padx=(8, 0))
-        documentation_picker.bind(
+        self._game_documentation_picker.pack(side="left")
+        self._game_documentation_picker.bind(
             "<<ComboboxSelected>>", self._change_game_documentation_filter,
+        )
+        self._attach_tooltip(
+            self._game_documentation_picker,
+            "Filter releases by documented catalog textures; this is not total game coverage.",
+        )
+        documentation_filter.pack(side="left")
+        self._bind_responsive_toolbar(
+            game_library_filters, minimum_cell_width=280,
         )
         self._game_library_open_selected_button = ttk.Button(
             game_library_actions, text="Open selected",
@@ -10289,8 +10305,29 @@ class TextureDatabaseApp:
                 row=index // columns, column=index % columns,
                 sticky="nsew", padx=6, pady=6,
             )
-            card.configure(width=card_width, height=self._cover_size + 142)
+            card.configure(
+                width=card_width,
+                height=int(round(self._cover_size * 1.45)) + 180,
+            )
             card.grid_propagate(False)
+            title_label = ttk.Label(
+                card, text=game["title"], font=("TkDefaultFont", 11, "bold"),
+                wraplength=card_width - 50, justify="left",
+                style="Card.TLabel",
+            )
+            title_label.pack(
+                anchor="w", fill="x", padx=(0, 30), pady=(0, 3),
+            )
+            release = " · ".join(value for value in (
+                game.get("disc_serial") or "", game.get("region") or "",
+                f"Rev {game['revision']}" if game.get("revision") else "",
+                f"CRC {game['executable_crc']}" if game.get("executable_crc") else "",
+            ) if value)
+            release_label = ttk.Label(
+                card, text=release or "Release details unavailable",
+                style="CardHint.TLabel", wraplength=card_width - 20,
+            )
+            release_label.pack(anchor="w", fill="x", pady=(0, 4))
             art = ttk.Label(
                 card, text=COVER_PLACEHOLDER_TEXT,
                 width=max(18, self._cover_size // 7),
@@ -10298,21 +10335,6 @@ class TextureDatabaseApp:
             )
             art.pack(anchor="center", pady=(0, 6))
             self._cover_card_labels[str(game["id"])] = art
-            title_label = ttk.Label(
-                card, text=game["title"], font=("TkDefaultFont", 11, "bold"),
-                wraplength=card_width - 20, justify="left",
-                style="Card.TLabel",
-            )
-            title_label.pack(anchor="w", fill="x", pady=(0, 3))
-            release = " · ".join(value for value in (
-                game.get("disc_serial") or "", game.get("region") or "",
-                f"Rev {game['revision']}" if game.get("revision") else "",
-            ) if value)
-            release_label = ttk.Label(
-                card, text=release or "Release details unavailable",
-                style="CardHint.TLabel", wraplength=card_width - 20,
-            )
-            release_label.pack(anchor="w", fill="x")
             documented = int(game.get("documented_count", 0) or 0)
             known = int(game["texture_count"] or 0)
             coverage_percent = 100 * documented // known if known else 0
@@ -10320,6 +10342,7 @@ class TextureDatabaseApp:
                 card,
                 text=f"Documented {documented:,} / {known:,} · {game.get('local_texture_count', 0):,} local",
                 font=("TkDefaultFont", 9), style="CardHint.TLabel",
+                wraplength=card_width - 20, justify="left",
             )
             details_label.pack(anchor="w", pady=(4, 1))
             coverage = ttk.Progressbar(

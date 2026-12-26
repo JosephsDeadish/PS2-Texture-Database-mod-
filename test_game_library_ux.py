@@ -176,9 +176,16 @@ class GameLibraryUXTests(unittest.TestCase):
                 ("All results", self.window._universal_result_type_widget),
                 ("All games", self.window._universal_game_picker),
                 ("All releases", self.window._universal_release_picker),
+                ("Documentation", self.window._game_documentation_picker),
             ):
                 with self.subTest(picker=label, sidebar_width=sidebar_width):
                     caption = picker.master.winfo_children()[0]
+                    if label == "Documentation":
+                        caption = next(
+                            child for child in picker.master.winfo_children()
+                            if isinstance(child, app.ttk.Label)
+                            and child.cget("text") == label
+                        )
                     self.assertTrue(caption.winfo_ismapped())
                     self.assertGreaterEqual(
                         caption.winfo_width(), caption.winfo_reqwidth(),
@@ -217,6 +224,65 @@ class GameLibraryUXTests(unittest.TestCase):
         self.root.update()
         self.assertTrue(self.window._browsing_game_library)
         self.assertEqual(len(self.window._game_library_rows), 2)
+
+    def test_cover_cards_lead_with_release_identity_and_fit_maximum_artwork(self):
+        title = (
+            "The Extremely Long Adventure Title with a Subtitle That Wraps "
+            "Across Multiple Lines"
+        )
+        self.window.sqlite_catalog.import_records([{
+            "id": "library-ux-long-card",
+            "game": title,
+            "game_serial": "SLUS-76543",
+            "executable_crc": "A1B2C3D4",
+            "region": "NTSC-U",
+            "revision": "1.01",
+            "path": "long-card.png",
+            "file_name": "long-card.png",
+            "description": "documented texture",
+            "tags": [],
+            "related": [],
+        }])
+        self.root.geometry("900x650+0+0")
+        self.window._cover_size = 216
+        self.window._game_library_table_mode = False
+        self.window.open_game_library()
+        self._pump_until(
+            lambda: any(
+                child.winfo_exists()
+                for child in self.window._game_library_cards.winfo_children()
+            ),
+        )
+        self.root.update()
+
+        card = next(
+            child for child in self.window._game_library_cards.winfo_children()
+            if any(
+                isinstance(widget, app.ttk.Label)
+                and widget.cget("text") == title
+                for widget in child.pack_slaves()
+            )
+        )
+        packed = card.pack_slaves()
+        title_label, release_label, art = packed[:3]
+        self.assertEqual(title_label.cget("text"), title)
+        self.assertLess(title_label.winfo_rooty(), art.winfo_rooty())
+        self.assertIn("SLUS-76543", release_label.cget("text"))
+        self.assertIn("Rev 1.01", release_label.cget("text"))
+        self.assertIn("CRC A1B2C3D4", release_label.cget("text"))
+        self.assertGreater(int(title_label.cget("wraplength")), 0)
+        self.assertGreater(int(release_label.cget("wraplength")), 0)
+
+        cover = app.tk.PhotoImage(master=self.root, width=216, height=313)
+        art.configure(image=cover, text="")
+        self.root.update()
+        self.assertGreaterEqual(card.winfo_height(), cover.height() + 180)
+        card_bottom = card.winfo_rooty() + card.winfo_height()
+        for widget in card.pack_slaves():
+            with self.subTest(widget=widget):
+                self.assertLessEqual(
+                    widget.winfo_rooty() + widget.winfo_height(), card_bottom,
+                )
 
 
 if __name__ == "__main__":
