@@ -2340,7 +2340,8 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.root.geometry(geometry + "+0+0")
         database = self.window.sqlite_catalog
         image_path = Path(self.temporary.name) / "stone-wall.png"
-        write_test_png(image_path)
+        with Image.new("RGB", (128, 128), (148, 110, 75)) as image:
+            image.save(image_path)
         database.import_records([
             self.record(
                 id="review-layout-texture", file_name="stone-wall.png",

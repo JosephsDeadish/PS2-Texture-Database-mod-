@@ -1,3 +1,4 @@
+import gc
 import hashlib
 import json
 import tempfile
@@ -21,11 +22,14 @@ class MonitoringGuiTests(unittest.TestCase):
             self.skipTest(f"Tk display is unavailable: {error}")
         self.root.withdraw()
         self.window = app.TextureDatabaseApp(self.root)
-        self.addCleanup(self.window._sqlite_working_directory.cleanup)
-        self.addCleanup(self.window.sqlite_catalog.close)
-        self.addCleanup(self.window._stop_thumbnail_workers)
-        self.addCleanup(self.window._directory_monitor.stop)
-        self.addCleanup(self.root.destroy)
+        self.addCleanup(self._cleanup_gui)
+
+    def _cleanup_gui(self):
+        self.window._cleanup_working_database()
+        self.root.destroy()
+        del self.window
+        del self.root
+        gc.collect()
 
     @staticmethod
     def png_bytes():

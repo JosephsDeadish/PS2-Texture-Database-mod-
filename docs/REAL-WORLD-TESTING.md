@@ -18,6 +18,41 @@ scope, not release readiness.
   against copies of the reported real catalogs. Linux/Xvfb evidence is not
   Windows acceptance.
 
+The first implementation slice compacts the Review Center, separates search
+and filtering controls, adds horizontal table scrolling and a scrollable
+selection inspector, and places secondary tools behind an explicit disclosure.
+Scan and scan-integration status/cancellation remain available when switching
+between Overview, Review Center, Games, Encyclopedia and Textures. Other
+background jobs do not yet share this activity strip.
+
+Rendered synthetic Review Center captures (light / dark):
+[1280×720](https://github.com/user-attachments/assets/b9d96a87-5227-49e5-9e8e-26ca5b51c100) /
+[dark](https://github.com/user-attachments/assets/d392eb31-764d-4a47-a01e-37521cb6ac08),
+[1920×1080](https://github.com/user-attachments/assets/0dc15b54-8ec2-4582-bc3e-93919b606fc4) /
+[dark](https://github.com/user-attachments/assets/e661f275-d8c9-4eb3-bb93-899d9a9aacd5),
+[900×650](https://github.com/user-attachments/assets/dfe04c61-1af7-43ef-9891-6bc4f51ed1f1) /
+[dark](https://github.com/user-attachments/assets/e88d5afc-7ce8-4762-90e3-254c31f32db5).
+The client geometries were 1280×690, 1920×1050 and 900×620 respectively to
+allow for the Xvfb window frame. Synthetic populated game, overview and
+encyclopedia journeys also passed at 1280×720 and 1920×1080. The narrow
+inspector requires scrolling; broader narrow-window layouts remain open.
+
+Linux, Python 3.12.3, Tk 8.6, Pillow 13.0.0:
+`timeout 360s env PYTHONPATH="/tmp/ps2tdb-test-deps:$PWD" xvfb-run -a
+python -m unittest -v` — **773 tests passed**, with one
+`invalid command name ... update` Tk warning and no main-thread destructor
+warnings in that run. An earlier combined 84-test GUI sequence emitted
+main-thread destructor warnings and timed out waiting for an atlas image.
+After the monitoring fixture was changed to perform the normal application
+shutdown and collect Tk objects on the main thread, that same sequence passed
+without those warnings or the timeout. An earlier monitoring stall did not
+recur, so its root cause remains unknown.
+`test_app.SQLiteWorkingGuiIntegrationTests.test_review_center_populated_layout_and_global_scan_activity`,
+`test_workspace_preferences.ResponsiveWindowGuiTests.test_destroyed_toolbar_cancels_pending_idle_reflow`
+and `test_app.BackgroundScanTests` subsequently passed **17 focused tests**.
+The lifecycle regression verifies cancellation of an owner-bound pending idle
+reflow; it does not explain the remaining unrelated Tk `update` warning.
+
 ## Reported catalog baseline
 
 The user reports that scanning Spyro: A Hero's Tail (`SLUS-20884`) found 2,134

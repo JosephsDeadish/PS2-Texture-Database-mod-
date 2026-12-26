@@ -41,6 +41,34 @@ encyclopedia, performance and real-catalog requirements remain open.
   1280×720 and 1920×1080, plus narrow windows; verify native Windows DPI and
   real-catalog workflows before release.
 
+Initial connected improvements: the Review Center has a more compact visual
+hierarchy, separately arranged search controls, horizontal table scrolling,
+a scrollable selection inspector, and collapsible secondary review tools.
+Its status and paging controls remain visible in the reviewed layouts. Accent
+buttons use higher-contrast backgrounds and readable disabled styling in both
+themes. A persistent activity strip exposes scan/recognition progress and
+cooperative cancellation while navigating between workspaces; other
+background jobs still need unified progress.
+
+Synthetic Linux/Xvfb Review Center screenshots:
+[1280×720 light](https://github.com/user-attachments/assets/b9d96a87-5227-49e5-9e8e-26ca5b51c100),
+[dark](https://github.com/user-attachments/assets/d392eb31-764d-4a47-a01e-37521cb6ac08);
+[1920×1080 light](https://github.com/user-attachments/assets/0dc15b54-8ec2-4582-bc3e-93919b606fc4),
+[dark](https://github.com/user-attachments/assets/e661f275-d8c9-4eb3-bb93-899d9a9aacd5);
+[900×650 light](https://github.com/user-attachments/assets/dfe04c61-1af7-43ef-9891-6bc4f51ed1f1),
+[dark](https://github.com/user-attachments/assets/e88d5afc-7ce8-4762-90e3-254c31f32db5).
+These screenshots do not establish native Windows or real-catalog acceptance.
+
+Toolbar reflow idle callbacks are now owned and canceled on widget destruction;
+a rendered regression covers that lifecycle. Monitoring GUI tests now perform
+normal application shutdown and collect Tk objects on the main thread. A
+previously failing 84-test combined GUI sequence subsequently passed without
+the destructor warnings or atlas image-worker timeout; the full Xvfb suite
+passed 773 tests with one `invalid command name ... update` warning. The
+previous monitoring hang did not recur, but its cause and the remaining Tk
+warning are not established. Broader workspace redesign, fingerprinting/
+other-job progress, Windows DPI and real-catalog testing remain open.
+
 ## Real-world Windows retest follow-up
 
 - Latest user-reported Sly 3 (`SCUS-97464`) testing imported 2,449 textures,
