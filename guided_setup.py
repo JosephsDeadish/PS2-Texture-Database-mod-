@@ -34,7 +34,7 @@ class GuidedSetupWizard:
         self.window = tk.Toplevel(parent)
         self.window.title("Guided PCSX2 setup")
         self.window.geometry("900x690")
-        self.window.minsize(680, 540)
+        self.window.minsize(600, 460)
         self.window.transient(parent)
         self.window.grab_set()
 
@@ -47,23 +47,47 @@ class GuidedSetupWizard:
         self.dumps_only = tk.BooleanVar(value=False)
         self.force_rescan = tk.BooleanVar(value=False)
         self.diagnostics = tk.StringVar(value="")
+        self._wrapping_labels: list[ttk.Label] = []
         self._build()
         self._refresh_profiles()
         self.window.protocol("WM_DELETE_WINDOW", self.window.destroy)
+        self.window.bind("<Escape>", self._cancel)
+        self.window.bind("<Control-Return>", self._start_scan_key)
+        self.window.bind("<Control-s>", self._save_key)
 
     @staticmethod
     def _profile_label(item: Pcsx2Installation) -> str:
         return f"{item.name} · {item.config_path}"
 
     def _build(self) -> None:
-        body = ttk.Frame(self.window, padding=14)
-        body.pack(fill="both", expand=True)
-        ttk.Label(
+        container = ttk.Frame(self.window)
+        container.pack(fill="both", expand=True)
+        self.canvas = tk.Canvas(
+            container, highlightthickness=0, borderwidth=0, takefocus=True,
+        )
+        scrollbar = ttk.Scrollbar(
+            container, orient="vertical", command=self.canvas.yview,
+        )
+        self.canvas.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        footer = ttk.Frame(container, padding=(14, 8, 14, 12))
+        footer.pack(side="bottom", fill="x")
+        self.canvas.pack(side="left", fill="both", expand=True)
+        body = ttk.Frame(self.canvas, padding=14)
+        self._body_window = self.canvas.create_window(
+            (0, 0), window=body, anchor="nw",
+        )
+        body.bind("<Configure>", self._update_scroll_region)
+        self.canvas.bind("<Configure>", self._resize_content)
+        self.canvas.bind("<Prior>", lambda _event: self._scroll_page(-1))
+        self.canvas.bind("<Next>", lambda _event: self._scroll_page(1))
+
+        self._help_label(
             body,
             text="Choose a local PCSX2 installation or enter custom directories, "
                  "then select a texture folder for your first scan. Discovery is "
                  "read-only; scans and fingerprints run only after you start them.",
-            wraplength=840, justify="left",
+            justify="left",
         ).pack(anchor="w", pady=(0, 10))
 
         profile_frame = ttk.LabelFrame(body, text="1 · PCSX2 installation profile", padding=8)
@@ -87,9 +111,10 @@ class GuidedSetupWizard:
             command=lambda: self._add_config(directory=True),
         ).pack(side="left", padx=(6, 0))
         self.profile_diagnostic = tk.StringVar()
-        ttk.Label(
-            profile_frame, textvariable=self.profile_diagnostic, wraplength=820,
-        ).pack(anchor="w", pady=(6, 0))
+        self.profile_diagnostic_label = self._help_label(
+            profile_frame, textvariable=self.profile_diagnostic,
+        )
+        self.profile_diagnostic_label.pack(anchor="w", pady=(6, 0))
 
         path_frame = ttk.LabelFrame(
             body, text="2 · Effective PCSX2 directories (editable overrides)", padding=8,
@@ -97,21 +122,21 @@ class GuidedSetupWizard:
         path_frame.pack(fill="x", pady=(0, 8))
         self._directory_row(path_frame, "Covers", self.covers, "covers")
         self._directory_row(path_frame, "Textures", self.textures, "textures")
-        ttk.Label(
+        self._help_label(
             path_frame,
             text="Use Browse for redirected Documents, portable installs, or external "
                  "drives. Unavailable directories are reported but may be saved as "
                  "manual overrides for drives that are not currently mounted.",
-            wraplength=820, justify="left",
+            justify="left",
         ).pack(anchor="w", pady=(5, 0))
 
         scan_frame = ttk.LabelFrame(body, text="3 · Guided first scan", padding=8)
         scan_frame.pack(fill="x", pady=(0, 8))
-        ttk.Label(
+        self._help_label(
             scan_frame,
             text="Select a local folder containing dumped textures. For a folder tree "
                  "with multiple games, leave Game / serial blank for auto-detection.",
-            wraplength=820, justify="left",
+            justify="left",
         ).pack(anchor="w", pady=(0, 6))
         self._directory_row(scan_frame, "Texture folder", self.scan_folder, "scan")
         game_row = ttk.Frame(scan_frame)
@@ -130,22 +155,44 @@ class GuidedSetupWizard:
         ttk.Checkbutton(options, text="Force rescan", variable=self.force_rescan).pack(
             side="left",
         )
-        ttk.Label(
+        self._help_label(
+            scan_frame,
+            text="Include replacement folders scans PCSX2 replacement textures; "
+                 "Dumps only skips replacement folders. Force rescan bypasses cached "
+                 "scan results. Leave all three off for the recommended first scan.",
+            justify="left",
+        ).pack(anchor="w", pady=(6, 0))
+        self._help_label(
             scan_frame,
             text="Recommended first scan: leave these optional filters off. Scanning "
                  "does not modify source images; fingerprinting and classification "
                  "suggestions remain separate, reviewable actions.",
-            wraplength=820, justify="left",
         ).pack(anchor="w", pady=(6, 0))
 
         diagnostic_frame = ttk.LabelFrame(body, text="Path validation", padding=8)
         diagnostic_frame.pack(fill="both", expand=True, pady=(0, 8))
-        ttk.Label(
-            diagnostic_frame, textvariable=self.diagnostics, wraplength=820,
-            justify="left",
-        ).pack(anchor="w", fill="x")
-        buttons = ttk.Frame(body)
-        buttons.pack(fill="x")
+        diagnostic_row = ttk.Frame(diagnostic_frame)
+        diagnostic_row.pack(fill="both", expand=True)
+        text_style = ttk.Style(self.window)
+        self.diagnostics_text = tk.Text(
+            diagnostic_row, height=5, wrap="word", relief="flat",
+            borderwidth=0, padx=3, pady=3, takefocus=True,
+            background=text_style.lookup("TFrame", "background") or "#f0f0f0",
+            foreground=text_style.lookup("TLabel", "foreground") or "#000000",
+            selectbackground=text_style.lookup("TEntry", "selectbackground") or "#4a6984",
+            selectforeground=text_style.lookup("TEntry", "selectforeground") or "#ffffff",
+            insertbackground=text_style.lookup("TLabel", "foreground") or "#000000",
+        )
+        self.diagnostics_text.configure(state="disabled")
+        self.diagnostics_text.pack(side="left", fill="both", expand=True)
+        self.diagnostics_scrollbar = ttk.Scrollbar(
+            diagnostic_row, orient="vertical", command=self.diagnostics_text.yview,
+        )
+        self.diagnostics_scrollbar.pack(side="right", fill="y")
+        self.diagnostics_text.configure(yscrollcommand=self.diagnostics_scrollbar.set)
+        self.diagnostics_text.bind("<Control-c>", self._copy_diagnostics)
+
+        buttons = footer
         ttk.Button(buttons, text="Validate paths", command=self._validate).pack(side="left")
         ttk.Button(buttons, text="Cancel", command=self.window.destroy).pack(side="right")
         ttk.Button(buttons, text="Save setup", command=self._save).pack(
@@ -155,6 +202,46 @@ class GuidedSetupWizard:
             buttons, text="Save and start first scan",
             command=self._start_scan,
         ).pack(side="right", padx=(0, 6))
+
+    def _help_label(self, parent: ttk.Widget, **options: Any) -> ttk.Label:
+        label = ttk.Label(parent, wraplength=820, **options)
+        self._wrapping_labels.append(label)
+        return label
+
+    def _update_scroll_region(self, _event: Any = None) -> None:
+        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+
+    def _resize_content(self, event: Any) -> None:
+        width = max(1, event.width)
+        self.canvas.itemconfigure(self._body_window, width=width)
+        wraplength = max(180, width - 42)
+        for label in self._wrapping_labels:
+            label.configure(wraplength=wraplength)
+
+    def _scroll_page(self, direction: int) -> str:
+        self.canvas.yview_scroll(direction, "pages")
+        return "break"
+
+    def _copy_diagnostics(self, _event: Any = None) -> str:
+        try:
+            selected = self.diagnostics_text.get("sel.first", "sel.last")
+        except tk.TclError:
+            selected = self.diagnostics_text.get("1.0", "end-1c")
+        self.window.clipboard_clear()
+        self.window.clipboard_append(selected)
+        return "break"
+
+    def _cancel(self, _event: Any = None) -> str:
+        self.window.destroy()
+        return "break"
+
+    def _save_key(self, _event: Any = None) -> str:
+        self._save()
+        return "break"
+
+    def _start_scan_key(self, _event: Any = None) -> str:
+        self._start_scan()
+        return "break"
 
     def _directory_row(
         self, parent: ttk.Frame, label: str, variable: tk.StringVar, kind: str,
@@ -335,17 +422,30 @@ class GuidedSetupWizard:
                 messages.append(f"{name}: not configured.")
                 continue
             text, valid = self._check_directory(value, name, required=False)
-            messages.append(text)
+            safe_value = value.strip().replace("\x00", "�").replace("\n", "\\n").replace(
+                "\r", "\\r",
+            )
+            detail = f"{text}\n  Path: {safe_value}"
+            messages.append(detail)
             if not valid:
-                errors.append(text)
+                errors.append(detail)
         if require_scan:
             text, valid = self._check_directory(
                 self.scan_folder.get(), "First-scan folder", required=True,
             )
+            scan_is_empty = text == (
+                "First-scan folder: directory is empty; scan can continue."
+            )
+            scan_value = self.scan_folder.get().strip()
+            if scan_value:
+                safe_value = scan_value.replace("\x00", "�").replace("\n", "\\n").replace(
+                    "\r", "\\r",
+                )
+                text = f"{text}\n  Path: {safe_value}"
             messages.append(text)
             if not valid:
                 errors.append(text)
-            elif "empty" in text:
+            elif scan_is_empty:
                 messages.append(
                     "No entries were found; confirm this is the intended folder."
                 )
@@ -361,10 +461,16 @@ class GuidedSetupWizard:
 
     def _validate(self, *, require_scan: bool = False) -> bool:
         messages, errors = self._diagnose(require_scan=require_scan)
-        self.diagnostics.set("\n".join(
+        text = "\n".join(
             [("Error: " if message in errors else "• ") + message
              for message in messages]
-        ))
+        )
+        self.diagnostics.set(text)
+        self.diagnostics_text.configure(state="normal")
+        self.diagnostics_text.delete("1.0", "end")
+        self.diagnostics_text.insert("1.0", text)
+        self.diagnostics_text.configure(state="disabled")
+        self.diagnostics_text.yview_moveto(0)
         return not errors
 
     def _save(self) -> None:

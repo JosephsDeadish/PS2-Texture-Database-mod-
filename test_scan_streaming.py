@@ -518,6 +518,10 @@ class ScanGuiIntegrationTests(unittest.TestCase):
                 if isinstance(child, app.ttk.Label)
                 and "Select a staged row" in child.cget("text")
             )
+            deadline = time.monotonic() + 2
+            while not table.get_children() and time.monotonic() < deadline:
+                window_root.update()
+                time.sleep(0.01)
             self.assertEqual(len(table.get_children()), 1)
             self.assertIsNone(dialog.grab_current())
             self.assertIn("organized", table.item(table.get_children()[0], "values")[4])

@@ -1768,47 +1768,58 @@ class ConflictReviewWindow:
         self._request_page(reset=True)
 
     def _build(self) -> None:
+        self.window.columnconfigure(0, weight=1)
+        self.window.rowconfigure(1, weight=2)
+        self.window.rowconfigure(2, weight=1)
         filters = ttk.Frame(self.window, padding=8)
-        filters.pack(fill="x")
-        ttk.Label(filters, text="Filter").pack(side="left")
-        search = ttk.Entry(filters, textvariable=self.search, width=28)
-        search.pack(side="left", padx=5)
+        filters.grid(row=0, column=0, sticky="ew")
+        filter_text = ttk.Frame(filters)
+        filter_text.pack(fill="x")
+        filter_choices = ttk.Frame(filters)
+        filter_choices.pack(fill="x", pady=(4, 0))
+        filter_sort = ttk.Frame(filters)
+        filter_sort.pack(fill="x", pady=(4, 0))
+        ttk.Label(filter_text, text="Filter").pack(side="left")
+        search = ttk.Entry(filter_text, textvariable=self.search, width=28)
+        search.pack(side="left", padx=5, fill="x", expand=True)
         search.bind("<Return>", lambda _event: self._request_page(reset=True))
-        ttk.Label(filters, text="Release ID").pack(side="left", padx=(8, 2))
-        release_entry = ttk.Entry(filters, textvariable=self.release, width=14)
+        ttk.Label(filter_text, text="Release ID").pack(side="left", padx=(8, 2))
+        release_entry = ttk.Entry(filter_text, textvariable=self.release, width=14)
         release_entry.pack(side="left")
         release_entry.bind("<Return>", lambda _event: self._request_page(reset=True))
-        ttk.Label(filters, text="Evidence").pack(side="left", padx=(8, 2))
+        ttk.Label(filter_choices, text="Evidence").pack(side="left")
         evidence_picker = ttk.Combobox(
-            filters, textvariable=self.evidence, state="readonly", width=20,
+            filter_choices, textvariable=self.evidence, state="readonly", width=20,
             values=("All evidence", *EVIDENCE_VALUES),
         )
         evidence_picker.pack(side="left")
         evidence_picker.bind("<<ComboboxSelected>>", lambda _event: self._request_page(reset=True))
-        ttk.Label(filters, text="Review").pack(side="left", padx=(8, 2))
+        ttk.Label(filter_choices, text="Review").pack(side="left", padx=(8, 2))
         review_picker = ttk.Combobox(
-            filters, textvariable=self.review_state, state="readonly", width=15,
+            filter_choices, textvariable=self.review_state, state="readonly", width=15,
             values=("Needs review", "Reviewed", "All"),
         )
         review_picker.pack(side="left")
         review_picker.bind("<<ComboboxSelected>>", lambda _event: self._request_page(reset=True))
-        ttk.Label(filters, text="Sort").pack(side="left", padx=(8, 2))
+        ttk.Label(filter_sort, text="Sort").pack(side="left")
         sort_picker = ttk.Combobox(
-            filters, textvariable=self.sort, state="readonly", width=10,
+            filter_sort, textvariable=self.sort, state="readonly", width=10,
             values=("game", "target", "versions", "evidence"),
         )
         sort_picker.pack(side="left")
         sort_picker.bind("<<ComboboxSelected>>", lambda _event: self._request_page(reset=True))
         ttk.Checkbutton(
-            filters, text="Descending", variable=self.descending,
+            filter_sort, text="Descending", variable=self.descending,
             command=lambda: self._request_page(reset=True),
         ).pack(side="left", padx=4)
-        ttk.Button(filters, text="Refresh", command=lambda: self._request_page(reset=True)).pack(
-            side="right",
+        ttk.Button(filter_sort, text="Refresh", command=lambda: self._request_page(reset=True)).pack(
+            side="left", padx=4,
         )
 
         table_frame = ttk.Frame(self.window, padding=(8, 0))
-        table_frame.pack(fill="both", expand=True)
+        table_frame.grid(row=1, column=0, sticky="nsew")
+        table_frame.columnconfigure(0, weight=1)
+        table_frame.rowconfigure(0, weight=1)
         columns = ("game", "release", "target", "versions", "evidence", "decision")
         self.table = ttk.Treeview(
             table_frame, columns=columns, show="headings", selectmode="extended", height=12,
@@ -1822,13 +1833,18 @@ class ConflictReviewWindow:
             self.table.heading(key, text=title)
             self.table.column(key, width=width, minwidth=55, stretch=key in ("game", "target"))
         yscroll = ttk.Scrollbar(table_frame, orient="vertical", command=self.table.yview)
-        self.table.configure(yscrollcommand=yscroll.set)
-        self.table.pack(side="left", fill="both", expand=True)
-        yscroll.pack(side="right", fill="y")
+        xscroll = ttk.Scrollbar(table_frame, orient="horizontal", command=self.table.xview)
+        self.table.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
+        self.table.grid(row=0, column=0, sticky="nsew")
+        yscroll.grid(row=0, column=1, sticky="ns")
+        xscroll.grid(row=1, column=0, sticky="ew")
         self.table.bind("<<TreeviewSelect>>", self._selected_group)
+        self.table.bind("<Control-c>", self._copy_selected_rows)
 
         details_frame = ttk.LabelFrame(self.window, text="Local file versions", padding=6)
-        details_frame.pack(fill="both", expand=True, padx=8, pady=6)
+        details_frame.grid(row=2, column=0, sticky="nsew", padx=8, pady=6)
+        details_frame.columnconfigure(0, weight=1)
+        details_frame.rowconfigure(0, weight=1)
         detail_columns = ("role", "availability", "dimensions", "sha", "file")
         self.version_table = ttk.Treeview(
             details_frame, columns=detail_columns, show="headings",
@@ -1845,64 +1861,93 @@ class ConflictReviewWindow:
         detail_scroll = ttk.Scrollbar(
             details_frame, orient="vertical", command=self.version_table.yview,
         )
-        self.version_table.configure(yscrollcommand=detail_scroll.set)
-        self.version_table.pack(side="left", fill="both", expand=True)
-        detail_scroll.pack(side="right", fill="y")
+        detail_xscroll = ttk.Scrollbar(
+            details_frame, orient="horizontal", command=self.version_table.xview,
+        )
+        self.version_table.configure(
+            yscrollcommand=detail_scroll.set, xscrollcommand=detail_xscroll.set,
+        )
+        self.version_table.grid(row=0, column=0, sticky="nsew")
+        detail_scroll.grid(row=0, column=1, sticky="ns")
+        detail_xscroll.grid(row=1, column=0, sticky="ew")
         self.version_table.bind("<<TreeviewSelect>>", self._version_selected)
         self.version_table.bind("<Double-1>", lambda _event: self.compare_selected())
+        self.version_table.bind("<Control-c>", self._copy_selected_rows)
 
         controls = ttk.Frame(self.window, padding=8)
-        controls.pack(fill="x")
+        controls.grid(row=3, column=0, sticky="ew")
+        version_controls = ttk.Frame(controls)
+        version_controls.pack(fill="x")
+        decision_controls = ttk.Frame(controls)
+        decision_controls.pack(fill="x", pady=(4, 0))
         self.more_versions = ttk.Button(
-            controls, text="More versions", command=self._load_more_versions, state="disabled",
+            version_controls, text="More versions", command=self._load_more_versions, state="disabled",
         )
         self.more_versions.pack(side="left")
-        ttk.Button(controls, text="Compare selected", command=self.compare_selected).pack(
+        ttk.Button(version_controls, text="Compare selected", command=self.compare_selected).pack(
             side="left", padx=5,
         )
-        ttk.Label(controls, text="Record decision").pack(side="left", padx=(18, 4))
+        ttk.Label(decision_controls, text="Record decision").pack(side="left", padx=(0, 4))
         decision_picker = ttk.Combobox(
-            controls, textvariable=self.decision, state="readonly", width=20,
+            decision_controls, textvariable=self.decision, state="readonly", width=20,
             values=tuple(DECISION_LABELS[item] for item in DECISIONS),
         )
         decision_picker.pack(side="left")
         decision_picker.bind("<<ComboboxSelected>>", self._explain_decision)
         self.save_button = ttk.Button(
-            controls, text="Save decision", command=self._save_selected_decision,
+            decision_controls, text="Save decision", command=self._save_selected_decision,
             state="disabled",
         )
         self.save_button.pack(side="left", padx=5)
         self.filtered_button = ttk.Button(
-            controls, text="Apply to filtered queue…",
+            decision_controls, text="Apply to filtered queue…",
             command=self._request_filtered_decision, state="disabled",
         )
         self.filtered_button.pack(side="left", padx=5)
         ttk.Button(
-            controls, text="Reusable preferences", command=self._open_preferences,
+            version_controls, text="Reusable preferences", command=self._open_preferences,
         ).pack(side="left", padx=5)
-        ttk.Button(controls, text="Previous", command=self.previous_page).pack(
+        ttk.Button(version_controls, text="Previous", command=self.previous_page).pack(
             side="right", padx=3,
         )
-        ttk.Button(controls, text="Next", command=self.next_page).pack(side="right", padx=3)
-        ttk.Label(controls, textvariable=self.page_status).pack(side="right", padx=8)
-        ttk.Label(self.window, textvariable=self.status, anchor="w", padding=(8, 2)).pack(
-            fill="x",
+        ttk.Button(version_controls, text="Next", command=self.next_page).pack(side="right", padx=3)
+        ttk.Label(version_controls, textvariable=self.page_status).pack(side="right", padx=8)
+        status_label = ttk.Label(
+            self.window, textvariable=self.status, anchor="w", padding=(8, 2),
         )
-        ttk.Label(
+        status_label.grid(row=4, column=0, sticky="ew")
+        selection_label = ttk.Label(
             self.window, textvariable=self.selection_explanation,
-            anchor="w", wraplength=1080, padding=(8, 2),
-        ).pack(fill="x")
-        ttk.Label(
+            anchor="w", padding=(8, 2),
+        )
+        selection_label.grid(row=5, column=0, sticky="ew")
+        decision_label = ttk.Label(
             self.window, textvariable=self.decision_explanation,
-            anchor="w", wraplength=1080, padding=(8, 2),
-        ).pack(fill="x")
-        ttk.Label(
+            anchor="w", padding=(8, 2),
+        )
+        decision_label.grid(row=6, column=0, sticky="ew")
+        help_label = ttk.Label(
             self.window,
             text="Evidence is a review aid, not proof. Decisions are local and non-destructive; "
                  "unknown file hashes cannot be approved. Review preferences do not deploy "
-                 "replacements or modify files.",
-            anchor="w", wraplength=1080, padding=(8, 2),
-        ).pack(fill="x")
+                 "replacements or modify files. Ctrl+C copies selected table rows.",
+            anchor="w", padding=(8, 2),
+        )
+        help_label.grid(row=7, column=0, sticky="ew")
+        for label in (status_label, selection_label, decision_label, help_label):
+            label.bind(
+                "<Configure>",
+                lambda event: event.widget.configure(wraplength=max(1, event.width - 16)),
+            )
+
+    def _copy_selected_rows(self, event: Any) -> str:
+        tree = event.widget
+        selected = set(tree.selection())
+        rows = [tree.item(item, "values") for item in tree.get_children() if item in selected]
+        if rows:
+            self.window.clipboard_clear()
+            self.window.clipboard_append("\n".join("\t".join(map(str, row)) for row in rows))
+        return "break"
 
     def _start_worker(self, operation: str, arguments: dict[str, Any]) -> None:
         if self._closed:

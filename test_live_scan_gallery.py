@@ -1,0 +1,347 @@
+import time
+import threading
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+import app
+from PIL import Image
+from scan_staging import ScanStagingStore
+
+
+@unittest.skipIf(app.tk is None, "Tkinter is unavailable")
+class LiveScanGalleryTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            self.root = app.tk.Tk()
+        except app.tk.TclError as error:
+            self.skipTest(f"Tk display is unavailable: {error}")
+        self.window = app.TextureDatabaseApp(self.root)
+        self.temp = TemporaryDirectory(dir=".")
+        self.filename = str(Path(self.temp.name) / "staging.sqlite")
+        self.image = Path(self.temp.name) / "texture.png"
+        Image.new("RGB", (4, 4), "blue").save(self.image)
+        writer = ScanStagingStore(self.filename, create=True)
+        writer.append_batch([
+            {
+                "id": str(index), "game": "First" if index < 60 else "Second",
+                "game_serial": "SLUS-11111" if index < 60 else "SLUS-22222",
+                "pcsx2_identifier": str(index), "pcsx2_identifier_explicit": True,
+                "file_name": f"texture-{index:03}.png", "path": str(self.image),
+                "source_kind": "dump", "width": 4, "height": 4,
+            }
+            for index in range(65)
+        ])
+        writer.close()
+        self.window._scan_staging_filename = self.filename
+        self.window._scan_active = True
+        self.window._scan_phase = "scanning"
+        self.window.open_scan_discoveries()
+        self.dialog = self.window._scan_staging_window
+        self.wait_for(lambda: bool(self.dialog._scan_discovery_state["gallery_cards"]))
+
+    def tearDown(self):
+        self.window._cleanup_scan_staging()
+        self.window._stop_thumbnail_workers()
+        self.window.sqlite_catalog.close()
+        self.window._sqlite_working_directory.cleanup()
+        self.root.destroy()
+        deadline = time.monotonic() + 3
+        while Path(self.filename).exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.temp.cleanup()
+
+    def wait_for(self, predicate):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            self.root.update()
+            if predicate():
+                return
+            time.sleep(0.01)
+        self.fail("Timed out waiting for GUI state")
+
+    def widgets(self):
+        def walk(widget):
+            for child in widget.winfo_children():
+                yield child
+                yield from walk(child)
+        return list(walk(self.dialog))
+
+    def button(self, text):
+        return next(widget for widget in self.widgets()
+                    if isinstance(widget, app.ttk.Button)
+                    and text in widget.cget("text"))
+
+    def test_virtualized_gallery_size_selection_and_table(self):
+        state = self.dialog._scan_discovery_state
+        gallery = self.dialog._scan_gallery_canvas
+        self.assertEqual(len(state["rows"]), 50)
+        self.assertLess(len(state["gallery_cards"]), 50)
+        first_ids = set(state["gallery_cards"])
+        first = next(iter(state["gallery_cards"].values()))["button"]
+        first.invoke()
+        selected = state["selected"]
+        self.assertTrue(selected)
+        gallery.focus_force()
+        gallery.event_generate("<Right>")
+        self.root.update()
+        self.assertNotEqual(state["selected"], selected)
+        selected = state["selected"]
+        self.wait_for(lambda: any(card["image"] is not None
+                                  for card in state["gallery_cards"].values()))
+        gallery.yview_moveto(1)
+        self.wait_for(lambda: set(state["gallery_cards"]) != first_ids)
+        self.assertLess(len(state["gallery_cards"]), 50)
+        self.assertEqual(state["selected"], selected)
+
+        size = next(widget for widget in self.widgets()
+                    if isinstance(widget, app.ttk.Combobox)
+                    and "320" in widget.cget("values"))
+        size.set("320")
+        size.event_generate("<<ComboboxSelected>>")
+        self.wait_for(lambda: bool(state["gallery_cards"]))
+        self.assertEqual(state["selected"], selected)
+        table_radio = next(widget for widget in self.widgets()
+                           if isinstance(widget, app.ttk.Radiobutton)
+                           and widget.cget("text") == "Table")
+        table_radio.invoke()
+        self.root.update()
+        table = next(widget for widget in self.widgets()
+                     if isinstance(widget, app.ttk.Treeview))
+        self.assertEqual(table.selection(), (selected,))
+        self.assertEqual(len(state["gallery_cards"]), 0)
+        self.assertEqual(len(table.get_children()), 50)
+
+    def test_release_filter_refresh_timers_and_cover_cleanup(self):
+        state = self.dialog._scan_discovery_state
+        self.button("Second").invoke()
+        self.wait_for(lambda: state["total"] == 5)
+        self.assertEqual(len(state["rows"]), 5)
+        self.assertEqual(state["total"], 5)
+        self.wait_for(lambda: len(state["gallery_cards"]) > 1)
+        selected = next(iter(state["gallery_cards"].values()))["button"]
+        selected.invoke()
+        first_key = next(iter(self.window._scan_staging_cover_keys))
+        next(card["button"] for key, card in state["gallery_cards"].items()
+             if key != state["selected"]).invoke()
+        self.button("Refresh").invoke()
+        self.button("Refresh").invoke()
+        self.wait_for(lambda: state.get("pending_query") is None)
+        self.assertEqual(state["total"], 5)
+        self.assertEqual(len(self.window._scan_staging_cover_keys), 1)
+        self.assertNotIn(first_key, self.window._cover_card_labels)
+        timers = self.dialog.tk.call("after", "info")
+        self.assertIn(self.window._scan_staging_refresh_after, timers)
+        for _ in range(20):
+            self.button("Refresh").invoke()
+        self.assertLessEqual(len(self.dialog._owned_after_ids), 5)
+        self.button("All staged releases").invoke()
+        self.wait_for(lambda: state["total"] == 65)
+        self.assertEqual(state["total"], 65)
+        self.assertEqual(state["page"], 0)
+        self.window._close_scan_discoveries_dialog()
+        self.assertFalse(self.window._scan_staging_cover_keys)
+        self.assertFalse(self.window._scan_staging_gallery_targets)
+        self.assertIsNone(self.window._scan_staging_refresh_after)
+
+    def test_evidence_worker_cancels_stale_page(self):
+        self.window._close_scan_discoveries_dialog()
+        self.window._scan_cache_filename = "catalog-for-mocked-evidence.sqlite"
+        started = threading.Event()
+        release = threading.Event()
+        calls = []
+
+        def evidence(_filename, cards, *, cancel_event, **_kwargs):
+            calls.append((threading.current_thread().name, cancel_event, len(cards)))
+            if len(calls) == 1:
+                started.set()
+                release.wait(3)
+            return [{"sequence": card["sequence"], "status": "new_target",
+                     "reason": "exact", "textures": [], "local_versions": [],
+                     "competing_replacements": []} for card in cards]
+
+        self.addCleanup(release.set)
+        with patch.object(app, "inspect_catalog_evidence", side_effect=evidence):
+            self.window.open_scan_discoveries()
+            self.dialog = self.window._scan_staging_window
+            self.wait_for(started.is_set)
+            self.button("Second").invoke()
+            self.wait_for(lambda: self.dialog._scan_discovery_state["total"] == 5)
+            self.assertTrue(calls[0][1].is_set())
+            release.set()
+            state = self.dialog._scan_discovery_state
+            self.wait_for(lambda: len(state.get("evidence", {})) == 5)
+            self.assertEqual([call[2] for call in calls], [50, 5])
+            self.assertTrue(all(call[0] == "scan-catalog-evidence" for call in calls))
+            self.assertEqual(set(state["evidence"]), set(state["rows"]))
+
+    def test_slow_page_query_does_not_block_or_replace_new_filter(self):
+        self.window._close_scan_discoveries_dialog()
+        original = ScanStagingStore.read_page
+        started = threading.Event()
+        release = threading.Event()
+        calls = []
+
+        def blocked(*args, **kwargs):
+            calls.append(threading.current_thread().name)
+            if len(calls) == 1:
+                started.set()
+                release.wait(3)
+            return original(*args, **kwargs)
+
+        self.addCleanup(release.set)
+        with patch.object(ScanStagingStore, "read_page", side_effect=blocked):
+            self.window.open_scan_discoveries()
+            self.dialog = self.window._scan_staging_window
+            self.wait_for(started.is_set)
+            search = next(widget for widget in self.widgets()
+                          if isinstance(widget, app.ttk.Entry))
+            search.insert(0, "texture-064")
+            state = self.dialog._scan_discovery_state
+            self.wait_for(lambda: state.get("pending_query", (None, ("",)))[1][0] == "texture-064")
+            release.set()
+            self.wait_for(lambda: state["total"] == 1)
+            self.assertEqual(len(state["rows"]), 1)
+            self.assertEqual(next(iter(state["rows"].values()))["record"]["file_name"],
+                             "texture-064.png")
+            self.assertTrue(all(name == "scan-discovery-query" for name in calls))
+
+    def test_selected_lod_is_cancellable_and_only_shows_review_candidates(self):
+        self.window._close_scan_discoveries_dialog()
+        self.window._scan_cache_filename = "catalog-for-mocked-lod.sqlite"
+        started = threading.Event()
+        release = threading.Event()
+        calls = []
+
+        def evidence(_filename, cards, *, include_lod=False, cancel_event, **_kwargs):
+            if not include_lod:
+                return [{"sequence": card["sequence"], "status": "known_target",
+                         "reason": "exact", "textures": [], "local_versions": [],
+                         "competing_replacements": []} for card in cards]
+            sequence = cards[0]["sequence"]
+            calls.append((sequence, cancel_event, threading.current_thread().name))
+            if len(calls) == 1:
+                started.set()
+                release.wait(3)
+            status = "insufficient_indexed_fingerprints" if len(calls) == 2 else "candidates"
+            return [{
+                "sequence": sequence, "lod_status": status,
+                "lod_candidates": [{
+                    "file_name": f"candidate-{sequence}.png",
+                    "pcsx2_identifier": "candidate", "width": 64, "height": 64,
+                    "confidence": "possible", "review_status": "candidate",
+                }] if status == "candidates" else [],
+            }]
+
+        def label_contains(text):
+            return any(
+                text in str(self.root.getvar(widget.cget("textvariable")))
+                for widget in self.widgets()
+                if isinstance(widget, app.ttk.Label) and widget.cget("textvariable")
+            )
+
+        self.addCleanup(release.set)
+        with patch.object(app, "inspect_catalog_evidence", side_effect=evidence):
+            self.window.open_scan_discoveries()
+            self.dialog = self.window._scan_staging_window
+            state = self.dialog._scan_discovery_state
+            self.wait_for(lambda: len(state["gallery_cards"]) >= 3
+                          and len(state.get("evidence", {})) == 50)
+            first, second, third = list(state["gallery_cards"].values())[:3]
+            first["button"].invoke()
+            self.wait_for(started.is_set)
+            second["button"].invoke()
+            self.assertTrue(calls[0][1].is_set())
+            release.set()
+            self.wait_for(lambda: label_contains("indexed fingerprints or dimensions are missing"))
+            third["button"].invoke()
+            self.wait_for(lambda: label_contains("Possible LOD candidates"))
+            rendered = "\n".join(widget.get("1.0", "end") for widget in self.widgets()
+                                 if isinstance(widget, app.tk.Text))
+            self.assertIn(f"candidate-{calls[-1][0]}.png", rendered)
+            self.assertNotIn(f"candidate-{calls[0][0]}.png", rendered)
+            self.assertIn("candidate; review only", rendered)
+            self.assertTrue(all(name == "scan-catalog-lod" for _, _, name in calls))
+
+    def test_cleanup_waits_for_staging_reader_without_blocking_tk(self):
+        self.window._close_scan_discoveries_dialog()
+        original = ScanStagingStore.read_page
+        started = threading.Event()
+        release = threading.Event()
+
+        def blocked(*args, **kwargs):
+            started.set()
+            release.wait(3)
+            return original(*args, **kwargs)
+
+        self.addCleanup(release.set)
+        with patch.object(ScanStagingStore, "read_page", side_effect=blocked):
+            self.window.open_scan_discoveries()
+            self.dialog = self.window._scan_staging_window
+            self.wait_for(started.is_set)
+            self.window._cleanup_scan_staging()
+            self.assertTrue(Path(self.filename).exists())
+            cleanup_workers = [worker for worker in threading.enumerate()
+                               if worker.name == "scan-staging-cleanup"]
+            self.assertTrue(cleanup_workers)
+            self.assertTrue(all(worker.daemon for worker in cleanup_workers))
+            tick = []
+            self.root.after(1, lambda: tick.append(True))
+            self.wait_for(lambda: bool(tick))
+            release.set()
+            self.wait_for(lambda: not Path(self.filename).exists())
+
+    def test_review_navigation_requires_committed_target(self):
+        self.window.sqlite_catalog.import_records([{
+            "id": "committed", "game": "Example", "game_serial": "SLUS-12345",
+            "file_name": "target.png", "pcsx2_identifier": "target",
+            "pcsx2_identifier_explicit": True,
+        }])
+        target = self.window.sqlite_catalog.get_texture("committed")
+        filename = str(Path(self.temp.name) / "review.sqlite")
+        connection = app.sqlite3.connect(filename)
+        connection.execute(
+            "CREATE TABLE review_items(record_number INTEGER, action TEXT, reason TEXT, "
+            "texture_id TEXT, file_name TEXT, game_serial TEXT, pcsx2_identifier TEXT, "
+            "search_text TEXT, record_json TEXT, evidence_json TEXT)"
+        )
+        for number, action, texture_id in ((1, "recognized", "committed"),
+                                           (2, "ambiguous", "committed")):
+            connection.execute(
+                "INSERT INTO review_items VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (number, action, "", texture_id, "target.png", "", "", "", "{}", "[]"),
+            )
+        connection.commit()
+        connection.close()
+        self.window._show_scan_review_dialog(filename)
+        review = next(child for child in self.root.winfo_children()
+                      if isinstance(child, app.tk.Toplevel)
+                      and child.title() == "Scan recognition review")
+        def walk(widget):
+            for child in widget.winfo_children():
+                yield child
+                yield from walk(child)
+        widgets = list(walk(review))
+        table = next(widget for widget in widgets if isinstance(widget, app.ttk.Treeview))
+        buttons = {widget.cget("text"): widget for widget in widgets
+                   if isinstance(widget, app.ttk.Button)}
+        with patch.object(self.window, "open_texture_by_id") as texture, \
+             patch.object(self.window, "open_game_overview") as game, \
+             patch.object(self.window, "open_game_encyclopedia") as encyclopedia:
+            buttons["Open committed texture"].invoke()
+            buttons["Open game overview"].invoke()
+            buttons["Open game encyclopedia"].invoke()
+            texture.assert_called_once_with("committed")
+            game.assert_called_once_with(target["game_id"])
+            encyclopedia.assert_called_once_with(target["game_id"])
+            table.selection_set("2")
+            self.root.update()
+            self.assertEqual(str(buttons["Open committed texture"].cget("state")), "disabled")
+            buttons["Open committed texture"].invoke()
+            texture.assert_called_once()
+        review.tk.call(review.protocol("WM_DELETE_WINDOW"))
+
+
+if __name__ == "__main__":
+    unittest.main()

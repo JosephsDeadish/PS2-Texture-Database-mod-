@@ -1,0 +1,244 @@
+import hashlib
+import sqlite3
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from database import SQLiteCatalog
+from scan_evidence import (
+    ScanCatalogEvidence, ScanEvidenceCancelled, inspect_catalog_evidence,
+)
+
+
+class ScanCatalogEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(dir=Path.cwd())
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.catalog_path = self.root / "catalog.sqlite"
+        self.catalog = SQLiteCatalog(self.catalog_path)
+        self.addCleanup(self.catalog.close)
+        self._add_texture("target-a", "slot-a", "target-a.png")
+
+    @staticmethod
+    def _record(identifier="slot-a", filename="target-a.png", **overrides):
+        record = {
+            "game": "Example Game",
+            "game_serial": "SLUS 12345",
+            "executable_crc": "AB12CD34",
+            "region": "NTSC-U",
+            "revision": "1.01",
+            "pcsx2_identifier": identifier,
+            "pcsx2_identifier_explicit": True,
+            "file_name": filename,
+            "source_kind": "replacement",
+        }
+        record.update(overrides)
+        return record
+
+    def _add_texture(self, texture_id, identifier, filename, **overrides):
+        image = self.root / f"{texture_id}.png"
+        content = b"catalog-local-version"
+        image.write_bytes(content)
+        record = self._record(
+            identifier, filename, id=texture_id, path=str(image),
+            file_sha256=hashlib.sha256(content).hexdigest(),
+        )
+        record.update(overrides)
+        self.catalog.import_records([record])
+
+    @staticmethod
+    def _card(sequence, **overrides):
+        record = ScanCatalogEvidenceTests._record(**overrides)
+        return {"sequence": sequence, "record": record}
+
+    def test_exact_release_and_target_match_reports_known_local_version(self):
+        texture = self.catalog.get_texture("target-a")
+        result = ScanCatalogEvidence(self.catalog_path).inspect_page([
+            self._card(
+                41, path=texture["path"], file_sha256=texture["file_sha256"],
+                game="A different searchable display title",
+            ),
+        ])[0]
+
+        self.assertEqual(result["sequence"], 41)
+        self.assertEqual(result["status"], "known_target")
+        self.assertEqual(result["target_identifier"], "slot-a")
+        self.assertEqual(result["textures"][0]["texture_id"], "target-a")
+        self.assertTrue(result["has_known_local_version"])
+        self.assertEqual(result["matched_local_version_id"], result["local_versions"][0]["version_id"])
+        self.assertEqual(result["local_versions"][0]["classification"], "replacement")
+        self.assertEqual(result["local_version_status"], "matched")
+        self.assertNotIn("local_path", result["local_versions"][0])
+
+    def test_same_target_with_new_path_or_content_is_not_a_known_local_version(self):
+        texture = self.catalog.get_texture("target-a")
+        staged = self._card(
+            42, path=str(self.root / "different.png"),
+            file_sha256="b" * 64,
+        )
+        result = ScanCatalogEvidence(self.catalog_path).inspect_page([staged])[0]
+
+        self.assertEqual(result["status"], "known_target")
+        self.assertFalse(result["has_known_local_version"])
+        self.assertEqual(result["local_version_status"], "new_or_changed")
+        self.assertIsNone(result["matched_local_version_id"])
+        self.assertEqual(
+            result["competing_replacements"][0]["version_id"],
+            result["local_versions"][0]["version_id"],
+        )
+        self.assertEqual(
+            result["competing_replacements"][0]["content_evidence"],
+            ["file_sha256"],
+        )
+        self.assertNotEqual(texture["path"], staged["record"]["path"])
+
+    def test_target_filename_uses_catalog_extension_normalization(self):
+        result = ScanCatalogEvidence(self.catalog_path).inspect_page([
+            self._card(43, file_name="target-a.dds"),
+        ])[0]
+
+        self.assertEqual(result["status"], "known_target")
+        self.assertEqual(result["textures"][0]["texture_id"], "target-a")
+
+    def test_resolved_release_with_missing_target_is_new_target_not_hash_match(self):
+        self._add_texture(
+            "target-by-same-hash", "other-slot", "other.png",
+            file_sha256="a" * 64,
+        )
+        card = self._card(2, pcsx2_identifier="new-slot", file_name="new.png")
+        card["record"]["file_sha256"] = "a" * 64
+
+        result = ScanCatalogEvidence(self.catalog_path).inspect_page([card])[0]
+
+        self.assertEqual(result["status"], "new_target")
+        self.assertEqual(result["textures"], [])
+        self.assertEqual(result["reason"], "no_exact_target_match")
+
+    def test_duplicate_full_release_is_ambiguous_and_not_matched(self):
+        self.catalog.connection.execute(
+            """INSERT INTO games(id,title,disc_serial,executable_crc,region,revision)
+               VALUES(?,?,?,?,?,?)""",
+            ("duplicate-release", "Example Game", "SLUS-12345", "AB12CD34",
+             "NTSC-U", "1.01"),
+        )
+        self.catalog.connection.commit()
+
+        result = ScanCatalogEvidence(self.catalog_path).inspect_page([
+            self._card(6),
+        ])[0]
+
+        self.assertEqual(result["status"], "ambiguous_release")
+        self.assertEqual(result["textures"], [])
+        self.assertIsNone(result["release_id"])
+
+    def test_missing_and_conflicting_release_fields_are_unconfirmed(self):
+        missing = self._card(7, revision="")
+        conflict = self._card(8, disc_serial="SLES-54321")
+
+        results = ScanCatalogEvidence(self.catalog_path).inspect_page([missing, conflict])
+
+        self.assertEqual(results[0]["status"], "missing_identity")
+        self.assertEqual(results[1]["status"], "unconfirmed_conflict")
+        self.assertEqual(results[1]["reason"], "conflicting_release_fields")
+
+    def test_other_release_is_not_used_as_a_target_match(self):
+        result = ScanCatalogEvidence(self.catalog_path).inspect_page([
+            self._card(9, revision="1.02"),
+        ])[0]
+
+        self.assertEqual(result["status"], "unconfirmed_release")
+        self.assertEqual(result["textures"], [])
+
+    def test_unsupported_serial_remains_unconfirmed(self):
+        result = ScanCatalogEvidence(self.catalog_path).inspect_page([
+            self._card(12, game_serial="SLAE-12345"),
+        ])[0]
+
+        self.assertEqual(result["status"], "missing_identity")
+        self.assertEqual(result["textures"], [])
+
+    def test_truncated_exact_target_inspection_never_claims_new_target(self):
+        game_id = self.catalog.connection.execute(
+            "SELECT game_id FROM textures WHERE id='target-a'",
+        ).fetchone()["game_id"]
+        self.catalog.connection.execute(
+            """INSERT INTO textures(id,game_id,pcsx2_filename,pcsx2_identifier)
+               VALUES(?,?,?,?)""",
+            ("target-duplicate", game_id, "target-a.png", "slot-a"),
+        )
+        self.catalog.connection.commit()
+
+        result = ScanCatalogEvidence(
+            self.catalog_path, max_candidates=1,
+        ).inspect_page([self._card(13)])[0]
+
+        self.assertEqual(result["status"], "evidence_truncated")
+        self.assertTrue(result["candidate_inspection_truncated"])
+        self.assertEqual(result["textures"], [])
+
+    def test_lod_is_gated_on_indexed_fingerprints_and_marked_candidate(self):
+        no_fingerprints = ScanCatalogEvidence(self.catalog_path).inspect_page(
+            [self._card(10)], include_lod=True,
+        )[0]
+        self.assertEqual(no_fingerprints["lod_status"], "insufficient_indexed_fingerprints")
+
+        fingerprint = {
+            "algorithm": "phash64",
+            "version": 1,
+            "digest": "0123456789abcdef",
+            "width": 32,
+            "height": 32,
+            "characteristics": {},
+        }
+        self.catalog._insert_image_fingerprint(
+            self.catalog.connection, "target-a", fingerprint,
+        )
+        self.catalog.connection.commit()
+        candidate = {
+            "texture_id": "candidate",
+            "record": {
+                "pcsx2_identifier": "candidate-target",
+                "file_name": "candidate.png",
+                "path": "/private/local/path.png",
+            },
+            "image_info": {"width": 64, "height": 64},
+            "confidence": "medium",
+            "confidence_score": 65,
+            "lod_explanation": ["similar image shape"],
+        }
+        with patch.object(
+            SQLiteCatalog, "suggest_lod_candidates", return_value=[candidate],
+        ) as suggest:
+            result = ScanCatalogEvidence(self.catalog_path).inspect_page(
+                [self._card(11)], include_lod=True,
+            )[0]
+
+        suggest.assert_called_once()
+        self.assertEqual(result["lod_status"], "candidates")
+        self.assertEqual(result["lod_candidates"][0]["review_status"], "candidate")
+        self.assertNotIn("path", result["lod_candidates"][0])
+
+    def test_page_bound_sequence_and_catalog_read_only_safety(self):
+        evidence = ScanCatalogEvidence(self.catalog_path, max_page_size=1)
+        with self.assertRaises(ValueError):
+            evidence.inspect_page([self._card(20), self._card(21)])
+        cancelled = threading.Event()
+        cancelled.set()
+        with self.assertRaises(ScanEvidenceCancelled):
+            evidence.inspect_page([self._card(22)], cancel_event=cancelled)
+
+        reader = SQLiteCatalog.open_reader(self.catalog_path)
+        self.addCleanup(reader.close)
+        with self.assertRaises(sqlite3.OperationalError):
+            reader.connection.execute("DELETE FROM textures WHERE id='target-a'")
+        self.assertEqual(
+            len(inspect_catalog_evidence(self.catalog_path, [self._card(23)])), 1,
+        )
+        self.assertIsNotNone(self.catalog.get_texture("target-a"))
+
+
+if __name__ == "__main__":
+    unittest.main()

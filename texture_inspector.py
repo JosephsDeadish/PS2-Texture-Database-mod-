@@ -182,8 +182,10 @@ class TextureInspectorWindow:
         self._version_changed()
 
     def _build(self) -> None:
+        self.window.columnconfigure(0, weight=1)
+        self.window.rowconfigure(2, weight=1)
         versions = ttk.LabelFrame(self.window, text="Local versions", padding=6)
-        versions.pack(fill="x", padx=8, pady=(8, 2))
+        versions.grid(row=0, column=0, sticky="ew", padx=8, pady=(8, 2))
         versions.columnconfigure(1, weight=1)
         ttk.Label(versions, text="Inspect").grid(row=0, column=0, sticky="w", padx=(0, 6))
         self.version_picker = ttk.Combobox(
@@ -203,45 +205,64 @@ class TextureInspectorWindow:
         self.compare_button.grid(row=1, column=2, padx=(6, 0), pady=(4, 0))
 
         controls = ttk.Frame(self.window, padding=(8, 4))
-        controls.pack(fill="x")
-        ttk.Label(controls, text="View").pack(side="left")
-        mode_picker = ttk.Combobox(
+        controls.grid(row=1, column=0, sticky="ew")
+        view_label = ttk.Label(controls, text="View")
+        self.mode_picker = ttk.Combobox(
             controls, textvariable=self.mode, state="readonly", width=9,
             values=INSPECTION_MODES,
         )
-        mode_picker.pack(side="left", padx=6)
-        mode_picker.bind("<<ComboboxSelected>>", lambda _event: self._draw())
-        ttk.Label(controls, text="Background").pack(side="left")
-        background_picker = ttk.Combobox(
+        self.mode_picker.bind("<<ComboboxSelected>>", lambda _event: self._draw())
+        background_label = ttk.Label(controls, text="Background")
+        self.background_picker = ttk.Combobox(
             controls, textvariable=self.background, state="readonly", width=13,
             values=("Checkerboard", "Black", "White", "Custom…"),
         )
-        background_picker.pack(side="left", padx=6)
-        background_picker.bind("<<ComboboxSelected>>", self._background_changed)
-        ttk.Button(controls, text="Fit", command=self.fit_to_view).pack(side="left", padx=3)
-        ttk.Button(controls, text="100%", command=self.actual_size).pack(side="left", padx=3)
+        self.background_picker.bind("<<ComboboxSelected>>", self._background_changed)
+        fit_button = ttk.Button(controls, text="Fit", command=self.fit_to_view)
+        actual_button = ttk.Button(controls, text="100%", command=self.actual_size)
+        self._control_widgets = [
+            view_label, self.mode_picker, background_label, self.background_picker,
+            fit_button, actual_button,
+        ]
         if self.on_annotate:
-            ttk.Button(controls, text="Atlas regions", command=self._annotate).pack(
-                side="left", padx=3,
+            self._control_widgets.append(
+                ttk.Button(controls, text="Atlas regions", command=self._annotate)
             )
+        self._controls_wrapped = None
+        controls.bind("<Configure>", self._layout_controls)
+        self._layout_controls()
         self.canvas = tk.Canvas(
-            self.window, background="#777777", highlightthickness=0, borderwidth=0,
+            self.window, background="#777777", highlightthickness=1, borderwidth=0,
+            takefocus=1,
         )
-        self.canvas.pack(fill="both", expand=True, padx=8, pady=4)
+        self.canvas.grid(row=2, column=0, sticky="nsew", padx=8, pady=4)
         self.canvas.bind("<Configure>", self._canvas_resized)
-        self.canvas.bind("<Button-1>", self._pixel_at)
+        self.canvas.bind("<Button-1>", self._focus_pixel)
         self.canvas.bind("<ButtonPress-2>", self._pan_start)
         self.canvas.bind("<B2-Motion>", self._pan_move)
         self.canvas.bind("<MouseWheel>", self._wheel_zoom)
         self.canvas.bind("<Button-4>", lambda event: self._zoom_at(event.x, event.y, 1.2))
         self.canvas.bind("<Button-5>", lambda event: self._zoom_at(event.x, event.y, 1 / 1.2))
+        for key, factor in (("plus", 1.2), ("equal", 1.2), ("minus", 1 / 1.2)):
+            self.canvas.bind(
+                f"<KeyPress-{key}>",
+                lambda _event, factor=factor: self._keyboard_zoom(factor),
+            )
+        self.canvas.bind("<KeyPress-0>", lambda _event: self.actual_size())
+        self.canvas.bind("<KeyPress-f>", lambda _event: self.fit_to_view())
+        for key, dx, dy in (
+            ("Left", -32, 0), ("Right", 32, 0), ("Up", 0, -32), ("Down", 0, 32),
+        ):
+            self.canvas.bind(
+                f"<KeyPress-{key}>",
+                lambda _event, dx=dx, dy=dy: self._keyboard_pan(dx, dy),
+            )
         self.documentation_section = CollapsibleSection(
             self.window, "Documentation and classification", expanded=True,
         )
-        self.documentation_section.pack(fill="x", padx=8, pady=(2, 0))
+        self.documentation_section.grid(row=3, column=0, sticky="ew", padx=8, pady=(2, 0))
         self.documentation_panel = self.documentation_section.content
         documentation_text_frame = ttk.Frame(self.documentation_panel)
-        documentation_text_frame.pack(side="left", fill="both", expand=True)
         self.documentation_text = tk.Text(
             documentation_text_frame, height=3, wrap="word", state="disabled",
         )
@@ -252,6 +273,8 @@ class TextureInspectorWindow:
         self.documentation_text.configure(
             yscrollcommand=self.documentation_scrollbar.set,
         )
+        self.documentation_text.bind("<<ThemeChanged>>", self._theme_documentation)
+        self._theme_documentation()
         self.documentation_scrollbar.pack(side="right", fill="y")
         self.documentation_text.pack(side="left", fill="both", expand=True)
         documentation_actions = ttk.Frame(self.documentation_panel)
@@ -271,17 +294,39 @@ class TextureInspectorWindow:
                 documentation_actions, text="Review LOD family…",
                 command=self.on_review_lod,
             ).pack(anchor="e", pady=(4, 0))
+        documentation_text_frame.pack(side="left", fill="both", expand=True)
         self._refresh_documentation(fetch=False)
 
         status = ttk.Frame(self.window)
-        status.pack(fill="x")
+        status.grid(row=4, column=0, sticky="ew")
         ttk.Label(status, textvariable=self.image_info, anchor="w", padding=(8, 2)).pack(fill="x")
         ttk.Label(status, textvariable=self.status, anchor="w", padding=(8, 2)).pack(fill="x")
         self.advanced_section = CollapsibleSection(
             status, "Advanced identifiers and image fingerprints",
         )
         self.advanced_section.pack(fill="x", padx=8, pady=(0, 6))
-        self.advanced_panel = self.advanced_section.content
+        advanced_view = tk.Canvas(
+            self.advanced_section.content, height=60, highlightthickness=0,
+            borderwidth=0, takefocus=0,
+        )
+        advanced_scrollbar = ttk.Scrollbar(
+            self.advanced_section.content, orient="vertical", command=advanced_view.yview,
+        )
+        advanced_view.configure(yscrollcommand=advanced_scrollbar.set)
+        advanced_scrollbar.pack(side="right", fill="y")
+        advanced_view.pack(side="left", fill="both", expand=True)
+        self.advanced_panel = ttk.Frame(advanced_view)
+        advanced_item = advanced_view.create_window(
+            0, 0, anchor="nw", window=self.advanced_panel,
+        )
+        self.advanced_panel.bind(
+            "<Configure>",
+            lambda _event: advanced_view.configure(scrollregion=advanced_view.bbox("all")),
+        )
+        advanced_view.bind(
+            "<Configure>",
+            lambda event: advanced_view.itemconfigure(advanced_item, width=event.width),
+        )
         for row, label in enumerate((
             "Texture ID", "Game / release identity", "Replacement target", "Local version ID",
             "File SHA-256", "Decoded RGBA fingerprint", "RGB hash",
@@ -292,14 +337,55 @@ class TextureInspectorWindow:
             ttk.Label(self.advanced_panel, text=label).grid(
                 row=row, column=0, sticky="w", padx=(0, 6), pady=1,
             )
-            ttk.Entry(
+            entry = ttk.Entry(
                 self.advanced_panel, textvariable=value, state="readonly",
-            ).grid(row=row, column=1, sticky="ew", pady=1)
-            ttk.Button(
+            )
+            entry.grid(row=row, column=1, sticky="ew", pady=1)
+            button = ttk.Button(
                 self.advanced_panel, text="Copy",
                 command=lambda variable=value: self._copy_identifier(variable.get()),
-            ).grid(row=row, column=2, padx=(6, 0), pady=1)
+            )
+            button.grid(row=row, column=2, padx=(6, 0), pady=1)
+            for widget in (entry, button):
+                widget.bind(
+                    "<FocusIn>",
+                    lambda event, view=advanced_view: self._reveal_advanced(view, event.widget),
+                )
         self.advanced_panel.columnconfigure(1, weight=1)
+
+    def _layout_controls(self, event: Any = None) -> None:
+        controls = self._control_widgets[0].master
+        width = event.width if event is not None else controls.winfo_width()
+        needed = sum(widget.winfo_reqwidth() + 6 for widget in self._control_widgets) + 16
+        wrapped = width < needed
+        if wrapped == self._controls_wrapped:
+            return
+        self._controls_wrapped = wrapped
+        for index, widget in enumerate(self._control_widgets):
+            row = 1 if wrapped and index >= 4 else 0
+            column = index - 4 if row else index
+            widget.grid(row=row, column=column, sticky="w", padx=3, pady=(0, 2))
+
+    def _theme_documentation(self, _event: Any = None) -> None:
+        style = ttk.Style(self.window)
+        colors = {
+            "background": style.lookup("TEntry", "fieldbackground"),
+            "foreground": style.lookup("TEntry", "foreground"),
+        }
+        self.documentation_text.configure(**{
+            key: value for key, value in colors.items() if value
+        })
+
+    def _reveal_advanced(self, view: tk.Canvas, widget: tk.Widget) -> None:
+        view.update_idletasks()
+        height = self.advanced_panel.winfo_height()
+        top = view.canvasy(0)
+        if widget.winfo_y() < top:
+            view.yview_moveto(widget.winfo_y() / height)
+        elif widget.winfo_y() + widget.winfo_height() > top + view.winfo_height():
+            view.yview_moveto(
+                (widget.winfo_y() + widget.winfo_height() - view.winfo_height()) / height
+            )
 
     def _version_label(self, index: int) -> str:
         return f"{_label(self.versions[index])} · #{index + 1}"
@@ -485,7 +571,7 @@ class TextureInspectorWindow:
         )
         self.status.set(
             f"Source: {version.get('source_kind') or 'unknown'} · "
-            "Wheel: zoom · middle-drag: pan · click: read RGBA pixel."
+            "Wheel/+/-: zoom · middle-drag/arrows: pan · F: fit · 0: 100% · click: pixel."
         )
         self.fit_to_view()
 
@@ -605,6 +691,21 @@ class TextureInspectorWindow:
 
     def _wheel_zoom(self, event: Any) -> None:
         self._zoom_at(event.x, event.y, 1.2 if event.delta > 0 else 1 / 1.2)
+
+    def _keyboard_zoom(self, factor: float) -> None:
+        self._zoom_at(self.canvas.winfo_width() // 2, self.canvas.winfo_height() // 2, factor)
+
+    def _keyboard_pan(self, dx: int, dy: int) -> None:
+        if self.image is None:
+            return
+        self.fit = False
+        self.pan_x += dx
+        self.pan_y += dy
+        self._draw()
+
+    def _focus_pixel(self, event: Any) -> None:
+        self.canvas.focus_set()
+        self._pixel_at(event)
 
     def _pan_start(self, event: Any) -> None:
         self._pan_origin = (event.x, event.y, self.pan_x, self.pan_y)

@@ -1,6 +1,9 @@
+import os
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from scan_staging import ScanStagingStore
 
@@ -173,6 +176,200 @@ class ScanStagingStoreTests(unittest.TestCase):
         for arguments in ({"limit": 0}, {"offset": -1}):
             with self.subTest(arguments=arguments), self.assertRaises(ValueError):
                 ScanStagingStore.read_page(self.filename, **arguments)
+
+    def test_release_pages_and_exact_record_filter_follow_live_batches(self):
+        self.assertEqual(ScanStagingStore.read_release_page(self.filename), ([], 0))
+        self.writer.append_batch([
+            self.record("one"),
+            self.record("two", source_kind="replacement"),
+            self.record("three", revision="1.02"),
+        ])
+        first, total = ScanStagingStore.read_release_page(self.filename, limit=1)
+        second, second_total = ScanStagingStore.read_release_page(
+            self.filename, limit=1, offset=1,
+        )
+        self.assertEqual((total, second_total), (2, 2))
+        cards = {card["revision"]: card for card in first + second}
+        self.assertEqual(cards["1.01"]["staged_count"], 2)
+        self.assertEqual(cards["1.02"]["staged_count"], 1)
+        self.assertEqual(cards["1.01"]["title"], "Example Game")
+        self.assertEqual(cards["1.01"]["game_serial"], "SLUS-12345")
+        self.assertEqual(cards["1.01"]["executable_crc"], "AB12CD34")
+        self.assertEqual(cards["1.01"]["region"], "NTSC-U")
+        identity = cards["1.01"]["game_identity"]
+        rows, filtered_total = ScanStagingStore.read_page(
+            self.filename, game_identity=identity, source_kind="replacement",
+            query="two", limit=1,
+        )
+        self.assertEqual(filtered_total, 1)
+        self.assertEqual(rows[0]["record"]["id"], "two")
+        self.assertEqual(ScanStagingStore.read_page(
+            self.filename, game_identity=identity + "x",
+        ), ([], 0))
+        self.writer.append_batch([self.record("four")])
+        cards_after, total_after = ScanStagingStore.read_release_page(self.filename)
+        self.assertEqual(total_after, 2)
+        updated = next(card for card in cards_after if card["game_identity"] == identity)
+        self.assertEqual(updated["staged_count"], 3)
+        self.assertEqual(ScanStagingStore.read_page(
+            self.filename, game_identity=identity, limit=1, offset=1,
+        )[1], 3)
+        self.assertEqual(ScanStagingStore.read_release_page(
+            self.filename, offset=2,
+        ), ([], 2))
+        for arguments in ({"limit": 0}, {"limit": 201}, {"offset": -1}):
+            with self.subTest(arguments=arguments), self.assertRaises(ValueError):
+                ScanStagingStore.read_release_page(self.filename, **arguments)
+
+    def test_release_identity_uses_serial_and_release_fields_not_display_title(self):
+        self.writer.append_batch([
+            self.record("a"),
+            self.record("b", game="Different title", game_serial="SLUS_123.45"),
+            self.record("c", executable_crc="00000000"),
+            self.record("d", region="PAL"),
+            self.record("e", revision="1.02"),
+            self.record("f", game_serial="SLES-12345"),
+            self.record("g", revision=""),
+        ])
+        cards, total = ScanStagingStore.read_release_page(self.filename)
+        self.assertEqual(total, 6)
+        base = next(card for card in cards if card["staged_count"] == 2)
+        rows, count = ScanStagingStore.read_page(
+            self.filename, game_identity=base["game_identity"],
+        )
+        self.assertEqual(count, 2)
+        self.assertEqual([row["record"]["id"] for row in rows], ["a", "b"])
+        self.assertEqual(base["title"], "Example Game")
+
+    def test_release_counters_are_incremental_and_page_order_is_stable(self):
+        self.writer.append_batch([
+            self.record("a"),
+            self.record("b", revision="1.02"),
+            self.record("c", revision="1.02"),
+        ])
+        before, _ = ScanStagingStore.read_release_page(self.filename)
+        self.writer.append_batch([
+            self.record("d"),
+            self.record("e"),
+            self.record("f", revision="1.02"),
+        ])
+        statements = []
+        connect = sqlite3.connect
+
+        def traced_connect(*args, **kwargs):
+            connection = connect(*args, **kwargs)
+            connection.set_trace_callback(statements.append)
+            return connection
+
+        with patch("scan_staging.sqlite3.connect", side_effect=traced_connect):
+            first, total = ScanStagingStore.read_release_page(self.filename, limit=1)
+            second, _ = ScanStagingStore.read_release_page(self.filename, limit=1, offset=1)
+            _, filtered_total = ScanStagingStore.read_page(
+                self.filename, game_identity=first[0]["game_identity"],
+            )
+        after = first + second
+        self.assertEqual(total, 2)
+        self.assertEqual([card["game_identity"] for card in before],
+                         [card["game_identity"] for card in after])
+        self.assertEqual([card["staged_count"] for card in after], [3, 3])
+        self.assertEqual(filtered_total, 3)
+        self.assertFalse(any("COUNT(" in statement.upper() for statement in statements))
+
+    def test_legacy_staging_counters_are_rebuilt_once_on_writer_open(self):
+        self.writer.append_batch([
+            self.record("a"), self.record("b"),
+            self.record("c", revision="1.02"),
+        ])
+        before, _ = ScanStagingStore.read_release_page(self.filename)
+        self.writer.close()
+        with sqlite3.connect(self.filename) as connection:
+            connection.execute("ALTER TABLE staged_games RENAME TO old_staged_games")
+            connection.execute("CREATE TABLE staged_games (game_identity TEXT PRIMARY KEY)")
+            connection.execute(
+                "INSERT INTO staged_games SELECT game_identity FROM old_staged_games"
+            )
+            connection.execute("DROP TABLE old_staged_games")
+        self.writer = ScanStagingStore(self.filename, create=True)
+        self.addCleanup(self.writer.close)
+        self.assertEqual(ScanStagingStore.read_release_page(self.filename)[0], before)
+        self.writer.append_batch([self.record("d")])
+        cards, _ = ScanStagingStore.read_release_page(self.filename)
+        counts = {card["revision"]: card["staged_count"] for card in cards}
+        self.assertEqual(counts, {"1.01": 3, "1.02": 1})
+
+    def test_release_counter_failure_rolls_back_batch(self):
+        self.writer.append_batch([self.record("a")])
+        self.writer.connection.execute(
+            """CREATE TRIGGER reject_counts BEFORE UPDATE OF records ON staged_games
+               BEGIN SELECT RAISE(ABORT, 'test failure'); END"""
+        )
+        self.writer.connection.commit()
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.writer.append_batch([self.record("b")])
+        cards, total = ScanStagingStore.read_release_page(self.filename)
+        self.assertEqual((total, cards[0]["staged_count"]), (1, 1))
+        self.assertEqual(ScanStagingStore.statistics(self.filename)["records"], 1)
+
+    def test_read_only_operations_escape_uri_path_characters(self):
+        names = ["scan#fragment.sqlite"]
+        if os.name != "nt":
+            names.append("scan?query.sqlite")
+        for name in names:
+            with self.subTest(name=name):
+                filename = Path(self.temporary.name) / name
+                writer = ScanStagingStore(filename, create=True)
+                try:
+                    writer.append_batch([self.record("item")])
+                    self.assertEqual(ScanStagingStore.read_page(filename)[1], 1)
+                    self.assertEqual(ScanStagingStore.read_release_page(filename)[1], 1)
+                    self.assertEqual(ScanStagingStore.statistics(filename)["records"], 1)
+                finally:
+                    writer.close()
+
+    def test_release_scoped_suggestions_require_exact_unique_complete_catalog_match(self):
+        catalog = Path(self.temporary.name) / "catalog.sqlite"
+        with sqlite3.connect(catalog) as connection:
+            connection.execute(
+                """CREATE TABLE games (id TEXT, title TEXT, disc_serial TEXT,
+                   executable_crc TEXT, region TEXT, revision TEXT)"""
+            )
+            connection.executemany("INSERT INTO games VALUES (?,?,?,?,?,?)", [
+                ("release-1", "Example Game", "SLUS-12345", "AB12CD34", "NTSC-U", "1.01"),
+                ("release-2", "Example Game", "SLUS-12345", "AB12CD34", "NTSC-U", "1.02"),
+                ("release-3", "Example Game", "SLUS-12345", "AB12CD34", "NTSC-U", "1.02"),
+            ])
+        rules = [{
+            "name": "Custom", "category_id": "custom:release",
+            "release_id": "release-1",
+        }, {
+            "name": "Custom", "category_id": "custom:ambiguous",
+            "release_id": "release-2",
+        }]
+        self.writer.append_batch([
+            self.record("match", folder="Custom"),
+            self.record("ambiguous", folder="Custom", revision="1.02"),
+            self.record("missing", folder="Custom", revision=""),
+            self.record("different-case", folder="Custom", game="example game"),
+            self.record("conflict", folder="Custom", scan_identity_conflict=True),
+            self.record("unknown", folder="Custom", revision="Unknown"),
+            self.record("serial-variant", folder="Custom", game_serial="slus_123.45"),
+        ], semantic_rules=rules, catalog_filename=catalog)
+        rows, _ = ScanStagingStore.read_page(self.filename)
+        categories = [
+            [suggestion["category_id"] for suggestion in row["folder_suggestions"]]
+            for row in rows
+        ]
+        self.assertEqual(
+            categories,
+            [["custom:release"], [], [], ["custom:release"], [], [], ["custom:release"]],
+        )
+        self.writer.append_batch([
+            self.record("no-catalog", folder="Custom"),
+        ], semantic_rules=rules)
+        rows, _ = ScanStagingStore.read_page(self.filename, offset=7)
+        self.assertEqual(rows[0]["folder_suggestions"], [])
+        with sqlite3.connect(catalog) as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM games").fetchone()[0], 3)
 
 
 if __name__ == "__main__":

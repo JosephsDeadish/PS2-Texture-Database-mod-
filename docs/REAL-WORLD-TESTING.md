@@ -7,6 +7,15 @@ scope, not release readiness.
 
 ## Current checkpoint follow-up
 
+Conflict review now separates filters and decisions into readable rows,
+adds horizontal scrolling for both tables, and supports copying selected
+rows. The texture inspector improves narrow-window controls, documentation
+actions, theming, and keyboard navigation. Guided setup provides scrolling,
+adaptive text, keyboard shortcuts, selectable diagnostics, and clearer
+scan/path explanations. Focused Linux/Xvfb regressions passed: eight
+conflict-review tests, four inspector tests, and seven guided-setup tests.
+These results do not establish native Windows/DPI or real-catalog acceptance.
+
 The import/compare interface now displays contributor remappings and
 collisions, blocks unsafe or truncated mappings, and refuses a preview made
 stale by catalog changes or a newly started scan. Portable imports discard
@@ -72,8 +81,9 @@ a full-suite or native Windows result.
 SQLite folder scans now publish metadata-only discoveries through a disposable
 temporary SQLite database, not the authoritative catalog. The Live scan
 discoveries window is non-modal, refreshes and pages staged rows from SQLite,
-supports text/source/folder-state filters, and requests only the selected local
-texture preview and local PCSX2 cover. It displays title, serial, release
+supports text/source/folder-state filters, and offers a paginated, viewport-lazy
+thumbnail grid or table with adjustable thumbnail size. Paginated release
+cards show staged counts and local PCSX2 covers. It displays title, serial, release
 identity, dimensions, image format, transparency, source/folder state,
 potential duplicate targets, identity conflicts, and available category,
 entity, role and usage-context suggestions as explicitly unconfirmed evidence.
@@ -95,12 +105,27 @@ independently. The warning cause remains undetermined, and these focused runs
 do not establish that the known Tk lifecycle issue is resolved. No full suite,
 native Windows/DPI, large real-catalog, or user-data scan was run.
 
-Known limits: semantic folder rules scoped only to a local release ID cannot
-be matched before catalog integration; live per-row catalog matches appear
-only during integration; no LOD relationship is inferred from folder names or
-visual similarity. Texture thumbnails load only for a selected row; a
-viewport-visible thumbnail grid is not implemented. Folders without existing
-semantic evidence yield no category/entity/role suggestions. Wider
+For the current extension, `xvfb-run -a python -B -m unittest
+test_scan_evidence test_scan_staging -v` passed 25 tests on Linux with the
+temporary Tk/Pillow environment. A subsequent evidence-only run passed 11
+tests; staging alone passed 14. These are focused results, not native
+Windows or real-catalog acceptance.
+
+The gallery agent also reported 11 focused Linux/Xvfb tests passing across
+the live gallery, asynchronous scan/review integration, and LOD evidence.
+After integration, scan review can open the committed texture, game overview,
+or game encyclopedia. Direct navigation to a specific associated entity or
+documentation entry is not yet provided.
+
+Release-scoped folder rules can be suggested when the catalog release resolves
+unambiguously. Background catalog evidence identifies exact targets and known
+versions only with sufficient release and version identity, and presents
+potential replacement conflicts and fingerprint-based LOD candidates as
+review-only evidence. No LOD relationship is confirmed from folder names or
+visual similarity. Folders without existing semantic evidence yield no
+category/entity/role suggestions; incomplete or ambiguous identities remain
+unconfirmed. Deferred staging-file cleanup is best-effort if operating-system
+I/O remains blocked while the application exits. Wider
 encyclopedia, gallery/inspector, Review Center, monitoring, reverse-search,
 organization, sharing, and Settings layout acceptance remains outstanding.
 

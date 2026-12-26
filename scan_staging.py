@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from game_identity import (
-    classify_folder_location, suggest_semantic_folder_categories,
+    classify_folder_location, normalize_serial, suggest_semantic_folder_categories,
 )
 
 
@@ -59,7 +59,8 @@ class ScanStagingStore:
                        occurrence_count INTEGER NOT NULL
                    );
                    CREATE TABLE IF NOT EXISTS staged_games(
-                       game_identity TEXT PRIMARY KEY
+                       game_identity TEXT PRIMARY KEY,
+                       records INTEGER NOT NULL DEFAULT 0
                    );
                    CREATE TABLE IF NOT EXISTS staging_stats(
                        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -73,10 +74,30 @@ class ScanStagingStore:
                        records INTEGER NOT NULL
                    );"""
             )
-            self.connection.execute(
-                "INSERT OR IGNORE INTO staging_stats(singleton) VALUES(1)"
-            )
-            self.connection.commit()
+            try:
+                self.connection.execute("BEGIN IMMEDIATE")
+                columns = {
+                    row[1] for row in self.connection.execute("PRAGMA table_info(staged_games)")
+                }
+                if "records" not in columns:
+                    self.connection.execute(
+                        "ALTER TABLE staged_games ADD COLUMN records INTEGER NOT NULL DEFAULT 0"
+                    )
+                    self.connection.execute(
+                        """UPDATE staged_games SET records=(
+                               SELECT COUNT(*) FROM staged_records
+                               WHERE staged_records.game_identity=staged_games.game_identity
+                           )"""
+                    )
+                self.connection.execute(
+                    "INSERT OR IGNORE INTO staging_stats(singleton) VALUES(1)"
+                )
+                self.connection.commit()
+            except BaseException:
+                self.connection.rollback()
+                self.connection.close()
+                self.connection = None
+                raise
 
     @staticmethod
     def _identity_key(record: dict[str, Any]) -> tuple[str, str]:
@@ -84,6 +105,9 @@ class ScanStagingStore:
             str(record.get(field) or "").strip().casefold()
             for field in ("game", "game_serial", "executable_crc", "region", "revision")
         ]
+        if release[1]:
+            release[0] = ""
+            release[1] = (normalize_serial(release[1]) or release[1]).casefold()
         explicit_identifier = bool(record.get("pcsx2_identifier_explicit"))
         target = str(
             record.get("pcsx2_identifier") if explicit_identifier
@@ -99,14 +123,21 @@ class ScanStagingStore:
         records: Iterable[dict[str, Any]],
         *,
         semantic_rules: Iterable[dict[str, Any]] = (),
+        catalog_filename: str | Path | None = None,
     ) -> int:
+        """Stage records, optionally resolving exact releases for suggestions only."""
         connection = self.connection
         if connection is None:
             raise RuntimeError("The scan staging store is not open for writing.")
         staged = []
         filter_counts: Counter[str] = Counter()
         semantic_rules = tuple(semantic_rules)
-        suggestion_cache: dict[tuple[str, str], list[dict[str, str]]] = {}
+        suggestion_cache: dict[tuple[str, str, str], list[dict[str, str]]] = {}
+        release_cache: dict[tuple[str, ...], str] = {}
+        resolve_releases = catalog_filename is not None and any(
+            isinstance(rule, dict) and rule.get("release_id")
+            for rule in semantic_rules
+        )
         for record in records:
             target_key, game_identity = self._identity_key(record)
             game = str(record.get("game") or "Unassigned")
@@ -131,13 +162,24 @@ class ScanStagingStore:
             folder_classification = classify_folder_location(
                 folder, source_kind=source,
             )
-            suggestion_key = (folder, serial)
+            release_id = ""
+            if resolve_releases and not record.get("scan_identity_conflict"):
+                release_key = tuple(
+                    str(record.get(field) or "")
+                    for field in ("game_serial", "executable_crc", "region", "revision")
+                )
+                if release_key not in release_cache:
+                    release_cache[release_key] = self._resolve_catalog_release(
+                        catalog_filename, record,
+                    )
+                release_id = release_cache[release_key]
+            suggestion_key = (folder, serial, release_id)
             folder_suggestions = suggestion_cache.get(suggestion_key)
             if folder_suggestions is None:
                 components = [part for part in re.split(r"[/\\]", folder) if part]
                 folder_suggestions = suggest_semantic_folder_categories(
                     components, semantic_rules,
-                    game_context={"game_serial": serial},
+                    game_context={"game_serial": serial, "release_id": release_id},
                 )
                 suggestion_cache[suggestion_key] = folder_suggestions
             filter_counts[f"source:{source or 'unclassified'}"] += 1
@@ -197,12 +239,14 @@ class ScanStagingStore:
             new_games = 0
             duplicates = 0
             conflicts = 0
+            release_counts: Counter[str] = Counter()
             for row in staged:
                 cursor = connection.execute(
                     "INSERT OR IGNORE INTO staged_games(game_identity) VALUES(?)",
                     (row[3],),
                 )
                 new_games += cursor.rowcount
+                release_counts[row[3]] += 1
                 conflicts += row[18]
                 previous = connection.execute(
                     "SELECT occurrence_count FROM staged_targets WHERE target_key=?",
@@ -217,6 +261,10 @@ class ScanStagingStore:
                            occurrence_count=occurrence_count+1""",
                     (row[2],),
                 )
+            connection.executemany(
+                "UPDATE staged_games SET records=records+? WHERE game_identity=?",
+                ((count, identity) for identity, count in release_counts.items()),
+            )
             connection.execute(
                 """UPDATE staging_stats SET records=records+?,games=games+?,
                        conflicts=conflicts+?,duplicate_targets=duplicate_targets+?
@@ -234,6 +282,39 @@ class ScanStagingStore:
             raise
         return len(staged)
 
+    @staticmethod
+    def _resolve_catalog_release(
+        filename: str | Path, record: dict[str, Any],
+    ) -> str:
+        """Return an exact, uniquely matching complete release ID, or nothing."""
+        values = tuple(
+            str(record.get(field) or "")
+            for field in ("game_serial", "executable_crc", "region", "revision")
+        )
+        normalized_serial = normalize_serial(values[0])
+        if (
+            any(value.strip().casefold() in {"", "unknown", "unassigned", "n/a", "none"}
+                for value in values)
+            or normalized_serial is None
+            or re.fullmatch(r"[a-fA-F0-9]{8}", values[1]) is None
+        ):
+            return ""
+        values = (normalized_serial, *values[1:])
+        connection = sqlite3.connect(
+            Path(filename).resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0,
+        )
+        try:
+            rows = connection.execute(
+                """SELECT id FROM games
+                   WHERE disc_serial COLLATE BINARY=? AND executable_crc COLLATE BINARY=?
+                     AND region COLLATE BINARY=?
+                     AND revision COLLATE BINARY=? LIMIT 2""",
+                values,
+            ).fetchall()
+            return str(rows[0][0]) if len(rows) == 1 and rows[0][0] else ""
+        finally:
+            connection.close()
+
     def close(self) -> None:
         if self.connection is not None:
             self.connection.close()
@@ -245,13 +326,14 @@ class ScanStagingStore:
         *,
         query: str = "",
         source_kind: str = "",
+        game_identity: str | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[list[dict[str, Any]], int]:
         if limit < 1 or offset < 0:
             raise ValueError("Page size must be positive and offset non-negative.")
         connection = sqlite3.connect(
-            f"file:{Path(filename).resolve().as_posix()}?mode=ro", uri=True,
+            Path(filename).resolve().as_uri() + "?mode=ro", uri=True,
             timeout=1.0,
         )
         connection.row_factory = sqlite3.Row
@@ -277,9 +359,19 @@ class ScanStagingStore:
         elif source_kind:
             clauses.append("source_kind=?")
             parameters.append(source_kind)
+        if game_identity is not None:
+            clauses.append("game_identity=?")
+            parameters.append(game_identity)
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         try:
-            if terms:
+            connection.execute("BEGIN")
+            if game_identity is not None and not terms and not source_kind:
+                count_row = connection.execute(
+                    "SELECT records FROM staged_games WHERE game_identity=?",
+                    (game_identity,),
+                ).fetchone()
+                total = count_row[0] if count_row else 0
+            elif terms or game_identity is not None:
                 total = connection.execute(
                     "SELECT COUNT(*) FROM staged_records" + where, parameters,
                 ).fetchone()[0]
@@ -334,9 +426,42 @@ class ScanStagingStore:
         return results, int(total)
 
     @staticmethod
+    def read_release_page(
+        filename: str | Path, *, limit: int = 50, offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Read at most 200 release cards, ordered by stable staging identity."""
+        if not 1 <= limit <= 200 or offset < 0:
+            raise ValueError("Release page size must be 1–200 and offset non-negative.")
+        connection = sqlite3.connect(
+            Path(filename).resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0,
+        )
+        connection.row_factory = sqlite3.Row
+        try:
+            connection.execute("BEGIN")
+            total = connection.execute(
+                "SELECT games FROM staging_stats WHERE singleton=1"
+            ).fetchone()[0]
+            rows = connection.execute(
+                """SELECT g.game_identity,r.game AS title,r.game_serial,
+                          r.executable_crc,r.region,r.revision,
+                          g.records AS staged_count
+                   FROM (SELECT game_identity,records FROM staged_games
+                         ORDER BY game_identity LIMIT ? OFFSET ?) AS g
+                   JOIN staged_records AS r ON r.sequence=(
+                       SELECT sequence FROM staged_records
+                       WHERE game_identity=g.game_identity ORDER BY sequence LIMIT 1
+                   )
+                   ORDER BY g.game_identity""",
+                (limit, offset),
+            ).fetchall()
+            return [dict(row) for row in rows], int(total)
+        finally:
+            connection.close()
+
+    @staticmethod
     def statistics(filename: str | Path) -> dict[str, int]:
         connection = sqlite3.connect(
-            f"file:{Path(filename).resolve().as_posix()}?mode=ro", uri=True,
+            Path(filename).resolve().as_uri() + "?mode=ro", uri=True,
             timeout=1.0,
         )
         try:

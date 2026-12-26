@@ -23,6 +23,14 @@ separately.
 
 ## Current checkpoint follow-up
 
+- The conflict-review workspace now separates filters and decision controls
+  into readable rows, provides horizontal scrolling for both result tables,
+  and supports copying selected rows. The texture inspector improves
+  narrow-window controls, documentation actions, theming, and keyboard access.
+  Guided PCSX2 setup now has a scrollable layout, adaptive text wrapping,
+  keyboard shortcuts, selectable diagnostics, and clearer scan/path help.
+  Focused Linux/Xvfb coverage exists; native Windows, real-catalog use, and
+  the remaining application-wide workspace overhaul still need validation.
 - The contribution comparison and import preview now show contributor
   remappings and unsafe collisions. Unsafe or truncated mapping details block
   import, and a changed catalog or newly started scan invalidates the preview.
@@ -33,8 +41,9 @@ separately.
 - SQLite folder scans now batch metadata-only discoveries into a disposable
   temporary SQLite staging file, separate from the authoritative catalog and
   existing integration spool. The non-modal Live scan discoveries browser
-  searches and filters SQLite pages, refreshes in batches, and lazily requests
-  a selected local thumbnail and local PCSX2 cover. It distinguishes
+  searches and filters SQLite pages, refreshes in batches, and presents a
+  viewport-lazy thumbnail grid or table, adjustable thumbnail size, and
+  paginated release cards with local PCSX2 covers and staged counts. It distinguishes
   uncommitted rows, identity conflicts, possible duplicate targets, and
   unconfirmed folder evidence; counters include processed/skipped files,
   staged rows, release identities, dump/organization/replacement/backup/WIP
@@ -46,10 +55,15 @@ separately.
   v1 or catalog commit/rollback behavior. Focused staging, scan, recognition,
   identity, and GUI tests passed under Linux/Xvfb; see
   `docs/REAL-WORLD-TESTING.md` for the exact run and remaining lifecycle limits.
-  Release-specific semantic rules without a mapped local release ID, live
-  per-row catalog matches before integration, a viewport-visible thumbnail
-  grid, LOD relationship suggestions, native Windows validation, and
-  real-catalog acceptance remain open.
+  Safe exact-release resolution enables applicable release-scoped semantic
+  hints, and bounded read-only catalog evidence can identify exact targets,
+  known versions, possible competing replacements, and review-only LOD
+  candidates when sufficient evidence exists. Ambiguous or incomplete
+  identities remain unconfirmed. After integration, the scan review can open
+  the committed texture, game overview, or game encyclopedia. Direct navigation
+  to a specific associated entity or documentation entry remains open.
+  Native Windows validation, real-catalog acceptance, and the remaining
+  cross-workspace overhaul remain open.
 - Monitoring adds release-scoped LOD review for a uniquely resolved event,
   clearer event labeling and filter help. Catalog switches update the selected
   details and selection survives changing outcomes. Twenty-four monitoring
