@@ -8437,6 +8437,184 @@ class SQLiteCatalog:
         )
         return [dict(row) for row in rows], total
 
+    def game_identity_page(
+        self, *, limit: int = 50, offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Return a bounded page of game identities with release and texture counts."""
+        if not 1 <= limit <= 100 or offset < 0:
+            raise ValueError("Game identity pages must contain 1–100 rows.")
+        identities = """SELECT
+                            CASE WHEN g.disc_serial!='' THEN 'serial' ELSE 'name' END
+                                AS identity_kind,
+                            CASE WHEN g.disc_serial!='' THEN g.disc_serial ELSE g.title END
+                                AS identity_value,
+                            COALESCE(
+                                MIN(CASE WHEN g.disc_serial!=''
+                                           AND lower(g.title) NOT IN
+                                               ('unassigned',lower(g.disc_serial))
+                                         THEN g.title END),
+                                MIN(g.title)
+                            ) AS title,
+                            MIN(g.disc_serial) AS disc_serial,
+                            COUNT(DISTINCT g.id) AS release_count,
+                            COUNT(t.id) AS texture_count
+                         FROM games g LEFT JOIN textures t ON t.game_id=g.id
+                         GROUP BY identity_kind,identity_value"""
+        total = int(self.connection.execute(
+            f"SELECT COUNT(*) FROM ({identities})", (),
+        ).fetchone()[0])
+        rows = self.connection.execute(
+            f"""SELECT * FROM ({identities})
+                ORDER BY title COLLATE NOCASE,identity_kind,identity_value
+                LIMIT ? OFFSET ?""",
+            (limit, offset),
+        )
+        return [dict(row) for row in rows], total
+
+    def encyclopedia_categories_page(
+        self, release_id: str, *, parent_category_id: str | None = None,
+        limit: int = 50, offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Page category branches used by entities or textures in one release."""
+        if not isinstance(release_id, str) or not release_id:
+            raise ValueError("Choose a game release before browsing categories.")
+        if not 1 <= limit <= 100 or offset < 0:
+            raise ValueError("Category pages must contain 1–100 rows.")
+        category_tree = """WITH RECURSIVE used_categories(id) AS (
+                               SELECT ec.category_id
+                               FROM entity_categories ec
+                               JOIN entity_games eg ON eg.entity_id=ec.entity_id
+                               WHERE eg.game_id=?
+                               UNION
+                               SELECT tc.category_id
+                               FROM texture_categories tc
+                               JOIN textures t ON t.id=tc.texture_id
+                               WHERE t.game_id=?
+                           ),
+                           relevant_categories(id) AS (
+                               SELECT id FROM used_categories
+                               UNION
+                               SELECT c.parent_id
+                               FROM categories c
+                               JOIN relevant_categories rc ON rc.id=c.id
+                               WHERE c.parent_id IS NOT NULL
+                           )"""
+        parent_clause = "c.parent_id IS ?" if parent_category_id is None else "c.parent_id=?"
+        parameters: list[Any] = [release_id, release_id]
+        if parent_category_id is not None:
+            parameters.append(parent_category_id)
+        total = int(self.connection.execute(
+            f"""{category_tree}
+                SELECT COUNT(*) FROM categories c
+                JOIN relevant_categories rc ON rc.id=c.id
+                WHERE {parent_clause}""",
+            parameters,
+        ).fetchone()[0])
+        rows = self.connection.execute(
+            f"""{category_tree}
+                SELECT c.id,c.name,c.parent_id,
+                       (SELECT COUNT(DISTINCT ec.entity_id)
+                        FROM entity_categories ec
+                        JOIN entity_games eg ON eg.entity_id=ec.entity_id
+                        WHERE ec.category_id=c.id AND eg.game_id=?) AS entity_count,
+                       (SELECT COUNT(DISTINCT tc.texture_id)
+                        FROM texture_categories tc
+                        JOIN textures t ON t.id=tc.texture_id
+                        WHERE tc.category_id=c.id AND t.game_id=?) AS texture_count,
+                       (SELECT COUNT(*) FROM categories child
+                        JOIN relevant_categories child_relevant ON child_relevant.id=child.id
+                        WHERE child.parent_id=c.id) AS child_count
+                FROM categories c
+                JOIN relevant_categories rc ON rc.id=c.id
+                WHERE {parent_clause}
+                ORDER BY c.name COLLATE NOCASE,c.id
+                LIMIT ? OFFSET ?""",
+            (*parameters[:2], release_id, release_id, *parameters[2:], limit, offset),
+        )
+        return [dict(row) for row in rows], total
+
+    def encyclopedia_entity_roots_page(
+        self, release_id: str, *, category_id: str | None = None,
+        limit: int = 50, offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Page top-level release entities, optionally within a category subtree."""
+        if not isinstance(release_id, str) or not release_id:
+            raise ValueError("Choose a game release before browsing entities.")
+        if not 1 <= limit <= 100 or offset < 0:
+            raise ValueError("Entity pages must contain 1–100 rows.")
+        if category_id:
+            category_cte = """WITH RECURSIVE category_scope(id) AS (
+                                  SELECT id FROM categories WHERE id=?
+                                  UNION
+                                  SELECT c.id FROM categories c
+                                  JOIN category_scope parent ON c.parent_id=parent.id
+                              ),
+                              scoped_entities AS (
+                                  SELECT e.id,e.name,et.name AS entity_type,
+                                         e.confirmation_status
+                                  FROM entities e
+                                  JOIN entity_types et ON et.id=e.entity_type_id
+                                  JOIN entity_games eg ON eg.entity_id=e.id
+                                  WHERE eg.game_id=?
+                                    AND EXISTS(
+                                      SELECT 1 FROM entity_categories ec
+                                      JOIN category_scope cs ON cs.id=ec.category_id
+                                      WHERE ec.entity_id=e.id
+                                    )
+                              )"""
+            parameters: list[Any] = [category_id, release_id]
+        else:
+            category_cte = """WITH scoped_entities AS (
+                                  SELECT e.id,e.name,et.name AS entity_type,
+                                         e.confirmation_status
+                                  FROM entities e
+                                  JOIN entity_types et ON et.id=e.entity_type_id
+                                  JOIN entity_games eg ON eg.entity_id=e.id
+                                  WHERE eg.game_id=?
+                                    AND NOT EXISTS(
+                                      SELECT 1 FROM entity_categories ec
+                                      WHERE ec.entity_id=e.id
+                                    )
+                              )"""
+            parameters = [release_id]
+        roots = f"""{category_cte},
+                    roots AS (
+                        SELECT child.*
+                        FROM scoped_entities child
+                        WHERE NOT EXISTS(
+                            SELECT 1
+                            FROM entity_relationships r
+                            JOIN entity_relation_types rt
+                              ON rt.name=r.relation_type AND rt.hierarchical=1
+                            JOIN scoped_entities parent ON parent.id=r.target_entity_id
+                            WHERE r.source_entity_id=child.id
+                        )
+                    )"""
+        total = int(self.connection.execute(
+            f"{roots} SELECT COUNT(*) FROM roots", parameters,
+        ).fetchone()[0])
+        rows = self.connection.execute(
+            f"""{roots}
+                SELECT root.*,
+                       (SELECT COUNT(DISTINCT a.texture_id)
+                        FROM texture_entity_associations a
+                        WHERE a.entity_id=root.id) AS texture_count,
+                       (SELECT COUNT(DISTINCT a.texture_id)
+                        FROM texture_entity_associations a
+                        WHERE a.entity_id=root.id
+                          AND a.confirmation_status='confirmed') AS documented_count,
+                       (SELECT COUNT(DISTINCT r.source_entity_id)
+                        FROM entity_relationships r
+                        JOIN entity_relation_types rt
+                          ON rt.name=r.relation_type AND rt.hierarchical=1
+                        WHERE r.target_entity_id=root.id) AS child_count
+                FROM roots root
+                ORDER BY root.name COLLATE NOCASE,root.id
+                LIMIT ? OFFSET ?""",
+            (*parameters, limit, offset),
+        )
+        return [dict(row) for row in rows], total
+
     def entity_hierarchy_child_counts(
         self, entity_ids: Iterable[str],
     ) -> dict[str, int]:
