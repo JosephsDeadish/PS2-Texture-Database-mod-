@@ -35,6 +35,27 @@ scope, not release readiness.
 - [x] Apply selected-texture and local-directory organization searches in
   SQLite before paging, with filtered counts and page results.
 
+Organization dry runs now show complete candidate paths through all selected
+rules, including combinations of ambiguous associations. The preview names
+the ambiguous rules, collapses duplicate paths, and reports when the
+64-destination limit is reached. Focused backend regressions passed 25 tests,
+including explicit destination resolution; real-catalog, rendered GUI, and
+Windows verification are still needed.
+
+Local-version conflict review now explains the selected evidence and decision,
+and prevents actions on stale selections while a filtered page is loading or
+after a page-load failure.
+The focused Linux/Xvfb review suite passed 26 tests; review-type consolidation,
+universal undo/redo, and native Windows validation remain open.
+
+The encyclopedia now allows entity documentation-status edits and direct
+documentation of a selected linked texture. Its local preview can be shown or
+hidden, and explicit texture/atlas entity associations are paginated with
+confirmation and hidden-region status. Focused Linux/Xvfb runs passed 17 GUI
+and 13 encyclopedia/documentation tests. Representative entity cards,
+folder/image recognition evidence, and real Windows catalog acceptance remain
+unverified or unimplemented.
+
 The first implementation slice compacts the Review Center, separates search
 and filtering controls, adds horizontal table scrolling and a scrollable
 selection inspector, and places secondary tools behind an explicit disclosure.

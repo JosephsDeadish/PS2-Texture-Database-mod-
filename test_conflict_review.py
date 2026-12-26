@@ -685,6 +685,101 @@ class ConflictReviewTests(unittest.TestCase):
 
 @unittest.skipIf(tk is None, "Tkinter is unavailable")
 class ConflictReviewWindowTests(unittest.TestCase):
+    def test_selection_and_pending_filter_clear_stale_versions_and_explain_review(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError as error:
+            self.skipTest(f"Tk display unavailable: {error}")
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        catalog = SQLiteCatalog(":memory:")
+        self.addCleanup(catalog.close)
+        catalog.connection.execute("INSERT INTO games(id,title) VALUES('release','Game')")
+        for target in ("known", "unknown"):
+            catalog.connection.execute(
+                """INSERT INTO textures(id,game_id,pcsx2_filename,pcsx2_identifier,
+                                        pcsx2_identifier_explicit)
+                   VALUES(?, 'release', ?, ?, 1)""",
+                (target, target + ".png", target),
+            )
+            for index in range(2):
+                digest = hashlib.sha256(f"{target}-{index}".encode()).hexdigest()
+                if target == "unknown" and index == 0:
+                    digest = ""
+                catalog.connection.execute(
+                    """INSERT INTO texture_file_versions(
+                           id,texture_id,local_path,local_path_key,file_sha256,
+                           classification,available
+                       ) VALUES(?,?,?,?,?,'replacement',0)""",
+                    (f"{target}-{index}", target, f"{target}-{index}.png",
+                     f"{target}-{index}.png", digest),
+                )
+        catalog.connection.commit()
+        window = ConflictReviewWindow(root, catalog)
+        self.addCleanup(window.close)
+        rows = {row["target"]: row for row in window.rows}
+        with patch.object(window, "_start_worker") as worker:
+            window.table.selection_set(rows["known"]["_tree_id"])
+            window._selected_group()
+            self.assertIn("file hashes differ", window.selection_explanation.get())
+            self.assertEqual(str(window.save_button["state"]), "normal")
+            window._display_versions(window.store.versions_page("release", "known", "known"))
+            self.assertEqual(len(window.version_table.get_children()), 2)
+
+            window.table.selection_set(rows["unknown"]["_tree_id"])
+            window._selected_group()
+            self.assertEqual(window.version_table.get_children(), ())
+            self.assertEqual(window.versions, [])
+            self.assertIn("valid file hashes", window.selection_explanation.get())
+            self.assertEqual(str(window.save_button["state"]), "disabled")
+            self.assertEqual(worker.call_args.args[0], "versions")
+
+            window.decision.set("Same image")
+            window._explain_decision()
+            self.assertIn("records remain separate", window.decision_explanation.get())
+            window.table.selection_set(rows["known"]["_tree_id"])
+            window._selected_group()
+            window._display_versions(window.store.versions_page("release", "known", "known"))
+            window._has_more = True
+            window._request_page(reset=True)
+            self.assertEqual(window.version_table.get_children(), ())
+            self.assertEqual(str(window.save_button["state"]), "disabled")
+            self.assertIn("selection is unavailable", window.selection_explanation.get())
+            with patch.object(window.store, "save_decisions") as save:
+                window._save_selected_decision()
+                save.assert_not_called()
+            window.next_page()
+            self.assertEqual(window._cursor_history, [])
+            self.assertEqual(worker.call_args.args[0], "page")
+            window._results.put((
+                window._generation, None, sqlite3.OperationalError("query failed"),
+            ))
+            window._poll_results()
+            self.assertFalse(window._page_loading)
+            self.assertEqual(window.rows, [])
+            self.assertEqual(window.table.get_children(), ())
+            self.assertIn("Refresh to try again", window.selection_explanation.get())
+            window._selected_group()
+            with patch.object(window.store, "save_decisions") as save:
+                window._save_selected_decision()
+                save.assert_not_called()
+
+        window._request_page(reset=True)
+        self.assertEqual(len(window.rows), 2)
+        window.table.selection_set(window.rows[0]["_tree_id"])
+        window._selected_group()
+        with patch.object(window.store, "page", side_effect=sqlite3.OperationalError("failed")):
+            window.search.set("no matches")
+            window._request_page(reset=True)
+        self.assertFalse(window._page_loading)
+        self.assertEqual(window.rows, [])
+        self.assertEqual(window.table.get_children(), ())
+        self.assertIn("Refresh to try again", window.selection_explanation.get())
+        self.assertIn("failed", window.status.get())
+        window.search.set("")
+        window._request_page(reset=True)
+        self.assertEqual(len(window.rows), 2)
+
     def test_real_images_compare_decide_persist_and_close_cleanly(self):
         filename = Path(__file__).with_name(
             f".conflict-review-gui-{uuid.uuid4().hex}.sqlite"

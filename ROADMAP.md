@@ -127,6 +127,30 @@ and counts the complete scoped result in SQLite before paging. Focused
 organization regressions pass; the new GUI regressions are present but could
 not run in this environment because Tkinter is unavailable.
 
+Ambiguous physical-organization previews now retain subsequent hierarchy
+rules and show combinations of the conflicting metadata associations, rather
+than suggesting incomplete paths. Explanations identify the ambiguous rules;
+duplicate associations are collapsed and previews are limited to 64 candidate
+destinations per file. A user must still explicitly resolve an ambiguous
+destination before execution. The 25 focused organization backend tests pass;
+rendered and native Windows acceptance of this slice remain open.
+
+The standalone local-version conflict review now explains its evidence and
+decision choices, clears stale version selections when the selected group or
+filter changes, and disables decisions and paging while a new page loads.
+Failed page loads also clear stale groups and prompt for a refresh.
+Its focused Linux/Xvfb suite passed 26 tests. This does not yet consolidate
+every review type or provide universal bulk undo/redo; native Windows
+acceptance remains open.
+
+The encyclopedia now supports editing an entity's documentation status,
+documenting the selected linked texture, toggling its local preview, and
+paging explicit texture and atlas-region entity associations, including
+confirmation status and hidden-region labels. Focused Linux/Xvfb runs passed
+17 GUI and 13 encyclopedia/documentation tests. Previews still use a linked
+row, not representative entity cards; inline folder/image recognition
+evidence and native Windows and real-catalog acceptance remain open.
+
 The encyclopedia entity workspace now exposes a paginated, searchable-context
 parent picker using only explicitly hierarchical relationships. This enables
 direct navigation from a selected room/location to its building or other
@@ -743,9 +767,9 @@ review and real-catalog acceptance remain open.
   marked hierarchical, while preserving search and game/release/category scope.
   Selecting a linked texture now opens its local-version classification review
   or LOD comparison directly from the collection toolbar. The hierarchy still
-  starts from entity-search results rather than a complete game/release/category
-  tree; inline folder/image evidence panels, real-catalog review, and native
-  Windows layout acceptance remain open.
+  now also supports game/release/category roots as described above; inline
+  folder/image evidence panels, real-catalog review, and native Windows layout
+  acceptance remain open.
 - UI layout, light/dark themes, and saved preferences are implemented.
   Populated screens were reviewed at 1280×720 and 1920×1080 using Linux/Xvfb.
   Navigation, selection, bulk-edit, and inspector-gesture guidance was added.

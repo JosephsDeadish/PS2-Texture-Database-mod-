@@ -27,6 +27,18 @@ DECISION_LABELS = {
     "same-image": "Same image",
     "keep-both": "Keep both",
 }
+DECISION_EXPLANATIONS = {
+    "Confirmed distinct": "The versions represent distinct content.",
+    "Same image": "The versions are considered the same image; their records remain separate.",
+    "Keep both": "Keep both versions documented without asserting they are the same or distinct.",
+}
+EVIDENCE_EXPLANATIONS = {
+    "Byte-identical": "All recorded file hashes match.",
+    "Pixel-identical": "All recorded decoded pixel hashes match.",
+    "Role disagreement": "Both original and replacement roles are recorded.",
+    "Different content": "Recorded file hashes differ; this alone does not establish visual difference.",
+    "Hash unknown": "At least one file hash is missing or invalid.",
+}
 EVIDENCE_VALUES = ("Byte-identical", "Pixel-identical", "Role disagreement",
                    "Different content", "Hash unknown")
 DEFAULT_PAGE_SIZE = 50
@@ -1522,7 +1534,10 @@ class ConflictReviewWindow:
         self.decision = tk.StringVar(value=DECISION_LABELS[DECISIONS[0]])
         self.status = tk.StringVar(value="Loading local conflict candidates…")
         self.page_status = tk.StringVar(value="Page 1")
+        self.selection_explanation = tk.StringVar(value="Select a conflict group to inspect its evidence.")
+        self.decision_explanation = tk.StringVar()
         self._build()
+        self._explain_decision()
         self.window.protocol("WM_DELETE_WINDOW", self.close)
         self.window.bind("<Destroy>", self._window_destroyed, add="+")
         self._request_page(reset=True)
@@ -1626,6 +1641,7 @@ class ConflictReviewWindow:
             values=tuple(DECISION_LABELS[item] for item in DECISIONS),
         )
         decision_picker.pack(side="left")
+        decision_picker.bind("<<ComboboxSelected>>", self._explain_decision)
         self.save_button = ttk.Button(
             controls, text="Save decision", command=self._save_selected_decision,
             state="disabled",
@@ -1642,6 +1658,14 @@ class ConflictReviewWindow:
         ttk.Label(self.window, textvariable=self.status, anchor="w", padding=(8, 2)).pack(
             fill="x",
         )
+        ttk.Label(
+            self.window, textvariable=self.selection_explanation,
+            anchor="w", wraplength=1080, padding=(8, 2),
+        ).pack(fill="x")
+        ttk.Label(
+            self.window, textvariable=self.decision_explanation,
+            anchor="w", wraplength=1080, padding=(8, 2),
+        ).pack(fill="x")
         ttk.Label(
             self.window,
             text="Evidence is a review aid, not proof. Decisions are local and non-destructive; "
@@ -1667,6 +1691,10 @@ class ConflictReviewWindow:
                     result = self.store.versions_page(**arguments)
                     self._display_versions(result)
             except (ValueError, sqlite3.Error) as error:
+                if self._page_loading:
+                    self.selection_explanation.set(
+                        "Could not load conflict groups. Refresh to try again."
+                    )
                 self._page_loading = False
                 self.status.set(f"Conflict query failed: {error}")
             return
@@ -1716,6 +1744,10 @@ class ConflictReviewWindow:
             if generation != self._generation:
                 continue
             if error is not None:
+                if self._page_loading:
+                    self.selection_explanation.set(
+                        "Could not load conflict groups. Refresh to try again."
+                    )
                 self._page_loading = False
                 text = f"Conflict query failed: {error}"
                 self.status.set(text)
@@ -1746,6 +1778,13 @@ class ConflictReviewWindow:
             self._cursor_history.clear()
             self.page_status.set("Page 1")
         self._page_loading = True
+        self.save_button.configure(state="disabled")
+        self.rows = []
+        self._has_more = False
+        for item in self.table.get_children():
+            self.table.delete(item)
+        self._clear_versions()
+        self.selection_explanation.set("Loading conflict groups; selection is unavailable.")
         self.status.set("Loading a bounded SQLite page…")
         self._start_worker("page", {
             "limit": self.page_size,
@@ -1785,6 +1824,7 @@ class ConflictReviewWindow:
         )
         self.save_button.configure(state="disabled")
         self._clear_versions()
+        self.selection_explanation.set("Select a conflict group to inspect its evidence.")
 
     def _selected_row(self) -> dict[str, Any] | None:
         rows = self._selected_rows()
@@ -1798,19 +1838,30 @@ class ConflictReviewWindow:
         if self._page_loading:
             return
         row = self._selected_row()
+        self._clear_versions()
+        self._update_decision_button()
         if row is None:
+            count = len(self._selected_rows())
+            self.selection_explanation.set(
+                f"{count} conflict groups selected for a bulk decision."
+                if count else "Select a conflict group to inspect its evidence."
+            )
             if ((self._pending_worker and self._pending_worker[0] == "versions")
                     or any(worker.operation == "versions" for worker in self._workers)):
                 self._generation += 1
                 self._pending_worker = None
                 for worker in self._workers:
                     worker.stop()
-            self._clear_versions()
-            self._update_decision_button()
             return
-        self.versions = []
-        self._version_cursor = ""
+        explanation = EVIDENCE_EXPLANATIONS.get(row["evidence"], "")
+        if not row.get("can_decide"):
+            explanation += " A decision requires valid file hashes for every version."
+        self.selection_explanation.set(f"{row['evidence']}: {explanation}")
         self._load_version_page(row, after_id="")
+
+    def _explain_decision(self, _event: Any = None) -> None:
+        explanation = DECISION_EXPLANATIONS.get(self.decision.get(), "")
+        self.decision_explanation.set(f"Decision: {explanation} No files are modified.")
 
     def _load_version_page(self, row: dict[str, Any], *, after_id: str) -> None:
         self._start_worker("versions", {
@@ -1862,7 +1913,8 @@ class ConflictReviewWindow:
     def _update_decision_button(self) -> None:
         selected = self._selected_rows()
         state = (
-            "normal" if selected and all(row.get("can_decide") for row in selected)
+            "normal" if not self._page_loading and selected
+            and all(row.get("can_decide") for row in selected)
             else "disabled"
         )
         self.save_button.configure(state=state)
@@ -1880,6 +1932,8 @@ class ConflictReviewWindow:
         self._preference_window = ConflictPreferenceWindow(self)
 
     def compare_selected(self) -> None:
+        if self._page_loading:
+            return
         selected = self.version_table.selection()
         if len(selected) != 2:
             self.status.set("Select exactly two file versions to compare.")
@@ -1906,6 +1960,8 @@ class ConflictReviewWindow:
             self.status.set(f"Could not open comparison: {error}")
 
     def _save_selected_decision(self) -> None:
+        if self._page_loading:
+            return
         rows = self._selected_rows()
         if not rows or any(not row.get("can_decide") for row in rows):
             if tk is None:
@@ -1947,7 +2003,7 @@ class ConflictReviewWindow:
         self._request_page(reset=False)
 
     def next_page(self) -> None:
-        if not self._has_more or not self.rows:
+        if self._page_loading or not self._has_more or not self.rows:
             return
         self._cursor_history.append(self._cursor)
         last = self.rows[-1]
@@ -1962,7 +2018,7 @@ class ConflictReviewWindow:
         self._request_page(reset=False)
 
     def previous_page(self) -> None:
-        if not self._cursor_history:
+        if self._page_loading or not self._cursor_history:
             return
         self._cursor = self._cursor_history.pop()
         self.page_status.set(f"Page {len(self._cursor_history) + 1}")

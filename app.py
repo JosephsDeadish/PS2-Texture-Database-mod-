@@ -3665,8 +3665,8 @@ class TextureDatabaseApp:
             self._encyclopedia_collection_pane.forget(
                 self._encyclopedia_collection_table_frame
             )
-            self._encyclopedia_collection_pane.add(
-                self._encyclopedia_gallery_frame, weight=2
+            self._encyclopedia_collection_pane.insert(
+                0, self._encyclopedia_gallery_frame, weight=2
             )
             self._encyclopedia_collection_view_button.configure(text="Table view")
         else:
@@ -11788,6 +11788,7 @@ class TextureDatabaseApp:
         self._encyclopedia_description = tk.StringVar()
         self._encyclopedia_aliases = tk.StringVar()
         self._encyclopedia_game = tk.StringVar()
+        self._encyclopedia_confirmation = tk.StringVar(value="unverified")
         entity_fields = (
             ("Name", self._encyclopedia_name),
             ("Type", self._encyclopedia_type),
@@ -11830,8 +11831,15 @@ class TextureDatabaseApp:
             "Associate this entity with a catalog game identity. Existing multi-release "
             "associations are retained unless a different choice is selected.",
         )
+        ttk.Label(fields, text="Documentation status").grid(
+            row=5, column=0, sticky="w", padx=(0, 8), pady=3,
+        )
+        ttk.Combobox(
+            fields, textvariable=self._encyclopedia_confirmation, state="readonly",
+            values=("unverified", "suggested", "confirmed"),
+        ).grid(row=5, column=1, sticky="ew", pady=3)
         entity_actions = ttk.Frame(fields)
-        entity_actions.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        entity_actions.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(6, 0))
         ttk.Button(entity_actions, text="New entity", command=self._encyclopedia_new).pack(side="left")
         ttk.Button(entity_actions, text="Save entity", command=self._encyclopedia_save).pack(
             side="left", padx=5
@@ -12004,8 +12012,8 @@ class TextureDatabaseApp:
             command=lambda: self._encyclopedia_collection_page(1),
         ).pack(side="left", padx=(3, 0))
         ttk.Button(
-            collection_toolbar_navigation, text="Classify selected",
-            command=self._encyclopedia_classify_selected_texture,
+            collection_toolbar_navigation, text="Document selected…",
+            command=self._encyclopedia_document_selected_texture,
         ).pack(side="left", padx=(8, 0))
         self._encyclopedia_review_versions_button = ttk.Button(
             collection_toolbar_navigation, text="Review versions…",
@@ -12131,6 +12139,7 @@ class TextureDatabaseApp:
             "<Button-5>", lambda _event: entity_gallery_canvas.yview_scroll(1, "units")
         )
         preview_frame = ttk.LabelFrame(collection_pane, text="Preview", padding=5)
+        self._encyclopedia_preview_frame = preview_frame
         self._encyclopedia_preview = tk.Canvas(
             preview_frame, height=180, highlightthickness=0, borderwidth=0,
             background="#171c24" if self.dark_mode.get() else "#f4f6fa",
@@ -12144,6 +12153,37 @@ class TextureDatabaseApp:
         self._set_preview_canvas_text(
             self._encyclopedia_preview, "Select a linked texture."
         )
+        self._encyclopedia_preview_button = ttk.Button(
+            collection_toolbar_navigation, text="Show preview",
+            command=self._encyclopedia_toggle_preview,
+        )
+        self._encyclopedia_preview_button.pack(side="left", padx=(4, 0))
+        evidence = ttk.Frame(collection_frame)
+        evidence.pack(fill="x", pady=(4, 0))
+        ttk.Label(evidence, text="Entity evidence").pack(side="left")
+        self._encyclopedia_evidence_picker = ttk.Combobox(
+            evidence, state="readonly", width=35,
+        )
+        self._encyclopedia_evidence_picker.pack(side="left", fill="x", expand=True, padx=4)
+        self._attach_tooltip(
+            self._encyclopedia_evidence_picker,
+            "Explicit entity associations for the selected texture, including atlas-region "
+            "links. Status applies to the association, not the image or entity.",
+        )
+        ttk.Button(
+            evidence, text="Open entity", command=self._encyclopedia_open_evidence_entity,
+        ).pack(side="left")
+        ttk.Button(
+            evidence, text="←", command=lambda: self._encyclopedia_evidence_page(-1),
+        ).pack(side="left", padx=(4, 0))
+        self._encyclopedia_evidence_status = tk.StringVar(value="Select a linked texture")
+        ttk.Label(evidence, textvariable=self._encyclopedia_evidence_status).pack(side="left")
+        ttk.Button(
+            evidence, text="→", command=lambda: self._encyclopedia_evidence_page(1),
+        ).pack(side="left")
+        self._encyclopedia_evidence_offset = 0
+        self._encyclopedia_evidence_rows = []
+        self._encyclopedia_evidence_texture_id = None
         self._encyclopedia_role = tk.StringVar(value="Unspecified")
         self._encyclopedia_usage = tk.StringVar()
         association_tools = ttk.Frame(collection_frame)
@@ -13177,6 +13217,7 @@ class TextureDatabaseApp:
                 self._encyclopedia_description,
                 self._encyclopedia_aliases,
                 self._encyclopedia_game,
+                self._encyclopedia_confirmation,
             )
         )
 
@@ -13247,6 +13288,7 @@ class TextureDatabaseApp:
         self._encyclopedia_type_label.configure(text="Existing entity type")
         self._encyclopedia_description.set(entity["description"])
         self._encyclopedia_aliases.set(", ".join(entity["aliases"]))
+        self._encyclopedia_confirmation.set(entity["confirmation_status"])
         self._encyclopedia_game.set("(Keep existing associations)")
         if len(entity["games"]) == 1:
             game = entity["games"][0]
@@ -17333,6 +17375,7 @@ class TextureDatabaseApp:
         self._encyclopedia_type_label.configure(text="New entity type")
         self._encyclopedia_description.set("")
         self._encyclopedia_aliases.set("")
+        self._encyclopedia_confirmation.set("unverified")
         self._encyclopedia_game.set("(No game association)")
         self._encyclopedia_entity_info.set("New entity · no metadata saved yet.")
         self._encyclopedia_related_rows = []
@@ -17346,6 +17389,7 @@ class TextureDatabaseApp:
         for child in self._encyclopedia_gallery_contents.winfo_children():
             child.destroy()
         self._encyclopedia_collection_status.set("Save the entity before linking textures.")
+        self._encyclopedia_set_evidence_texture(None)
         self._cancel_thumbnail_requests("entity-detail")
         self._encyclopedia_preview_image = None
         self._set_preview_canvas_text(
@@ -17374,6 +17418,7 @@ class TextureDatabaseApp:
                     entity_id = database.create_entity(
                         name, entity_type, description=self._encyclopedia_description.get(),
                         aliases=aliases, game_identity=identity,
+                        confirmation_status=self._encyclopedia_confirmation.get(),
                     )
                     self._encyclopedia_entity_id = entity_id
                 else:
@@ -17381,6 +17426,7 @@ class TextureDatabaseApp:
                     database.update_entity(
                         entity_id, name=name, entity_type=entity_type,
                         description=self._encyclopedia_description.get(), aliases=aliases,
+                        confirmation_status=self._encyclopedia_confirmation.get(),
                     )
                     choice = self._encyclopedia_game.get()
                     if choice != "(Keep existing associations)":
@@ -17388,6 +17434,11 @@ class TextureDatabaseApp:
             self._push_sqlite_catalog_capture("Save entity", token)
             self._encyclopedia_search(reset=True)
             entity = database.get_entity(entity_id)
+            category_names = ", ".join(item["name"] for item in entity["categories"])
+            self._encyclopedia_summary.set(
+                f"{entity['name']} · {entity['entity_type']}\n"
+                f"{entity['description']}\nCategories: {category_names or 'none'}"
+            )
             self._encyclopedia_entity_info.set(
                 f"{entity['confirmation_status']} · Entity saved. "
                 "Search results updated from SQLite."
@@ -17439,6 +17490,82 @@ class TextureDatabaseApp:
             database.discard_catalog_undo_capture(token)
             messagebox.showerror(
                 "Could not classify texture", str(error), parent=self.root
+            )
+
+    def _encyclopedia_document_selected_texture(self) -> None:
+        texture_id = self._encyclopedia_selected_texture_id()
+        if texture_id is None:
+            messagebox.showinfo(
+                "Select a linked texture",
+                "Select a texture in the encyclopedia collection to document it.",
+                parent=self.root,
+            )
+            return
+        self.open_quick_documentation(texture_ids=[texture_id])
+
+    def _encyclopedia_toggle_preview(self) -> None:
+        pane = self._encyclopedia_collection_pane
+        frame = self._encyclopedia_preview_frame
+        if str(frame) in pane.panes():
+            pane.forget(frame)
+            self._encyclopedia_preview_button.configure(text="Show preview")
+        else:
+            pane.add(frame, weight=1)
+            self._encyclopedia_preview_button.configure(text="Hide preview")
+
+    def _encyclopedia_set_evidence_texture(self, texture_id: str | None) -> None:
+        self._encyclopedia_evidence_texture_id = texture_id
+        self._encyclopedia_evidence_offset = 0
+        self._encyclopedia_load_evidence()
+
+    def _encyclopedia_load_evidence(self) -> None:
+        database = self._active_sqlite_catalog()
+        texture_id = self._encyclopedia_evidence_texture_id
+        self._encyclopedia_evidence_rows = []
+        self._encyclopedia_evidence_picker.set("")
+        if database is None or texture_id is None:
+            self._encyclopedia_evidence_picker.configure(values=[])
+            self._encyclopedia_evidence_status.set("Select a linked texture")
+            return
+        offset = self._encyclopedia_evidence_offset
+        rows, count = database.texture_entity_evidence_page(texture_id, limit=5, offset=offset)
+        if offset and not rows:
+            offset = max(0, ((count - 1) // 5) * 5)
+            self._encyclopedia_evidence_offset = offset
+            rows, count = database.texture_entity_evidence_page(texture_id, limit=5, offset=offset)
+        self._encyclopedia_evidence_rows = rows
+        labels = []
+        for row in rows:
+            source = row["source"]
+            if row["region_name"]:
+                source += f": {row['region_name']}"
+            if not row["region_visible"]:
+                source += " (hidden)"
+            labels.append(
+                f"{row['entity_name']} [{row['entity_id']}] · {row['role']}"
+                f" · {row['usage_context'] or 'no context'} · "
+                f"{row['confirmation_status']} · {source}"
+            )
+        self._encyclopedia_evidence_picker.configure(values=labels)
+        if labels:
+            self._encyclopedia_evidence_picker.current(0)
+        self._encyclopedia_evidence_status.set(
+            f"{offset + 1 if count else 0}–{offset + len(rows)} of {count}"
+        )
+
+    def _encyclopedia_evidence_page(self, delta: int) -> None:
+        if not self._encyclopedia_evidence_texture_id:
+            return
+        self._encyclopedia_evidence_offset = max(
+            0, self._encyclopedia_evidence_offset + delta * 5,
+        )
+        self._encyclopedia_load_evidence()
+
+    def _encyclopedia_open_evidence_entity(self) -> None:
+        index = self._encyclopedia_evidence_picker.current()
+        if 0 <= index < len(self._encyclopedia_evidence_rows):
+            self._encyclopedia_open_entity(
+                self._encyclopedia_evidence_rows[index]["entity_id"]
             )
 
     def _encyclopedia_selected_texture_id(self) -> str | None:
@@ -17604,6 +17731,9 @@ class TextureDatabaseApp:
         elif selected_id:
             self.clear_details()
             self._encyclopedia_inspector_active = False
+        self._encyclopedia_set_evidence_texture(
+            selected_id if selected_id and table.exists(selected_id) else None
+        )
         preview_row = next(
             (row for row in rows if row["id"] == selected_id),
             rows[0] if rows else None,
@@ -17662,14 +17792,17 @@ class TextureDatabaseApp:
         self._encyclopedia_preview_selected()
         selection = self._encyclopedia_collection.selection()
         if not selection or not self._encyclopedia_window.winfo_manager():
+            self._encyclopedia_set_evidence_texture(None)
             return
         if not getattr(self, "_encyclopedia_inspector_active", False):
             if self._detail_draft_dirty() and not self._confirm_detail_draft():
                 self._encyclopedia_collection.selection_remove(*selection)
+                self._encyclopedia_set_evidence_texture(None)
                 return
             self._encyclopedia_inspector_active = True
         self.on_select()
         selected = set(self._encyclopedia_collection.selection())
+        self._encyclopedia_set_evidence_texture(self._encyclopedia_selected_texture_id())
         for texture_id in self._encyclopedia_collection.get_children():
             card = self._gallery_cards.get(("entity", texture_id))
             if card:
@@ -19539,7 +19672,9 @@ class TextureDatabaseApp:
         self._sqlite_undo_history = []
         self._sqlite_redo_history = []
 
-    def open_quick_documentation(self, _event: Any = None) -> str | None:
+    def open_quick_documentation(
+        self, _event: Any = None, *, texture_ids: list[str] | None = None,
+    ) -> str | None:
         database = self._active_sqlite_catalog()
         if database is None:
             messagebox.showinfo(
@@ -19550,7 +19685,12 @@ class TextureDatabaseApp:
             return "break"
         if not self._confirm_detail_draft():
             return "break"
-        if getattr(self, "_encyclopedia_inspector_active", False):
+        if texture_ids is not None:
+            chosen = list(dict.fromkeys(
+                texture_id for texture_id in texture_ids
+                if database.get_texture(texture_id) is not None
+            ))
+        elif getattr(self, "_encyclopedia_inspector_active", False):
             chosen = self._current_main_selection()
         elif self._select_all_matching:
             count = self._matching_texture_count()
@@ -19587,7 +19727,7 @@ class TextureDatabaseApp:
                 texture_id for texture_id in self._selected_texture_ids
                 if database.get_texture(texture_id) is not None
             ))
-        if not chosen:
+        if not chosen and texture_ids is None:
             chosen = self._current_main_selection()
         if not chosen:
             messagebox.showinfo(
@@ -19989,6 +20129,8 @@ class TextureDatabaseApp:
                 if category_id or entity_id:
                     self._sqlite_dirty = True
                 self.refresh()
+                if texture_ids is not None:
+                    self._encyclopedia_load_collection()
                 return history_added or bool(category_id or entity_id)
             except (ValueError, sqlite3.Error) as error:
                 messagebox.showerror("Could not save documentation", str(error), parent=dialog)

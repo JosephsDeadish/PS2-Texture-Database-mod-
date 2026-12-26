@@ -32,6 +32,7 @@ _WINDOWS_RESERVED = re.compile(
 )
 _INVALID_COMPONENT_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _SHA_BUFFER_SIZE = 1024 * 1024
+_MAX_DIRECTORY_CANDIDATES = 64
 
 
 class OrganizationError(ValueError):
@@ -165,18 +166,35 @@ def _dimension_options(item: dict[str, Any], field_name: str) -> list[list[str]]
 
 def _candidate_directories(
     item: dict[str, Any], hierarchy: tuple[str, ...],
-) -> list[list[str]]:
+) -> tuple[list[list[str]], list[str], bool]:
     candidates: list[list[str]] = [[]]
+    ambiguous_rules: list[str] = []
+    truncated = False
     for dimension in hierarchy:
-        options = _dimension_options(item, dimension)
+        options = list(dict.fromkeys(
+            tuple(option) for option in _dimension_options(item, dimension) if option
+        ))
         if not options:
             continue
         if len(options) > 1:
-            return [path for option in options for path in (
-                [*candidates[0], *option],
-            )]
-        candidates = [candidate + options[0] for candidate in candidates]
-    return candidates
+            ambiguous_rules.append(dimension.replace("_", " "))
+        next_candidates: list[list[str]] = []
+        seen: set[tuple[str, ...]] = set()
+        for candidate in candidates:
+            for option in options:
+                path = (*candidate, *option)
+                if path in seen:
+                    continue
+                if len(next_candidates) == _MAX_DIRECTORY_CANDIDATES:
+                    truncated = True
+                    break
+                seen.add(path)
+                next_candidates.append(list(path))
+            else:
+                continue
+            break
+        candidates = next_candidates
+    return candidates, ambiguous_rules, truncated
 
 
 def _resolve_root(path: str | Path) -> Path:
@@ -320,7 +338,9 @@ def build_organization_plan(
                 file_plan.sha256 = sha256_file(source)
             classification = version.get("classification") or item.get("classification")
             item_with_version = dict(item, classification=classification or "unknown")
-            options = _candidate_directories(item_with_version, rules)
+            options, ambiguous_rules, candidates_truncated = _candidate_directories(
+                item_with_version, rules,
+            )
             if not any(_dimension_options(item_with_version, rule) for rule in rules):
                 file_plan.status = "unclassified"
                 file_plan.reason = "No metadata matched the selected hierarchy."
@@ -341,7 +361,16 @@ def build_organization_plan(
                     file_plan.reason = ""
             if len(options) > 1 and not override:
                 file_plan.status = "ambiguous"
-                file_plan.reason = "Multiple metadata associations suggest different folders."
+                rules_text = ", ".join(ambiguous_rules)
+                file_plan.reason = (
+                    f"Multiple {rules_text} associations suggest different folders."
+                    if rules_text else
+                    "Multiple metadata associations suggest different folders."
+                )
+                if candidates_truncated:
+                    file_plan.reason += (
+                        f" Showing the first {_MAX_DIRECTORY_CANDIDATES} destinations."
+                    )
                 file_plan.candidates = [
                     str(root.joinpath(*parts, filename)) for parts in options
                 ]

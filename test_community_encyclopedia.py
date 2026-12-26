@@ -494,6 +494,51 @@ class EncyclopediaHierarchyQueryTests(unittest.TestCase):
         self.catalog = SQLiteCatalog(":memory:")
         self.addCleanup(self.catalog.close)
 
+    def test_texture_evidence_pages_preserve_exact_links_and_atlas_status(self):
+        self.catalog.import_records([
+            {"id": "evidence", "game": "Game", "file_name": "a.png",
+             "pcsx2_identifier": "a", "related": []},
+            {"id": "other", "game": "Game", "file_name": "b.png",
+             "pcsx2_identifier": "b", "related": []},
+        ])
+        first = self.catalog.create_entity("Room", "Room")
+        second = self.catalog.create_entity("Room", "Room")
+        self.catalog.associate_texture(
+            "evidence", first, role="Wall", usage_context="Interior",
+            confirmation_status="suggested",
+        )
+        self.catalog.associate_texture(
+            "other", first, role="Wall", confirmation_status="confirmed",
+        )
+        region_id = self.catalog.create_atlas_region(
+            "evidence", name="Window", reference_width=16, reference_height=16,
+            x=0, y=0, width=8, height=8,
+            entity_associations=[{
+                "entity_id": second, "role": "Window",
+                "usage_context": "Exterior", "confirmation_status": "unverified",
+            }],
+        )
+        self.catalog.update_atlas_region(region_id, visible=False)
+        first_page, count = self.catalog.texture_entity_evidence_page("evidence", limit=1)
+        next_page, next_count = self.catalog.texture_entity_evidence_page(
+            "evidence", limit=1, offset=1,
+        )
+        self.assertEqual((count, next_count), (2, 2))
+        rows = first_page + next_page
+        self.assertEqual({row["entity_id"] for row in rows}, {first, second})
+        direct = next(row for row in rows if row["source"] == "Texture")
+        atlas = next(row for row in rows if row["source"] == "Atlas region")
+        self.assertEqual((direct["role"], direct["usage_context"], direct["confirmation_status"]),
+                         ("Wall", "Interior", "suggested"))
+        self.assertEqual((atlas["region_name"], atlas["confirmation_status"]),
+                         ("Window", "unverified"))
+        self.assertFalse(atlas["region_visible"])
+        self.assertTrue(direct["region_visible"])
+        self.assertEqual(self.catalog.texture_entity_evidence_page("missing")[1], 0)
+        for kwargs in ({"limit": 0}, {"limit": 101}, {"offset": -1}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                self.catalog.texture_entity_evidence_page("evidence", **kwargs)
+
     def test_hierarchy_pages_only_follow_hierarchical_edges_and_apply_scope(self):
         self.catalog.import_records([
             {

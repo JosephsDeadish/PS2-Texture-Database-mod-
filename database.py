@@ -9320,6 +9320,42 @@ class SQLiteCatalog:
             )
         ]
 
+    def texture_entity_evidence_page(
+        self, texture_id: str, *, limit: int = 5, offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Page the explicit entity links for one texture, including atlas regions."""
+        if not 1 <= limit <= 100 or offset < 0:
+            raise ValueError("limit must be between 1 and 100 and offset non-negative.")
+        evidence = """WITH evidence AS (
+            SELECT a.id AS link_id,a.entity_id,e.name AS entity_name,
+                   r.name AS role,a.usage_context,a.confirmation_status,
+                   'Texture' AS source,'' AS region_name,1 AS region_visible
+            FROM texture_entity_associations a
+            JOIN entities e ON e.id=a.entity_id
+            JOIN texture_roles r ON r.id=a.role_id
+            WHERE a.texture_id=?
+            UNION ALL
+            SELECT ar.id AS link_id,re.entity_id,e.name AS entity_name,
+                   r.name AS role,re.usage_context,re.confirmation_status,
+                   'Atlas region' AS source,ar.name AS region_name,ar.visible AS region_visible
+            FROM atlas_regions ar
+            JOIN atlas_region_entities re ON re.region_id=ar.id
+            JOIN entities e ON e.id=re.entity_id
+            JOIN texture_roles r ON r.id=re.role_id
+            WHERE ar.texture_id=?
+        )"""
+        count = self.connection.execute(
+            evidence + " SELECT COUNT(*) FROM evidence", (texture_id, texture_id),
+        ).fetchone()[0]
+        rows = self.connection.execute(
+            evidence + """ SELECT * FROM evidence
+                ORDER BY entity_name COLLATE NOCASE,entity_id,source,link_id,
+                         role COLLATE NOCASE,usage_context
+                LIMIT ? OFFSET ?""",
+            (texture_id, texture_id, limit, offset),
+        )
+        return [dict(row) for row in rows], count
+
     @staticmethod
     def _atlas_bounds(
         reference_width: int, reference_height: int, x: int, y: int,

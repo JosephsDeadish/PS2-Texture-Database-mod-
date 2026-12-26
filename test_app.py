@@ -4923,6 +4923,107 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         )
         lod_review.assert_called_once_with("linked-review-texture")
 
+    def test_encyclopedia_evidence_preview_documentation_and_status(self):
+        database = self.window.sqlite_catalog
+        database.import_records([
+            self.record(id="evidence-gui", related=[]),
+            self.record(id="other-gui", file_name="other.png",
+                        pcsx2_identifier="other-target", related=[]),
+        ])
+        parent = database.create_entity("Mill", "Building")
+        room = database.create_entity("Boiler Room", "Room")
+        database.add_entity_relationship(room, parent, "part of")
+        database.associate_texture(
+            "evidence-gui", room, role="Wall", usage_context="Interior",
+            confirmation_status="suggested",
+        )
+        region = database.create_atlas_region(
+            "evidence-gui", name="Window", reference_width=16, reference_height=16,
+            x=0, y=0, width=8, height=8,
+            entity_associations=[{"entity_id": room, "role": "Window"}],
+        )
+        database.update_atlas_region(region, visible=False)
+        self.window.open_encyclopedia()
+        self.window._encyclopedia_open_entity(parent)
+        self.window._encyclopedia_nested.set(True)
+        self.window._encyclopedia_load_collection(reset=True)
+        self.window._encyclopedia_collection.selection_set("evidence-gui")
+        self.root.update()
+        self.window._encyclopedia_texture_selected()
+        labels = self.window._encyclopedia_evidence_picker.cget("values")
+        self.window._encyclopedia_evidence_picker.current(
+            next(index for index, label in enumerate(labels) if " · Texture" in label)
+        )
+        self.assertIn("Boiler Room", self.window._encyclopedia_evidence_picker.get())
+        self.assertIn("suggested", self.window._encyclopedia_evidence_picker.get())
+        self.assertIn("Interior", self.window._encyclopedia_evidence_picker.get())
+        self.assertTrue(any(
+            "Atlas region: Window (hidden)" in label
+            for label in labels
+        ))
+        with patch.object(self.window, "open_quick_documentation") as document:
+            self.window._encyclopedia_document_selected_texture()
+        document.assert_called_once_with(texture_ids=["evidence-gui"])
+        self.window._encyclopedia_toggle_preview()
+        self.assertIn(
+            str(self.window._encyclopedia_preview_frame),
+            self.window._encyclopedia_collection_pane.panes(),
+        )
+        self.window._encyclopedia_open_evidence_entity()
+        self.assertEqual(self.window._encyclopedia_entity_id, room)
+        self.window._encyclopedia_confirmation.set("confirmed")
+        self.assertTrue(self.window._encyclopedia_save())
+        self.assertEqual(database.get_entity(room)["confirmation_status"], "confirmed")
+        self.window.undo_catalog_change()
+        self.assertEqual(database.get_entity(room)["confirmation_status"], "unverified")
+
+    def test_encyclopedia_documentation_edits_only_linked_selection(self):
+        database = self.window.sqlite_catalog
+        database.import_records([
+            self.record(id="document-linked", related=[]),
+            self.record(id="document-other", file_name="other.png",
+                        pcsx2_identifier="different-target", related=[]),
+        ])
+        entity = database.create_entity("Hall", "Room")
+        database.associate_texture("document-linked", entity)
+        self.window.open_encyclopedia()
+        self.window._encyclopedia_open_entity(entity)
+        self.window._encyclopedia_collection.selection_set("document-linked")
+        self.root.update()
+        self.window._encyclopedia_texture_selected()
+        self.window._selected_texture_ids = {"document-other"}
+        self.window._encyclopedia_document_selected_texture()
+        dialog = next(
+            widget for widget in self.root.winfo_children()
+            if isinstance(widget, app.tk.Toplevel)
+            and widget.title() == "Quick documentation"
+        )
+        wrapper = dialog.winfo_children()[0]
+        entry = next(
+            widget for widget in wrapper.winfo_children()
+            if isinstance(widget, app.ttk.Entry) and widget.grid_info().get("row") == 3
+        )
+        operation = next(
+            widget for widget in wrapper.winfo_children()
+            if isinstance(widget, app.ttk.Combobox)
+            and widget.grid_info().get("row") == 3
+        )
+        entry.insert(0, "Hall wall")
+        operation.set("Replace")
+        button_frame = next(
+            widget for widget in wrapper.winfo_children()
+            if isinstance(widget, app.ttk.Frame)
+            and any(isinstance(child, app.ttk.Button)
+                    and child.cget("text") == "Save this texture"
+                    for child in widget.winfo_children())
+        )
+        next(child for child in button_frame.winfo_children()
+             if child.cget("text") == "Save this texture").invoke()
+        self.assertEqual(database.get_texture("document-linked")["metadata"]["display_name"],
+                         "Hall wall")
+        self.assertNotIn("display_name", database.get_texture("document-other")["metadata"])
+        dialog.destroy()
+
     def test_encyclopedia_hierarchy_expands_without_losing_search_context(self):
         database = self.window.sqlite_catalog
         database.import_records([self.record(id="hierarchy-texture", related=[])])

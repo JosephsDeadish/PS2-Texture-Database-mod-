@@ -105,6 +105,60 @@ class TextureOrganizationTests(unittest.TestCase):
                 ambiguous_plan, approved_source_roots=[self.source_root],
             )
 
+    def test_ambiguous_destinations_include_all_rules_and_explain_associations(self):
+        source = self.write_source("source/one.png")
+        item = self.item(
+            source, entities=[["World", "Forest"], ["World", "Cave"]],
+            roles=["Wall", "Floor"], usage_contexts=["Interior"],
+        )
+        plan = build_organization_plan(
+            [item], self.destination_root,
+            hierarchy=("game", "entity", "role", "usage"),
+        )
+        entry = plan.files[0]
+        self.assertEqual(entry.status, "ambiguous")
+        self.assertIn("entity, role", entry.reason)
+        self.assertEqual(len(entry.candidates), 4)
+        self.assertEqual(
+            {Path(path).relative_to(self.destination_root).parts for path in entry.candidates},
+            {
+                ("Example Game", "World", location, role, "Interior", "one.png")
+                for location in ("Forest", "Cave") for role in ("Wall", "Floor")
+            },
+        )
+        selected = Path(entry.candidates[-1]).relative_to(self.destination_root)
+        resolved = build_organization_plan(
+            [item], self.destination_root,
+            hierarchy=("game", "entity", "role", "usage"),
+            overrides={"version-1": selected},
+        ).files[0]
+        self.assertEqual(resolved.status, "ready")
+        self.assertEqual(Path(resolved.destination), self.destination_root / selected)
+        self.assertTrue(source.is_file())
+
+    def test_ambiguous_destination_previews_are_bounded_and_keep_later_rules(self):
+        source = self.write_source("source/one.png")
+        item = self.item(
+            source, entities=[[f"Location {i}"] for i in range(100)],
+            roles=["Wall"],
+        )
+        entry = build_organization_plan(
+            [item], self.destination_root, hierarchy=("entity", "role"),
+        ).files[0]
+        self.assertEqual(entry.status, "ambiguous")
+        self.assertEqual(len(entry.candidates), 64)
+        self.assertIn("first 64", entry.reason)
+        self.assertTrue(all(Path(path).parent.name == "Wall" for path in entry.candidates))
+
+    def test_duplicate_associations_do_not_make_a_destination_ambiguous(self):
+        source = self.write_source("source/one.png")
+        item = self.item(source, entities=[["World"], ["World"]])
+        entry = build_organization_plan(
+            [item], self.destination_root, hierarchy=("entity", "role"),
+        ).files[0]
+        self.assertEqual(entry.status, "ready")
+        self.assertEqual(Path(entry.destination).parent.name, "Ground")
+
     def test_distinct_games_and_releases_do_not_share_target_paths(self):
         first = self.write_source("first/texture.png", b"same")
         second = self.write_source("second/texture.png", b"same")
