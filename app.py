@@ -1860,6 +1860,7 @@ class TextureDatabaseApp:
         self._cover_thumbnail_generation = 0
         self._cover_thumbnail_cache: OrderedDict[tuple[Any, ...], bytes] = OrderedDict()
         self._cover_thumbnail_pending: set[tuple[Any, ...]] = set()
+        self._cover_thumbnail_deferred: dict[str, tuple[Any, ...]] = {}
         self._cover_poll_scheduled = False
         self._cover_card_images: dict[str, Any] = {}
         self._cover_card_labels: dict[str, Any] = {}
@@ -7682,6 +7683,7 @@ class TextureDatabaseApp:
         self._cover_card_images.clear()
         self._cover_card_signatures.clear()
         self._cover_thumbnail_pending.clear()
+        self._cover_thumbnail_deferred.clear()
         visible_recent: list[dict[str, str]] = []
         for item in self._recent_games:
             release = connection.execute(
@@ -10122,6 +10124,7 @@ class TextureDatabaseApp:
         self._cover_card_images.clear()
         self._cover_card_labels.clear()
         self._cover_thumbnail_pending.clear()
+        self._cover_thumbnail_deferred.clear()
         width = max(1, self._game_library_canvas.winfo_width())
         card_width = max(180, self._cover_size + 62)
         columns = max(1, min(6, width // card_width))
@@ -10362,7 +10365,7 @@ class TextureDatabaseApp:
         try:
             self._cover_thumbnail_requests.put_nowait(task)
         except queue.Full:
-            self._cover_thumbnail_pending.discard(game_id)
+            self._cover_thumbnail_deferred[game_id] = task
         if not self._cover_poll_scheduled:
             self._cover_poll_scheduled = True
             _schedule_owned_callback(self.root, 100, self._poll_game_cover_results)
@@ -10398,6 +10401,16 @@ class TextureDatabaseApp:
             else:
                 label.configure(image="", text=COVER_PLACEHOLDER_TEXT)
                 self._cover_card_images.pop(game_id, None)
+        deferred = getattr(self, "_cover_thumbnail_deferred", {})
+        for game_id, task in tuple(deferred.items()):
+            if task[0] != self._cover_thumbnail_generation:
+                deferred.pop(game_id, None)
+                continue
+            try:
+                self._cover_thumbnail_requests.put_nowait(task)
+            except queue.Full:
+                break
+            deferred.pop(game_id, None)
         if self._browsing_game_library or self._cover_thumbnail_pending:
             self._cover_poll_scheduled = True
             _schedule_owned_callback(self.root, 200, self._poll_game_cover_results)
@@ -10979,7 +10992,8 @@ class TextureDatabaseApp:
         self._cover_card_labels = {release_id: self._game_overview_cover}
         self._cover_card_images.clear()
         self._cover_card_signatures.clear()
-        self._cover_thumbnail_pending.discard(release_id)
+        self._cover_thumbnail_pending.clear()
+        self._cover_thumbnail_deferred.clear()
         self._queue_game_cover_preview(
             dict(game), self._cover_thumbnail_generation,
         )
@@ -11379,6 +11393,7 @@ class TextureDatabaseApp:
         self._cover_card_images.clear()
         self._cover_card_signatures.clear()
         self._cover_thumbnail_pending.clear()
+        self._cover_thumbnail_deferred.clear()
         self._game_overview_cover.configure(
             image="", text=COVER_PLACEHOLDER_TEXT,
         )
@@ -11479,6 +11494,7 @@ class TextureDatabaseApp:
         self._cover_card_images.clear()
         self._cover_card_signatures.clear()
         self._cover_thumbnail_pending.clear()
+        self._cover_thumbnail_deferred.clear()
         self._game_browse_cover.configure(image="", text=COVER_PLACEHOLDER_TEXT)
         self._queue_game_cover_preview(dict(release), self._cover_thumbnail_generation, size=72)
         self._game_browse_header.pack(

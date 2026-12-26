@@ -1312,6 +1312,33 @@ class MergePreviewTests(unittest.TestCase):
 
 
 class BackgroundScanTests(unittest.TestCase):
+    def test_cover_requests_retry_when_request_queue_is_full(self):
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        window._pcsx2_cover_directory = Path("/covers")
+        window._cover_size = 48
+        window._cover_thumbnail_generation = 2
+        window._cover_thumbnail_pending = set()
+        window._cover_thumbnail_deferred = {}
+        window._cover_card_signatures = {}
+        window._cover_thumbnail_requests = queue.Queue(maxsize=1)
+        window._cover_thumbnail_results = queue.Queue()
+        window._cover_thumbnail_requests.put(("older request",))
+        window._cover_poll_scheduled = False
+        window._browsing_game_library = False
+        window.root = Mock()
+        with (
+            patch.object(window, "_ensure_game_cover_workers"),
+            patch.object(app, "_schedule_owned_callback"),
+        ):
+            window._queue_game_cover_preview({"id": "game", "title": "Game"}, 2)
+            self.assertIn("game", window._cover_thumbnail_deferred)
+            self.assertIn("game", window._cover_thumbnail_pending)
+            window._cover_thumbnail_requests.get_nowait()
+            window._poll_game_cover_results()
+        self.assertEqual(window._cover_thumbnail_requests.get_nowait()[:2], (2, "game"))
+        self.assertFalse(window._cover_thumbnail_deferred)
+        self.assertIn("game", window._cover_thumbnail_pending)
+
     def test_cover_workers_do_not_drop_results_when_queue_is_full(self):
         window = TextureDatabaseApp.__new__(TextureDatabaseApp)
         window._cover_thumbnail_workers = []

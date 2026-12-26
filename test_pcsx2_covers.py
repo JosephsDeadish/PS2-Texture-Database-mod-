@@ -214,6 +214,19 @@ class Pcsx2CoverTests(unittest.TestCase):
             exact.unlink()
             self.assertEqual(find_cover(covers, "", "SCES-50003", "7A51F86E"), serial_cover)
 
+    def test_case_insensitive_serial_crc_lookup_supports_actual_image_formats(self):
+        for extension, image_format in (
+            ("PNG", "PNG"), ("JPG", "JPEG"), ("JPEG", "JPEG"), ("WebP", "WEBP"),
+        ):
+            with self.subTest(extension=extension), tempfile.TemporaryDirectory() as temporary:
+                cover = Path(temporary) / f"sces-50003_7a51f86e.{extension}"
+                with Image.new("RGB", (16, 24), "navy") as image:
+                    image.save(cover, format=image_format)
+                self.assertEqual(
+                    find_cover(temporary, "Example", "SCES_500.03", "7A51F86E"),
+                    cover,
+                )
+
     def test_diagnostics_identify_release_matches_and_unmatched_filenames(self):
         with tempfile.TemporaryDirectory() as temporary:
             covers = Path(temporary)

@@ -315,6 +315,27 @@ review and real-catalog acceptance remain open.
   covers directory. It refuses replacement and keeps artwork outside SQLite.
   Synthetic UI/core checks pass; actual Windows PCSX2 installation discovery
   and artwork refresh remain to be tested on the reported installation.
+- Cover lookup now checks exact serial-plus-CRC names across supported image
+  extensions before serial-only and title fallbacks, using case-insensitive
+  filenames and normalized serial variants. A bounded directory-index cache
+  refreshes when directory metadata changes or the user requests refresh.
+  The game library, overview, game encyclopedia, and recent-game entries use
+  the same local, asynchronous release-specific artwork lookup. Game overview
+  diagnostics explain the selected configuration/directory, release serial and
+  CRC, chosen fallback, missing directory, and example unmatched filenames.
+  Manual assignment and user-initiated downloads remain unchanged. Synthetic
+  Linux/Xvfb coverage includes a mixed-case CRC-specific PNG competing with a
+  serial-only JPG; actual PCSX2 profiles, external drives, OneDrive, Windows
+  filename behavior and real-catalog acceptance are still unverified.
+- Cover-thumbnail workers now wait for bounded result-queue capacity rather
+  than dropping a completed result and leaving a cover perpetually pending;
+  requests deferred by a full queue are retried while their view is active.
+  A 47-test focused Linux/Xvfb cover and GUI run passed, followed by 24
+  focused cover and worker tests after adding request-queue retry coverage.
+  The historical full-suite Tcl cross-thread abort was reproduced on Linux;
+  its root cause is not yet established. This worker fix does not establish
+  that the Tk lifecycle crash is resolved. A subsequent app-only diagnostic
+  run reported an encyclopedia card test failure and stalled before completion.
 - An earlier Linux/Xvfb `xvfb-run -a python -m unittest` passed **708 tests**
   after the preceding connected changes. The current Tk-enabled snapshot's
   full-suite attempt is recorded below; the earlier result is not claimed for
