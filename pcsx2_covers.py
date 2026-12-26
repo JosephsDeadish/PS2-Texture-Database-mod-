@@ -11,6 +11,7 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
@@ -23,6 +24,10 @@ from game_identity import normalize_serial
 MAX_COVER_BYTES = 8 * 1024 * 1024
 MAX_COVER_PIXELS = 4_000_000
 COVER_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp")
+_COVER_DIRECTORY_CACHE: OrderedDict[
+    str, tuple[tuple[int, int, int], dict[str, tuple[Path, ...]]]
+] = OrderedDict()
+_COVER_DIRECTORY_CACHE_LOCK = threading.Lock()
 DEFAULT_2D_SOURCE = (
     "https://raw.githubusercontent.com/xlenore/ps2-covers/main/"
     "covers/default/${serial}.jpg"
@@ -260,7 +265,7 @@ def cover_candidates(
     *,
     english_title: str = "",
 ) -> tuple[Path, ...]:
-    """Return candidate paths in PCSX2 extension-first and lookup-name order."""
+    """Return candidate paths with release-specific names before serial-only names."""
     serial_stems = _serial_stems(serial)
     if not serial_stems and not title.strip():
         return ()
@@ -270,21 +275,49 @@ def cover_candidates(
         crc = crc_match.group(1).upper()
     else:
         crc = ""
-    stems: list[str] = []
+    stem_groups: list[tuple[str, ...]] = []
     if crc:
-        stems.extend(f"{stem}_{crc}" for stem in serial_stems)
-        stems.extend(f"{stem}_{crc.lower()}" for stem in serial_stems)
-    stems.extend(serial_stems)
+        stem_groups.append(tuple(f"{stem}_{crc}" for stem in serial_stems))
+    stem_groups.append(serial_stems)
     clean_title = _safe_title(title)
     clean_english_title = _safe_title(english_title)
-    if clean_title:
-        stems.append(clean_title)
-    if clean_english_title and clean_english_title.casefold() != clean_title.casefold():
-        stems.append(clean_english_title)
-    unique_stems = tuple(dict.fromkeys(stem for stem in stems if stem))
-    # PCSX2 tries each extension before moving to the next naming convention.
-    return tuple(Path(stem + extension) for extension in COVER_EXTENSIONS
-                 for stem in unique_stems)
+    title_stems = tuple(dict.fromkeys(
+        stem for stem in (clean_title, clean_english_title) if stem
+    ))
+    stem_groups.append(title_stems)
+    return tuple(
+        Path(stem + extension)
+        for stems in stem_groups
+        for extension in COVER_EXTENSIONS
+        for stem in stems
+    )
+
+
+def _cover_directory_entries(directory: Path) -> dict[str, tuple[Path, ...]]:
+    """Index supported names once per directory generation for case-insensitive lookup."""
+    stat = directory.stat()
+    signature = (stat.st_mtime_ns, stat.st_ino, stat.st_dev)
+    key = os.path.normcase(str(directory.absolute()))
+    with _COVER_DIRECTORY_CACHE_LOCK:
+        cached = _COVER_DIRECTORY_CACHE.get(key)
+        if cached and cached[0] == signature:
+            _COVER_DIRECTORY_CACHE.move_to_end(key)
+            return cached[1]
+    matches: dict[str, list[Path]] = {}
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if Path(entry.name).suffix.casefold() in COVER_EXTENSIONS:
+                matches.setdefault(entry.name.casefold(), []).append(directory / entry.name)
+    index = {
+        name: tuple(sorted(paths, key=lambda path: path.name))
+        for name, paths in matches.items()
+    }
+    with _COVER_DIRECTORY_CACHE_LOCK:
+        _COVER_DIRECTORY_CACHE[key] = (signature, index)
+        _COVER_DIRECTORY_CACHE.move_to_end(key)
+        while len(_COVER_DIRECTORY_CACHE) > 4:
+            _COVER_DIRECTORY_CACHE.popitem(last=False)
+    return index
 
 
 def find_cover(
@@ -297,13 +330,17 @@ def find_cover(
 ) -> Path | None:
     """Find the first valid local image PCSX2 can use for the supplied release."""
     directory = Path(covers_directory).expanduser()
+    try:
+        entries = _cover_directory_entries(directory)
+    except (OSError, ValueError):
+        return None
     for candidate in cover_candidates(title, serial, crc, english_title=english_title):
-        path = directory / candidate
-        try:
-            if path.is_file() and validate_cover_file(path):
-                return path
-        except (OSError, ValueError):
-            continue
+        for path in entries.get(candidate.name.casefold(), ()):
+            try:
+                if path.is_file() and validate_cover_file(path):
+                    return path
+            except (OSError, ValueError):
+                continue
     return None
 
 

@@ -185,6 +185,34 @@ class Pcsx2CoverTests(unittest.TestCase):
                     cover,
                 )
 
+    def test_exact_crc_is_preferred_over_serial_for_any_extension_and_case(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            covers = Path(temporary)
+            serial_cover = covers / "SCES-50003.jpg"
+            exact = covers / "sCeS-50003_7a51F86e.PNG"
+            serial_cover.write_bytes(png_bytes())
+            exact.write_bytes(png_bytes())
+            self.assertEqual(
+                find_cover(covers, "Example", "sces_500.03", "7A51F86E"), exact,
+            )
+            self.assertEqual(
+                find_cover(covers, "Example", "SCES-50003", "7A51F86F"),
+                serial_cover,
+            )
+            self.assertIsNone(find_cover(covers, "", "SCES-50004", "7A51F86E"))
+
+    def test_cover_index_refreshes_after_artwork_is_added_or_removed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            covers = Path(temporary)
+            serial_cover = covers / "SCES-50003.jpg"
+            serial_cover.write_bytes(png_bytes())
+            self.assertEqual(find_cover(covers, "", "SCES-50003", "7A51F86E"), serial_cover)
+            exact = covers / "sces-50003_7a51f86e.webp"
+            exact.write_bytes(png_bytes())
+            self.assertEqual(find_cover(covers, "", "SCES-50003", "7A51F86E"), exact)
+            exact.unlink()
+            self.assertEqual(find_cover(covers, "", "SCES-50003", "7A51F86E"), serial_cover)
+
     def test_pcxs2_lookup_extensions_precede_filename_specificity(self):
         with tempfile.TemporaryDirectory() as temporary:
             covers = Path(temporary)
