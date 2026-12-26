@@ -643,6 +643,24 @@ def _read_workspace_preferences() -> dict[str, Any]:
             and all(isinstance(item.get(key), str) for key in ("id", "title", "serial"))
             and all("\x00" not in item[key] for key in ("id", "title", "serial"))
         ]
+    recent_locations = payload.get("recent_local_locations")
+    if isinstance(recent_locations, list):
+        locations = []
+        seen_locations = set()
+        for value in recent_locations:
+            if (
+                not isinstance(value, str) or not value.strip()
+                or len(value) > 4096 or "\x00" in value
+            ):
+                continue
+            value = value.strip()
+            key = os.path.normpath(value).replace("\\", "/").casefold()
+            if key and key not in seen_locations:
+                seen_locations.add(key)
+                locations.append(value)
+            if len(locations) == 12:
+                break
+        preferences["recent_local_locations"] = locations
     raw_folder_rules = payload.get("folder_classification_rules")
     if isinstance(raw_folder_rules, list):
         rules = []
@@ -1832,6 +1850,9 @@ class TextureDatabaseApp:
             self._workspace_preferences.get("semantic_folder_rules", ())
         )
         self._recent_games = self._workspace_preferences.get("recent_games", [])
+        self._recent_local_locations = list(
+            self._workspace_preferences.get("recent_local_locations", ())
+        )
         saved_favorites = self._workspace_preferences.get("favorite_games", [])
         self._favorite_games = set(saved_favorites if isinstance(saved_favorites, list) else [])
         self._pcsx2_installations = discover_installations(
@@ -6711,6 +6732,9 @@ class TextureDatabaseApp:
                 ),
                 "page_size": getattr(self, "page_size", 100),
                 "recent_games": getattr(self, "_recent_games", [])[:5],
+                "recent_local_locations": getattr(
+                    self, "_recent_local_locations", [],
+                )[:12],
                 "favorite_games": sorted(getattr(self, "_favorite_games", ())),
                 "pcsx2_cover_directory": (
                     str(self._pcsx2_cover_directory)
@@ -6748,6 +6772,60 @@ class TextureDatabaseApp:
             self._workspace_preferences = preferences
         except (OSError, tk.TclError, RuntimeError, ValueError):
             return
+
+    def _remember_recent_local_location(self, location: str | Path) -> None:
+        try:
+            path = Path(location).expanduser()
+            if path.is_file():
+                path = path.parent
+            value = str(path)
+            if not value or len(value) > 4096 or "\x00" in value:
+                return
+            key = os.path.normpath(value).replace("\\", "/").casefold()
+            locations = getattr(self, "_recent_local_locations", [])
+            retained = [
+                previous for previous in locations
+                if os.path.normpath(previous).replace("\\", "/").casefold() != key
+            ]
+            self._recent_local_locations = [value, *retained][:12]
+            self._save_workspace_preferences()
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return
+
+    def _preferred_local_directory(self, *candidates: str | Path | None) -> str:
+        for candidate in candidates:
+            if candidate is None:
+                continue
+            try:
+                path = Path(candidate).expanduser()
+                if path.is_dir():
+                    return str(path)
+            except (OSError, RuntimeError, TypeError, ValueError):
+                continue
+        return str(Path.home())
+
+    def _local_directory_shortcuts(self) -> list[tuple[str, str]]:
+        choices: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for label, path in (
+            ("PCSX2 texture replacements", getattr(self, "_pcsx2_texture_directory", None)),
+            ("PCSX2 covers", getattr(self, "_pcsx2_cover_directory", None)),
+        ):
+            if path is None:
+                continue
+            value = str(path)
+            key = os.path.normpath(value).replace("\\", "/").casefold()
+            if key and key not in seen:
+                choices.append((label, value))
+                seen.add(key)
+        for value in getattr(self, "_recent_local_locations", ()):
+            key = os.path.normpath(value).replace("\\", "/").casefold()
+            if key and key not in seen:
+                choices.append(("Recent", value))
+                seen.add(key)
+            if len(choices) >= 14:
+                break
+        return choices
 
     def _review_semantic_folder_categories(self) -> None:
         database = self._active_sqlite_catalog()
