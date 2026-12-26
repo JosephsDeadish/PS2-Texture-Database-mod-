@@ -30,6 +30,26 @@ separately.
   timestamps; recipient-local paths remain local. Actual Mod Manager
   interoperability and interactive resolution of contributor collisions
   remain unverified.
+- SQLite folder scans now batch metadata-only discoveries into a disposable
+  temporary SQLite staging file, separate from the authoritative catalog and
+  existing integration spool. The non-modal Live scan discoveries browser
+  searches and filters SQLite pages, refreshes in batches, and lazily requests
+  a selected local thumbnail and local PCSX2 cover. It distinguishes
+  uncommitted rows, identity conflicts, possible duplicate targets, and
+  unconfirmed folder evidence; counters include processed/skipped files,
+  staged rows, release identities, dump/organization/replacement/backup/WIP
+  counts, conflicts, duplicates, review counts, and transactional matching
+  progress. Folder-derived category/entity/role and
+  usage-context suggestions use the existing suggestion engine and remain
+  explicitly unconfirmed. Exact folder evidence also distinguishes organized
+  dumps and backup/WIP replacement locations. Staging does not change manifest
+  v1 or catalog commit/rollback behavior. Focused staging, scan, recognition,
+  identity, and GUI tests passed under Linux/Xvfb; see
+  `docs/REAL-WORLD-TESTING.md` for the exact run and remaining lifecycle limits.
+  Release-specific semantic rules without a mapped local release ID, live
+  per-row catalog matches before integration, a viewport-visible thumbnail
+  grid, LOD relationship suggestions, native Windows validation, and
+  real-catalog acceptance remain open.
 - Monitoring adds release-scoped LOD review for a uniquely resolved event,
   clearer event labeling and filter help. Catalog switches update the selected
   details and selection survives changing outcomes. Twenty-four monitoring
@@ -102,6 +122,12 @@ real-catalog and application-wide acceptance remain open.
 - [x] Group game-library size, missing-cover and documentation filters and
   reflow them at narrow widths; label the documentation filter and explain
   that its counts are catalog metadata, not total game coverage.
+- [x] Surface SQLite scan discoveries through a separate disposable staging
+  store and non-modal paginated browser with local lazy previews, live
+  statistics, exact folder-state evidence, and unconfirmed semantic hints.
+- [ ] Continue the remaining encyclopedia, gallery/inspector, Review Center,
+  monitoring, reverse-image search, community-sharing and Settings UI work;
+  validate populated workflows in both themes and at narrow window sizes.
 - [x] Add a guided setup workflow with PCSX2 profiles, custom configuration
   discovery, editable effective-directory overrides, path diagnostics, and a
   recommended first-scan flow.

@@ -1,0 +1,363 @@
+"""Disposable SQLite staging for progressive, read-only scan previews."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import sqlite3
+from collections import Counter
+from pathlib import Path
+from typing import Any, Iterable
+
+from game_identity import (
+    classify_folder_location, suggest_semantic_folder_categories,
+)
+
+
+class ScanStagingStore:
+    """Store scan discoveries outside the authoritative catalog until integration."""
+
+    def __init__(self, filename: str | Path, *, create: bool = False) -> None:
+        self.filename = str(filename)
+        self.connection: sqlite3.Connection | None = None
+        if create:
+            self.connection = sqlite3.connect(self.filename)
+            self.connection.execute("PRAGMA journal_mode=WAL")
+            self.connection.execute("PRAGMA synchronous=NORMAL")
+            self.connection.executescript(
+                """CREATE TABLE IF NOT EXISTS staged_records(
+                       sequence INTEGER PRIMARY KEY,
+                       record_json TEXT NOT NULL,
+                       search_text TEXT NOT NULL,
+                       target_key TEXT NOT NULL,
+                       game_identity TEXT NOT NULL,
+                       game TEXT NOT NULL,
+                       game_serial TEXT NOT NULL,
+                       executable_crc TEXT NOT NULL,
+                       region TEXT NOT NULL,
+                       revision TEXT NOT NULL,
+                       source_kind TEXT NOT NULL,
+                       folder TEXT NOT NULL,
+                       file_name TEXT NOT NULL,
+                       dimensions TEXT NOT NULL,
+                       image_format TEXT NOT NULL,
+                       transparency TEXT NOT NULL,
+                       folder_suggestions_json TEXT NOT NULL,
+                       dump_organization TEXT NOT NULL,
+                       replacement_location TEXT NOT NULL,
+                       identity_conflict INTEGER NOT NULL
+                   );
+                   CREATE INDEX IF NOT EXISTS staged_records_game_idx
+                       ON staged_records(game_identity,sequence);
+                   CREATE INDEX IF NOT EXISTS staged_records_source_idx
+                       ON staged_records(source_kind,sequence);
+                   CREATE INDEX IF NOT EXISTS staged_records_target_idx
+                       ON staged_records(target_key,sequence);
+                   CREATE TABLE IF NOT EXISTS staged_targets(
+                       target_key TEXT PRIMARY KEY,
+                       occurrence_count INTEGER NOT NULL
+                   );
+                   CREATE TABLE IF NOT EXISTS staged_games(
+                       game_identity TEXT PRIMARY KEY
+                   );
+                   CREATE TABLE IF NOT EXISTS staging_stats(
+                       singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                       records INTEGER NOT NULL DEFAULT 0,
+                       games INTEGER NOT NULL DEFAULT 0,
+                       conflicts INTEGER NOT NULL DEFAULT 0,
+                       duplicate_targets INTEGER NOT NULL DEFAULT 0
+                   );
+                   CREATE TABLE IF NOT EXISTS staging_filter_counts(
+                       filter_key TEXT PRIMARY KEY,
+                       records INTEGER NOT NULL
+                   );"""
+            )
+            self.connection.execute(
+                "INSERT OR IGNORE INTO staging_stats(singleton) VALUES(1)"
+            )
+            self.connection.commit()
+
+    @staticmethod
+    def _identity_key(record: dict[str, Any]) -> tuple[str, str]:
+        release = [
+            str(record.get(field) or "").strip().casefold()
+            for field in ("game", "game_serial", "executable_crc", "region", "revision")
+        ]
+        explicit_identifier = bool(record.get("pcsx2_identifier_explicit"))
+        target = str(
+            record.get("pcsx2_identifier") if explicit_identifier
+            else record.get("file_name") or ""
+        ).strip().casefold()
+        encoded = json.dumps([release, target], ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha256(encoded.encode("utf-8")).hexdigest(), json.dumps(
+            release, ensure_ascii=False, separators=(",", ":"),
+        )
+
+    def append_batch(
+        self,
+        records: Iterable[dict[str, Any]],
+        *,
+        semantic_rules: Iterable[dict[str, Any]] = (),
+    ) -> int:
+        connection = self.connection
+        if connection is None:
+            raise RuntimeError("The scan staging store is not open for writing.")
+        staged = []
+        filter_counts: Counter[str] = Counter()
+        semantic_rules = tuple(semantic_rules)
+        suggestion_cache: dict[tuple[str, str], list[dict[str, str]]] = {}
+        for record in records:
+            target_key, game_identity = self._identity_key(record)
+            game = str(record.get("game") or "Unassigned")
+            serial = str(record.get("game_serial") or "")
+            crc = str(record.get("executable_crc") or "")
+            region = str(record.get("region") or "")
+            revision = str(record.get("revision") or "")
+            source = str(record.get("source_kind") or "")
+            folder = str(record.get("folder") or "")
+            filename = str(record.get("file_name") or "")
+            width, height = record.get("width"), record.get("height")
+            dimensions = (
+                f"{width} × {height}" if width and height else "Unknown"
+            )
+            image_format = str(
+                record.get("image_format") or Path(filename).suffix.lstrip(".")
+            ).upper()
+            alpha = record.get("alpha")
+            transparency = (
+                "Yes" if alpha is True else "No" if alpha is False else "Unknown"
+            )
+            folder_classification = classify_folder_location(
+                folder, source_kind=source,
+            )
+            suggestion_key = (folder, serial)
+            folder_suggestions = suggestion_cache.get(suggestion_key)
+            if folder_suggestions is None:
+                components = [part for part in re.split(r"[/\\]", folder) if part]
+                folder_suggestions = suggest_semantic_folder_categories(
+                    components, semantic_rules,
+                    game_context={"game_serial": serial},
+                )
+                suggestion_cache[suggestion_key] = folder_suggestions
+            filter_counts[f"source:{source or 'unclassified'}"] += 1
+            if source == "dump" and folder_classification["dump_organization"] in (
+                "organized", "unorganized",
+            ):
+                filter_counts[f"__{folder_classification['dump_organization']}_dump__"] += 1
+            if source == "replacement" and folder_classification["replacement_location"] in (
+                "backup", "work in progress",
+            ):
+                location_key = (
+                    "backup_replacement" if folder_classification["replacement_location"] == "backup"
+                    else "wip_replacement"
+                )
+                filter_counts[f"__{location_key}__"] += 1
+            searchable = " ".join((
+                game, serial, crc, region, revision, source, folder, filename,
+                str(record.get("pcsx2_identifier") or ""),
+                str(record.get("description") or ""),
+                str(record.get("image_format") or ""),
+                folder_classification["dump_organization"],
+                folder_classification["replacement_location"],
+                " ".join(
+                    value for suggestion in folder_suggestions
+                    for value in (
+                        suggestion.get("category_id", ""),
+                        suggestion.get("entity_name", ""),
+                        suggestion.get("entity_type", ""),
+                        suggestion.get("role", ""),
+                        suggestion.get("usage_context", ""),
+                    )
+                ),
+            )).casefold()
+            staged.append((
+                json.dumps(record, ensure_ascii=False), searchable, target_key,
+                game_identity, game, serial, crc, region, revision, source,
+                folder, filename, dimensions, image_format, transparency,
+                json.dumps(folder_suggestions, ensure_ascii=False),
+                folder_classification["dump_organization"],
+                folder_classification["replacement_location"],
+                int(record.get("scan_identity_conflict") is True),
+            ))
+        if not staged:
+            return 0
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            connection.executemany(
+                """INSERT INTO staged_records(
+                       record_json,search_text,target_key,game_identity,game,
+                       game_serial,executable_crc,region,revision,source_kind,
+                       folder,file_name,dimensions,image_format,transparency,
+                       folder_suggestions_json,dump_organization,
+                       replacement_location,identity_conflict
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                staged,
+            )
+            new_games = 0
+            duplicates = 0
+            conflicts = 0
+            for row in staged:
+                cursor = connection.execute(
+                    "INSERT OR IGNORE INTO staged_games(game_identity) VALUES(?)",
+                    (row[3],),
+                )
+                new_games += cursor.rowcount
+                conflicts += row[18]
+                previous = connection.execute(
+                    "SELECT occurrence_count FROM staged_targets WHERE target_key=?",
+                    (row[2],),
+                ).fetchone()
+                if previous is not None:
+                    duplicates += 1
+                connection.execute(
+                    """INSERT INTO staged_targets(target_key,occurrence_count)
+                       VALUES(?,1)
+                       ON CONFLICT(target_key) DO UPDATE SET
+                           occurrence_count=occurrence_count+1""",
+                    (row[2],),
+                )
+            connection.execute(
+                """UPDATE staging_stats SET records=records+?,games=games+?,
+                       conflicts=conflicts+?,duplicate_targets=duplicate_targets+?
+                   WHERE singleton=1""",
+                (len(staged), new_games, conflicts, duplicates),
+            )
+            connection.executemany(
+                """INSERT INTO staging_filter_counts(filter_key,records) VALUES(?,?)
+                   ON CONFLICT(filter_key) DO UPDATE SET records=records+excluded.records""",
+                filter_counts.items(),
+            )
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+        return len(staged)
+
+    def close(self) -> None:
+        if self.connection is not None:
+            self.connection.close()
+            self.connection = None
+
+    @staticmethod
+    def read_page(
+        filename: str | Path,
+        *,
+        query: str = "",
+        source_kind: str = "",
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        if limit < 1 or offset < 0:
+            raise ValueError("Page size must be positive and offset non-negative.")
+        connection = sqlite3.connect(
+            f"file:{Path(filename).resolve().as_posix()}?mode=ro", uri=True,
+            timeout=1.0,
+        )
+        connection.row_factory = sqlite3.Row
+        clauses: list[str] = []
+        parameters: list[Any] = []
+        terms = [term.casefold() for term in query.split() if term]
+        for term in terms:
+            clauses.append("instr(search_text,?)>0")
+            parameters.append(term)
+        if source_kind == "__unclassified__":
+            clauses.append("source_kind=''")
+        elif source_kind == "__organized_dump__":
+            clauses.extend(("source_kind='dump'", "dump_organization='organized'"))
+        elif source_kind == "__unorganized_dump__":
+            clauses.extend(("source_kind='dump'", "dump_organization='unorganized'"))
+        elif source_kind == "__backup_replacement__":
+            clauses.extend(("source_kind='replacement'", "replacement_location='backup'"))
+        elif source_kind == "__wip_replacement__":
+            clauses.extend((
+                "source_kind='replacement'",
+                "replacement_location='work in progress'",
+            ))
+        elif source_kind:
+            clauses.append("source_kind=?")
+            parameters.append(source_kind)
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        try:
+            if terms:
+                total = connection.execute(
+                    "SELECT COUNT(*) FROM staged_records" + where, parameters,
+                ).fetchone()[0]
+            elif not source_kind:
+                total = connection.execute(
+                    "SELECT records FROM staging_stats WHERE singleton=1"
+                ).fetchone()[0]
+            else:
+                count_key = (
+                    f"source:{source_kind}"
+                    if source_kind not in {
+                        "__unclassified__", "__organized_dump__",
+                        "__unorganized_dump__", "__backup_replacement__",
+                        "__wip_replacement__",
+                    }
+                    else {
+                        "__unclassified__": "source:unclassified",
+                        "__organized_dump__": "__organized_dump__",
+                        "__unorganized_dump__": "__unorganized_dump__",
+                        "__backup_replacement__": "__backup_replacement__",
+                        "__wip_replacement__": "__wip_replacement__",
+                    }[source_kind]
+                )
+                count_row = connection.execute(
+                    "SELECT records FROM staging_filter_counts WHERE filter_key=?",
+                    (count_key,),
+                ).fetchone()
+                total = count_row[0] if count_row else 0
+            rows = connection.execute(
+                """SELECT r.sequence,r.record_json,r.source_kind,
+                          r.folder_suggestions_json,
+                          r.dump_organization,r.replacement_location,r.identity_conflict,
+                          (t.occurrence_count>1) AS duplicate_target
+                   FROM staged_records r JOIN staged_targets t USING(target_key)"""
+                + where + " ORDER BY r.sequence LIMIT ? OFFSET ?",
+                (*parameters, limit, offset),
+            ).fetchall()
+        finally:
+            connection.close()
+        results = []
+        for row in rows:
+            results.append({
+                "sequence": int(row["sequence"]),
+                "record": json.loads(row["record_json"]),
+                "source_kind": row["source_kind"],
+                "folder_suggestions": json.loads(row["folder_suggestions_json"]),
+                "dump_organization": row["dump_organization"],
+                "replacement_location": row["replacement_location"],
+                "identity_conflict": bool(row["identity_conflict"]),
+                "duplicate_target": bool(row["duplicate_target"]),
+            })
+        return results, int(total)
+
+    @staticmethod
+    def statistics(filename: str | Path) -> dict[str, int]:
+        connection = sqlite3.connect(
+            f"file:{Path(filename).resolve().as_posix()}?mode=ro", uri=True,
+            timeout=1.0,
+        )
+        try:
+            records, games, conflicts, duplicates = connection.execute(
+                """SELECT records,games,conflicts,duplicate_targets
+                   FROM staging_stats WHERE singleton=1"""
+            ).fetchone()
+            filters = dict(connection.execute(
+                "SELECT filter_key,records FROM staging_filter_counts"
+            ))
+            return {
+                "records": int(records),
+                "games": int(games),
+                "conflicts": int(conflicts),
+                "duplicate_targets": int(duplicates),
+                "dumps": int(filters.get("source:dump", 0)),
+                "organized_dumps": int(filters.get("__organized_dump__", 0)),
+                "unorganized_dumps": int(filters.get("__unorganized_dump__", 0)),
+                "replacements": int(filters.get("source:replacement", 0)),
+                "backup_replacements": int(filters.get("__backup_replacement__", 0)),
+                "wip_replacements": int(filters.get("__wip_replacement__", 0)),
+            }
+        finally:
+            connection.close()

@@ -46,6 +46,7 @@ from automatic_backups import (
 )
 from image_fingerprints import fingerprint_file
 from image_decoding import decode_image_bytes
+from scan_staging import ScanStagingStore
 from texture_organization import (
     ORGANIZATION_PRESETS,
     OrganizationError,
@@ -1972,7 +1973,7 @@ class TextureDatabaseApp:
         self._thumbnail_generations = {
             "main": 0, "entity": 0, "coverage": 0,
             "main-detail": 0, "entity-detail": 0, "review-center": 0,
-            "hierarchy-detail": 0, "entity-cards": 0,
+            "hierarchy-detail": 0, "entity-cards": 0, "scan-staging": 0,
         }
         self._semantic_review_preview_targets: dict[str, dict[str, Any]] = {}
         self._thumbnail_tasks: queue.Queue[tuple[Any, ...] | None] = queue.Queue(
@@ -1988,7 +1989,7 @@ class TextureDatabaseApp:
         self._thumbnail_pending: dict[str, set[str]] = {
             "main": set(), "entity": set(), "coverage": set(),
             "main-detail": set(), "entity-detail": set(), "review-center": set(),
-            "hierarchy-detail": set(), "entity-cards": set(),
+            "hierarchy-detail": set(), "entity-cards": set(), "scan-staging": set(),
         }
         self._preview_messages: dict[str, str] = {}
         self._gallery_entries: dict[str, dict[str, dict[str, Any]]] = {
@@ -2011,11 +2012,19 @@ class TextureDatabaseApp:
         self._scan_active = False
         self._scan_results: queue.Queue[tuple[Any, int, Exception | None]] = queue.Queue()
         self._scan_progress: queue.Queue[int] = queue.Queue()
+        self._scan_live_progress: queue.Queue[tuple[int, int, int]] = queue.Queue(maxsize=1)
+        self._scan_live_progress_latest = (0, 0, 0)
+        self._scan_integration_latest = (0, 0, 0, 0, 0)
         self._scan_integration_results: queue.Queue[tuple[Any, int, Exception | None, str | None]] = queue.Queue()
         self._scan_integration_progress: queue.Queue[tuple[int, int, int, int, int]] = queue.Queue(maxsize=1)
         self._scan_phase = ""
         self._scan_progress_dialog: Any = None
         self._scan_review_filename: str | None = None
+        self._scan_staging_filename: str | None = None
+        self._scan_staging_window: Any = None
+        self._scan_staging_refresh_after: str | None = None
+        self._scan_staging_preview_target: dict[str, Any] | None = None
+        self._scan_staging_cover_keys: set[str] = set()
         self._scan_folder_thread: threading.Thread | None = None
         self._scan_integration_thread: threading.Thread | None = None
         self._scan_activity_state: tuple[str, bool] = ("", True)
@@ -2548,6 +2557,9 @@ class TextureDatabaseApp:
         ):
             if isinstance(worker, threading.Thread) and worker.is_alive():
                 worker.join(timeout=0.5)
+        scan_worker = getattr(self, "_scan_folder_thread", None)
+        if not isinstance(scan_worker, threading.Thread) or not scan_worker.is_alive():
+            self._cleanup_scan_staging()
         for after_id in self._gallery_visibility_after.values():
             try:
                 self.root.after_cancel(after_id)
@@ -2803,6 +2815,41 @@ class TextureDatabaseApp:
                 label.configure(
                     text=f"{metadata['width']} × {metadata['height']} · local preview",
                     image=image, compound="left",
+                )
+                target["image"] = image
+                continue
+            if context == "scan-staging":
+                target = getattr(self, "_scan_staging_preview_target", None)
+                if (
+                    target is None
+                    or str(target["sequence"]) != str(texture_id)
+                    or not target["dialog"].winfo_exists()
+                    or not target["label"].winfo_exists()
+                ):
+                    continue
+                label = target["label"]
+                if error or encoded is None:
+                    label.configure(
+                        text=error or "Preview could not be decoded.", image="",
+                    )
+                    target["image"] = None
+                    continue
+                image = self._thumbnail_cache.get(cache_key)
+                if image is None:
+                    try:
+                        image = tk.PhotoImage(data=encoded)
+                    except (OSError, tk.TclError):
+                        label.configure(text="Preview could not be decoded.", image="")
+                        target["image"] = None
+                        continue
+                    self._thumbnail_cache[cache_key] = image
+                    while len(self._thumbnail_cache) > MAX_THUMBNAIL_CACHE:
+                        self._thumbnail_cache.popitem(last=False)
+                else:
+                    self._thumbnail_cache.move_to_end(cache_key)
+                label.configure(
+                    text=f"{metadata['width']} × {metadata['height']} · local preview",
+                    image=image, compound="top",
                 )
                 target["image"] = image
                 continue
@@ -5334,6 +5381,11 @@ class TextureDatabaseApp:
             self._scan_activity_frame, text="Cancel scan", command=self.cancel_scan,
         )
         self._scan_activity_cancel.pack(side="right")
+        self._scan_discoveries_button = ttk.Button(
+            self._scan_activity_frame, text="Discoveries…",
+            command=self.open_scan_discoveries, state="disabled",
+        )
+        self._scan_discoveries_button.pack(side="right", padx=(0, 6))
         activity_label.pack(side="left", fill="x", expand=True)
         self._attach_tooltip(
             self._scan_activity_cancel,
@@ -5342,6 +5394,10 @@ class TextureDatabaseApp:
         self._attach_tooltip(
             self._scan_activity_picker,
             "Choose which active operation the adjacent Cancel button targets.",
+        )
+        self._attach_tooltip(
+            self._scan_discoveries_button,
+            "Browse staged scan discoveries without interrupting the scan. Staged rows are not catalog records.",
         )
 
         self._universal_search_frame = ttk.Frame(self.root, padding=10)
@@ -26321,6 +26377,22 @@ class TextureDatabaseApp:
             if scan_catalog is not None and scan_catalog.filename != ":memory:"
             else None
         )
+        self._scan_staging_filename = None
+        if self._scan_use_sqlite:
+            descriptor, staging_filename = tempfile.mkstemp(
+                prefix="ps2tdb-scan-staging-", suffix=".sqlite",
+            )
+            os.close(descriptor)
+            try:
+                ScanStagingStore(staging_filename, create=True).close()
+            except (OSError, sqlite3.Error) as error:
+                self._remove_scan_staging_database(staging_filename)
+                self._scan_staging_filename = None
+                messagebox.showerror(
+                    "Could not prepare scan preview", str(error), parent=self.root,
+                )
+                return
+            self._scan_staging_filename = staging_filename
         self._scan_force_rescan = (
             self.force_rescan.get() if hasattr(self, "force_rescan") else False
         )
@@ -26334,6 +26406,9 @@ class TextureDatabaseApp:
         self._scan_results = queue.Queue()
         self._scan_integration_results = queue.Queue()
         self._scan_integration_progress = queue.Queue(maxsize=1)
+        self._scan_live_progress_latest = (0, 0, 0)
+        self._scan_integration_latest = (0, 0, 0, 0, 0)
+        self._scan_live_progress = queue.Queue(maxsize=1)
         self._scan_cancel_event = threading.Event()
         self._scan_progress = queue.Queue(maxsize=1)
         self.scan_button.configure(state="disabled")
@@ -26342,6 +26417,9 @@ class TextureDatabaseApp:
         if hasattr(self, "scan_progress"):
             self.scan_progress.start(12)
         self._set_scan_activity("Scanning local textures…")
+        self._scan_discoveries_button.configure(
+            state="normal" if self._scan_staging_filename else "disabled",
+        )
         self.status.set(f"Scanning {folder}… The app remains available while files are read.")
         worker = threading.Thread(
             target=TextureDatabaseApp._scan_folder_worker_run,
@@ -26360,6 +26438,7 @@ class TextureDatabaseApp:
             if hasattr(self, "scan_progress"):
                 self.scan_progress.stop()
             self._set_scan_activity("")
+            self._cleanup_scan_staging()
             messagebox.showerror("Could not start folder scan", str(error), parent=self.root)
             return
         _schedule_owned_callback(self.root, 100, self._poll_scan_result)
@@ -26436,6 +26515,16 @@ class TextureDatabaseApp:
             text=cancel_label, command=cancel or (lambda: None),
             state="normal" if cancel else "disabled",
         )
+        discoveries = getattr(self, "_scan_discoveries_button", None)
+        if discoveries is not None:
+            discoveries.configure(
+                state=(
+                    "normal"
+                    if getattr(self, "_scan_staging_filename", None)
+                    and getattr(self, "_scan_active", False)
+                    else "disabled"
+                ),
+            )
         if texts:
             if not frame.winfo_manager():
                 frame.pack(side="bottom", fill="x", before=self.status_label)
@@ -26476,12 +26565,17 @@ class TextureDatabaseApp:
             "folder_rules": tuple(
                 dict(rule) for rule in getattr(self, "_scan_folder_rules", ())
             ),
+            "semantic_folder_rules": tuple(
+                dict(rule) for rule in getattr(self, "_semantic_folder_rules", ())
+            ),
             "cancel_event": getattr(self, "_scan_cancel_event", threading.Event()),
             "shutdown_event": getattr(
                 self, "_application_shutdown_event", threading.Event(),
             ),
             "results": self._scan_results,
             "progress": self._scan_progress,
+            "staging_filename": getattr(self, "_scan_staging_filename", None),
+            "progress_live": getattr(self, "_scan_live_progress", None),
         }
 
     def _scan_folder_worker(self, folder: str, game: str) -> None:
@@ -26495,42 +26589,85 @@ class TextureDatabaseApp:
         cache_filename: str | None, force_rescan: bool,
         include_replacements: bool, title_suggestions: dict[str, str],
         dumps_only: bool, folder_rules: tuple[dict[str, str], ...],
+        semantic_folder_rules: tuple[dict[str, Any], ...] = (),
         cancel_event: threading.Event, shutdown_event: threading.Event,
         results: queue.Queue, progress: queue.Queue,
+        staging_filename: str | None = None,
+        progress_live: queue.Queue | None = None,
     ) -> None:
+        skipped = [0]
+        staged_batch: list[dict[str, Any]] = []
+
+        def report_live_progress() -> None:
+            if progress_live is None:
+                return
+            update = (latest_processed, skipped[0], staged_count)
+            try:
+                progress_live.put_nowait(update)
+            except queue.Full:
+                try:
+                    progress_live.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    progress_live.put_nowait(update)
+                except queue.Full:
+                    pass
+
         def report_progress(processed: int) -> None:
+            nonlocal latest_processed
+            latest_processed = processed
             try:
                 progress.put_nowait(processed)
             except queue.Full:
-                pass
+                try:
+                    progress.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    progress.put_nowait(processed)
+                except queue.Full:
+                    pass
+            report_live_progress()
 
         def publish(
             scanned: Any, skipped: int, error: Exception | None,
             suggestions: list[dict[str, Any]], skipped_reasons: Counter[str],
+            staging_path: str | None = staging_filename,
         ) -> None:
             if shutdown_event.is_set():
                 if scanned is not None and not isinstance(scanned, TextureCatalog):
                     scanned.close()
+                if staging_path:
+                    TextureDatabaseApp._remove_scan_staging_database(staging_path)
                 return
-            results.put((scanned, skipped, error, suggestions, skipped_reasons))
+            results.put((
+                scanned, skipped, error, suggestions, skipped_reasons, staging_path,
+            ))
 
         spool = None
         scan_cache_reader = None
         folder_suggestions: Counter[tuple[str, str]] = Counter()
         suggestion_labels: dict[tuple[str, str], str] = {}
         skipped_reasons: Counter[str] = Counter()
+        staging_writer = None
+        staged_count = 0
+        latest_processed = 0
+        last_staging_flush = time.monotonic()
+
         known_folder_names = {
             normalize_folder_component(rule["name"]) for rule in folder_rules
         }
         try:
             if use_sqlite:
+                if staging_filename:
+                    staging_writer = ScanStagingStore(staging_filename, create=True)
                 if not force_rescan and cache_filename:
                     try:
                         scan_cache_reader = SQLiteCatalog.open_reader(cache_filename)
                     except (OSError, sqlite3.Error):
                         scan_cache_reader = None
                 spool = tempfile.TemporaryFile(mode="w+t", encoding="utf-8")
-                skipped = [0]
                 for entry in TextureCatalog.scan_entries(
                     folder, game, include_replacements=include_replacements,
                     title_suggestions=title_suggestions, dumps_only=dumps_only,
@@ -26543,8 +26680,7 @@ class TextureDatabaseApp:
                     force_rescan=force_rescan, skipped_reasons=skipped_reasons,
                 ):
                     for suggestion in suggest_folder_classifications(
-                        [entry.get("folder", "")],
-                        known_folder_names=known_folder_names,
+                        [entry.get("folder", "")], known_folder_names=known_folder_names,
                     ):
                         key = (
                             str(suggestion["name"]).casefold(),
@@ -26554,6 +26690,26 @@ class TextureDatabaseApp:
                             folder_suggestions[key] += 1
                             suggestion_labels.setdefault(key, str(suggestion["name"]))
                     spool.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                    if staging_writer is not None:
+                        staged_batch.append(entry)
+                        if (
+                            len(staged_batch) >= 25
+                            or time.monotonic() - last_staging_flush >= 0.35
+                        ):
+                            staged_count += staging_writer.append_batch(
+                                staged_batch, semantic_rules=semantic_folder_rules,
+                            )
+                            staged_batch.clear()
+                            last_staging_flush = time.monotonic()
+                    report_live_progress()
+                if staging_writer is not None and staged_batch:
+                    staged_count += staging_writer.append_batch(
+                        staged_batch, semantic_rules=semantic_folder_rules,
+                    )
+                    staged_batch.clear()
+                if staging_writer is not None:
+                    staging_writer.close()
+                    staging_writer = None
                 spool.seek(0)
                 suggestions = [
                     {
@@ -26563,6 +26719,7 @@ class TextureDatabaseApp:
                     }
                     for key, count in folder_suggestions.most_common()
                 ]
+                report_live_progress()
                 publish(spool, skipped[0], None, suggestions, skipped_reasons)
                 return
 
@@ -26579,6 +26736,8 @@ class TextureDatabaseApp:
         except Exception as error:
             if spool is not None:
                 spool.close()
+            if staging_writer is not None:
+                staging_writer.close()
             publish(None, 0, error, [], Counter())
             return
         finally:
@@ -26602,10 +26761,6 @@ class TextureDatabaseApp:
         dialog.status_label = status_label
         dialog.protocol("WM_DELETE_WINDOW", self.cancel_scan)
         self._scan_progress_dialog = dialog
-        try:
-            dialog.grab_set()
-        except tk.TclError:
-            pass
 
     def _close_scan_progress_dialog(self) -> None:
         dialog = getattr(self, "_scan_progress_dialog", None)
@@ -26616,6 +26771,475 @@ class TextureDatabaseApp:
                 dialog.destroy()
             except tk.TclError:
                 pass
+
+    @staticmethod
+    def _remove_scan_staging_database(filename: str) -> None:
+        for path in (filename, filename + "-wal", filename + "-shm"):
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
+
+    def _cleanup_scan_staging(self) -> None:
+        filename = getattr(self, "_scan_staging_filename", None)
+        self._close_scan_discoveries_dialog()
+        self._scan_staging_filename = None
+        if filename:
+            self._remove_scan_staging_database(filename)
+
+    def _close_scan_discoveries_dialog(self) -> None:
+        dialog = getattr(self, "_scan_staging_window", None)
+        self._scan_staging_window = None
+        after_id = getattr(self, "_scan_staging_refresh_after", None)
+        self._scan_staging_refresh_after = None
+        if dialog is not None and after_id:
+            try:
+                dialog.after_cancel(after_id)
+            except tk.TclError:
+                pass
+        target = getattr(self, "_scan_staging_preview_target", None)
+        if target is not None:
+            context = "scan-staging"
+            self._thumbnail_generations[context] += 1
+            self._thumbnail_pending[context].clear()
+            self._scan_staging_preview_target = None
+        for key in getattr(self, "_scan_staging_cover_keys", set()):
+            self._cover_card_labels.pop(key, None)
+            self._cover_card_images.pop(key, None)
+            self._cover_card_signatures.pop(key, None)
+            self._cover_thumbnail_pending.discard(key)
+        self._scan_staging_cover_keys = set()
+        if dialog is not None:
+            try:
+                dialog.destroy()
+            except tk.TclError:
+                pass
+
+    def open_scan_discoveries(self) -> None:
+        filename = getattr(self, "_scan_staging_filename", None)
+        if not filename:
+            return
+        current = getattr(self, "_scan_staging_window", None)
+        if current is not None:
+            try:
+                if current.winfo_exists():
+                    current.deiconify()
+                    current.lift()
+                    return
+            except tk.TclError:
+                pass
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Live scan discoveries")
+        dialog.transient(self.root)
+        dialog.geometry("1180x680")
+        dialog.minsize(760, 480)
+        dialog.columnconfigure(0, weight=1)
+        dialog.rowconfigure(0, weight=1)
+        self._scan_staging_window = dialog
+        state: dict[str, Any] = {
+            "page": 0, "page_size": 50, "total": 0,
+            "rows": {}, "displayed_ids": (),
+        }
+        body = ttk.Frame(dialog, padding=10)
+        body.grid(row=0, column=0, sticky="nsew")
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(2, weight=1)
+        ttk.Label(
+            body,
+            text=(
+                "Live discoveries are temporary scan evidence. Nothing here is a catalog record "
+                "until transactional integration succeeds; folder and identity hints are unconfirmed."
+            ),
+            style="Hint.TLabel", wraplength=1100, justify="left",
+        ).grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        stats_var = tk.StringVar(value="Waiting for the first discovered texture…")
+        ttk.Label(
+            body, textvariable=stats_var, style="CardHint.TLabel",
+            wraplength=1100, justify="left",
+        ).grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        filter_row = ttk.Frame(body)
+        filter_row.grid(row=2, column=0, sticky="nsew")
+        filter_row.columnconfigure(0, weight=1)
+        filter_row.rowconfigure(1, weight=1)
+        search_row = ttk.Frame(filter_row)
+        search_row.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        ttk.Label(search_row, text="Search staged discoveries").pack(side="left")
+        search_var = tk.StringVar()
+        search_entry = ttk.Entry(search_row, textvariable=search_var)
+        search_entry.pack(side="left", fill="x", expand=True, padx=(6, 8))
+        self._bind_copy_menu(search_entry, editable=True)
+        self._attach_tooltip(
+            search_entry,
+            "Search staged title, serial, release, source hint, folder, target, and filename.",
+        )
+        source_var = tk.StringVar(value="All source hints")
+        source_picker = ttk.Combobox(
+            search_row, textvariable=source_var,
+            values=(
+                "All source hints", "Dump", "Organized dump", "Unorganized dump",
+                "Replacement", "Backup replacement", "WIP replacement",
+                "Unclassified",
+            ),
+            state="readonly", width=21,
+        )
+        source_picker.pack(side="left")
+        refresh_button = ttk.Button(search_row, text="Refresh")
+        refresh_button.pack(side="left", padx=(6, 0))
+        self._attach_tooltip(
+            source_picker,
+            "Source type comes from the selected folder rules and remains unconfirmed until reviewed.",
+        )
+        panes = ttk.Panedwindow(filter_row, orient="horizontal")
+        panes.grid(row=1, column=0, sticky="nsew")
+        table_frame = ttk.Frame(panes)
+        table_frame.columnconfigure(0, weight=1)
+        table_frame.rowconfigure(0, weight=1)
+        columns = (
+            "state", "game", "serial", "release", "source", "filename", "image",
+            "alpha", "folder",
+        )
+        table = ttk.Treeview(
+            table_frame, columns=columns, show="headings",
+            selectmode="browse", height=12,
+        )
+        for column, title, width in (
+            ("state", "Staged state", 145), ("game", "Game title", 165),
+            ("serial", "Serial", 100), ("release", "CRC · region · revision", 180),
+            ("source", "Source · folder hints", 175), ("filename", "Texture", 170),
+            ("image", "Dimensions · format", 150), ("alpha", "Transparency", 100),
+            ("folder", "Folder context", 180),
+        ):
+            table.heading(column, text=title)
+            table.column(column, width=width, minwidth=70, stretch=column in {
+                "game", "filename", "folder",
+            })
+        vertical = ttk.Scrollbar(table_frame, orient="vertical", command=table.yview)
+        horizontal = ttk.Scrollbar(table_frame, orient="horizontal", command=table.xview)
+        table.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        table.grid(row=0, column=0, sticky="nsew")
+        vertical.grid(row=0, column=1, sticky="ns")
+        horizontal.grid(row=1, column=0, sticky="ew")
+        self._bind_copy_menu(table)
+        panes.add(table_frame, weight=4)
+        detail_frame = ttk.Frame(panes, padding=(8, 0, 0, 0))
+        detail_frame.columnconfigure(0, weight=1)
+        ttk.Label(detail_frame, text="Selected discovery", style="Card.TLabel").grid(
+            row=0, column=0, sticky="w",
+        )
+        preview = ttk.Label(
+            detail_frame, text="Select a staged row for a local preview.",
+            style="CardHint.TLabel", anchor="center", justify="center",
+        )
+        preview.grid(row=1, column=0, sticky="ew", pady=(6, 4))
+        cover = ttk.Label(
+            detail_frame, text="Local game cover unavailable",
+            style="CardHint.TLabel", anchor="center",
+        )
+        cover.grid(row=2, column=0, sticky="ew", pady=(0, 6))
+        details = tk.Text(
+            detail_frame, width=34, height=11, wrap="word", state="disabled",
+        )
+        details.grid(row=3, column=0, sticky="nsew")
+        detail_frame.rowconfigure(3, weight=1)
+        self._bind_copy_menu(details)
+        panes.add(detail_frame, weight=1)
+        pager = ttk.Frame(body)
+        pager.grid(row=3, column=0, sticky="ew", pady=(6, 0))
+        previous = ttk.Button(pager, text="← Previous")
+        page_label = ttk.Label(pager, anchor="center")
+        next_button = ttk.Button(pager, text="Next →")
+        previous.pack(side="left")
+        page_label.pack(side="left", fill="x", expand=True, padx=8)
+        next_button.pack(side="right")
+
+        def current_filters() -> tuple[str, str]:
+            selected_source = source_var.get()
+            source_filter = (
+                "" if selected_source == "All source hints"
+                else {
+                    "Organized dump": "__organized_dump__",
+                    "Unorganized dump": "__unorganized_dump__",
+                    "Backup replacement": "__backup_replacement__",
+                    "WIP replacement": "__wip_replacement__",
+                    "Unclassified": "__unclassified__",
+                }.get(selected_source, selected_source.casefold())
+            )
+            return search_var.get(), source_filter
+
+        def selected_rows() -> dict[str, Any] | None:
+            selected = table.selection()
+            return state["rows"].get(selected[0]) if selected else None
+
+        def refresh_page(*, update_stats: bool = True) -> None:
+            if not dialog.winfo_exists():
+                return
+            try:
+                statistics = ScanStagingStore.statistics(filename)
+                query, source_filter = current_filters()
+                rows, total = ScanStagingStore.read_page(
+                    filename, query=query, source_kind=source_filter,
+                    limit=state["page_size"], offset=state["page"] * state["page_size"],
+                )
+            except (OSError, sqlite3.Error, ValueError):
+                if getattr(self, "_scan_active", False):
+                    dialog.after(400, refresh_page)
+                    return
+                self._cleanup_scan_staging()
+                return
+            state["total"] = total
+            max_page = max(0, (total - 1) // state["page_size"])
+            state["page"] = min(state["page"], max_page)
+            if state["page"] * state["page_size"] >= total and total:
+                rows, total = ScanStagingStore.read_page(
+                    filename, query=query, source_kind=source_filter,
+                    limit=state["page_size"], offset=state["page"] * state["page_size"],
+                )
+            item_ids = tuple(str(row["sequence"]) for row in rows)
+            display_signature = tuple(
+                (
+                    str(row["sequence"]), row["identity_conflict"],
+                    row["duplicate_target"],
+                )
+                for row in rows
+            )
+            if display_signature != state["displayed_ids"]:
+                selected = table.selection()
+                selected_id = selected[0] if selected else ""
+                table.delete(*table.get_children())
+                state["rows"].clear()
+                for row in rows:
+                    record = row["record"]
+                    sequence = str(row["sequence"])
+                    state["rows"][sequence] = row
+                    source = row["source_kind"].title() if row["source_kind"] else "Unclassified"
+                    if source == "Dump" and row["dump_organization"] != "unspecified":
+                        source += f" · {row['dump_organization']}"
+                    elif (
+                        source == "Replacement"
+                        and row["replacement_location"] != "unspecified"
+                    ):
+                        source += f" · {row['replacement_location']}"
+                    release_parts = [
+                        f"CRC {record['executable_crc']}" if record.get("executable_crc") else "",
+                        record.get("region") or "",
+                        f"Rev {record['revision']}" if record.get("revision") else "",
+                    ]
+                    release = " · ".join(part for part in release_parts if part)
+                    image_label = (
+                        f"{record.get('width') or '?'} × {record.get('height') or '?'}"
+                        f" · {str(record.get('image_format') or Path(record.get('file_name') or '').suffix.lstrip('.')).upper() or '?'}"
+                    )
+                    status = (
+                        "Identity conflict · review"
+                        if row["identity_conflict"] else
+                        "Potential duplicate · review"
+                        if row["duplicate_target"] else
+                        "Staged · uncommitted"
+                    )
+                    table.insert(
+                        "", "end", iid=sequence,
+                        values=(
+                            status, record.get("game") or "Unassigned",
+                            record.get("game_serial") or "Unknown", release or "Unknown",
+                            f"{source} · unconfirmed", record.get("file_name") or "",
+                            image_label, "Yes" if record.get("alpha") is True
+                            else "No" if record.get("alpha") is False else "Unknown",
+                            record.get("folder") or "No folder context",
+                        ),
+                    )
+                state["displayed_ids"] = display_signature
+                if selected_id in item_ids:
+                    table.selection_set(selected_id)
+                    table.focus(selected_id)
+            processed, skipped_count, _staged_reported = self._read_scan_live_progress()
+            matches = (
+                "Catalog matching is pending until scanning ends."
+                if getattr(self, "_scan_phase", "") == "scanning"
+                else "Catalog matching is running in a rollback-safe transaction."
+                if getattr(self, "_scan_phase", "") == "integrating"
+                else "Scan integration finished."
+            )
+            review_count = statistics["conflicts"] + statistics["duplicate_targets"]
+            stats_var.set(
+                f"Processed files {processed:,} · staged discoveries {statistics['records']:,} "
+                f"· recognized releases {statistics['games']:,} · dumps "
+                f"{statistics['dumps']:,} ({statistics['organized_dumps']:,} organized, "
+                f"{statistics['unorganized_dumps']:,} unorganized) · replacements "
+                f"{statistics['replacements']:,} ({statistics['backup_replacements']:,} backup, "
+                f"{statistics['wip_replacements']:,} WIP) · potential duplicate targets "
+                f"{statistics['duplicate_targets']:,} · identity conflicts "
+                f"{statistics['conflicts']:,} · skipped {skipped_count:,} · "
+                f"requiring review {review_count:,}. {matches}"
+                + (
+                    f" Existing matches {self._scan_integration_latest[1]:,}; "
+                    f"linked versions {self._scan_integration_latest[2]:,}; "
+                    f"new records {self._scan_integration_latest[4]:,}; "
+                    f"ambiguous {self._scan_integration_latest[3]:,}."
+                    if getattr(self, "_scan_phase", "") == "integrating" else ""
+                )
+            )
+            page_count = max(1, (total + state["page_size"] - 1) // state["page_size"])
+            page_label.configure(
+                text=(
+                    f"{total:,} staged matches · page {state['page'] + 1} of {page_count} "
+                    "· staged rows are not committed records"
+                ),
+            )
+            previous.configure(
+                command=lambda: change_page(-1),
+                state="normal" if state["page"] else "disabled",
+            )
+            next_button.configure(
+                command=lambda: change_page(1),
+                state="normal" if state["page"] < max_page else "disabled",
+            )
+            if getattr(self, "_scan_active", False):
+                self._scan_staging_refresh_after = _schedule_owned_callback(
+                    dialog, 400, refresh_page,
+                )
+
+        def change_page(delta: int) -> None:
+            state["page"] = max(0, state["page"] + delta)
+            state["displayed_ids"] = ()
+            refresh_page()
+
+        def reset_page(*_args: Any) -> None:
+            state["page"] = 0
+            state["displayed_ids"] = ()
+            if getattr(dialog, "_scan_filter_after", None):
+                try:
+                    dialog.after_cancel(dialog._scan_filter_after)
+                except tk.TclError:
+                    pass
+            dialog._scan_filter_after = _schedule_owned_callback(
+                dialog, 160, refresh_page,
+            )
+
+        def show_selection(_event: Any = None) -> None:
+            selected = selected_rows()
+            if selected is None:
+                return
+            record = selected["record"]
+            filename_text = str(record.get("path") or "")
+            preview.configure(
+                text="Loading local preview…", image="", compound="top",
+            )
+            self._scan_staging_preview_target = {
+                "dialog": dialog, "label": preview,
+                "sequence": selected["sequence"], "image": None,
+            }
+            self._thumbnail_generations["scan-staging"] += 1
+            self._thumbnail_pending["scan-staging"].clear()
+            image_path = Path(filename_text)
+            if image_path.is_file() and image_path.suffix.casefold() in PREVIEW_EXTENSIONS:
+                self._ensure_thumbnail_workers()
+                self._thumbnail_pending["scan-staging"].add(str(selected["sequence"]))
+                try:
+                    self._thumbnail_tasks.put_nowait((
+                        "scan-staging", self._thumbnail_generations["scan-staging"],
+                        str(selected["sequence"]), filename_text, 160,
+                    ))
+                except queue.Full:
+                    self._thumbnail_pending["scan-staging"].discard(
+                        str(selected["sequence"]),
+                    )
+                    preview.configure(text="Preview queue is full; select again.")
+            else:
+                preview.configure(text="No previewable local image.")
+            source_hint = selected["source_kind"] or "unclassified"
+            folder_suggestions = selected.get("folder_suggestions", [])
+            suggestion_text = "\n".join(
+                " · ".join(
+                    part for part in (
+                        suggestion.get("category_id"),
+                        (
+                            f"{suggestion.get('entity_type', 'Entity')}: "
+                            f"{suggestion['entity_name']}"
+                            if suggestion.get("entity_name") else ""
+                        ),
+                        f"role: {suggestion['role']}" if suggestion.get("role") else "",
+                        (
+                            f"context: {suggestion['usage_context']}"
+                            if suggestion.get("usage_context") else ""
+                        ),
+                        f"confidence: {suggestion.get('confidence', 'unrated')}",
+                    ) if part
+                )
+                for suggestion in folder_suggestions
+            ) or "No category, entity, role, or usage-context suggestions from current folder rules."
+            text = (
+                "STAGED DISCOVERY — NOT A CATALOG RECORD\n"
+                "All classifications and identity matches remain unconfirmed.\n\n"
+                f"Game: {record.get('game') or 'Unassigned'}\n"
+                f"Release: {record.get('game_serial') or 'Unknown'} · "
+                f"CRC {record.get('executable_crc') or 'unknown'} · "
+                f"{record.get('region') or 'region unknown'} · "
+                f"{record.get('revision') or 'revision unknown'}\n"
+                f"Target evidence: {record.get('pcsx2_identifier') or 'unknown'} "
+                f"({'explicit' if record.get('pcsx2_identifier_explicit') else 'filename-derived'})\n"
+                f"Dimensions / format: {record.get('width') or 'unknown'} × "
+                f"{record.get('height') or 'unknown'} · "
+                f"{record.get('image_format') or Path(filename_text).suffix.lstrip('.') or 'unknown'}\n"
+                f"Transparency: {'yes' if record.get('alpha') is True else 'no' if record.get('alpha') is False else 'unknown'}\n"
+                f"Folder context: {record.get('folder') or 'none'} (evidence only)\n"
+                f"Source hint: {source_hint} (unconfirmed)\n"
+                f"Organized-dump folder evidence: {selected['dump_organization']}\n"
+                f"Replacement-location folder evidence: {selected['replacement_location']}\n"
+                "Folder-derived semantic suggestions (unconfirmed):\n"
+                f"{suggestion_text}\n"
+                "Folder text is context, not proof of an entity, location, or role. "
+                "No LOD relationship is asserted by this preview.\n"
+                f"Local file: {filename_text}\n"
+                f"Description hint: {record.get('description') or 'none'}\n"
+            )
+            details.configure(state="normal")
+            details.delete("1.0", "end")
+            details.insert("1.0", text)
+            details.configure(state="disabled")
+            game_key = f"scan-staging-cover-{selected['sequence']}"
+            self._scan_staging_cover_keys.add(game_key)
+            self._cover_card_labels[game_key] = cover
+            cover.configure(
+                text=(
+                    "Looking for local game cover…"
+                    if self._pcsx2_cover_directory is not None
+                    else "No local cover directory selected"
+                ),
+                image="",
+            )
+            self._queue_game_cover_preview(
+                {
+                    "id": game_key, "title": str(record.get("game") or ""),
+                    "disc_serial": str(record.get("game_serial") or ""),
+                    "executable_crc": str(record.get("executable_crc") or ""),
+                },
+                self._cover_thumbnail_generation, size=64,
+            )
+
+        table.bind("<<TreeviewSelect>>", show_selection)
+        source_picker.bind("<<ComboboxSelected>>", reset_page)
+        _trace_owned_variable(dialog, search_var, "write", reset_page)
+        refresh_button.configure(command=lambda: refresh_page())
+        dialog.protocol("WM_DELETE_WINDOW", self._close_scan_discoveries_dialog)
+        dialog.bind("<Destroy>", lambda event: (
+            setattr(self, "_scan_staging_window", None)
+            if event.widget is dialog and self._scan_staging_window is dialog else None
+        ), add="+")
+        refresh_page()
+
+    def _read_scan_live_progress(self) -> tuple[int, int, int]:
+        progress_queue = getattr(self, "_scan_live_progress", None)
+        latest = getattr(self, "_scan_live_progress_latest", (0, 0, 0))
+        if progress_queue is not None:
+            while True:
+                try:
+                    latest = progress_queue.get_nowait()
+                except queue.Empty:
+                    break
+        self._scan_live_progress_latest = latest
+        return latest
 
     def _start_scan_integration(
         self, spool: Any, skipped: int, *, quiet: bool = False,
@@ -26774,6 +27398,10 @@ class TextureDatabaseApp:
         self._scan_phase = ""
         self._scan_active = False
         self._set_scan_activity("")
+        self._cleanup_scan_staging()
+        discoveries = getattr(self, "_scan_discoveries_button", None)
+        if discoveries is not None:
+            discoveries.configure(state="disabled")
         self._close_scan_progress_dialog()
         if hasattr(self, "scan_progress"):
             self.scan_progress.stop()
@@ -27038,6 +27666,7 @@ class TextureDatabaseApp:
                     break
             if progress is not None and not self._scan_cancel_event.is_set():
                 scanned, matched, linked, ambiguous, undocumented = progress
+                self._scan_integration_latest = progress
                 text = (
                     f"Integrating… scanned {scanned}; matched {matched}; linked {linked}; "
                     f"ambiguous {ambiguous}; undocumented {undocumented}."
@@ -27079,16 +27708,19 @@ class TextureDatabaseApp:
             )
             return
 
-        processed = 0
-        while True:
-            try:
-                processed = self._scan_progress.get_nowait()
-            except queue.Empty:
-                break
-        if processed and not self._scan_cancel_event.is_set():
-            text = f"Scanning… processed {processed} supported files."
+        processed, live_skipped, staged_count = self._read_scan_live_progress()
+        if processed or staged_count or live_skipped:
+            text = (
+                f"Scanning… processed {processed:,}; staged {staged_count:,} discoveries; "
+                f"{live_skipped:,} skipped so far."
+            )
             self.status.set(text)
             self._set_scan_activity(text)
+        while True:
+            try:
+                self._scan_progress.get_nowait()
+            except queue.Empty:
+                break
         try:
             scan_result = self._scan_results.get_nowait()
         except queue.Empty:
@@ -27101,7 +27733,9 @@ class TextureDatabaseApp:
             (
                 scanned, skipped, error, self._scan_folder_suggestions,
                 self._scan_skipped_reasons,
-            ) = scan_result
+            ) = scan_result[:5]
+            if len(scan_result) > 5 and scan_result[5]:
+                self._scan_staging_filename = scan_result[5]
         if self._scan_cancel_event.is_set():
             if scanned is not None and not isinstance(scanned, TextureCatalog):
                 scanned.close()

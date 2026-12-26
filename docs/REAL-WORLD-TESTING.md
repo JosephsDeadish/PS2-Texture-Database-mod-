@@ -69,6 +69,41 @@ not establish the cause of the historical cross-thread abort. The same run
 exposed monitoring workspace initialization and status regressions. It is not
 a full-suite or native Windows result.
 
+SQLite folder scans now publish metadata-only discoveries through a disposable
+temporary SQLite database, not the authoritative catalog. The Live scan
+discoveries window is non-modal, refreshes and pages staged rows from SQLite,
+supports text/source/folder-state filters, and requests only the selected local
+texture preview and local PCSX2 cover. It displays title, serial, release
+identity, dimensions, image format, transparency, source/folder state,
+potential duplicate targets, identity conflicts, and available category,
+entity, role and usage-context suggestions as explicitly unconfirmed evidence.
+Counters distinguish processed, skipped, staged and review-required items,
+including dump/organization/replacement/backup/WIP totals; catalog matching
+counts appear during the existing rollback-safe integration.
+The staging file is removed at scan completion/cancellation and is never
+included in portable contributions. Existing scan spool, catalog transaction,
+and manifest v1 behavior are unchanged.
+
+`xvfb-run -a python -m unittest -v test_scan_staging test_scan_streaming
+test_scan_recognition test_game_identity` — **78 tests passed** with temporary
+Tk/Pillow support. This focused run includes the staged-batch worker regression
+and a rendered browser regression covering live refresh, search, organization
+filters, and non-modal operation. The combined sequence emitted ignored
+Tkinter `Variable`/`PhotoImage` finalizer warnings during an earlier attempt;
+the final repeated 78-test run completed without them. The new browser test
+also passed independently. These focused runs do not establish that the known
+Tk lifecycle issue is resolved. No full suite, native Windows/DPI, large
+real-catalog, or user-data scan was run.
+
+Known limits: semantic folder rules scoped only to a local release ID cannot
+be matched before catalog integration; live per-row catalog matches appear
+only during integration; no LOD relationship is inferred from folder names or
+visual similarity. Texture thumbnails load only for a selected row; a
+viewport-visible thumbnail grid is not implemented. Folders without existing
+semantic evidence yield no category/entity/role suggestions. Wider
+encyclopedia, gallery/inspector, Review Center, monitoring, reverse-search,
+organization, sharing, and Settings layout acceptance remains outstanding.
+
 ## Application-wide UI, GUI, UX and responsive layout milestone
 
 - [ ] Inspect cohesive navigation, game, encyclopedia, gallery, inspector and
@@ -96,6 +131,9 @@ a full-suite or native Windows result.
   file.
 - [x] Keep concurrent background-job progress visible and select which job the
   shared cancellation control targets.
+- [x] Keep newly discovered SQLite scan records browsable in a non-modal,
+  paginated staging view with lazy local previews and unconfirmed folder
+  suggestions while preserving transactional catalog integration.
 - [x] Apply selected-texture and local-directory organization searches in
   SQLite before paging, with filtered counts and page results.
 - [x] Present game-library cards title-first with serial, region, revision and

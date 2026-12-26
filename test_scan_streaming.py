@@ -3,6 +3,7 @@ import threading
 import time
 import unittest
 import os
+import queue
 from collections import Counter
 from types import SimpleNamespace
 from pathlib import Path
@@ -11,10 +12,79 @@ from unittest.mock import patch
 import app
 from app import TextureCatalog
 from database import SQLiteCatalog
+from scan_staging import ScanStagingStore
 from PIL import Image
 
 
 class StreamingScanTests(unittest.TestCase):
+    def test_staged_batch_is_readable_before_scan_worker_finishes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            staging_filename = str(Path(temporary) / "scan-staging.sqlite")
+            ScanStagingStore(staging_filename, create=True).close()
+            batch_ready = threading.Event()
+            continue_scan = threading.Event()
+            results = queue.Queue()
+            progress_live = queue.Queue(maxsize=1)
+            records = [
+                {
+                    "id": f"texture-{index}", "game": "Example Game",
+                    "game_serial": "SLUS-12345", "executable_crc": "AB12CD34",
+                    "region": "NTSC-U", "revision": "1.00",
+                    "pcsx2_identifier": f"texture-{index}",
+                    "pcsx2_identifier_explicit": True,
+                    "file_name": f"texture-{index}.png", "path": "",
+                    "source_kind": "dump", "folder": "Dump",
+                    "width": 32, "height": 32, "image_format": "png",
+                    "alpha": False,
+                }
+                for index in range(25)
+            ]
+
+            def scan_entries(*_args, **kwargs):
+                for index, record in enumerate(records, start=1):
+                    kwargs["progress_callback"](index)
+                    yield record
+                batch_ready.set()
+                if not continue_scan.wait(timeout=5):
+                    raise TimeoutError("test did not release the scan worker")
+                yield {**records[-1], "id": "texture-final", "file_name": "final.png"}
+
+            arguments = {
+                "folder": temporary, "game": "Example Game", "use_sqlite": True,
+                "cache_filename": None, "force_rescan": True,
+                "include_replacements": True, "title_suggestions": {},
+                "dumps_only": False, "folder_rules": (),
+                "cancel_event": threading.Event(), "shutdown_event": threading.Event(),
+                "results": results, "progress": queue.Queue(maxsize=1),
+                "staging_filename": staging_filename, "progress_live": progress_live,
+            }
+            with patch.object(TextureCatalog, "scan_entries", side_effect=scan_entries):
+                worker = threading.Thread(
+                    target=app.TextureDatabaseApp._scan_folder_worker_run,
+                    kwargs=arguments, daemon=True,
+                )
+                worker.start()
+                try:
+                    self.assertTrue(batch_ready.wait(timeout=5))
+                    rows, total = ScanStagingStore.read_page(
+                        staging_filename, limit=50,
+                    )
+                    self.assertEqual(total, 25)
+                    self.assertEqual(rows[0]["record"]["game_serial"], "SLUS-12345")
+                    self.assertTrue(worker.is_alive())
+                finally:
+                    continue_scan.set()
+                    worker.join(timeout=5)
+
+            self.assertFalse(worker.is_alive())
+            result = results.get_nowait()
+            self.assertIsNone(result[2])
+            spool = result[0]
+            try:
+                self.assertEqual(len(spool.readlines()), 26)
+            finally:
+                spool.close()
+
     def test_scan_entry_skip_reasons_distinguish_filtering_and_file_failures(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -390,6 +460,110 @@ class StreamingScanTests(unittest.TestCase):
 
 @unittest.skipIf(app.tk is None, "Tkinter is unavailable")
 class ScanGuiIntegrationTests(unittest.TestCase):
+    def test_live_discoveries_refresh_without_blocking_active_scan(self):
+        try:
+            window_root = app.tk.Tk()
+        except app.tk.TclError as error:
+            self.skipTest(f"Tk display is unavailable: {error}")
+        window_root.withdraw()
+        window = app.TextureDatabaseApp(window_root)
+        self.addCleanup(window_root.destroy)
+        self.addCleanup(window.sqlite_catalog.close)
+        self.addCleanup(window._sqlite_working_directory.cleanup)
+        self.addCleanup(window._stop_thumbnail_workers)
+        self.addCleanup(window._cleanup_scan_staging)
+        with tempfile.TemporaryDirectory() as temporary:
+            staging_filename = str(Path(temporary) / "live-scan.sqlite")
+            preview_path = Path(temporary) / "texture.png"
+            Image.new("RGBA", (2, 2), (10, 20, 30, 255)).save(preview_path)
+            staging = ScanStagingStore(staging_filename, create=True)
+
+            def record(name):
+                replacement = name == "late-target"
+                return {
+                    "id": name, "game": "Example Game", "game_serial": "SLUS-12345",
+                    "executable_crc": "AB12CD34", "region": "NTSC-U", "revision": "1.00",
+                    "pcsx2_identifier": name, "pcsx2_identifier_explicit": True,
+                    "file_name": f"{name}.png",
+                    "path": str(preview_path) if name == "first-target" else "",
+                    "source_kind": "replacement" if replacement else "dump",
+                    "folder": "Replacement/WIP" if replacement else "Dump/Organized",
+                    "width": 32, "height": 32, "image_format": "png", "alpha": False,
+                }
+
+            staging.append_batch([record("first-target")])
+            staging.close()
+            window._scan_staging_filename = staging_filename
+            window._scan_active = True
+            window._scan_phase = "scanning"
+            window.open_scan_discoveries()
+            dialog = window._scan_staging_window
+            window_root.update()
+
+            def descendants(widget):
+                result = []
+                for child in widget.winfo_children():
+                    result.append(child)
+                    result.extend(descendants(child))
+                return result
+
+            widgets = descendants(dialog)
+            table = next(child for child in widgets if isinstance(child, app.ttk.Treeview))
+            search = next(child for child in widgets if isinstance(child, app.ttk.Entry))
+            source_picker = next(
+                child for child in widgets if isinstance(child, app.ttk.Combobox)
+            )
+            preview = next(
+                child for child in widgets
+                if isinstance(child, app.ttk.Label)
+                and "Select a staged row" in child.cget("text")
+            )
+            self.assertEqual(len(table.get_children()), 1)
+            self.assertIsNone(dialog.grab_current())
+            self.assertIn("organized", table.item(table.get_children()[0], "values")[4])
+            table.selection_set(table.get_children()[0])
+            table.event_generate("<<TreeviewSelect>>")
+            deadline = time.monotonic() + 3
+            while "2 × 2" not in preview.cget("text") and time.monotonic() < deadline:
+                window_root.update()
+                time.sleep(0.01)
+            self.assertIn("2 × 2", preview.cget("text"))
+
+            writer = ScanStagingStore(staging_filename, create=True)
+            writer.append_batch([record("late-target")])
+            writer.close()
+            deadline = time.monotonic() + 2
+            while len(table.get_children()) < 2 and time.monotonic() < deadline:
+                window_root.update()
+                time.sleep(0.01)
+            self.assertEqual(len(table.get_children()), 2)
+
+            source_picker.set("Organized dump")
+            source_picker.event_generate("<<ComboboxSelected>>")
+            deadline = time.monotonic() + 2
+            while len(table.get_children()) != 1 and time.monotonic() < deadline:
+                window_root.update()
+                time.sleep(0.01)
+            self.assertEqual(len(table.get_children()), 1)
+            source_picker.set("All source hints")
+            source_picker.event_generate("<<ComboboxSelected>>")
+            deadline = time.monotonic() + 2
+            while len(table.get_children()) != 2 and time.monotonic() < deadline:
+                window_root.update()
+                time.sleep(0.01)
+            self.assertEqual(len(table.get_children()), 2)
+
+            search.insert(0, "late-target")
+            deadline = time.monotonic() + 2
+            while len(table.get_children()) != 1 and time.monotonic() < deadline:
+                window_root.update()
+                time.sleep(0.01)
+            self.assertEqual(len(table.get_children()), 1)
+            self.assertTrue(
+                table.item(table.get_children()[0], "values")[5].startswith("late-target")
+            )
+            self.assertTrue(window._scan_active)
+
     def test_scanning_relinks_documented_texture_without_changing_metadata(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
