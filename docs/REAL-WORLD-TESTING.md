@@ -86,6 +86,24 @@ and existing responsive-window behavior. This is synthetic Linux evidence;
 native Windows file-dialog behavior, redirected Documents/OneDrive locations,
 external drives, and actual PCSX2 installations still require acceptance.
 
+Local directory favorites now add up to 50 custom-labeled bookmarks to the
+workspace-only preferences. The manager supports pinning, renaming, copying
+paths, unpinning, and retaining unavailable-drive bookmarks with an explicit
+availability state. Favorites appear as Guided Setup shortcuts and can serve
+as starting locations for the existing native dialogs; the dialogs themselves
+remain native and unmodified. Two focused Tk/Xvfb manager tests cover rename
+and save plus cancellation without persistence. Native Windows dialog behavior,
+drive reconnection, and larger bookmark lists remain unverified.
+
+Selected-texture bulk metadata edits now stream captured IDs through bounded
+queues to a separate SQLite writer connection. Cancellation rolls back the
+single transaction, and database switching and app shutdown are blocked until
+the operation resolves. The existing SQLite undo capture is finalized after
+success, and divergence prevents stale undo from overwriting later edits.
+Focused worker regressions cover commit, cancellation/rollback, undo/redo, and
+stale-edit rejection under Linux. This does not yet make specialized Review
+Center decisions asynchronous or expand their bulk scope.
+
 The local-version verification worker no longer retains its Tk review window;
 dialog destruction cancels its polling callback and variable trace. Focused
 real-Tk lifecycle checks passed, but a combined file-version/inspector/reverse

@@ -2,7 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import app
 
@@ -43,6 +43,10 @@ class WorkspacePreferenceTests(unittest.TestCase):
             "recent_local_locations": [
                 r"X:\PCSX2 portable\textures",
                 r"Y:\Games\textures",
+            ],
+            "favorite_local_directories": [
+                {"label": "PS2 dumps", "path": r"X:\Texture Archive\Dumps"},
+                {"label": "Art refs", "path": r"Y:\Art References"},
             ],
             "folder_classification_rules": [
                 {"name": "My Texture Exports", "source_kind": "dump"},
@@ -88,6 +92,13 @@ class WorkspacePreferenceTests(unittest.TestCase):
                 "z" * 4097,
                 r"Y:\Recent",
             ],
+            "favorite_local_directories": [
+                {"label": "Dumps", "path": r"X:\Games\Dumps"},
+                {"label": "duplicate path", "path": r"X:\Games\Dumps"},
+                {"label": " ", "path": r"X:\bad"},
+                {"label": "Valid label", "path": "bad\u0000path"},
+                {"label": "Too long", "path": "x" * 4097},
+            ],
             "folder_classification_rules": [
                 {"name": "Custom Dump", "source_kind": "dump"},
                 {"name": " custom_dump ", "source_kind": "replacement"},
@@ -101,6 +112,9 @@ class WorkspacePreferenceTests(unittest.TestCase):
             {
                 "recent_games": [{"id": "valid", "title": "Title", "serial": ""}],
                 "recent_local_locations": [r"X:\Games\Textures", r"Y:\Recent"],
+                "favorite_local_directories": [
+                    {"label": "Dumps", "path": r"X:\Games\Dumps"},
+                ],
                 "pcsx2_installation_configs": [r"X:\PCSX2\inis\PCSX2.ini"],
                 "folder_classification_rules": [
                     {"name": "Custom Dump", "source_kind": "dump"},
@@ -141,14 +155,26 @@ class WorkspacePreferenceTests(unittest.TestCase):
         window._pcsx2_texture_directory = textures
         window._pcsx2_cover_directory = covers
         window._recent_local_locations = [str(recent), str(textures)]
+        favorite = Path(self.temporary.name) / "favorite"
+        favorite.mkdir()
+        window._favorite_local_directories = [
+            {"label": "Archive", "path": str(favorite)},
+            {"label": "Offline drive", "path": r"Z:\missing\textures"},
+        ]
 
         self.assertEqual(
             window._local_directory_shortcuts(),
             [
                 ("PCSX2 texture replacements", str(textures)),
                 ("PCSX2 covers", str(covers)),
+                ("Favorite · Archive", str(favorite)),
+                ("Favorite · Offline drive · unavailable", r"Z:\missing\textures"),
                 (f"Recent · {recent.name}", str(recent)),
             ],
+        )
+        self.assertEqual(
+            window._preferred_local_directory(Path(self.temporary.name) / "missing"),
+            str(favorite),
         )
         self.assertEqual(
             window._preferred_local_directory(Path(self.temporary.name) / "missing", recent),
@@ -169,6 +195,75 @@ class WorkspacePreferenceTests(unittest.TestCase):
             window._recent_local_locations,
             [str(texture.parent), str(self.path.parent)],
         )
+
+
+@unittest.skipIf(app.tk is None, "Tkinter is unavailable")
+class FavoriteDirectoryManagerGuiTests(unittest.TestCase):
+    def setUp(self):
+        self.root = app.tk.Tk()
+        self.addCleanup(self.root.destroy)
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+
+    @staticmethod
+    def _descendants(widget):
+        for child in widget.winfo_children():
+            yield child
+            yield from FavoriteDirectoryManagerGuiTests._descendants(child)
+
+    def _open_manager(self):
+        directory = Path(self.temporary.name) / "textures"
+        directory.mkdir()
+        window = app.TextureDatabaseApp.__new__(app.TextureDatabaseApp)
+        window.root = self.root
+        window._favorite_local_directories = [
+            {"label": "Old label", "path": str(directory)},
+        ]
+        window._save_workspace_preferences = Mock()
+        window._bind_copy_menu = Mock()
+        window._manage_favorite_local_directories()
+        self.root.update()
+        dialog = self.root.winfo_children()[-1]
+        return window, dialog
+
+    def test_manager_renames_and_saves_favorite(self):
+        window, dialog = self._open_manager()
+        descendants = list(self._descendants(dialog))
+        table = next(widget for widget in descendants if isinstance(widget, app.ttk.Treeview))
+        entry = next(widget for widget in descendants if isinstance(widget, app.ttk.Entry))
+        table.selection_set("0")
+        self.root.update()
+        entry.delete(0, "end")
+        entry.insert(0, "My texture archive")
+        rename = next(
+            widget for widget in descendants
+            if isinstance(widget, app.ttk.Button) and widget.cget("text") == "Rename"
+        )
+        rename.invoke()
+        save = next(
+            widget for widget in descendants
+            if isinstance(widget, app.ttk.Button) and widget.cget("text") == "Save"
+        )
+        save.invoke()
+
+        self.assertEqual(
+            window._favorite_local_directories[0]["label"], "My texture archive",
+        )
+        window._save_workspace_preferences.assert_called_once_with()
+        self.assertFalse(dialog.winfo_exists())
+
+    def test_cancel_leaves_favorites_and_preferences_unchanged(self):
+        window, dialog = self._open_manager()
+        original = [dict(item) for item in window._favorite_local_directories]
+        cancel = next(
+            widget for widget in self._descendants(dialog)
+            if isinstance(widget, app.ttk.Button) and widget.cget("text") == "Cancel"
+        )
+        cancel.invoke()
+
+        self.assertEqual(window._favorite_local_directories, original)
+        window._save_workspace_preferences.assert_not_called()
+        self.assertFalse(dialog.winfo_exists())
 
 
 @unittest.skipIf(app.tk is None, "Tkinter is unavailable")

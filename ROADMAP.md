@@ -174,6 +174,15 @@ real-catalog and application-wide acceptance remain open.
   preferences; provide configured/recent quick access in guided first-scan
   setup, and open scan, monitored-directory, and texture-file pickers at a
   useful configured or recent location.
+- [x] Add up to 50 persistent labeled local-directory favorites with pin,
+  rename, copy-path, unpin, and unavailable-drive indicators. Keep them local
+  to workspace preferences, offer configured and favorite directories as
+  guided-setup shortcuts, and use existing native file dialogs with sensible
+  favorite/recent initial-directory fallbacks.
+- [x] Run metadata-only gallery bulk edits in a background SQLite transaction
+  with bounded identifier/progress queues, responsive cancellation and
+  rollback, streamed undo capture, and stale-safe undo/redo. Prevent database
+  switching or application shutdown until the operation finishes.
 - [x] Reorganize image inspection around readable version/image details,
   expandable documentation and advanced identifiers, and connect documentation
   editing and LOD review to the selected texture.

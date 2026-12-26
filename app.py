@@ -8,6 +8,7 @@ import base64
 import copy
 import hashlib
 import io
+import itertools
 import json
 import os
 import queue
@@ -665,6 +666,27 @@ def _read_workspace_preferences() -> dict[str, Any]:
             if len(locations) == 12:
                 break
         preferences["recent_local_locations"] = locations
+    favorite_directories = payload.get("favorite_local_directories")
+    if isinstance(favorite_directories, list):
+        favorites = []
+        seen_favorites = set()
+        for item in favorite_directories[:50]:
+            if not isinstance(item, dict):
+                continue
+            label, value = item.get("label"), item.get("path")
+            if (
+                not isinstance(label, str) or not label.strip() or len(label) > 120
+                or any(ord(char) < 32 for char in label)
+                or not isinstance(value, str) or not value.strip()
+                or len(value) > 4096 or "\x00" in value
+            ):
+                continue
+            value = value.strip()
+            key = _local_directory_key(value)
+            if key and key not in seen_favorites:
+                seen_favorites.add(key)
+                favorites.append({"label": label.strip(), "path": value})
+        preferences["favorite_local_directories"] = favorites
     raw_folder_rules = payload.get("folder_classification_rules")
     if isinstance(raw_folder_rules, list):
         rules = []
@@ -1857,6 +1879,9 @@ class TextureDatabaseApp:
         self._recent_local_locations = list(
             self._workspace_preferences.get("recent_local_locations", ())
         )
+        self._favorite_local_directories = list(
+            self._workspace_preferences.get("favorite_local_directories", ())
+        )
         saved_favorites = self._workspace_preferences.get("favorite_games", [])
         self._favorite_games = set(saved_favorites if isinstance(saved_favorites, list) else [])
         self._pcsx2_installations = discover_installations(
@@ -1959,6 +1984,7 @@ class TextureDatabaseApp:
         self._save_in_progress = False
         self._save_cancel = None
         self._save_thread = None
+        self._bulk_edit_active = False
         self._saved_save_marker = None
         self._sqlite_undo_history: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = []
         self._sqlite_redo_history: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = []
@@ -4201,6 +4227,19 @@ class TextureDatabaseApp:
         file_menu.add_separator()
         file_menu.add_command(label="Exit", command=self.close)
         menu.add_cascade(label="File", menu=file_menu)
+        settings_menu = tk.Menu(menu, tearoff=False)
+        settings_menu.add_command(
+            label="Favorite local directories…",
+            command=self._manage_favorite_local_directories,
+        )
+        settings_menu.add_command(
+            label="PCSX2 local directories…",
+            command=self._configure_pcsx2_covers,
+        )
+        settings_menu.add_command(
+            label="Guided setup…", command=self.open_guided_setup,
+        )
+        menu.add_cascade(label="Settings", menu=settings_menu)
         edit_menu = tk.Menu(menu, tearoff=False)
         edit_menu.add_command(label="Undo supported catalog change", command=self.undo_catalog_change)
         edit_menu.add_command(label="Redo", command=self.redo_catalog_change)
@@ -4211,7 +4250,9 @@ class TextureDatabaseApp:
             command=self.support_creator,
         )
         menu.add_cascade(label="Help", menu=help_menu)
-        self._theme_menus = (menu, file_menu, edit_menu, help_menu, self.copy_menu)
+        self._theme_menus = (
+            menu, file_menu, settings_menu, edit_menu, help_menu, self.copy_menu,
+        )
         self.root.config(menu=menu)
 
         toolbar = ttk.Frame(self.root, padding=(10, 10, 10, 4))
@@ -6739,6 +6780,9 @@ class TextureDatabaseApp:
                 "recent_local_locations": getattr(
                     self, "_recent_local_locations", [],
                 )[:12],
+                "favorite_local_directories": getattr(
+                    self, "_favorite_local_directories", [],
+                )[:50],
                 "favorite_games": sorted(getattr(self, "_favorite_games", ())),
                 "pcsx2_cover_directory": (
                     str(self._pcsx2_cover_directory)
@@ -6797,7 +6841,13 @@ class TextureDatabaseApp:
             return
 
     def _preferred_local_directory(self, *candidates: str | Path | None) -> str:
-        for candidate in candidates:
+        favorite_paths = [
+            item.get("path") for item in getattr(
+                self, "_favorite_local_directories", (),
+            )
+        ]
+        recent_paths = list(getattr(self, "_recent_local_locations", ()))
+        for candidate in (*candidates, *favorite_paths, *recent_paths):
             if candidate is None:
                 continue
             try:
@@ -6822,6 +6872,21 @@ class TextureDatabaseApp:
             if key and key not in seen:
                 choices.append((label, value))
                 seen.add(key)
+        for item in getattr(self, "_favorite_local_directories", ()):
+            if not isinstance(item, dict):
+                continue
+            value = item.get("path")
+            label = item.get("label")
+            if not isinstance(value, str) or not isinstance(label, str):
+                continue
+            key = _local_directory_key(value)
+            if key and key not in seen:
+                available = self._local_directory_is_available(value)
+                suffix = "" if available else " · unavailable"
+                choices.append((f"Favorite · {label}{suffix}", value))
+                seen.add(key)
+            if len(choices) >= 14:
+                break
         for value in getattr(self, "_recent_local_locations", ()):
             key = _local_directory_key(value)
             if key and key not in seen:
@@ -6831,6 +6896,204 @@ class TextureDatabaseApp:
             if len(choices) >= 14:
                 break
         return choices
+
+    @staticmethod
+    def _local_directory_is_available(value: str | Path) -> bool:
+        try:
+            return Path(value).expanduser().is_dir()
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return False
+
+    def _manage_favorite_local_directories(self) -> None:
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Favorite local directories")
+        dialog.transient(self.root)
+        dialog.geometry("820x460")
+        dialog.minsize(580, 340)
+        dialog.grab_set()
+        dialog.columnconfigure(0, weight=1)
+        dialog.rowconfigure(1, weight=1)
+        ttk.Label(
+            dialog,
+            text=(
+                "Pin folders for quick access in Guided setup and as fallback locations "
+                "for native file pickers. Favorites are saved only in local workspace "
+                "preferences; unavailable paths stay bookmarked until removed."
+            ),
+            wraplength=780, justify="left",
+        ).grid(row=0, column=0, sticky="ew", padx=12, pady=(12, 8))
+        tree_frame = ttk.Frame(dialog, padding=(12, 0))
+        tree_frame.grid(row=1, column=0, sticky="nsew")
+        tree_frame.columnconfigure(0, weight=1)
+        tree_frame.rowconfigure(0, weight=1)
+        table = ttk.Treeview(
+            tree_frame, columns=("label", "path", "status"),
+            show="headings", selectmode="browse",
+        )
+        for column, title, width in (
+            ("label", "Favorite label", 170),
+            ("path", "Local directory", 440),
+            ("status", "Availability", 110),
+        ):
+            table.heading(column, text=title)
+            table.column(column, width=width, minwidth=75, stretch=column == "path")
+        vertical = ttk.Scrollbar(tree_frame, orient="vertical", command=table.yview)
+        horizontal = ttk.Scrollbar(tree_frame, orient="horizontal", command=table.xview)
+        table.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        table.grid(row=0, column=0, sticky="nsew")
+        vertical.grid(row=0, column=1, sticky="ns")
+        horizontal.grid(row=1, column=0, sticky="ew")
+        self._bind_copy_menu(table)
+        favorites = [
+            dict(item) for item in getattr(self, "_favorite_local_directories", ())
+            if isinstance(item, dict)
+        ]
+        selected_label = tk.StringVar()
+        edit_row = ttk.Frame(dialog, padding=12)
+        edit_row.grid(row=2, column=0, sticky="ew")
+        ttk.Label(edit_row, text="Custom label").pack(side="left")
+        label_entry = ttk.Entry(edit_row, textvariable=selected_label)
+        label_entry.pack(side="left", fill="x", expand=True, padx=(8, 0))
+        self._bind_copy_menu(label_entry, editable=True)
+        status = tk.StringVar(value=f"{len(favorites)} of 50 favorite directories")
+        ttk.Label(dialog, textvariable=status, style="Hint.TLabel").grid(
+            row=3, column=0, sticky="ew", padx=12,
+        )
+
+        def refresh(selected: int | None = None) -> None:
+            table.delete(*table.get_children())
+            for index, item in enumerate(favorites):
+                available = self._local_directory_is_available(item["path"])
+                table.insert(
+                    "", "end", iid=str(index),
+                    values=(
+                        item["label"], item["path"],
+                        "Available" if available else "Unavailable",
+                    ),
+                )
+            status.set(f"{len(favorites)} of 50 favorite directories")
+            if selected is not None and 0 <= selected < len(favorites):
+                table.selection_set(str(selected))
+                table.focus(str(selected))
+                table.see(str(selected))
+                selected_label.set(favorites[selected]["label"])
+            elif not favorites:
+                selected_label.set("")
+
+        def selected_index() -> int | None:
+            selection = table.selection()
+            if not selection:
+                return None
+            try:
+                return int(selection[0])
+            except ValueError:
+                return None
+
+        def selection_changed(_event: Any = None) -> None:
+            index = selected_index()
+            selected_label.set(favorites[index]["label"] if index is not None else "")
+
+        def pin_directory() -> None:
+            if len(favorites) >= 50:
+                messagebox.showinfo(
+                    "Favorite limit reached", "Remove a favorite before pinning another.",
+                    parent=dialog,
+                )
+                return
+            initialdir = self._preferred_local_directory()
+            path = filedialog.askdirectory(
+                parent=dialog, title="Pin a local directory",
+                initialdir=initialdir, mustexist=True,
+            )
+            if not path:
+                return
+            value = str(Path(path).expanduser())
+            key = _local_directory_key(value)
+            duplicate = next(
+                (index for index, item in enumerate(favorites)
+                 if _local_directory_key(item["path"]) == key),
+                None,
+            )
+            if duplicate is not None:
+                table.selection_set(str(duplicate))
+                table.focus(str(duplicate))
+                selection_changed()
+                return
+            label = simpledialog.askstring(
+                "Name favorite directory", "Enter a short label for this folder:",
+                initialvalue=Path(value).name or value, parent=dialog,
+            )
+            if label is None:
+                return
+            label = label.strip()
+            if not label or len(label) > 120 or any(ord(char) < 32 for char in label):
+                messagebox.showerror(
+                    "Invalid favorite label",
+                    "Enter a label between 1 and 120 readable characters.",
+                    parent=dialog,
+                )
+                return
+            favorites.append({"label": label, "path": value})
+            refresh(len(favorites) - 1)
+
+        def rename_selected(_event: Any = None) -> None:
+            index = selected_index()
+            if index is None:
+                return
+            label = selected_label.get().strip()
+            if not label or len(label) > 120 or any(ord(char) < 32 for char in label):
+                messagebox.showerror(
+                    "Invalid favorite label",
+                    "Enter a label between 1 and 120 readable characters.",
+                    parent=dialog,
+                )
+                return
+            favorites[index]["label"] = label
+            refresh(index)
+
+        def copy_selected(_event: Any = None) -> str:
+            index = selected_index()
+            if index is not None:
+                dialog.clipboard_clear()
+                dialog.clipboard_append(favorites[index]["path"])
+                status.set("Favorite path copied to clipboard.")
+            return "break"
+
+        def unpin_selected() -> None:
+            index = selected_index()
+            if index is None:
+                return
+            favorites.pop(index)
+            refresh(min(index, len(favorites) - 1))
+
+        def save() -> None:
+            self._favorite_local_directories = favorites
+            self._save_workspace_preferences()
+            dialog.destroy()
+
+        table.bind("<<TreeviewSelect>>", selection_changed)
+        table.bind("<Return>", rename_selected)
+        table.bind("<Delete>", lambda _event: (unpin_selected(), "break")[1])
+        table.bind("<Control-c>", copy_selected)
+        label_entry.bind("<Return>", rename_selected)
+        actions = ttk.Frame(dialog, padding=12)
+        actions.grid(row=4, column=0, sticky="ew")
+        ttk.Button(actions, text="Pin directory…", command=pin_directory).pack(side="left")
+        ttk.Button(actions, text="Rename", command=rename_selected).pack(
+            side="left", padx=(5, 0),
+        )
+        ttk.Button(actions, text="Copy path", command=copy_selected).pack(
+            side="left", padx=(5, 0),
+        )
+        ttk.Button(actions, text="Unpin", command=unpin_selected).pack(
+            side="left", padx=(5, 0),
+        )
+        ttk.Button(actions, text="Cancel", command=dialog.destroy).pack(side="right")
+        ttk.Button(actions, text="Save", command=save, style="Accent.TButton").pack(
+            side="right", padx=(0, 6),
+        )
+        refresh()
+        label_entry.focus_set()
 
     def _review_semantic_folder_categories(self) -> None:
         database = self._active_sqlite_catalog()
@@ -22551,6 +22814,62 @@ class TextureDatabaseApp:
             return
         callback(texture_ids, include_text=True)
 
+    @staticmethod
+    def _bulk_edit_worker_run(
+        database_filename: str,
+        id_batches: queue.Queue,
+        cancel_event: threading.Event,
+        result_queue: queue.Queue,
+        progress_queue: queue.Queue,
+        fields: dict[str, Any],
+        tag_operation: tuple[str, list[str]] | None,
+    ) -> None:
+        def texture_ids() -> Iterable[str]:
+            while True:
+                if cancel_event.is_set():
+                    raise InterruptedError("Bulk edit cancelled; no changes were committed.")
+                try:
+                    batch = id_batches.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                if batch is None:
+                    return
+                yield from batch
+
+        writer = None
+        updated = 0
+        error = None
+        try:
+            writer = SQLiteCatalog(database_filename)
+
+            def report_progress(processed: int) -> None:
+                try:
+                    progress_queue.put_nowait(processed)
+                except queue.Full:
+                    try:
+                        progress_queue.get_nowait()
+                    except queue.Empty:
+                        pass
+                    try:
+                        progress_queue.put_nowait(processed)
+                    except queue.Full:
+                        pass
+
+            updated = writer.update_textures_fields(
+                texture_ids(), fields, cancel_event=cancel_event,
+                tag_operation=tag_operation, progress_callback=report_progress,
+            )
+        except Exception as caught:
+            error = caught
+        finally:
+            if writer is not None:
+                try:
+                    writer.close()
+                except Exception as caught:
+                    if error is None:
+                        error = caught
+        result_queue.put((updated, error))
+
     def bulk_edit_selected(self) -> None:
         if not self._confirm_detail_draft():
             return
@@ -22633,7 +22952,18 @@ class TextureDatabaseApp:
                 return
             fields = tuple(patch)
             token = self._capture_bulk_selection(fields)
+            if database.filename == ":memory:":
+                database.discard_undo_capture(token)
+                messagebox.showerror(
+                    "Bulk edit unavailable",
+                    "Background bulk editing requires a file-backed SQLite catalog.",
+                    parent=dialog,
+                )
+                return
             cancellation = threading.Event()
+            id_batches: queue.Queue = queue.Queue(maxsize=3)
+            results: queue.Queue = queue.Queue(maxsize=1)
+            progress_updates: queue.Queue = queue.Queue(maxsize=1)
             progress = tk.Toplevel(dialog)
             progress.title("Applying bulk edit")
             progress.transient(dialog)
@@ -22644,39 +22974,123 @@ class TextureDatabaseApp:
             progress_bar = ttk.Progressbar(progress, maximum=count, length=360)
             progress_bar.pack(padx=16, pady=4)
             ttk.Button(
-                progress, text="Cancel", command=cancellation.set
+                progress, text="Cancel", command=cancellation.set,
             ).pack(anchor="e", padx=16, pady=12)
 
-            def report_progress(processed: int) -> None:
-                progress_bar["value"] = processed
-                progress_label.set(f"Processing {processed:,} of {count:,} textures…")
-                progress.update()
-
+            tag_operation = None
+            if isinstance(patch.get("tags"), tuple):
+                operation, tags = patch.pop("tags")
+                tag_operation = (operation, tags)
+            selected_ids = iter(database.undo_capture_texture_ids(token))
+            producer_done = False
+            end_marker_sent = False
+            pending_batch: list[str] | None = None
+            latest_progress = 0
+            producer_error: Exception | None = None
+            self._bulk_edit_active = True
+            worker = threading.Thread(
+                target=TextureDatabaseApp._bulk_edit_worker_run,
+                kwargs={
+                    "database_filename": database.filename,
+                    "id_batches": id_batches,
+                    "cancel_event": cancellation,
+                    "result_queue": results,
+                    "progress_queue": progress_updates,
+                    "fields": patch,
+                    "tag_operation": tag_operation,
+                },
+                name="texture-bulk-edit", daemon=True,
+            )
             try:
-                tag_operation = None
-                if isinstance(patch.get("tags"), tuple):
-                    operation, tags = patch.pop("tags")
-                    tag_operation = (operation, tags)
-                if patch or tag_operation:
-                    database.update_textures_fields(
-                        database.undo_capture_texture_ids(token), patch,
-                        tag_operation=tag_operation,
-                        cancel_event=cancellation,
-                        progress_callback=report_progress,
-                    )
-                self._push_sqlite_delta("Bulk texture edit", token)
-            except (ValueError, OSError, sqlite3.Error) as error:
+                worker.start()
+            except RuntimeError as error:
+                self._bulk_edit_active = False
+                selected_ids.close()
+                database.discard_undo_capture(token)
                 progress.destroy()
                 dialog.grab_set()
-                database.discard_undo_capture(token)
                 messagebox.showerror("Bulk edit failed", str(error), parent=dialog)
                 return
-            progress.destroy()
-            dialog.grab_set()
-            dialog.destroy()
-            self.refresh()
-            messagebox.showinfo("Bulk edit complete", f"Updated {count:,} selected texture(s).",
-                                parent=self.root)
+
+            def poll_bulk_edit() -> None:
+                nonlocal producer_done, end_marker_sent, pending_batch, latest_progress
+                nonlocal producer_error
+                progress_visible = bool(progress.winfo_exists())
+                if not progress_visible:
+                    cancellation.set()
+                if not producer_done and not cancellation.is_set():
+                    if pending_batch is None:
+                        try:
+                            pending_batch = list(itertools.islice(selected_ids, 250))
+                        except Exception as error:
+                            producer_error = error
+                            cancellation.set()
+                        if not pending_batch:
+                            producer_done = True
+                    try:
+                        if pending_batch is not None:
+                            id_batches.put_nowait(pending_batch)
+                            pending_batch = None
+                        elif producer_done and not end_marker_sent:
+                            id_batches.put_nowait(None)
+                            end_marker_sent = True
+                    except queue.Full:
+                        pass
+                while True:
+                    try:
+                        latest_progress = progress_updates.get_nowait()
+                    except queue.Empty:
+                        break
+                if progress_visible:
+                    progress_bar["value"] = latest_progress
+                    progress_label.set(
+                        f"{'Canceling' if cancellation.is_set() else 'Processing'} "
+                        f"{latest_progress:,} of {count:,} textures…"
+                    )
+                try:
+                    updated, error = results.get_nowait()
+                except queue.Empty:
+                    self.root.after(35, poll_bulk_edit)
+                    return
+                try:
+                    selected_ids.close()
+                except AttributeError:
+                    pass
+                self._bulk_edit_active = False
+                if progress_visible:
+                    progress.grab_release()
+                    progress.destroy()
+                dialog_visible = bool(dialog.winfo_exists())
+                if dialog_visible:
+                    dialog.grab_set()
+                if producer_error is not None:
+                    error = producer_error
+                if error is not None:
+                    database.discard_undo_capture(token)
+                    if dialog_visible:
+                        dialog.destroy()
+                    if isinstance(error, InterruptedError):
+                        self.status.set("Bulk edit canceled; no catalog changes were committed.")
+                        return
+                    messagebox.showerror("Bulk edit failed", str(error), parent=self.root)
+                    return
+                try:
+                    self._push_sqlite_delta("Bulk texture edit", token)
+                except (ValueError, OSError, sqlite3.Error) as error:
+                    database.discard_undo_capture(token)
+                    if dialog_visible:
+                        dialog.destroy()
+                    messagebox.showerror("Could not record bulk edit undo", str(error), parent=self.root)
+                    return
+                if dialog_visible:
+                    dialog.destroy()
+                self.refresh()
+                messagebox.showinfo(
+                    "Bulk edit complete", f"Updated {updated:,} selected texture(s).",
+                    parent=self.root,
+                )
+
+            self.root.after(35, poll_bulk_edit)
 
         buttons = ttk.Frame(dialog)
         buttons.grid(row=len(editable) + 1, column=0, columnspan=3, sticky="e", padx=12, pady=10)
@@ -23373,6 +23787,13 @@ class TextureDatabaseApp:
         )
 
     def open_database(self) -> None:
+        if getattr(self, "_bulk_edit_active", False):
+            messagebox.showinfo(
+                "Bulk edit in progress",
+                "Wait for the current bulk edit to finish or cancel before opening another database.",
+                parent=self.root,
+            )
+            return
         if self._scan_active:
             messagebox.showinfo(
                 "Scan in progress",
@@ -24822,6 +25243,13 @@ class TextureDatabaseApp:
         return True
 
     def close(self) -> None:
+        if getattr(self, "_bulk_edit_active", False):
+            messagebox.showinfo(
+                "Bulk edit in progress",
+                "Cancel the active bulk edit and wait for its transaction to roll back before closing.",
+                parent=self.root,
+            )
+            return
         cover_worker = getattr(self, "_cover_download_thread", None)
         if cover_worker is not None and cover_worker.is_alive():
             self._cover_download_cancel.set()

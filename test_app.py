@@ -1311,6 +1311,92 @@ class MergePreviewTests(unittest.TestCase):
                 self.assertEqual(messages.showerror.call_count, bool(filename))
 
 
+class BulkEditWorkerTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.database_path = Path(self.temporary.name) / "catalog.ps2tdb"
+        with app.SQLiteCatalog(self.database_path) as catalog:
+            catalog.import_records([
+                {
+                    "id": f"texture-{index}",
+                    "game": "Game",
+                    "file_name": f"texture-{index}.png",
+                    "description": "Original",
+                }
+                for index in range(3)
+            ])
+
+    def _run_worker(self, cancel=False):
+        batches = queue.Queue(maxsize=3)
+        batches.put(["texture-0", "texture-1", "texture-2"])
+        batches.put(None)
+        cancellation = threading.Event()
+        if cancel:
+            cancellation.set()
+        results = queue.Queue(maxsize=1)
+        progress = queue.Queue(maxsize=1)
+        TextureDatabaseApp._bulk_edit_worker_run(
+            str(self.database_path), batches, cancellation, results, progress,
+            {"description": "Updated"}, None,
+        )
+        return results.get_nowait(), progress
+
+    def test_bulk_edit_worker_commits_one_transaction_and_reports_result(self):
+        (updated, error), progress = self._run_worker()
+
+        self.assertIsNone(error)
+        self.assertEqual(updated, 3)
+        self.assertTrue(progress.empty())
+        with app.SQLiteCatalog(self.database_path) as catalog:
+            self.assertEqual(
+                [catalog.get_texture(f"texture-{index}")["description"] for index in range(3)],
+                ["Updated"] * 3,
+            )
+
+    def test_canceled_bulk_edit_rolls_back_without_partial_catalog_changes(self):
+        (updated, error), _progress = self._run_worker(cancel=True)
+
+        self.assertEqual(updated, 0)
+        self.assertIsInstance(error, InterruptedError)
+        with app.SQLiteCatalog(self.database_path) as catalog:
+            self.assertEqual(
+                [catalog.get_texture(f"texture-{index}")["description"] for index in range(3)],
+                ["Original"] * 3,
+            )
+
+    def test_bulk_worker_result_supports_undo_redo_and_rejects_stale_undo(self):
+        catalog = app.SQLiteCatalog(self.database_path)
+        self.addCleanup(catalog.close)
+        token = catalog.create_undo_capture(
+            ("description",), texture_ids=("texture-0", "texture-1", "texture-2"),
+        )
+        captured_ids = list(catalog.undo_capture_texture_ids(token))
+        batches = queue.Queue(maxsize=3)
+        batches.put(captured_ids)
+        batches.put(None)
+        results = queue.Queue(maxsize=1)
+        TextureDatabaseApp._bulk_edit_worker_run(
+            str(self.database_path), batches, threading.Event(), results, queue.Queue(1),
+            {"description": "Updated"}, None,
+        )
+
+        updated, error = results.get_nowait()
+        self.assertIsNone(error)
+        self.assertEqual(updated, 3)
+        self.assertEqual(catalog.finalize_undo_capture(token), 3)
+        self.assertEqual(catalog.apply_undo_capture(token, undo=True), 3)
+        self.assertEqual(
+            [catalog.get_texture(f"texture-{index}")["description"] for index in range(3)],
+            ["Original"] * 3,
+        )
+        self.assertEqual(catalog.apply_undo_capture(token, undo=False), 3)
+        catalog.update_textures_fields(["texture-0"], {"description": "Later edit"})
+        with self.assertRaisesRegex(ValueError, "changed"):
+            catalog.apply_undo_capture(token, undo=True)
+        self.assertEqual(catalog.get_texture("texture-0")["description"], "Later edit")
+
+
 class BackgroundScanTests(unittest.TestCase):
     def test_cover_requests_retry_when_request_queue_is_full(self):
         window = TextureDatabaseApp.__new__(TextureDatabaseApp)
