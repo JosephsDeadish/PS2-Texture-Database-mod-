@@ -96,6 +96,12 @@ real-catalog and application-wide acceptance remain open.
   comparisons and inspector details cohesive and responsive.
 - [ ] Improve Review Center layout, contextual actions, keyboard access,
   onboarding, settings and empty/error guidance.
+- [x] Put game-library release titles and serial/region/revision/CRC ahead of
+  cover art; wrap coverage metrics and size cards for the selected portrait
+  cover size.
+- [x] Group game-library size, missing-cover and documentation filters and
+  reflow them at narrow widths; label the documentation filter and explain
+  that its counts are catalog metadata, not total game coverage.
 - [x] Add a guided setup workflow with PCSX2 profiles, custom configuration
   discovery, editable effective-directory overrides, path diagnostics, and a
   recommended first-scan flow.
@@ -134,6 +140,15 @@ themes. A persistent activity strip exposes scan/recognition progress and
 cooperative cancellation while navigating between workspaces. The strip now
 also covers monitored-file recognition and texture organization; remaining
 background operations still need unified progress.
+
+The game library now presents title and exact release identity before portrait
+art, including executable CRC, with wrapped coverage statistics and cards tall
+enough for the selected cover size. Cover-size, missing-cover and documentation
+filters stay grouped and reflow instead of clipping the documentation picker.
+Eight focused Linux/Xvfb library and release-view GUI tests passed, including a
+900×650 layout and a maximum-size rendered cover. This improves the library
+only; native Windows/DPI, real PCSX2 covers and application-wide narrow-window
+acceptance remain open.
 
 Synthetic Linux/Xvfb Review Center screenshots:
 [1280×720 light](https://github.com/user-attachments/assets/b9d96a87-5227-49e5-9e8e-26ca5b51c100),

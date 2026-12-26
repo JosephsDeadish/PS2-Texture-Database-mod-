@@ -98,6 +98,28 @@ a full-suite or native Windows result.
   shared cancellation control targets.
 - [x] Apply selected-texture and local-directory organization searches in
   SQLite before paging, with filtered counts and page results.
+- [x] Present game-library cards title-first with serial, region, revision and
+  CRC; wrap documentation statistics and size cards to their chosen cover art.
+- [x] Keep cover-size, missing-cover and documentation filters together and
+  reflow the groups at narrow widths; clarify what documentation counts mean.
+
+Linux/Xvfb, Python 3.12.3, Tk 8.6, Pillow 13.0.0:
+```sh
+export PYTHONPATH="/tmp/ps2tdb-test-libs/root/usr/lib/python3.12:/tmp/ps2tdb-test-libs/root/usr/lib/python3.12/lib-dynload:/tmp/ps2tdb-test-deps:$PWD"
+export LD_LIBRARY_PATH="/tmp/ps2tdb-test-libs/root/usr/lib/x86_64-linux-gnu:/tmp/ps2tdb-test-libs/root/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+xvfb-run -a python -m unittest -v \
+  test_game_library_ux \
+  test_app.SQLiteWorkingGuiIntegrationTests.test_game_library_renders_release_cards_from_the_current_sqlite_page \
+  test_app.SQLiteWorkingGuiIntegrationTests.test_game_library_filters_apply_before_pagination \
+  test_app.SQLiteWorkingGuiIntegrationTests.test_game_overview_is_distinct_and_opens_release_scoped_views
+```
+— **8 tests passed**. The populated library was also visually inspected at
+900×650 in both themes with synthetic cover previews and maximum-size images.
+Long titles and release identifiers wrap; card metrics/actions remain inside
+the card, while large-cover cards naturally require vertical scrolling at this
+window height. This does not establish native Windows/DPI behavior, actual
+PCSX2 cover discovery, real-catalog usability, or responsive acceptance for
+the other workspaces.
 
 Organization dry runs now show complete candidate paths through all selected
 rules, including combinations of ambiguous associations. The preview names
