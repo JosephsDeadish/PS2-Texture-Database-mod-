@@ -21,6 +21,8 @@ class GuidedSetupWizard:
         texture_directory: Path | None,
         *,
         selected_config: str | None = None,
+        directory_shortcuts: Iterable[tuple[str, str]] = (),
+        on_remember_location: Callable[[str], None] | None = None,
         on_save: Callable[[list[Pcsx2Installation], str, str, str], None],
         on_start_scan: Callable[[str, str, dict[str, bool]], None],
     ) -> None:
@@ -28,6 +30,8 @@ class GuidedSetupWizard:
         self.installations = list(installations)
         self.on_save = on_save
         self.on_start_scan = on_start_scan
+        self.directory_shortcuts = list(directory_shortcuts)
+        self.on_remember_location = on_remember_location
         self.selected_config = selected_config or (
             str(self.installations[0].config_path) if self.installations else ""
         )
@@ -139,6 +143,29 @@ class GuidedSetupWizard:
             justify="left",
         ).pack(anchor="w", pady=(0, 6))
         self._directory_row(scan_frame, "Texture folder", self.scan_folder, "scan")
+        if self.directory_shortcuts:
+            shortcut_row = ttk.Frame(scan_frame)
+            shortcut_row.pack(fill="x", pady=(4, 0))
+            ttk.Label(shortcut_row, text="Quick access", width=18, anchor="w").pack(
+                side="left",
+            )
+            shortcut_labels = [
+                f"{label} — {path}" for label, path in self.directory_shortcuts
+            ]
+            self._shortcut_paths = dict(zip(shortcut_labels, self.directory_shortcuts))
+            self.shortcut_picker = ttk.Combobox(
+                shortcut_row, state="readonly", values=shortcut_labels,
+            )
+            self.shortcut_picker.pack(side="left", fill="x", expand=True)
+            self.shortcut_picker.bind(
+                "<<ComboboxSelected>>", self._select_scan_shortcut,
+            )
+            self._help_label(
+                scan_frame,
+                text="Choose a configured PCSX2 or recent local directory to use "
+                     "as the first-scan folder. Shortcuts are stored only in local "
+                     "workspace preferences.",
+            ).pack(anchor="w", pady=(2, 0))
         game_row = ttk.Frame(scan_frame)
         game_row.pack(fill="x", pady=(4, 0))
         ttk.Label(game_row, text="Game / serial", width=18, anchor="w").pack(side="left")
@@ -274,6 +301,14 @@ class GuidedSetupWizard:
         )
         if selected:
             variable.set(selected)
+            if self.on_remember_location is not None:
+                self.on_remember_location(selected)
+
+    def _select_scan_shortcut(self, _event: Any = None) -> None:
+        selected = self._shortcut_paths.get(self.shortcut_picker.get())
+        if selected is not None:
+            _label, path = selected
+            self.scan_folder.set(path)
 
     def _refresh_profiles(self) -> None:
         labels = [self._profile_label(item) for item in self.installations]
@@ -514,5 +549,7 @@ class GuidedSetupWizard:
         }
         folder = self.scan_folder.get().strip()
         game = self.game.get().strip()
+        if self.on_remember_location is not None:
+            self.on_remember_location(folder)
         self.window.destroy()
         self.on_start_scan(folder, game, options)

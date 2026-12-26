@@ -40,6 +40,10 @@ class WorkspacePreferenceTests(unittest.TestCase):
             ],
             "pcsx2_selected_config": r"Y:\PCSX2\inis\PCSX2.ini",
             "recent_games": [{"id": "game-1", "title": "Game", "serial": "SLUS-00000"}],
+            "recent_local_locations": [
+                r"X:\PCSX2 portable\textures",
+                r"Y:\Games\textures",
+            ],
             "folder_classification_rules": [
                 {"name": "My Texture Exports", "source_kind": "dump"},
             ],
@@ -75,6 +79,15 @@ class WorkspacePreferenceTests(unittest.TestCase):
                 {"id": "valid", "title": "Title", "serial": ""},
                 {"id": "\u0000", "title": "bad", "serial": ""},
             ],
+            "recent_local_locations": [
+                r"X:\Games\Textures",
+                r"x:/games/textures",
+                " ",
+                "bad\u0000path",
+                42,
+                "z" * 4097,
+                r"Y:\Recent",
+            ],
             "folder_classification_rules": [
                 {"name": "Custom Dump", "source_kind": "dump"},
                 {"name": " custom_dump ", "source_kind": "replacement"},
@@ -87,6 +100,7 @@ class WorkspacePreferenceTests(unittest.TestCase):
             app._read_workspace_preferences(),
             {
                 "recent_games": [{"id": "valid", "title": "Title", "serial": ""}],
+                "recent_local_locations": [r"X:\Games\Textures", r"Y:\Recent"],
                 "pcsx2_installation_configs": [r"X:\PCSX2\inis\PCSX2.ini"],
                 "folder_classification_rules": [
                     {"name": "Custom Dump", "source_kind": "dump"},
@@ -116,6 +130,45 @@ class WorkspacePreferenceTests(unittest.TestCase):
         self.assertEqual(app._read_workspace_preferences(), {})
         self.path.write_text('{"version": 2, "sidebar_visible": false}')
         self.assertEqual(app._read_workspace_preferences(), {})
+
+    def test_local_directory_helpers_keep_configured_paths_and_recent_locations_local(self):
+        textures = Path(self.temporary.name) / "textures"
+        covers = Path(self.temporary.name) / "covers"
+        recent = Path(self.temporary.name) / "recent"
+        for directory in (textures, covers, recent):
+            directory.mkdir()
+        window = app.TextureDatabaseApp.__new__(app.TextureDatabaseApp)
+        window._pcsx2_texture_directory = textures
+        window._pcsx2_cover_directory = covers
+        window._recent_local_locations = [str(recent), str(textures)]
+
+        self.assertEqual(
+            window._local_directory_shortcuts(),
+            [
+                ("PCSX2 texture replacements", str(textures)),
+                ("PCSX2 covers", str(covers)),
+                (f"Recent · {recent.name}", str(recent)),
+            ],
+        )
+        self.assertEqual(
+            window._preferred_local_directory(Path(self.temporary.name) / "missing", recent),
+            str(recent),
+        )
+
+    def test_remembering_a_texture_file_records_its_parent_and_moves_it_to_front(self):
+        texture = Path(self.temporary.name) / "nested" / "texture.png"
+        texture.parent.mkdir()
+        texture.write_bytes(b"local image")
+        window = app.TextureDatabaseApp.__new__(app.TextureDatabaseApp)
+        window._recent_local_locations = [str(texture.parent), str(self.path.parent)]
+        window._save_workspace_preferences = lambda: None
+
+        window._remember_recent_local_location(texture)
+
+        self.assertEqual(
+            window._recent_local_locations,
+            [str(texture.parent), str(self.path.parent)],
+        )
 
 
 @unittest.skipIf(app.tk is None, "Tkinter is unavailable")
@@ -189,6 +242,25 @@ class GuidedSetupGuiTests(unittest.TestCase):
                 "force_rescan": False,
             })],
         )
+
+    def test_configured_and_recent_directory_shortcuts_set_scan_folder(self):
+        textures = Path(self.temporary.name) / "textures"
+        recent = Path(self.temporary.name) / "recent"
+        textures.mkdir()
+        recent.mkdir()
+        wizard = self.wizard_type(
+            self.root, [], None, textures,
+            directory_shortcuts=[
+                ("PCSX2 texture replacements", str(textures)),
+                ("Recent · recent", str(recent)),
+            ],
+            on_save=lambda *_values: None,
+            on_start_scan=lambda *_values: None,
+        )
+        wizard.shortcut_picker.current(1)
+        wizard.shortcut_picker.event_generate("<<ComboboxSelected>>")
+        self.root.update()
+        self.assertEqual(wizard.scan_folder.get(), str(recent))
 
 
 @unittest.skipIf(app.tk is None, "Tkinter is unavailable")

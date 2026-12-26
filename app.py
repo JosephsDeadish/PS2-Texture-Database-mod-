@@ -6818,10 +6818,11 @@ class TextureDatabaseApp:
             if key and key not in seen:
                 choices.append((label, value))
                 seen.add(key)
-        for value in getattr(self, "_recent_local_locations", ()):
+        for index, value in enumerate(getattr(self, "_recent_local_locations", ())):
             key = os.path.normpath(value).replace("\\", "/").casefold()
             if key and key not in seen:
-                choices.append(("Recent", value))
+                recent_name = Path(value).name or value
+                choices.append((f"Recent · {recent_name}", value))
                 seen.add(key)
             if len(choices) >= 14:
                 break
@@ -10901,6 +10902,8 @@ class TextureDatabaseApp:
             self._pcsx2_cover_directory,
             self._pcsx2_texture_directory,
             selected_config=self._pcsx2_selected_config,
+            directory_shortcuts=self._local_directory_shortcuts(),
+            on_remember_location=self._remember_recent_local_location,
             on_save=save_setup,
             on_start_scan=start_scan,
         )
@@ -15242,10 +15245,20 @@ class TextureDatabaseApp:
             )
 
             def choose_monitor_root() -> None:
-                selected_path = filedialog.askdirectory(parent=add_dialog)
+                selected_path = filedialog.askdirectory(
+                    parent=add_dialog,
+                    title="Choose a monitored texture directory",
+                    initialdir=self._preferred_local_directory(
+                        root_var.get(),
+                        self._pcsx2_texture_directory,
+                        *getattr(self, "_recent_local_locations", ()),
+                    ),
+                    mustexist=True,
+                )
                 if not selected_path:
                     return
                 root_var.set(selected_path)
+                self._remember_recent_local_location(selected_path)
                 detected_serial = extract_serial(selected_path)
                 matching_releases = [
                     row for row in releases
@@ -26660,10 +26673,9 @@ class TextureDatabaseApp:
         if not self._confirm_detail_draft():
             return
         configured_textures = getattr(self, "_pcsx2_texture_directory", None)
-        initialdir = (
-            str(configured_textures)
-            if configured_textures is not None and configured_textures.is_dir()
-            else None
+        initialdir = self._preferred_local_directory(
+            configured_textures,
+            *getattr(self, "_recent_local_locations", ()),
         )
         if folder is None:
             folder = filedialog.askdirectory(
@@ -26671,6 +26683,7 @@ class TextureDatabaseApp:
             )
             if not folder:
                 return
+            self._remember_recent_local_location(folder)
         else:
             folder = str(Path(folder).expanduser())
             try:
@@ -26681,6 +26694,7 @@ class TextureDatabaseApp:
             except OSError as error:
                 messagebox.showerror("Cannot scan folder", str(error), parent=self.root)
                 return
+            self._remember_recent_local_location(folder)
         catalog_titles = self._title_suggestions()
         serial = extract_serial(folder)
         suggested_game = _suggest_game_title(serial, folder, catalog_titles) or AUTO_DETECT_GAME
@@ -29688,9 +29702,20 @@ class TextureDatabaseApp:
     def add_file(self) -> None:
         if not self._confirm_detail_draft():
             return
-        filename = filedialog.askopenfilename(title="Choose a texture file")
+        filename = filedialog.askopenfilename(
+            title="Choose a local texture file",
+            initialdir=self._preferred_local_directory(
+                self._pcsx2_texture_directory,
+                *getattr(self, "_recent_local_locations", ()),
+            ),
+            filetypes=(
+                ("Texture images", "*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.webp"),
+                ("All files", "*.*"),
+            ),
+        )
         if not filename:
             return
+        self._remember_recent_local_location(filename)
         serial = extract_serial(str(Path(filename).parent))
         catalog_titles = self._title_suggestions()
         game = simpledialog.askstring(
