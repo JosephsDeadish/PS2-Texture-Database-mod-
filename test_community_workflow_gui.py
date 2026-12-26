@@ -103,7 +103,8 @@ class CommunityWorkflowGuiTests(unittest.TestCase):
             '"Community"', '"Local"', '"curator:123"',
             "Attribution will use the mapped id", "COLLISION",
             "mapped id also belongs to an incoming contributor",
-            "omitted mappings may contain collisions", "Import is blocked",
+            "omitted mappings may contain collisions",
+            "complete incoming mapping is rechecked before merge",
             "[local path omitted]",
         ):
             with self.subTest(expected=expected):
@@ -400,6 +401,26 @@ class CommunityWorkflowGuiTests(unittest.TestCase):
 
         workflow._merge_sqlite_import.assert_not_called()
         confirm.assert_not_called()
+
+    def test_merge_import_revalidates_contributors_before_creating_backup(self):
+        current = Mock()
+        current.plan_contributor_mappings.return_value = [{
+            "incoming_id": "community",
+            "mapped_id": "occupied",
+            "mapping_conflicts": True,
+        }]
+        workflow = SimpleNamespace(
+            _active_sqlite_catalog=Mock(return_value=current),
+            database_path=None,
+        )
+
+        with self.assertRaisesRegex(ValueError, "still collide"):
+            TextureDatabaseApp._merge_sqlite_import(
+                workflow, object(), contributor_mappings={"community": "occupied"},
+            )
+
+        current.backup_to.assert_not_called()
+        current.merge_from.assert_not_called()
 
     def test_merge_rechecks_catalog_and_scan_after_final_confirmation(self):
         for change in ("scan", "catalog", "local write", "external write"):

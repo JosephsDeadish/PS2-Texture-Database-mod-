@@ -24074,6 +24074,13 @@ class TextureDatabaseApp:
         current = self._active_sqlite_catalog()
         if current is None:
             raise ValueError("SQLite merging requires the authoritative SQLite working catalog.")
+        contributor_plans = current.plan_contributor_mappings(
+            imported, contributor_mappings,
+        )
+        if any(plan["mapping_conflicts"] for plan in contributor_plans):
+            raise ValueError(
+                "Contributor mappings changed or still collide; review the import again."
+            )
         if self.database_path is None:
             backup = Path(tempfile.gettempdir()) / (
                 f"PS2TDB-pre-merge-{uuid.uuid4().hex[:12]}.ps2tdb"
@@ -25451,7 +25458,7 @@ class TextureDatabaseApp:
             if result.get("contributor_conflicts_truncated"):
                 yield (
                     "    Contributor details are capped; omitted mappings may contain "
-                    "collisions. Import is blocked until the complete mapping can be verified."
+                    "collisions. The complete incoming mapping is rechecked before merge."
                 )
         source_metadata_counts = result.get("source_metadata_counts", {})
         if source_metadata_counts:

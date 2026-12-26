@@ -36,8 +36,7 @@ separately.
   Fifty focused scan/evidence/GUI tests and 54 recognition/identity tests
   passed; intermittent Tk finalizer warnings still occurred. Atlas-only
   category links, native Windows/DPI, large per-texture association lists,
-  interactive contributor collision resolution, and the wider workspace
-  overhaul remain open.
+  and the wider workspace overhaul remain open.
 - The conflict-review workspace now separates filters and decision controls
   into readable rows, provides horizontal scrolling for both result tables,
   and supports copying selected rows. The texture inspector improves
@@ -46,13 +45,16 @@ separately.
   keyboard shortcuts, selectable diagnostics, and clearer scan/path help.
   Focused Linux/Xvfb coverage exists; native Windows, real-catalog use, and
   the remaining application-wide workspace overhaul still need validation.
-- The contribution comparison and import preview now show contributor
-  remappings and unsafe collisions. Unsafe or truncated mapping details block
-  import, and a changed catalog or newly started scan invalidates the preview.
-  Portable v1 imports disregard incoming local-file paths and filesystem
-  timestamps; recipient-local paths remain local. Actual Mod Manager
-  interoperability and interactive resolution of contributor collisions
-  remain unverified.
+- The contribution comparison and import preview show contributor remappings
+  and collisions. A new review dialog lets users assign collision-free IDs to
+  incoming contributors; its read-only SQLite plan validates collisions across
+  both catalogs before any backup, and the merge transaction rechecks the map
+  before preserving revision/entity attribution. Incoming path-shaped IDs are
+  redacted in the dialog. Cancellation or invalid mappings leave both catalogs
+  unchanged. Changed-catalog and active-scan guards still invalidate stale
+  previews. Portable v1 imports continue to disregard incoming local paths and
+  timestamps; actual Mod Manager interoperability and native Windows workflow
+  validation remain open.
 - SQLite folder scans now batch metadata-only discoveries into a disposable
   temporary SQLite staging file, separate from the authoritative catalog and
   existing integration spool. The non-modal Live scan discoveries browser
@@ -110,10 +112,11 @@ separately.
   new targets in the same batch.
 - Catalog comparison now previews contributor-ID remapping and collisions;
   comparison and merge use the same attribution mapping plan, and unsafe
-  collisions reject the merge. Fourteen focused community/scan tests passed
-  under Linux/Xvfb. The import dialog now presents these preview details;
-  interactive resolution and external manager interoperability remain open.
-  Portable manifest v1 was not changed.
+  collisions were previously rejected. The follow-up adds interactive mapping
+  for those collisions and passes explicit choices into the same atomic merge.
+  The focused community GUI tests and 23 merge-focused database tests pass
+  under Linux/Xvfb. External manager interoperability remains open. Portable
+  manifest v1 was not changed.
 - Monitoring now retains each file's own recognition outcome, evidence and
   review destination instead of replacing all results with the last event's
   batch status. Workspace initialization, cancellation reporting and
@@ -157,6 +160,13 @@ real-catalog and application-wide acceptance remain open.
 - [ ] Continue the remaining encyclopedia, gallery/inspector, Review Center,
   monitoring, reverse-image search, community-sharing and Settings UI work;
   validate populated workflows in both themes and at narrow window sizes.
+- [x] Resolve unsafe contributor attribution collisions interactively before
+  backup, revalidate the complete mapping, and preserve revision/entity
+  attribution through the atomic merge.
+- [ ] Improve contribution field-level merge summaries and verify portable
+  database interoperability with the separate PS2 Texture and Mod Manager.
+- [ ] Complete eligible bulk Review Center actions without blocking Tk and
+  continue investigating intermittent Tk lifecycle/finalizer failures.
 - [x] Add a guided setup workflow with PCSX2 profiles, custom configuration
   discovery, editable effective-directory overrides, path diagnostics, and a
   recommended first-scan flow.

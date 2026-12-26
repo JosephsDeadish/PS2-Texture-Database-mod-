@@ -27,8 +27,7 @@ both themes. The combined GUI run emitted ignored Tkinter `Variable`
 finalizer warnings; the cross-thread lifecycle issue is not resolved.
 Windows/DPI, real catalogs, and very large numbers of associations per
 texture remain untested. Atlas-only category links are not yet listed, and
-interactive contributor collision resolution and the remaining cross-workspace
-UI overhaul remain open.
+the remaining cross-workspace UI overhaul remains open.
 
 Conflict review now separates filters and decisions into readable rows,
 adds horizontal scrolling for both tables, and supports copying selected
@@ -39,12 +38,27 @@ scan/path explanations. Focused Linux/Xvfb regressions passed: eight
 conflict-review tests, four inspector tests, and seven guided-setup tests.
 These results do not establish native Windows/DPI or real-catalog acceptance.
 
-The import/compare interface now displays contributor remappings and
-collisions, blocks unsafe or truncated mappings, and refuses a preview made
-stale by catalog changes or a newly started scan. Portable imports discard
-incoming local-file paths and filesystem timestamps, preserving recipient-local
-paths. Real interoperability with the separate Mod Manager and interactive
-collision resolution remain unvalidated.
+The import/compare interface displays contributor remappings and collisions
+and refuses previews made stale by catalog changes or a newly started scan.
+For unsafe contributor mappings, users can now assign a unique incoming ID in
+a dedicated review dialog. Incoming IDs that look like local paths are
+redacted from the dialog; choices are checked against every contributor in
+both catalogs before any backup, then checked again in the atomic merge
+transaction. Canceling or leaving a collision unresolved starts no merge or
+backup. Incoming revision and entity attribution follows the reviewed IDs.
+Portable imports still discard incoming local-file paths and filesystem
+timestamps, preserving recipient-local paths. The manifest v1 contract is
+unchanged.
+
+Focused Linux/Xvfb evidence: `python -m unittest -v
+test_community_workflow_gui` — **10 tests passed**, including inline collision
+resolution, rejecting occupied IDs, cancellation, stale-preview protection,
+and passing the reviewed map to merge. `python -m unittest -v
+test_database.SQLiteCatalogTests -k merge` — **23 merge-focused tests passed**.
+Three targeted database tests additionally passed for explicit contributor
+remapping, invalid/duplicate mapping rejection, and revision attribution.
+This is synthetic Linux evidence, not native Windows/DPI or populated-catalog
+acceptance. Interoperability with the separate Mod Manager remains unverified.
 
 Monitoring now links uniquely resolved events to LOD review, explains filters,
 and retains selection across outcome changes and navigation across catalog
@@ -181,6 +195,13 @@ organization, sharing, and Settings layout acceptance remains outstanding.
 - [x] Keep newly discovered SQLite scan records browsable in a non-modal,
   paginated staging view with lazy local previews and unconfirmed folder
   suggestions while preserving transactional catalog integration.
+- [x] Let users resolve unsafe contributor-ID mappings before backup; validate
+  IDs against the full incoming/current catalogs and preserve attribution in
+  the atomic merge.
+- [ ] Verify portable interchange against the separate PS2 Texture and Mod
+  Manager, including field-level conflict explanations and real contributions.
+- [ ] Complete more eligible asynchronous bulk-review operations and continue
+  diagnosing intermittent Tk finalizer/lifecycle failures.
 - [x] Apply selected-texture and local-directory organization searches in
   SQLite before paging, with filtered counts and page results.
 - [x] Present game-library cards title-first with serial, region, revision and
