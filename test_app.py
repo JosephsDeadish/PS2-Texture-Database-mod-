@@ -4988,6 +4988,88 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.window.undo_catalog_change()
         self.assertEqual(database.get_entity(room)["confirmation_status"], "unverified")
 
+    def test_encyclopedia_recognition_evidence_and_decisions_are_undoable(self):
+        database = self.window.sqlite_catalog
+        database.import_records([
+            self.record(
+                id="recognition-gui", related=[], folder="World/Rooms",
+                source_kind="dump",
+            ),
+        ])
+        entity_id = database.create_entity("Boiler Room", "Room")
+        database.associate_texture("recognition-gui", entity_id)
+        category_id = database.add_category("Room surfaces")
+        with database.transaction() as connection:
+            connection.execute(
+                """INSERT INTO texture_image_content_suggestions(
+                       texture_id,category_id,confidence,evidence_json,status,details_json
+                   ) VALUES(?,?,?,'["Repeated wall-like pattern"]','suggested',
+                            '{"role":"Wall","detail_source":"folder"}')""",
+                ("recognition-gui", category_id, 0.72),
+            )
+
+        self.window.open_encyclopedia()
+        self.window._encyclopedia_open_entity(entity_id)
+        self.window._encyclopedia_collection.selection_set("recognition-gui")
+        self.window._encyclopedia_texture_selected()
+
+        self.assertIn("World/Rooms", self.window._encyclopedia_folder_evidence.get())
+        self.assertIn("dump", self.window._encyclopedia_folder_evidence.get())
+        self.assertIn(
+            "Room surfaces · 72% · suggested",
+            self.window._encyclopedia_image_suggestion_picker.get(),
+        )
+        self.assertIn(
+            "Repeated wall-like pattern",
+            self.window._encyclopedia_image_evidence_status.get(),
+        )
+        self.assertIn(
+            "Folder-derived hints, not applied",
+            self.window._encyclopedia_image_evidence_status.get(),
+        )
+
+        self.window._encyclopedia_image_confirm_button.invoke()
+        self.assertEqual(
+            database.image_content_suggestions("recognition-gui")[0]["status"],
+            "confirmed",
+        )
+        self.assertEqual(
+            database.connection.execute(
+                "SELECT category_id FROM texture_categories WHERE texture_id=?",
+                ("recognition-gui",),
+            ).fetchone()["category_id"],
+            category_id,
+        )
+        self.window.undo_catalog_change()
+        self.assertEqual(
+            database.image_content_suggestions("recognition-gui")[0]["status"],
+            "suggested",
+        )
+        self.assertIsNone(database.connection.execute(
+            "SELECT 1 FROM texture_categories WHERE texture_id=?",
+            ("recognition-gui",),
+        ).fetchone())
+        self.window.redo_catalog_change()
+        self.assertEqual(
+            database.image_content_suggestions("recognition-gui")[0]["status"],
+            "confirmed",
+        )
+        self.window.undo_catalog_change()
+        self.window._encyclopedia_image_reject_button.invoke()
+        self.assertEqual(
+            database.image_content_suggestions("recognition-gui")[0]["status"],
+            "rejected",
+        )
+        self.assertIsNone(database.connection.execute(
+            "SELECT 1 FROM texture_categories WHERE texture_id=?",
+            ("recognition-gui",),
+        ).fetchone())
+        self.window.undo_catalog_change()
+        self.assertEqual(
+            database.image_content_suggestions("recognition-gui")[0]["status"],
+            "suggested",
+        )
+
     def test_encyclopedia_documentation_edits_only_linked_selection(self):
         database = self.window.sqlite_catalog
         database.import_records([

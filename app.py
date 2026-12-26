@@ -12318,6 +12318,47 @@ class TextureDatabaseApp:
         self._encyclopedia_evidence_offset = 0
         self._encyclopedia_evidence_rows = []
         self._encyclopedia_evidence_texture_id = None
+        recognition = ttk.LabelFrame(
+            collection_frame, text="Recognition evidence", padding=5,
+        )
+        recognition.pack(fill="x", pady=(5, 0))
+        self._encyclopedia_folder_evidence = tk.StringVar(value="No texture selected.")
+        ttk.Label(
+            recognition, textvariable=self._encyclopedia_folder_evidence,
+            wraplength=700, style="Hint.TLabel",
+        ).pack(fill="x")
+        image_evidence = ttk.Frame(recognition)
+        image_evidence.pack(fill="x", pady=(3, 0))
+        ttk.Label(image_evidence, text="Image suggestions").pack(side="left")
+        self._encyclopedia_image_suggestion_picker = ttk.Combobox(
+            image_evidence, state="readonly", width=34,
+        )
+        self._encyclopedia_image_suggestion_picker.pack(
+            side="left", fill="x", expand=True, padx=4,
+        )
+        self._encyclopedia_image_suggestion_picker.bind(
+            "<<ComboboxSelected>>", self._encyclopedia_image_suggestion_selected,
+        )
+        self._encyclopedia_image_confirm_button = ttk.Button(
+            image_evidence, text="Confirm",
+            command=lambda: self._encyclopedia_review_image_suggestion("confirmed"),
+            state="disabled",
+        )
+        self._encyclopedia_image_confirm_button.pack(side="left")
+        self._encyclopedia_image_reject_button = ttk.Button(
+            image_evidence, text="Reject",
+            command=lambda: self._encyclopedia_review_image_suggestion("rejected"),
+            state="disabled",
+        )
+        self._encyclopedia_image_reject_button.pack(side="left", padx=(4, 0))
+        self._encyclopedia_image_evidence_status = tk.StringVar(
+            value="Select a linked texture to review recognition evidence.",
+        )
+        ttk.Label(
+            recognition, textvariable=self._encyclopedia_image_evidence_status,
+            wraplength=700,
+        ).pack(fill="x", pady=(3, 0))
+        self._encyclopedia_image_suggestion_rows = []
         self._encyclopedia_role = tk.StringVar(value="Unspecified")
         self._encyclopedia_usage = tk.StringVar()
         association_tools = ttk.Frame(collection_frame)
@@ -17954,6 +17995,7 @@ class TextureDatabaseApp:
         self._encyclopedia_evidence_texture_id = texture_id
         self._encyclopedia_evidence_offset = 0
         self._encyclopedia_load_evidence()
+        self._encyclopedia_load_recognition_evidence()
 
     def _encyclopedia_load_evidence(self) -> None:
         database = self._active_sqlite_catalog()
@@ -18004,6 +18046,125 @@ class TextureDatabaseApp:
             self._encyclopedia_open_entity(
                 self._encyclopedia_evidence_rows[index]["entity_id"]
             )
+
+    def _encyclopedia_load_recognition_evidence(self) -> None:
+        database = self._active_sqlite_catalog()
+        texture_id = self._encyclopedia_evidence_texture_id
+        self._encyclopedia_image_suggestion_rows = []
+        self._encyclopedia_image_suggestion_picker.set("")
+        self._encyclopedia_image_suggestion_picker.configure(values=[])
+        self._encyclopedia_image_evidence_status.set(
+            "Select a linked texture to review recognition evidence."
+        )
+        self._encyclopedia_image_confirm_button.configure(state="disabled")
+        self._encyclopedia_image_reject_button.configure(state="disabled")
+        if database is None or texture_id is None:
+            self._encyclopedia_folder_evidence.set("No texture selected.")
+            return
+        texture = database.get_texture(texture_id)
+        if texture is None:
+            self._encyclopedia_folder_evidence.set("Selected texture is no longer available.")
+            return
+        folder = str(texture.get("folder") or "").strip()
+        source_kind = str(texture.get("source_kind") or "").strip()
+        folder_hint = classify_folder(
+            folder, getattr(self, "_folder_classification_rules", ()),
+        ) if folder else None
+        self._encyclopedia_folder_evidence.set(
+            f"Folder label: {folder or 'not recorded'} · "
+            f"stored source: {source_kind or 'unclassified'} · "
+            f"folder hint: {folder_hint or 'no match'} "
+            "(folder names are clues, not confirmed usage)"
+        )
+        category_names = {
+            item["id"]: item["name"] for item in database.categories()
+        }
+        self._encyclopedia_image_suggestion_rows = (
+            database.image_content_suggestions(texture_id)
+        )
+        labels = [
+            f"{category_names.get(row['category_id'], row['category_id'])} · "
+            f"{row['confidence']:.0%} · {row['status']}"
+            for row in self._encyclopedia_image_suggestion_rows
+        ]
+        self._encyclopedia_image_suggestion_picker.configure(values=labels)
+        if labels:
+            self._encyclopedia_image_suggestion_picker.current(0)
+            self._encyclopedia_image_suggestion_selected()
+        else:
+            self._encyclopedia_image_evidence_status.set(
+                "No saved image suggestions. Suggestions are review-only and do not "
+                "identify an entity."
+            )
+
+    def _encyclopedia_image_suggestion_selected(self, _event: Any = None) -> None:
+        index = self._encyclopedia_image_suggestion_picker.current()
+        rows = self._encyclopedia_image_suggestion_rows
+        if not 0 <= index < len(rows):
+            self._encyclopedia_image_evidence_status.set(
+                "No image suggestion is selected."
+            )
+            self._encyclopedia_image_confirm_button.configure(state="disabled")
+            self._encyclopedia_image_reject_button.configure(state="disabled")
+            return
+        suggestion = rows[index]
+        evidence = "; ".join(suggestion.get("evidence", ())) or "No evidence details"
+        hints = [
+            f"{key.replace('_', ' ')}: {suggestion[key]}"
+            for key in ("entity_name", "entity_type", "role", "usage_context")
+            if suggestion.get(key)
+        ]
+        if hints:
+            evidence += " · Folder-derived hints, not applied: " + ", ".join(hints)
+        self._encyclopedia_image_evidence_status.set(
+            f"{evidence} · category suggestions do not establish entity identity."
+        )
+        actionable = suggestion.get("status") == "suggested"
+        self._encyclopedia_image_confirm_button.configure(
+            state="normal" if actionable else "disabled",
+        )
+        self._encyclopedia_image_reject_button.configure(
+            state="normal" if actionable else "disabled",
+        )
+
+    def _encyclopedia_review_image_suggestion(self, status: str) -> None:
+        if status not in ("confirmed", "rejected"):
+            return
+        database = self._active_sqlite_catalog()
+        texture_id = self._encyclopedia_evidence_texture_id
+        index = self._encyclopedia_image_suggestion_picker.current()
+        rows = self._encyclopedia_image_suggestion_rows
+        if database is None or texture_id is None or not 0 <= index < len(rows):
+            return
+        suggestion = rows[index]
+        if suggestion.get("status") != "suggested":
+            return
+        token = database.create_catalog_undo_capture()
+        try:
+            changed = database.review_image_content_suggestion(
+                texture_id, suggestion["category_id"], status=status,
+            )
+        except (ValueError, sqlite3.DatabaseError) as error:
+            database.discard_catalog_undo_capture(token)
+            messagebox.showerror(
+                "Image suggestion decision failed", str(error), parent=self.root,
+            )
+            self._encyclopedia_load_recognition_evidence()
+            return
+        if not changed:
+            database.discard_catalog_undo_capture(token)
+            self._encyclopedia_load_recognition_evidence()
+            return
+        verb = "Confirm" if status == "confirmed" else "Reject"
+        self._push_sqlite_catalog_capture(
+            f"{verb} image-content suggestion", token,
+        )
+        self.refresh()
+        self._encyclopedia_load_recognition_evidence()
+        self._encyclopedia_image_evidence_status.set(
+            f"Suggestion {status}. This category-only decision can be undone or redone; "
+            "it does not identify an entity."
+        )
 
     def _encyclopedia_selected_texture_id(self) -> str | None:
         selection = self._encyclopedia_collection.selection()
