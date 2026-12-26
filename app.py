@@ -1971,6 +1971,7 @@ class TextureDatabaseApp:
         self._scan_review_filename: str | None = None
         self._scan_activity_state: tuple[str, bool] = ("", True)
         self._fingerprint_activities: dict[object, dict[str, Any]] = {}
+        self._fingerprint_generation_running = False
         self._monitor_config_file = _title_mapping_config_path().with_name(
             "monitored-directories.json"
         )
@@ -3203,6 +3204,36 @@ class TextureDatabaseApp:
             self._gallery_cards.pop(key, None)
         for child in parent.winfo_children():
             child.destroy()
+        database = self._active_sqlite_catalog()
+        if database and rows:
+            ids = [row["id"] for row in rows]
+            variants = set()
+            confirmed_associations = set()
+            for start in range(0, len(ids), 400):
+                batch = ids[start:start + 400]
+                placeholders = ",".join("?" for _ in batch)
+                variants.update(
+                    result[0] for result in database.connection.execute(
+                        f"SELECT DISTINCT source_texture_id FROM texture_relationships "
+                        f"WHERE relation_type='variant_of' AND source_texture_id IN ({placeholders})",
+                        batch,
+                    )
+                )
+                confirmed_associations.update(
+                    result[0] for result in database.connection.execute(
+                        f"SELECT DISTINCT texture_id FROM texture_entity_associations "
+                        f"WHERE confirmation_status='confirmed' AND texture_id IN ({placeholders})",
+                        batch,
+                    )
+                )
+            rows = [
+                {
+                    **row,
+                    "gallery_is_variant": row["id"] in variants or bool(row.get("variant_of")),
+                    "gallery_confirmed_association": row["id"] in confirmed_associations,
+                }
+                for row in rows
+            ]
         entries = {row["id"]: row for row in rows}
         self._gallery_entries[context] = entries
         if context == "main":
@@ -3219,7 +3250,6 @@ class TextureDatabaseApp:
             ).grid(row=0, column=0, sticky="nsew")
             return
         if context == "main":
-            database = self._active_sqlite_catalog()
             self._main_gallery_layout = {
                 "rows": rows,
                 "summaries": database.texture_usage_summaries(entries) if database else {},
@@ -3288,7 +3318,7 @@ class TextureDatabaseApp:
                 "dump": "Original / dump",
                 "replacement": "Replacement",
             }.get(source_kind, "Source type unknown")
-            if row.get("variant_of"):
+            if row.get("variant_of") or row.get("gallery_is_variant"):
                 source_label += " · Variant"
             source = ttk.Label(
                 frame, text=source_label, anchor="center", justify="center",
@@ -3329,10 +3359,7 @@ class TextureDatabaseApp:
             has_documentation = bool(
                 has_authored_description
                 or row.get("tags")
-                or row.get("texture_roles")
-                or row.get("usage_contexts")
-                or summary
-                or usages
+                or row.get("gallery_confirmed_association")
                 or row.get("display_name")
                 or metadata.get("display_name")
             )
@@ -4465,7 +4492,8 @@ class TextureDatabaseApp:
         self.table.grid(row=0, column=0, sticky="nsew")
         self.main_gallery_frame = ttk.Frame(left)
         self.main_gallery_canvas = tk.Canvas(
-            self.main_gallery_frame, highlightthickness=0, borderwidth=0
+            self.main_gallery_frame, highlightthickness=2, borderwidth=0,
+            takefocus=True,
         )
         gallery_scrollbar = ttk.Scrollbar(
             self.main_gallery_frame, orient="vertical",
@@ -4994,17 +5022,18 @@ class TextureDatabaseApp:
         self._attach_tooltip(self.status_label, "Database status. Right-click to copy.")
         self._scan_activity_frame = ttk.Frame(self.root, padding=(8, 3), style="Card.TFrame")
         self._scan_activity_text = tk.StringVar()
-        ttk.Label(
+        activity_label = ttk.Label(
             self._scan_activity_frame, textvariable=self._scan_activity_text,
             style="Card.TLabel",
-        ).pack(side="left", fill="x", expand=True)
+        )
         self._scan_activity_cancel = ttk.Button(
             self._scan_activity_frame, text="Cancel scan", command=self.cancel_scan,
         )
         self._scan_activity_cancel.pack(side="right")
+        activity_label.pack(side="left", fill="x", expand=True)
         self._attach_tooltip(
             self._scan_activity_cancel,
-            "Cancel scanning or recognition after the current operation finishes.",
+            "Cancel the indicated operation after the current step finishes.",
         )
 
         self._universal_search_frame = ttk.Frame(self.root, padding=10)
@@ -5016,46 +5045,53 @@ class TextureDatabaseApp:
         search_filters = ttk.Frame(self._universal_search_frame)
         self._universal_search_filters_frame = search_filters
         search_filters.pack(fill="x", pady=(0, 6))
-        ttk.Label(search_filters, text="Result type").pack(side="left")
+        result_filter = ttk.Frame(search_filters)
+        game_filter = ttk.Frame(search_filters)
+        release_filter = ttk.Frame(search_filters)
+        ttk.Label(result_filter, text="Result type").pack(side="left")
         self._universal_result_type = tk.StringVar(value="All results")
         result_type_picker = ttk.Combobox(
-            search_filters, textvariable=self._universal_result_type,
+            result_filter, textvariable=self._universal_result_type,
             values=("All results", "Games", "Entities", "Textures"),
             state="readonly", width=14,
         )
         self._universal_result_type_widget = result_type_picker
-        result_type_picker.pack(side="left", padx=(5, 12))
+        result_type_picker.pack(side="left", fill="x", expand=True, padx=(5, 0))
         result_type_picker.bind(
             "<<ComboboxSelected>>", lambda _event: self.run_universal_search()
         )
         self._attach_tooltip(result_type_picker, "Limit search results to one catalog record type.")
-        ttk.Label(search_filters, text="Game").pack(side="left")
+        ttk.Label(game_filter, text="Game").pack(side="left")
         self._universal_game_filter = tk.StringVar(value="All games")
         self._universal_game_picker = ttk.Combobox(
-            search_filters, textvariable=self._universal_game_filter,
-            state="readonly", width=25,
+            game_filter, textvariable=self._universal_game_filter,
+            state="readonly", width=16,
         )
-        self._universal_game_picker.pack(side="left", padx=(5, 12))
+        self._universal_game_picker.pack(side="left", fill="x", expand=True, padx=(5, 0))
         self._universal_game_picker.bind(
             "<<ComboboxSelected>>", self._universal_game_changed
         )
         self._attach_tooltip(
             self._universal_game_picker, "Limit results to a game's serial identity."
         )
-        ttk.Label(search_filters, text="Release").pack(side="left")
+        ttk.Label(release_filter, text="Release").pack(side="left")
         self._universal_release_filter = tk.StringVar(value="All releases")
         self._universal_release_picker = ttk.Combobox(
-            search_filters, textvariable=self._universal_release_filter,
-            state="readonly", width=26,
+            release_filter, textvariable=self._universal_release_filter,
+            state="readonly", width=16,
         )
-        self._universal_release_picker.pack(side="left", padx=5)
+        self._universal_release_picker.pack(side="left", fill="x", expand=True, padx=(5, 0))
         self._universal_release_picker.bind(
-            "<<ComboboxSelected>>", lambda _event: self.run_universal_search()
+            "<<ComboboxSelected>>",
+            lambda _event: self.run_universal_search(
+                game_library=self._browsing_game_library,
+            ),
         )
         self._attach_tooltip(
             self._universal_release_picker,
             "Limit results to one regional release and revision.",
         )
+        self._bind_responsive_toolbar(search_filters, minimum_cell_width=210)
         self._collection_search_frame = ttk.Frame(self._universal_search_frame)
         ttk.Label(self._collection_search_frame, text="Search collections").pack(side="left")
         self._collection_search_var = tk.StringVar()
@@ -5131,6 +5167,11 @@ class TextureDatabaseApp:
         documentation_picker.bind(
             "<<ComboboxSelected>>", self._change_game_documentation_filter,
         )
+        self._game_library_open_selected_button = ttk.Button(
+            game_library_actions, text="Open selected",
+            command=self._open_selected_game_library_row, state="disabled",
+        )
+        self._game_library_open_selected_button.pack(side="left")
         self._game_library_table_toggle = ttk.Button(
             game_library_actions,
             text="Gallery view" if self._game_library_table_mode else "Table view",
@@ -5161,6 +5202,7 @@ class TextureDatabaseApp:
         game_library_actions.bind(
             "<Configure>", self._resize_game_library_action_labels, add="+",
         )
+        self._bind_responsive_toolbar(game_library_actions, minimum_cell_width=250)
         for button, text in (
             (self._game_library_table_toggle, "Switch between the gallery and table views."),
             (self._game_library_cover_folder_button, "Choose the PCSX2 cover-art folder."),
@@ -5209,6 +5251,15 @@ class TextureDatabaseApp:
             self._game_library_table.column(column, width=width, minwidth=80)
         self._game_library_table.bind(
             "<Double-1>", lambda _event: self._open_selected_game_library_row(),
+        )
+        self._game_library_table.bind(
+            "<<TreeviewSelect>>", self._game_library_selection_changed,
+        )
+        self._game_library_table.bind(
+            "<Return>", self._open_selected_game_library_key,
+        )
+        self._game_library_table.bind(
+            "<KP_Enter>", self._open_selected_game_library_key,
         )
         self._bind_copy_menu(self._game_library_table)
         self._game_overview_frame = ttk.Frame(self.root, padding=24)
@@ -5887,6 +5938,8 @@ class TextureDatabaseApp:
             "Collections": "Collections",
             "Review queue": "Review Queue",
         }.get(title, title)
+        if title.startswith("Game overview · "):
+            route = "Games"
         for label, button in self._workspace_nav_buttons.items():
             button.configure(
                 style="NavActive.TButton" if label == route else "Nav.TButton",
@@ -9099,7 +9152,7 @@ class TextureDatabaseApp:
         database = self._active_sqlite_catalog()
         if database is not None:
             self._refresh_universal_filter_choices(database)
-        self.run_universal_search()
+        self.run_universal_search(game_library=self._browsing_game_library)
 
     def run_universal_search(
         self, *, reset: bool = True, game_library: bool = False,
@@ -9289,6 +9342,8 @@ class TextureDatabaseApp:
         self._game_library_page_rows = games
         for child in self._game_library_cards.winfo_children():
             child.destroy()
+        if not self._game_library_table_mode:
+            self._game_library_selection_changed()
         self._cover_thumbnail_generation += 1
         generation = self._cover_thumbnail_generation
         self._cover_card_images.clear()
@@ -9344,6 +9399,7 @@ class TextureDatabaseApp:
             self._game_library_scrollbar.pack_forget()
             self._game_library_table.pack(fill="both", expand=True)
             self._game_library_table.delete(*self._game_library_table.get_children())
+            self._game_library_selection_changed()
             for game in games:
                 self._game_library_table.insert(
                     "", "end", iid=str(game["id"]),
@@ -9693,8 +9749,24 @@ class TextureDatabaseApp:
 
     def _open_selected_game_library_row(self) -> None:
         selected = self._game_library_table.selection()
-        if selected:
-            self.open_game_overview(selected[0])
+        focused = self._game_library_table.focus()
+        release_id = focused if focused in selected else (selected[0] if selected else "")
+        if release_id:
+            self.open_game_overview(release_id)
+
+    def _game_library_selection_changed(self, _event: Any = None) -> None:
+        selected = self._game_library_table.selection()
+        self._game_library_open_selected_button.configure(
+            state=(
+                "normal"
+                if self._game_library_table_mode and selected
+                else "disabled"
+            ),
+        )
+
+    def _open_selected_game_library_key(self, _event: Any = None) -> str:
+        self._open_selected_game_library_row()
+        return "break"
 
     def _sort_game_library_table(self, column: str) -> None:
         previous = getattr(self, "_game_library_table_sort_column", "")
@@ -10329,11 +10401,19 @@ class TextureDatabaseApp:
         self, release_id: str, *, _record_navigation: bool = True,
     ) -> None:
         if _record_navigation:
+            database = self._active_sqlite_catalog()
+            if database is None:
+                return
+            release = database.connection.execute(
+                "SELECT title FROM games WHERE id=?", (release_id,)
+            ).fetchone()
+            if release is None:
+                return
             self._workspace_navigate(
                 lambda: self.open_game_overview(
                     release_id, _record_navigation=False,
                 ),
-                "Game overview",
+                f"Game overview · {release['title']}",
             )
             return
         database = self._active_sqlite_catalog()
@@ -12894,6 +12974,7 @@ class TextureDatabaseApp:
             fingerprint_result = fingerprint_error = None
         else:
             self._monitor_fingerprint_active = False
+            self._set_fingerprint_activity("monitor", "", None)
             if fingerprint_error:
                 self._monitor_fingerprint_status = f"error: {fingerprint_error}"
             else:
@@ -12901,6 +12982,16 @@ class TextureDatabaseApp:
                     "canceled" if fingerprint_result.get("cancelled")
                     else f"complete · {fingerprint_result.get('fingerprinted', 0)} generated"
                 )
+        if self._monitor_fingerprint_active:
+            canceling = self._monitor_fingerprint_cancel.is_set()
+            self._set_fingerprint_activity(
+                "monitor",
+                "Monitor fingerprinting: " + (
+                    "canceling after the current image…"
+                    if canceling else self._monitor_fingerprint_status
+                ),
+                None if canceling else self._cancel_monitor_fingerprint,
+            )
 
         if state and state.get("dialog") is not None:
             try:
@@ -14666,6 +14757,21 @@ class TextureDatabaseApp:
         texture_ids: Iterable[str] | None = None,
         path_root: str | Path | None = None,
     ) -> None:
+        current = getattr(self, "_fingerprint_generation_dialog", None)
+        if current is not None:
+            try:
+                if current.winfo_exists():
+                    if not automatic:
+                        current.deiconify()
+                        current.lift()
+                        current.focus_force()
+                    return
+            except tk.TclError:
+                pass
+        if getattr(self, "_fingerprint_generation_running", False):
+            if not automatic:
+                self.status.set("Fingerprinting is still canceling; wait for it to finish.")
+            return
         database = self._active_sqlite_catalog()
         if database is None:
             messagebox.showerror(
@@ -14776,13 +14882,24 @@ class TextureDatabaseApp:
         buttons = ttk.Frame(dialog, padding=12)
         buttons.grid(row=13, column=0, sticky="e")
         progress_queue: queue.Queue[tuple[Any, ...]] = queue.Queue(maxsize=1)
+        result_queue: queue.Queue[tuple[Any, ...]] = queue.Queue()
         cancel_event = threading.Event()
         active = {"running": False}
+        activity_key = object()
+
+        def cancel_generation() -> None:
+            if active["running"]:
+                cancel_event.set()
+                self._set_fingerprint_activity(
+                    activity_key, "Fingerprinting: canceling after the current image…",
+                    None,
+                )
+                if dialog.winfo_exists():
+                    status.configure(text="Canceling after the current image…")
 
         def finish_dialog() -> None:
             if active["running"]:
-                cancel_event.set()
-                status.configure(text="Canceling after the current image…")
+                cancel_generation()
                 return
             dialog.destroy()
 
@@ -14813,9 +14930,20 @@ class TextureDatabaseApp:
                     )
                     return
             active["running"] = True
+            self._fingerprint_generation_running = True
             cancel_event.clear()
             dialog.protocol("WM_DELETE_WINDOW", finish_dialog)
+            try:
+                progress_queue.get_nowait()
+            except queue.Empty:
+                pass
             status.configure(text="Starting background fingerprint generation…")
+            self._set_fingerprint_activity(
+                activity_key, "Fingerprinting: starting…", cancel_generation,
+            )
+            suggest_after_scan = bool(self._workspace_preferences.get(
+                "image_content_auto_after_scan", False,
+            ))
 
             def progress(processed: int, fingerprinted: int, skipped: int) -> None:
                 try:
@@ -14873,9 +15001,7 @@ class TextureDatabaseApp:
                             )
                         should_suggest = (
                             automatic and (ids is not None or automatic_path_root is not None)
-                            and bool(self._workspace_preferences.get(
-                                "image_content_auto_after_scan", False,
-                            ))
+                            and suggest_after_scan
                             and not result["cancelled"]
                         )
                         if should_suggest:
@@ -14948,43 +15074,66 @@ class TextureDatabaseApp:
                                 image_content_result["cancelled"] or cancel_event.is_set()
                             )
                             image_content_result["processed"] = classified
-                    progress_queue.put(("done", result, image_content_result))
+                    result_queue.put(("done", result, image_content_result))
                 except Exception as error:
-                    progress_queue.put(("error", error))
+                    result_queue.put(("error", error))
 
-            threading.Thread(
-                target=worker, name="texture-fingerprint-generation", daemon=True,
-            ).start()
+            try:
+                threading.Thread(
+                    target=worker, name="texture-fingerprint-generation", daemon=True,
+                ).start()
+            except RuntimeError as error:
+                active["running"] = False
+                self._fingerprint_generation_running = False
+                self._set_fingerprint_activity(activity_key, "", None)
+                status.configure(text="Generation failed.")
+                messagebox.showerror("Fingerprint generation failed", str(error), parent=dialog)
+                return
 
             def poll() -> None:
-                if not dialog.winfo_exists():
-                    return
+                dialog_exists = bool(dialog.winfo_exists())
                 try:
-                    update = progress_queue.get_nowait()
+                    update = result_queue.get_nowait()
                 except queue.Empty:
-                    _schedule_owned_callback(dialog, 100, poll)
-                    return
+                    try:
+                        update = progress_queue.get_nowait()
+                    except queue.Empty:
+                        _schedule_owned_callback(self.root, 100, poll)
+                        return
                 if len(update) == 3 and isinstance(update[0], int):
                     processed, fingerprinted, skipped = update
-                    status.configure(
-                        text=f"Processed {processed} · fingerprinted {fingerprinted} · "
-                             f"skipped {skipped}"
+                    text = (
+                        f"Processed {processed} · fingerprinted {fingerprinted} · skipped {skipped}"
                     )
-                    _schedule_owned_callback(dialog, 100, poll)
+                    if not cancel_event.is_set():
+                        self._set_fingerprint_activity(
+                            activity_key, f"Fingerprinting: {text}", cancel_generation,
+                        )
+                        if dialog_exists:
+                            status.configure(text=text)
+                    _schedule_owned_callback(self.root, 100, poll)
                     return
                 if update[0] == "classification":
-                    status.configure(
-                        text=f"Generating review-only category suggestions… "
-                             f"{update[1]:,} of {update[2]:,} scanned textures examined"
+                    text = (
+                        "Generating review-only category suggestions… "
+                        f"{update[1]:,} scanned textures examined"
                     )
-                    _schedule_owned_callback(dialog, 100, poll)
+                    if not cancel_event.is_set():
+                        self._set_fingerprint_activity(activity_key, text, cancel_generation)
+                        if dialog_exists:
+                            status.configure(text=text)
+                    _schedule_owned_callback(self.root, 100, poll)
                     return
                 active["running"] = False
+                self._fingerprint_generation_running = False
+                self._set_fingerprint_activity(activity_key, "", None)
                 if update[0] == "error":
                     messagebox.showerror(
-                        "Fingerprint generation failed", str(update[1]), parent=dialog
+                        "Fingerprint generation failed", str(update[1]),
+                        parent=dialog if dialog_exists else self.root,
                     )
-                    status.configure(text="Generation failed.")
+                    if dialog_exists:
+                        status.configure(text="Generation failed.")
                     return
                 result = update[1]
                 image_content_result = update[2]
@@ -14998,23 +15147,29 @@ class TextureDatabaseApp:
                             if image_content_result["cancelled"] else ""
                         )
                     )
-                status.configure(
-                    text=f"Done · fingerprinted {result['fingerprinted']} · "
-                         f"unchanged {result['unchanged']} · skipped {result['skipped']}"
-                         + (" · canceled; completed work was kept." if result["cancelled"] else "")
-                         + suggestion_summary
+                if dialog_exists:
+                    status.configure(
+                        text=f"Done · fingerprinted {result['fingerprinted']} · "
+                             f"unchanged {result['unchanged']} · skipped {result['skipped']}"
+                             + (" · canceled; completed work was kept." if result["cancelled"] else "")
+                             + suggestion_summary
+                    )
+                canceled = result["cancelled"] or (
+                    image_content_result is not None and image_content_result["cancelled"]
                 )
                 self.status.set(
-                    f"Image fingerprinting complete: {result['fingerprinted']} updated, "
+                    f"Image fingerprinting {'canceled' if canceled else 'complete'}: "
+                    f"{result['fingerprinted']} updated, "
                     f"{result['unchanged']} unchanged, {result['skipped']} skipped."
                 )
                 if hasattr(self, "refresh"):
                     self.refresh()
                 if image_content_result and image_content_result["processed"]:
                     self._review_center_reset_page()
-                buttons.children["close"].configure(text="Close")
+                if dialog_exists:
+                    buttons.children["close"].configure(text="Close")
 
-            _schedule_owned_callback(dialog, 100, poll)
+            _schedule_owned_callback(self.root, 100, poll)
 
         ttk.Button(buttons, text="Generate", command=start_generation).pack(side="left")
         ttk.Button(buttons, text="Cancel / close", name="close", command=finish_dialog).pack(
@@ -15023,11 +15178,18 @@ class TextureDatabaseApp:
         self._bind_responsive_toolbar(buttons, minimum_cell_width=150)
         dialog.bind("<Escape>", lambda _event: finish_dialog())
         self._fingerprint_generation_dialog = dialog
-        dialog.bind("<Destroy>", lambda event: (
-            setattr(self, "_fingerprint_generation_dialog", None)
-            if event.widget is dialog else None
-        ), add="+")
-        dialog.grab_set()
+        def on_destroy(event: Any) -> None:
+            if event.widget is dialog:
+                if active["running"]:
+                    cancel_event.set()
+                    self._set_fingerprint_activity(
+                        activity_key, "Fingerprinting: canceling after the current image…",
+                        None,
+                    )
+                if getattr(self, "_fingerprint_generation_dialog", None) is dialog:
+                    self._fingerprint_generation_dialog = None
+
+        dialog.bind("<Destroy>", on_destroy, add="+")
         if automatic:
             _schedule_owned_callback(dialog, 0, start_generation)
 
@@ -16902,6 +17064,11 @@ class TextureDatabaseApp:
                 selectbackground=selected, selectforeground=foreground,
             )
         self.detail_canvas.configure(background=background)
+        gallery_canvas = getattr(self, "main_gallery_canvas", None)
+        if gallery_canvas is not None:
+            gallery_canvas.configure(
+                highlightbackground=background, highlightcolor=accent,
+            )
         self.alpha_notes_text.configure(background=field, foreground=foreground,
                                         insertbackground=foreground, selectbackground=selected,
                                         selectforeground=foreground)
@@ -17029,6 +17196,11 @@ class TextureDatabaseApp:
         self.style.map("Treeview", background=[("selected", selected)], foreground=[("selected", foreground)])
         for (context, texture_id), card in getattr(self, "_gallery_cards", {}).items():
             self._draw_gallery_checkerboard(card)
+            for item in card["canvas"].find_withtag("preview-content"):
+                if card["canvas"].type(item) == "text":
+                    card["canvas"].itemconfigure(
+                        item, fill="#d0d7e2" if dark else "#586579",
+                    )
             self._style_gallery_card(
                 card,
                 texture_id in (
@@ -20745,6 +20917,7 @@ class TextureDatabaseApp:
         if (
             getattr(self, "_save_in_progress", False)
             or getattr(self, "_scan_active", False)
+            or bool(getattr(self, "_fingerprint_activities", {}))
             or any(state.get("running") for state in getattr(self, "_organization_states", ()))
             or getattr(self, "_monitor_capture_active", False)
             or getattr(self, "_monitor_fingerprint_active", False)
@@ -20810,6 +20983,13 @@ class TextureDatabaseApp:
             messagebox.showinfo(
                 "Scan in progress",
                 "Wait for the folder scan to finish before closing the application.",
+                parent=self.root,
+            )
+            return
+        if getattr(self, "_fingerprint_activities", {}):
+            messagebox.showinfo(
+                "Fingerprinting in progress",
+                "Wait for fingerprint generation to finish or cancel it before closing.",
                 parent=self.root,
             )
             return
@@ -23042,6 +23222,11 @@ class TextureDatabaseApp:
             return
         self._monitor_fingerprint_active = True
         self._monitor_fingerprint_cancel.clear()
+        self._monitor_fingerprint_status = "starting…"
+        self._set_fingerprint_activity(
+            "monitor", "Monitor fingerprinting: starting…",
+            self._cancel_monitor_fingerprint,
+        )
 
         def progress(processed: int, fingerprinted: int, skipped: int) -> None:
             values = (processed, fingerprinted, skipped)
@@ -23069,10 +23254,24 @@ class TextureDatabaseApp:
             except Exception as error:
                 self._monitor_fingerprint_result.put((None, error))
 
-        threading.Thread(
-            target=worker, name="pcsx2-monitor-fingerprints", daemon=True,
-        ).start()
+        try:
+            threading.Thread(
+                target=worker, name="pcsx2-monitor-fingerprints", daemon=True,
+            ).start()
+        except RuntimeError as error:
+            self._monitor_fingerprint_active = False
+            self._monitor_fingerprint_status = f"error: {error}"
+            self._set_fingerprint_activity("monitor", "", None)
+            return
         self._schedule_monitor_poll()
+
+    def _cancel_monitor_fingerprint(self) -> None:
+        if self._monitor_fingerprint_active:
+            self._monitor_fingerprint_cancel.set()
+            self._set_fingerprint_activity(
+                "monitor", "Monitor fingerprinting: canceling after the current image…",
+                None,
+            )
 
     def _poll_scan_result(self) -> None:
         if getattr(self, "_scan_phase", "") == "integrating":

@@ -53,6 +53,55 @@ and `test_app.BackgroundScanTests` subsequently passed **17 focused tests**.
 The lifecycle regression verifies cancellation of an owner-bound pending idle
 reflow; it does not explain the remaining unrelated Tk `update` warning.
 
+The next slice improves gallery card names, source/variant and documentation
+indicators, keyboard selection and copy; table-mode game library navigation;
+and local-version selection, comparison and resize behavior in the image
+inspector. The shared activity strip now includes fingerprint generation and
+monitor-triggered fingerprinting; other background jobs remain outstanding.
+
+Synthetic Linux/Xvfb captures at 1280×720 (light / dark):
+[game library](https://github.com/user-attachments/assets/9751c7f0-7fe3-4b85-84e4-e49e914d2c80) /
+[dark](https://github.com/user-attachments/assets/4c639fe9-c121-4e09-b295-d6d6bbf3c747),
+[game overview](https://github.com/user-attachments/assets/272553e9-9a27-4c56-8b54-0b6e484b109c) /
+[dark](https://github.com/user-attachments/assets/92b8e5b7-9a50-4eca-9ad3-3464eea7b34e),
+[encyclopedia and shared inspector](https://github.com/user-attachments/assets/fc365751-75b8-4a34-a44c-d8e5d4be1b74) /
+[dark](https://github.com/user-attachments/assets/295390af-79e3-4c8c-8955-9ea493504d15),
+[image inspector](https://github.com/user-attachments/assets/21514039-5a1e-45b8-acc0-e797492bccd6) /
+[dark](https://github.com/user-attachments/assets/dafd2a7b-c523-490c-a732-076dcef871c9).
+1920×1080 captures (light / dark):
+[game library](https://github.com/user-attachments/assets/557259a1-8374-44df-a037-c9e0fa2e40d3) /
+[dark](https://github.com/user-attachments/assets/73b69ac4-839e-4494-adf6-4937bb4dd40b),
+[game overview](https://github.com/user-attachments/assets/38b8a961-3a6e-4c32-8a5c-deae422e77e6) /
+[dark](https://github.com/user-attachments/assets/82933dd4-937c-4585-966e-73e451b410c5),
+[encyclopedia and shared inspector](https://github.com/user-attachments/assets/f2ba7c8e-21b5-4644-89d7-e55f51e28cc7) /
+[dark](https://github.com/user-attachments/assets/4b6d4b01-0352-4a45-8abe-a0db94c1dbc5),
+[image inspector](https://github.com/user-attachments/assets/e3b019fd-4a12-4914-97a6-cb9448b3b60e) /
+[dark](https://github.com/user-attachments/assets/d2a372c0-6e0d-496d-a3cb-282536dea807).
+These synthetic images do not establish native Windows, real-catalog, or
+complete application-wide acceptance. The populated journey passed at
+1280×720 and 1920×1080. A 900×650 run initially failed on a clipped library
+button. The journey passed after reflowing the library toolbar and release
+filter; broader narrow layouts remain open.
+
+900×650 captures (light / dark):
+[game library](https://github.com/user-attachments/assets/5af82611-f1ab-4c3c-9381-4c4f1038c490) /
+[dark](https://github.com/user-attachments/assets/132a0d60-3bdd-4767-b8c7-6b6bd1af89de),
+[game overview](https://github.com/user-attachments/assets/73d30eed-3458-48d3-8478-84f20c853060) /
+[dark](https://github.com/user-attachments/assets/0c6cce1c-3576-462c-84c3-a9d902394609),
+[encyclopedia](https://github.com/user-attachments/assets/dceec52d-9dae-4d92-9c50-2ec5c759d985) /
+[dark](https://github.com/user-attachments/assets/2c3e23de-7b22-4fc8-a08c-78692fc4ef16),
+[image inspector](https://github.com/user-attachments/assets/99a5bf3d-b5a0-4ab8-a2df-c55900e26204) /
+[dark](https://github.com/user-attachments/assets/f3040a1d-12b5-4447-a87f-92a76110358e).
+
+On Linux with Tk 8.6 and Pillow 13.0.0, the final full Xvfb unittest suite
+passed 797 tests without warnings. An earlier run exposed a theme-update
+error for a partially constructed test window; the corrected run passed. A
+separate fingerprint regression run was stopped after Tk
+teardown stalled, so lifecycle stability still needs investigation. The
+monitor and manual fingerprint workers can run independently; the strip's
+single cancel control prioritizes the scan and then the first cancellable
+fingerprint job. Concurrent SQLite contention has not been validated.
+
 ## Reported catalog baseline
 
 The user reports that scanning Spyro: A Hero's Tail (`SLUS-20884`) found 2,134

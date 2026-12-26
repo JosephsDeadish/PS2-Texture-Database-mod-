@@ -120,7 +120,7 @@ class TextureInspectorWindow:
         ttk.Label(versions, text="Inspect").grid(row=0, column=0, sticky="w", padx=(0, 6))
         self.version_picker = ttk.Combobox(
             versions, textvariable=self.version, state="readonly",
-            values=[_label(item) for item in self.versions],
+            values=[self._version_label(i) for i in range(len(self.versions))],
         )
         self.version_picker.grid(row=0, column=1, columnspan=2, sticky="ew")
         self.version_picker.bind("<<ComboboxSelected>>", self._version_changed)
@@ -182,12 +182,15 @@ class TextureInspectorWindow:
                 row=row, column=1, sticky="ew",
             )
 
+    def _version_label(self, index: int) -> str:
+        return f"{_label(self.versions[index])} · #{index + 1}"
+
     def _version_changed(self, _event: Any = None) -> None:
         selected = self.version_picker.current()
         previous = self.compare_picker.current()
         previous_index = self._compare_indices[previous] if previous >= 0 else None
         self._compare_indices = [i for i in range(len(self.versions)) if i != selected]
-        self.compare_picker.configure(values=[_label(self.versions[i]) for i in self._compare_indices])
+        self.compare_picker.configure(values=[self._version_label(i) for i in self._compare_indices])
         if self._compare_indices:
             if previous_index not in self._compare_indices:
                 role = self.versions[selected].get("classification")
@@ -504,6 +507,7 @@ class TextureComparisonWindow:
             toolbar, textvariable=self.background, state="readonly", width=13,
             values=("Checkerboard", "Black", "White"),
         ).pack(side="left", padx=5)
+        _show_documentation(self.window, texture)
         evidence = ttk.LabelFrame(self.window, text="Compared local versions", padding=4)
         evidence.pack(fill="x", padx=8)
         evidence.columnconfigure(1, weight=3)
@@ -519,14 +523,13 @@ class TextureComparisonWindow:
             ttk.Entry(evidence, state="readonly", textvariable=digest).grid(row=row, column=3, sticky="ew")
         self.mode.trace_add("write", lambda *_args: self._draw())
         self.background.trace_add("write", lambda *_args: self._draw())
-        _show_documentation(self.window, texture)
         self.status = tk.StringVar(value="Loading local images…")
         self.canvases = []
-        panel = ttk.Frame(self.window)
-        panel.pack(fill="both", expand=True)
+        self.panel = ttk.Frame(self.window)
+        self.panel.pack(fill="both", expand=True)
         self.labels = []
         for index, version in enumerate(self.versions):
-            pane = ttk.Frame(panel)
+            pane = ttk.Frame(self.panel)
             pane.pack(side="left", fill="both", expand=True)
             ttk.Label(
                 pane,
@@ -620,6 +623,7 @@ class TextureComparisonWindow:
         if overlay:
             for pane in self.labels:
                 pane.pack_forget()
+            self.panel.pack_forget()
             holder = getattr(self, "_overlay_canvas", None)
             if holder is None:
                 self._overlay_canvas = tk.Canvas(
@@ -638,6 +642,7 @@ class TextureComparisonWindow:
         overlay_canvas = getattr(self, "_overlay_canvas", None)
         if overlay_canvas is not None:
             overlay_canvas.pack_forget()
+        self.panel.pack(fill="both", expand=True, before=self.status_label)
         for pane in self.labels:
             pane.pack(side="left", fill="both", expand=True)
         for index, (canvas, source) in enumerate(zip(self.canvases, self.images)):

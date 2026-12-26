@@ -69,6 +69,18 @@ previous monitoring hang did not recur, but its cause and the remaining Tk
 warning are not established. Broader workspace redesign, fingerprinting/
 other-job progress, Windows DPI and real-catalog testing remain open.
 
+The next slice improves gallery card hierarchy, source and variant labels,
+keyboard selection and copying; unconfirmed associations are not counted as
+documented. The game library table gains an explicit open action and keyboard
+opening, and overview navigation identifies the selected release. The image
+inspector supports choosing any two local versions to compare and refits images
+when resized. The activity strip also shows fingerprint generation and
+monitor-triggered fingerprinting with cooperative cancellation. Other
+background jobs, complete hierarchy/navigation redesign and real-world
+acceptance remain open. The Linux/Xvfb full suite passed 797 tests; a
+separate focused run stalled during Tk teardown, so lifecycle stability
+still requires investigation.
+
 ## Real-world Windows retest follow-up
 
 - Latest user-reported Sly 3 (`SCUS-97464`) testing imported 2,449 textures,

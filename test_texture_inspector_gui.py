@@ -196,8 +196,11 @@ class TextureInspectorGuiTests(unittest.TestCase):
         comparison.mode.set("Overlay")
         self.root.update()
         self.assertTrue(hasattr(comparison, "_overlay_canvas"))
+        self.assertFalse(comparison.panel.winfo_ismapped())
+        self.assertEqual(comparison._evidence_vars[1].get(), original["file_sha256"])
         comparison.mode.set("Side by side")
         self.root.update()
+        self.assertTrue(comparison.panel.winfo_ismapped())
         comparison._wheel_zoom(SimpleNamespace(delta=120))
         self.assertGreater(comparison.scale, 0)
         comparison.close()
@@ -205,6 +208,113 @@ class TextureInspectorGuiTests(unittest.TestCase):
         self.assertEqual(
             (self.original_path.read_bytes(), self.replacement_path.read_bytes()), before,
         )
+
+    def test_comparison_window_close_protocol_releases_resources(self):
+        comparison = self._track_window(
+            TextureComparisonWindow(self.root, self.versions[0], self.versions[1])
+        )
+        self._pump_until(lambda: all(image is not None for image in comparison.images))
+        images = list(comparison.images)
+        protocol = comparison.window.protocol("WM_DELETE_WINDOW")
+        self.assertTrue(protocol)
+
+        comparison.window.tk.call(protocol)
+        self.root.update()
+
+        self.assertTrue(comparison._closed)
+        self.assertFalse(comparison.window.winfo_exists())
+        self.assertFalse(comparison._load_thread.is_alive())
+        self.assertEqual(comparison.images, [None, None])
+        self.assertEqual(comparison.photos, [None, None])
+        for image in images:
+            with self.assertRaises(ValueError):
+                image.getpixel((0, 0))
+
+    def test_version_selection_controls_contextual_comparison(self):
+        extra = dict(self.versions[1], id="another", local_path=str(self.original_path))
+        inspector = self._track_window(
+            TextureInspectorWindow(self.root, self.versions + [extra])
+        )
+        self._pump_until(lambda: inspector.image is not None)
+        self.assertTrue(inspector.version_picker.get().startswith(self.original_path.name))
+        self.assertEqual(inspector._compare_indices[inspector.compare_picker.current()], 1)
+        inspector.compare_picker.current(1)
+        with patch("texture_inspector.TextureComparisonWindow") as comparison:
+            inspector.compare_button.invoke()
+            comparison.assert_called_once_with(inspector.window, self.versions[0], extra)
+
+        inspector.version_picker.current(1)
+        inspector.version_picker.event_generate("<<ComboboxSelected>>")
+        self._pump_until(lambda: inspector.image is not None and inspector.image.size == (64, 48))
+        self.assertEqual(inspector._compare_indices[inspector.compare_picker.current()], 2)
+        with patch("texture_inspector.TextureComparisonWindow") as comparison:
+            inspector.compare_button.invoke()
+            comparison.assert_called_once_with(inspector.window, self.versions[1], extra)
+
+        inspector.version_picker.current(2)
+        inspector.version_picker.event_generate("<<ComboboxSelected>>")
+        self._pump_until(lambda: inspector.image is not None and inspector.image.size == (96, 64))
+        self.assertNotEqual(
+            inspector._compare_indices[inspector.compare_picker.current()], 2,
+        )
+
+    def test_inspector_resizes_fit_and_keeps_actions_visible(self):
+        inspector = self._track_window(
+            TextureInspectorWindow(self.root, self.versions, on_annotate=lambda _version: None)
+        )
+        self._pump_until(lambda: inspector.image is not None)
+        inspector.window.geometry("680x480")
+        self.root.update()
+        self.assertLessEqual(inspector.image_box[2], inspector.canvas.winfo_width())
+        self.assertLessEqual(inspector.image_box[3], inspector.canvas.winfo_height())
+        self.assertLessEqual(
+            inspector.compare_button.winfo_rootx() + inspector.compare_button.winfo_width(),
+            inspector.window.winfo_rootx() + inspector.window.winfo_width(),
+        )
+        atlas_button = next(
+            child for frame in inspector.window.winfo_children()
+            for child in frame.winfo_children()
+            if child.winfo_class() == "TButton" and child.cget("text") == "Atlas regions"
+        )
+        self.assertLessEqual(
+            atlas_button.winfo_rootx() + atlas_button.winfo_width(),
+            inspector.window.winfo_rootx() + inspector.window.winfo_width(),
+        )
+        self.assertEqual(inspector.file_hash.get(), self.versions[0]["file_sha256"])
+        inspector.actual_size()
+        inspector.window.geometry("850x600")
+        self.root.update()
+        self.assertEqual(inspector.scale, 1)
+        inspector.fit_to_view()
+        inspector.window.geometry("680x480")
+        self.root.update()
+        self.assertLessEqual(inspector.image_box[2], inspector.canvas.winfo_width())
+        self.assertLessEqual(inspector.image_box[3], inspector.canvas.winfo_height())
+
+    def test_comparison_requires_two_available_versions(self):
+        for versions in ([], self.versions[:1]):
+            inspector = self._track_window(TextureInspectorWindow(self.root, versions))
+            self.root.update()
+            self.assertEqual(str(inspector.compare_button["state"]), "disabled")
+            with patch("texture_inspector.messagebox.showinfo") as info:
+                inspector.compare()
+                info.assert_called_once()
+
+    def test_identical_version_labels_remain_distinct(self):
+        duplicate = dict(self.versions[0], id="another")
+        inspector = self._track_window(
+            TextureInspectorWindow(self.root, [self.versions[0], duplicate])
+        )
+        self._pump_until(lambda: inspector.image is not None)
+        inspector.version_picker.current(1)
+        inspector.version_picker.event_generate("<<ComboboxSelected>>")
+        self.root.update()
+        self.assertEqual(inspector.version_picker.current(), 1)
+        with patch("texture_inspector.TextureComparisonWindow") as comparison:
+            inspector.compare_button.invoke()
+            comparison.assert_called_once_with(
+                inspector.window, duplicate, self.versions[0],
+            )
 
     def test_unsupported_reload_releases_previous_image_and_reports_error(self):
         missing_path = Path(self.temporary.name) / "missing.png"

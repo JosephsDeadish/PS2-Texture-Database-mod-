@@ -5394,10 +5394,13 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.root.update()
         self._acceptance_screenshot("texture-inspector-dark")
         self.window.toggle_theme()
+        def comparison_widgets(parent):
+            for child in parent.winfo_children():
+                yield child
+                yield from comparison_widgets(child)
+
         comparison_button = next(
-            widget for widget in inspector_window.winfo_children()
-            if isinstance(widget, app.ttk.Frame)
-            for widget in widget.winfo_children()
+            widget for widget in comparison_widgets(inspector_window)
             if isinstance(widget, app.ttk.Button)
             and widget.cget("text") == "Compare versions"
         )
@@ -5408,19 +5411,14 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             if isinstance(child, app.tk.Toplevel)
             and child.title() == "Local version comparison"
         )
-        def comparison_widgets(parent):
-            for child in parent.winfo_children():
-                yield child
-                yield from comparison_widgets(child)
-
         comparison_labels = [
             widget.cget("text")
             for widget in comparison_widgets(comparison_window)
             if isinstance(widget, app.ttk.Label)
         ]
-        self.assertTrue(any(label.startswith("Original ·") for label in comparison_labels))
+        self.assertTrue(any("Original ·" in label for label in comparison_labels))
         self.assertTrue(any(
-            label.startswith("Replacement ·") for label in comparison_labels
+            "Replacement ·" in label for label in comparison_labels
         ))
         close_comparison = comparison_window.protocol("WM_DELETE_WINDOW")
         if close_comparison:
@@ -6005,9 +6003,9 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
     def test_gallery_cards_show_names_sources_and_support_keyboard_and_copy(self):
         texture_ids = self._import_gallery_records(3, png_ids={0})
         database = self.window.sqlite_catalog
-        record = database.get_texture(texture_ids[0])
-        record["metadata"]["display_name"] = "Dragon scales"
-        database.import_records([record])
+        database.update_texture_fields(
+            texture_ids[0], {"metadata": {"display_name": "Dragon scales"}}
+        )
         self.window._toggle_gallery_view()
         self._pump_until(
             lambda: self.window._sqlite_query_task is None
@@ -6032,11 +6030,15 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             self.window.copy_menu.invoke(0)
         copy_text.assert_called_once_with("Dragon scales")
 
+        canvas = self.window.main_gallery_canvas
+        canvas.tk_focusPrev().focus_force()
+        self.root.update()
+        self.root.focus_get().event_generate("<Tab>")
+        self.root.update()
+        self.assertEqual(self.root.focus_get(), canvas)
         card["source"].event_generate("<Button-1>", x=5, y=5)
         self.root.update()
         self.assertEqual(self.window._gallery_selection, {texture_ids[0]})
-        canvas = self.window.main_gallery_canvas
-        canvas.focus_force()
         canvas.event_generate("<KeyPress-End>")
         self.root.update()
         self.assertEqual(self.window._gallery_selection, {texture_ids[-1]})
@@ -6044,11 +6046,18 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.root.update()
         self.assertEqual(self.window._gallery_selection, set(texture_ids))
 
+        missing_card = self.window._gallery_cards[("main", texture_ids[1])]
+        self.window._set_gallery_placeholder(missing_card, "Missing local image.")
         self.window.dark_mode.set(not self.window.dark_mode.get())
         self.window._apply_theme()
         self.assertEqual(
             self.window.style.lookup("GalleryHint.TLabel", "background"),
             self.window._gallery_cards[("main", texture_ids[0])]["frame"].cget("background"),
+        )
+        placeholder = missing_card["canvas"].find_withtag("preview-content")[0]
+        self.assertEqual(
+            missing_card["canvas"].itemcget(placeholder, "fill"),
+            "#d0d7e2" if self.window.dark_mode.get() else "#586579",
         )
 
     def test_gallery_selection_limit_preserves_selection_and_anchor(self):
@@ -6062,6 +6071,43 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         warning.assert_called_once()
         self.assertEqual(self.window._gallery_selection, {texture_ids[0]})
         self.assertEqual(self.window._gallery_last_selected_id, texture_ids[0])
+
+    def test_gallery_visibility_idle_callback_is_cancelled_at_shutdown(self):
+        self.root.update()
+        self.window._schedule_gallery_thumbnail_visibility("main")
+        after_id = self.window._gallery_visibility_after["main"]
+        self.assertIn(after_id, self.root.tk.call("after", "info"))
+        self.window._cleanup_working_database()
+        self.assertNotIn(after_id, self.root.tk.call("after", "info"))
+        self.assertEqual(self.window._gallery_visibility_after, {})
+        self.window._schedule_gallery_thumbnail_visibility("main")
+        self.assertEqual(self.window._gallery_visibility_after, {})
+
+    def test_gallery_documentation_status_distinguishes_unverified_associations(self):
+        database = self.window.sqlite_catalog
+        database.import_records([
+            self.record(id=texture_id, file_name=f"{texture_id}.png",
+                        pcsx2_identifier=texture_id, description="", tags=[],
+                        metadata={}, related=[])
+            for texture_id in ("suggested", "unverified", "confirmed")
+        ])
+        entity = database.create_entity("Test entity", "Character")
+        for texture_id in ("suggested", "unverified", "confirmed"):
+            database.associate_texture(
+                texture_id, entity, role="Body", usage_context="Gameplay",
+                confirmation_status=texture_id,
+            )
+        self.window._toggle_gallery_view()
+        self._pump_until(lambda: len(self.window._gallery_visible_ids) == 3)
+        for texture_id in ("suggested", "unverified"):
+            self.assertIn(
+                "Needs documentation",
+                self.window._gallery_cards[("main", texture_id)]["status"].cget("text"),
+            )
+        self.assertIn(
+            "Documented",
+            self.window._gallery_cards[("main", "confirmed")]["status"].cget("text"),
+        )
 
     def test_gallery_switch_is_sqlite_paged_and_selection_survives_view_changes(self):
         texture_ids = self._import_gallery_records(30, png_ids={0, 1})
