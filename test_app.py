@@ -4921,12 +4921,53 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.assertEqual(self.window._encyclopedia_entity_id, child)
         self.assertEqual(self.window._encyclopedia_search_var.get(), "Old Mill")
         self.assertTrue(tree.exists(root_iid))
+        parent_labels = tuple(self.window._encyclopedia_parent_picker["values"])
+        self.assertEqual(len(parent_labels), 1)
+        self.assertIn("Old Mill", parent_labels[0])
+        self.window._encyclopedia_parent_picker.set(parent_labels[0])
+        self.window._encyclopedia_open_selected_parent()
+        self.assertEqual(self.window._encyclopedia_entity_id, parent)
+        self.assertEqual(self.window._encyclopedia_search_var.get(), "Old Mill")
         self.window._encyclopedia_toggle_hierarchy()
         self.assertEqual(
             self.window._encyclopedia_listing_heading_label.cget("text"),
             "Entity search results",
         )
         self.assertEqual(self.window._encyclopedia_search_var.get(), "Old Mill")
+
+    def test_encyclopedia_hierarchy_loads_children_in_bounded_pages(self):
+        database = self.window.sqlite_catalog
+        parent = database.create_entity("Paged Building", "Building")
+        for index in range(51):
+            child = database.create_entity(f"Room {index:02}", "Room")
+            database.add_entity_relationship(child, parent, "part of")
+        self.window.open_encyclopedia()
+        self.window._encyclopedia_search_var.set("Paged Building")
+        self.window._encyclopedia_search(reset=True)
+        self.window._encyclopedia_toggle_hierarchy()
+        tree = self.window._encyclopedia_hierarchy_tree
+        root_iid = tree.get_children()[0]
+        tree.focus(root_iid)
+        self.window._encyclopedia_hierarchy_open(SimpleNamespace(widget=tree))
+
+        children = tree.get_children(root_iid)
+        self.assertEqual(len(children), 51)
+        more_iid = next(
+            iid for iid in children
+            if tree.item(iid, "text").startswith("Load next 50")
+        )
+        tree.selection_set(more_iid)
+        self.window._encyclopedia_hierarchy_select()
+        children = tree.get_children(root_iid)
+        self.assertEqual(len(children), 51)
+        self.assertFalse(any(
+            tree.item(iid, "text").startswith("Load next")
+            for iid in children
+        ))
+        self.assertEqual(
+            sum(tree.item(iid, "text").startswith("Room ") for iid in children),
+            51,
+        )
 
     def test_encyclopedia_location_navigation_contexts_and_off_page_edit(self):
         database = self.window.sqlite_catalog

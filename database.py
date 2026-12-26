@@ -8464,6 +8464,35 @@ class SQLiteCatalog:
             counts[row["entity_id"]] = int(row["child_count"])
         return counts
 
+    def entity_hierarchy_parents_page(
+        self, entity_id: str, *, limit: int = 50, offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Page the distinct direct parents connected by hierarchical relationships."""
+        if not 1 <= limit <= 100 or offset < 0:
+            raise ValueError("Hierarchy pages must contain 1–100 rows.")
+        parents = """SELECT e.id,e.name,et.name AS entity_type,
+                            GROUP_CONCAT(DISTINCT r.relation_type) AS relationships
+                     FROM entity_relationships r
+                     JOIN entity_relation_types rt ON rt.name=r.relation_type
+                     JOIN entities e ON e.id=r.target_entity_id
+                     JOIN entity_types et ON et.id=e.entity_type_id
+                     WHERE r.source_entity_id=? AND rt.hierarchical=1
+                     GROUP BY e.id"""
+        total = int(self.connection.execute(
+            f"SELECT COUNT(*) FROM ({parents})", (entity_id,),
+        ).fetchone()[0])
+        rows = self.connection.execute(
+            f"""SELECT parent.*,
+                       (SELECT COUNT(DISTINCT a.texture_id)
+                        FROM texture_entity_associations a
+                        WHERE a.entity_id=parent.id) AS texture_count
+                FROM ({parents}) parent
+                ORDER BY parent.name COLLATE NOCASE,parent.id
+                LIMIT ? OFFSET ?""",
+            (entity_id, limit, offset),
+        )
+        return [dict(row) for row in rows], total
+
     def entity_hierarchy_children_page(
         self, entity_id: str, *, limit: int = 50, offset: int = 0,
         game_identity: tuple[str, str] | None = None,

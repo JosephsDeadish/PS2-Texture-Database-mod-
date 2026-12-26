@@ -11683,6 +11683,34 @@ class TextureDatabaseApp:
             self._encyclopedia_related_list,
             "Choose a related location, character, or other entity to open its collection.",
         )
+        parent_navigation = ttk.Frame(right)
+        parent_navigation.pack(fill="x", pady=(4, 0))
+        ttk.Label(parent_navigation, text="Navigate to parent:").pack(side="left")
+        self._encyclopedia_parent_picker = ttk.Combobox(
+            parent_navigation, state="readonly", width=28,
+        )
+        self._encyclopedia_parent_picker.pack(
+            side="left", fill="x", expand=True, padx=(5, 3),
+        )
+        self._encyclopedia_parent_picker.bind(
+            "<<ComboboxSelected>>",
+            lambda _event: self._encyclopedia_open_selected_parent(),
+        )
+        self._encyclopedia_parent_page_offset = 0
+        self._encyclopedia_parent_picker_ids: dict[str, str] = {}
+        self._encyclopedia_parent_status = tk.StringVar(value="No parent location")
+        ttk.Button(
+            parent_navigation, text="←",
+            command=lambda: self._encyclopedia_parent_page(-1),
+        ).pack(side="left")
+        ttk.Label(
+            parent_navigation, textvariable=self._encyclopedia_parent_status,
+            style="Hint.TLabel",
+        ).pack(side="left", padx=3)
+        ttk.Button(
+            parent_navigation, text="→",
+            command=lambda: self._encyclopedia_parent_page(1),
+        ).pack(side="left")
         self._encyclopedia_breadcrumbs = ttk.Frame(right)
         self._encyclopedia_breadcrumbs.pack(fill="x", pady=(4, 0))
 
@@ -12089,6 +12117,74 @@ class TextureDatabaseApp:
                     command=lambda position=index: self._encyclopedia_visit_history(position),
                 ).pack(side="left", padx=(0, 3))
 
+    def _encyclopedia_load_parents(self, *, reset: bool = False) -> None:
+        database = self._active_sqlite_catalog()
+        picker = getattr(self, "_encyclopedia_parent_picker", None)
+        entity_id = getattr(self, "_encyclopedia_entity_id", None)
+        if database is None or picker is None or entity_id is None:
+            return
+        if reset:
+            self._encyclopedia_parent_page_offset = 0
+        try:
+            parents, total = database.entity_hierarchy_parents_page(
+                entity_id, limit=50, offset=self._encyclopedia_parent_page_offset,
+            )
+        except (sqlite3.Error, ValueError) as error:
+            self._encyclopedia_parent_picker_ids = {}
+            picker.configure(values=())
+            self._encyclopedia_parent_status.set(
+                f"Could not load parents: {error}",
+            )
+            return
+        names = [parent["name"] for parent in parents]
+        labels = []
+        self._encyclopedia_parent_picker_ids = {}
+        for parent in parents:
+            relationship = (parent["relationships"] or "").replace(",", ", ")
+            label = (
+                f"{parent['name']} · {parent['entity_type']}"
+                + (f" · {relationship}" if relationship else "")
+            )
+            if names.count(parent["name"]) > 1:
+                label += f" [{parent['id']}]"
+            labels.append(label)
+            self._encyclopedia_parent_picker_ids[label] = parent["id"]
+        picker.configure(values=labels)
+        picker.set("")
+        if total:
+            start = self._encyclopedia_parent_page_offset + 1
+            end = self._encyclopedia_parent_page_offset + len(parents)
+            self._encyclopedia_parent_status.set(
+                f"{start}–{end} of {total:,} parents",
+            )
+        else:
+            self._encyclopedia_parent_status.set("No hierarchical parent")
+
+    def _encyclopedia_parent_page(self, page_delta: int) -> None:
+        database = self._active_sqlite_catalog()
+        entity_id = getattr(self, "_encyclopedia_entity_id", None)
+        if database is None or entity_id is None:
+            return
+        try:
+            _parents, total = database.entity_hierarchy_parents_page(
+                entity_id, limit=50, offset=0,
+            )
+        except (sqlite3.Error, ValueError):
+            return
+        last_offset = max(0, ((total - 1) // 50) * 50)
+        self._encyclopedia_parent_page_offset = min(
+            last_offset,
+            max(0, self._encyclopedia_parent_page_offset + page_delta * 50),
+        )
+        self._encyclopedia_load_parents()
+
+    def _encyclopedia_open_selected_parent(self) -> None:
+        parent_id = self._encyclopedia_parent_picker_ids.get(
+            self._encyclopedia_parent_picker.get(),
+        )
+        if parent_id is not None:
+            self._encyclopedia_open_entity(parent_id)
+
     def _encyclopedia_visit_history(self, index: int) -> None:
         entity_id = self._encyclopedia_navigation[index]
         if not self._encyclopedia_confirm_editor_changes():
@@ -12419,6 +12515,7 @@ class TextureDatabaseApp:
                     self._encyclopedia_search(reset=True)
         self._encyclopedia_entity_id = entity["id"]
         self._encyclopedia_sync_entity_selection(entity["id"])
+        self._encyclopedia_load_parents(reset=True)
         self._encyclopedia_name.set(entity["name"])
         self._encyclopedia_type.set(entity["entity_type"])
         self._encyclopedia_type_label.configure(text="Existing entity type")

@@ -510,6 +510,9 @@ class EncyclopediaHierarchyQueryTests(unittest.TestCase):
         parent = self.catalog.create_entity(
             "Old Mill", "Building", game_identity=("serial", "SLUS-12345"),
         )
+        second_parent = self.catalog.create_entity(
+            "Old Mill Annex", "Building", game_identity=("serial", "SLUS-12345"),
+        )
         room = self.catalog.create_entity(
             "Boiler Room", "Room", game_identity=("serial", "SLUS-12345"),
         )
@@ -519,6 +522,7 @@ class EncyclopediaHierarchyQueryTests(unittest.TestCase):
         unrelated = self.catalog.create_entity("River Bend", "Location")
         self.catalog.add_entity_relationship(room, parent, "part of")
         self.catalog.add_entity_relationship(room, parent, "located within")
+        self.catalog.add_entity_relationship(room, second_parent, "part of")
         self.catalog.add_entity_relationship(exterior, parent, "part of")
         self.catalog.add_entity_relationship(parent, unrelated, "near")
         category = self.catalog.add_category("Buildings")
@@ -547,9 +551,26 @@ class EncyclopediaHierarchyQueryTests(unittest.TestCase):
             )[1],
             0,
         )
+        parent_rows, parent_total = self.catalog.entity_hierarchy_parents_page(
+            room, limit=1,
+        )
+        self.assertEqual(parent_total, 2)
+        self.assertEqual(parent_rows[0]["id"], parent)
+        self.assertEqual(parent_rows[0]["relationships"], "located within,part of")
+        next_parent_page, next_parent_total = (
+            self.catalog.entity_hierarchy_parents_page(room, limit=1, offset=1)
+        )
+        self.assertEqual(next_parent_total, 2)
+        self.assertEqual(next_parent_page[0]["id"], second_parent)
+        self.assertEqual(
+            self.catalog.entity_hierarchy_parents_page(parent)[1], 0,
+        )
         for kwargs in ({"limit": 0}, {"limit": 101}, {"offset": -1}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 self.catalog.entity_hierarchy_children_page(parent, **kwargs)
+        for kwargs in ({"limit": 0}, {"limit": 101}, {"offset": -1}):
+            with self.subTest(parent_kwargs=kwargs), self.assertRaises(ValueError):
+                self.catalog.entity_hierarchy_parents_page(room, **kwargs)
 
 
 class EncyclopediaMergeDialogTests(unittest.TestCase):
