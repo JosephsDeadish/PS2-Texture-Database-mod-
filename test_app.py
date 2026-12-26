@@ -2411,6 +2411,55 @@ class ReviewCenterQueueTests(unittest.TestCase):
         )
         window._review_center_load_page.assert_called_once_with()
 
+    def test_correction_rejection_persists_exact_selected_evidence(self):
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        catalog = Mock()
+        catalog.create_catalog_undo_capture.return_value = "capture"
+        catalog.reject_catalog_corrections.return_value = 1
+        connection = Mock()
+        connection.execute.return_value.fetchone.return_value = {
+            "folder": "Dumps/Characters", "pcsx2_filename": "texture.png",
+            "suggested": "dump",
+        }
+        catalog.transaction.return_value = nullcontext(connection)
+        window._active_sqlite_catalog = Mock(return_value=catalog)
+        window._review_center_database = catalog
+        row = {
+            "id": "correction-1", "review_source": "corrections",
+            "generated_description_match": True,
+            "metadata": {},
+            "description_evidence_signature": "description-evidence",
+            "source_evidence_signature": "source-evidence",
+            "suggested_source_kind": "dump",
+            "source_kind": "",
+            "folder": "Dumps/Characters",
+            "pcsx2_filename": "texture.png",
+        }
+        window._review_center_selected_row = Mock(return_value=row)
+        window.root = object()
+        window._push_sqlite_catalog_capture = Mock(return_value=True)
+        window.refresh = Mock()
+        window._review_center_load_page = Mock()
+        window._review_center_queue_status = Mock()
+
+        with patch("app.messagebox") as dialogs:
+            dialogs.askyesno.return_value = True
+            window._review_center_apply_correction("reject", [row])
+
+        catalog.reject_catalog_corrections.assert_called_once_with(
+            [{
+                "texture_id": "correction-1",
+                "evidence_signatures": {
+                    "description": "description-evidence",
+                    "source": "source-evidence",
+                },
+            }],
+            folder_rules=[],
+        )
+        window._push_sqlite_catalog_capture.assert_called_once_with(
+            "Review catalog correction", "capture",
+        )
+
     def test_undo_action_routes_through_existing_catalog_undo_history(self):
         window = TextureDatabaseApp.__new__(TextureDatabaseApp)
         window._sqlite_undo_history = [("sqlite catalog", "review", {}, {})]

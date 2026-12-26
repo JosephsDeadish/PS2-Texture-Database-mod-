@@ -1144,6 +1144,14 @@ class TextureCatalog:
                 entry["file_name"].casefold(), entry["path"].casefold(), entry["id"],
             ),
         )
+        self._review_center_reject_correction_button.configure(
+            state=(
+                "normal" if all(
+                    self._review_center_correction_eligible(item, "reject")
+                    for item in selected_rows
+                ) else "disabled"
+            ),
+        )
         temporary = None
         try:
             with tempfile.NamedTemporaryFile(
@@ -6061,6 +6069,14 @@ class TextureDatabaseApp:
             ),
         )
         self._review_center_use_folder_source_button.pack(side="left", padx=4)
+        self._review_center_reject_correction_button = ttk.Button(
+            self._review_center_decision_buttons,
+            text="Reject selected correction evidence",
+            command=lambda: self._review_center_apply_correction(
+                "reject", self._review_center_selected_rows(),
+            ),
+        )
+        self._review_center_reject_correction_button.pack(side="left", padx=4)
         self._review_center_semantic_buttons = ttk.Frame(queue_details)
         self._review_center_semantic_buttons.grid(
             row=5, column=0, sticky="ew", pady=(4, 0),
@@ -6102,6 +6118,7 @@ class TextureDatabaseApp:
                 widget.bind(sequence, scroll_review_details, add="+")
         self._review_center_mark_suggestion_button.configure(state="disabled")
         self._review_center_use_folder_source_button.configure(state="disabled")
+        self._review_center_reject_correction_button.configure(state="disabled")
         self._review_center_open_button.configure(state="disabled")
         self._review_center_versions_button.configure(state="disabled")
         self._review_center_document_selected_button.configure(state="disabled")
@@ -8388,6 +8405,11 @@ class TextureDatabaseApp:
         )
         self._review_center_mark_suggestion_button.configure(state="disabled")
         self._review_center_use_folder_source_button.configure(state="disabled")
+        reject_correction_button = getattr(
+            self, "_review_center_reject_correction_button", None,
+        )
+        if reject_correction_button is not None:
+            reject_correction_button.configure(state="disabled")
         self._review_center_confirm_button.configure(state="disabled")
         self._review_center_reject_button.configure(state="disabled")
         self._review_center_open_button.configure(state="disabled")
@@ -9130,6 +9152,11 @@ class TextureDatabaseApp:
     def _review_center_correction_eligible(row: dict[str, Any], action: str) -> bool:
         if row.get("review_source") != "corrections":
             return False
+        if action == "reject":
+            return (
+                TextureDatabaseApp._review_center_correction_eligible(row, "description")
+                or TextureDatabaseApp._review_center_correction_eligible(row, "source")
+            )
         if action == "description":
             return bool(
                 row.get("generated_description_match")
@@ -9162,6 +9189,19 @@ class TextureDatabaseApp:
                 for row in selected_rows
             ]
             label = "mark generated text as a suggestion"
+        elif action == "reject":
+            decisions = []
+            for row in selected_rows:
+                signatures: dict[str, str] = {}
+                if self._review_center_correction_eligible(row, "description"):
+                    signatures["description"] = row["description_evidence_signature"]
+                if self._review_center_correction_eligible(row, "source"):
+                    signatures["source"] = row["source_evidence_signature"]
+                decisions.append({
+                    "texture_id": row["id"],
+                    "evidence_signatures": signatures,
+                })
+            label = "persist rejection of the exact correction evidence"
         else:
             decisions = [
                 {
@@ -9206,7 +9246,12 @@ class TextureDatabaseApp:
                         raise ValueError(
                             "Folder evidence changed since review; refresh before applying."
                         )
-                changed = database.apply_catalog_corrections(decisions)
+                if action == "reject":
+                    changed = database.reject_catalog_corrections(
+                        decisions, folder_rules=rules,
+                    )
+                else:
+                    changed = database.apply_catalog_corrections(decisions)
         except (ValueError, sqlite3.DatabaseError) as error:
             database.discard_catalog_undo_capture(token)
             messagebox.showerror(
@@ -9220,9 +9265,17 @@ class TextureDatabaseApp:
             )
             self.refresh()
             self._review_center_load_page()
-            self._review_center_queue_status.set(
-                f"Applied {changed:,} review decision(s). Use Undo or Redo to revert or restore."
-            )
+            if action == "reject":
+                status = (
+                    f"Rejected {changed:,} exact correction-evidence item(s). Changed "
+                    "folder, filename, description, or source evidence can be reviewed again."
+                )
+            else:
+                status = (
+                    f"Applied {changed:,} review decision(s). Use Undo or Redo "
+                    "to revert or restore."
+                )
+            self._review_center_queue_status.set(status)
         else:
             database.discard_catalog_undo_capture(token)
 

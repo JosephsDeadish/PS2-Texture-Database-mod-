@@ -1514,6 +1514,7 @@ class SQLiteCatalog:
         self._migrate_v16_to_v17()
         self._migrate_v17_to_v18()
         self._migrate_v18_to_v19()
+        self._migrate_v19_to_v20()
         self.fts5_available = self._create_fts() if self._enable_fts else False
 
     def _migrate_v1_to_v2(self) -> None:
@@ -10569,14 +10570,29 @@ class SQLiteCatalog:
                          !='folder_filename_suggestion'
                    AND TRIM(t.description)!=''
                    AND t.description=catalog_generated_description(
-                       t.folder,t.pcsx2_filename))"""
+                       t.folder,t.pcsx2_filename)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM catalog_correction_exceptions e
+                       WHERE e.texture_id=t.id AND e.correction_kind='description'
+                         AND e.evidence_signature=catalog_correction_signature(
+                             'description',t.description,t.folder,t.pcsx2_filename,'',''
+                         )
+                   ))"""
             )
         if correction_filter in ("all", "source"):
             conditions.append(
                 """catalog_suggest_source_kind(t.folder,?)!=''
-                   AND t.source_kind!=catalog_suggest_source_kind(t.folder,?)"""
+                   AND t.source_kind!=catalog_suggest_source_kind(t.folder,?)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM catalog_correction_exceptions e
+                       WHERE e.texture_id=t.id AND e.correction_kind='source'
+                         AND e.evidence_signature=catalog_correction_signature(
+                             'source','',t.folder,t.pcsx2_filename,t.source_kind,
+                             catalog_suggest_source_kind(t.folder,?)
+                         )
+                   )"""
             )
-            parameters.extend((rules_json, rules_json))
+            parameters.extend((rules_json, rules_json, rules_json))
         where = (
             " WHERE (" + " OR ".join(f"({condition})" for condition in conditions) + ")"
             if conditions else ""
@@ -10604,12 +10620,19 @@ class SQLiteCatalog:
                        catalog_generated_description(
                            t.folder,t.pcsx2_filename)=t.description
                            AS generated_description_match,
-                       catalog_suggest_source_kind(t.folder,?) AS suggested_source_kind
+                       catalog_suggest_source_kind(t.folder,?) AS suggested_source_kind,
+                       catalog_correction_signature(
+                           'description',t.description,t.folder,t.pcsx2_filename,'',''
+                       ) AS description_evidence_signature,
+                       catalog_correction_signature(
+                           'source','',t.folder,t.pcsx2_filename,t.source_kind,
+                           catalog_suggest_source_kind(t.folder,?)
+                       ) AS source_evidence_signature
                 {from_sql}
                 ORDER BY g.title COLLATE NOCASE,t.folder COLLATE NOCASE,
                          t.pcsx2_filename COLLATE NOCASE,t.id
                 LIMIT ? OFFSET ?""",
-            [rules_json, *parameters, limit, offset],
+            [rules_json, rules_json, *parameters, limit, offset],
         ).fetchall()
         result = []
         for raw in rows:
@@ -10620,6 +10643,73 @@ class SQLiteCatalog:
             )
             result.append(row)
         return result, total
+
+    def reject_catalog_corrections(
+        self, decisions: Iterable[dict[str, Any]], *,
+        folder_rules: Iterable[dict[str, str]] = (),
+    ) -> int:
+        """Persist rejection of exact description/source evidence, not future evidence."""
+        selected = list(decisions)
+        if len(selected) > 5000:
+            raise ValueError("Review at most 5,000 catalog corrections at a time.")
+        if any(not isinstance(item, dict) for item in selected):
+            raise ValueError("Each catalog correction rejection must be an object.")
+        texture_ids = [str(item.get("texture_id") or "") for item in selected]
+        if len(set(texture_ids)) != len(texture_ids):
+            raise ValueError("A texture may appear only once in a rejection batch.")
+        changed = 0
+        rules = [
+            {"name": str(rule.get("name", "")), "source_kind": rule.get("source_kind")}
+            for rule in folder_rules
+            if isinstance(rule, dict) and rule.get("source_kind") in ("dump", "replacement")
+        ]
+        rules_json = _json(rules)
+        with self.transaction() as connection:
+            for item in selected:
+                texture_id = str(item.get("texture_id") or "")
+                row = connection.execute(
+                    """SELECT id,description,metadata_json,source_kind,folder,
+                              pcsx2_filename
+                       FROM textures WHERE id=?""",
+                    (texture_id,),
+                ).fetchone()
+                if row is None:
+                    raise ValueError("A reviewed texture no longer exists; refresh the review.")
+                signatures = item.get("evidence_signatures")
+                if not isinstance(signatures, dict) or not signatures:
+                    raise ValueError("Refresh the correction evidence before rejecting it.")
+                metadata = json.loads(row["metadata_json"] or "{}")
+                expected: dict[str, str] = {}
+                if (
+                    row["description"] == _generated_folder_description(
+                        row["folder"], row["pcsx2_filename"],
+                    )
+                    and row["description"].strip()
+                    and metadata.get("description_origin")
+                    != "folder_filename_suggestion"
+                ):
+                    expected["description"] = _catalog_correction_signature(
+                        "description", row["description"], row["folder"],
+                        row["pcsx2_filename"], "", "",
+                    )
+                source_kind = _suggest_catalog_source_kind(row["folder"], rules_json)
+                if source_kind and source_kind != (row["source_kind"] or ""):
+                    expected["source"] = _catalog_correction_signature(
+                        "source", "", row["folder"], row["pcsx2_filename"],
+                        row["source_kind"] or "", source_kind,
+                    )
+                if signatures != expected:
+                    raise ValueError(
+                        "Correction evidence changed since review; refresh before rejecting."
+                    )
+                for kind, signature in expected.items():
+                    changed += connection.execute(
+                        """INSERT OR IGNORE INTO catalog_correction_exceptions(
+                               texture_id,correction_kind,evidence_signature
+                           ) VALUES(?,?,?)""",
+                        (texture_id, kind, signature),
+                    ).rowcount
+        return changed
 
     def apply_catalog_corrections(
         self, decisions: Iterable[dict[str, Any]],

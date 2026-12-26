@@ -105,6 +105,87 @@ class SQLiteCatalogTests(unittest.TestCase):
             self.assertTrue(versions[0]["is_preferred"])
             self.assertEqual(versions[0]["classification"], "original")
 
+    def test_catalog_correction_rejection_is_evidence_scoped_and_undoable(self):
+        generated = "World / Trees / 000000000000ABCD"
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([self.record(description=generated)])
+            rows, count = catalog.catalog_correction_page(
+                correction_filter="description",
+            )
+            self.assertEqual(count, 1)
+            row = rows[0]
+            token = catalog.create_catalog_undo_capture()
+            rejected = catalog.reject_catalog_corrections([{
+                "texture_id": row["id"],
+                "evidence_signatures": {
+                    "description": row["description_evidence_signature"],
+                },
+            }])
+            self.assertEqual(rejected, 1)
+            self.assertEqual(catalog.finalize_catalog_undo_capture(token), 1)
+            self.assertEqual(
+                catalog.catalog_correction_page(
+                    correction_filter="description",
+                )[1],
+                0,
+            )
+
+            catalog.apply_catalog_undo_capture(token, undo=True)
+            self.assertEqual(
+                catalog.catalog_correction_page(
+                    correction_filter="description",
+                )[1],
+                1,
+            )
+            catalog.apply_catalog_undo_capture(token, undo=False)
+            self.assertEqual(
+                catalog.catalog_correction_page(
+                    correction_filter="description",
+                )[1],
+                0,
+            )
+
+    def test_catalog_correction_rejection_refuses_stale_evidence(self):
+        generated = "World / Trees / 000000000000ABCD"
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([self.record(description=generated)])
+            row = catalog.catalog_correction_page(
+                correction_filter="description",
+            )[0][0]
+            with self.assertRaisesRegex(ValueError, "evidence changed"):
+                catalog.reject_catalog_corrections([{
+                    "texture_id": row["id"],
+                    "evidence_signatures": {"description": "0" * 64},
+                }])
+
+    def test_catalog_correction_rejection_does_not_hide_changed_evidence(self):
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([
+                self.record(description="World / Trees / 000000000000ABCD"),
+            ])
+            initial = catalog.catalog_correction_page(
+                correction_filter="description",
+            )[0][0]
+            catalog.reject_catalog_corrections([{
+                "texture_id": initial["id"],
+                "evidence_signatures": {
+                    "description": initial["description_evidence_signature"],
+                },
+            }])
+            catalog.update_texture_fields("texture-a", {
+                "folder": "World/Leaves",
+                "description": "World / Leaves / 000000000000ABCD",
+            })
+
+            current, count = catalog.catalog_correction_page(
+                correction_filter="description",
+            )
+            self.assertEqual(count, 1)
+            self.assertNotEqual(
+                current[0]["description_evidence_signature"],
+                initial["description_evidence_signature"],
+            )
+
     def test_schema_v12_migration_adds_region_fingerprint_indexes(self):
         with SQLiteCatalog(self.path) as catalog:
             catalog.import_records([self.record(id="v12-fingerprint")])
@@ -122,6 +203,22 @@ class SQLiteCatalogTests(unittest.TestCase):
                     "WHERE name='atlas_region_fingerprints_exact_idx'"
                 ).fetchone()[0],
                 1,
+            )
+
+    def test_schema_v19_migration_adds_correction_exceptions(self):
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.connection.execute("DROP TABLE catalog_correction_exceptions")
+            catalog.connection.execute("PRAGMA user_version=19")
+        with SQLiteCatalog(self.path) as migrated:
+            self.assertEqual(
+                migrated.connection.execute("PRAGMA user_version").fetchone()[0],
+                SCHEMA_VERSION,
+            )
+            self.assertEqual(
+                migrated.connection.execute(
+                    "SELECT COUNT(*) FROM pragma_table_info('catalog_correction_exceptions')"
+                ).fetchone()[0],
+                3,
             )
 
     def test_schema_v14_migration_adds_variant_navigation_index(self):
