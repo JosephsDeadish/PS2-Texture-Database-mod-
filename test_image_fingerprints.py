@@ -597,7 +597,7 @@ class SQLiteImageFingerprintTests(unittest.TestCase):
         token = self.catalog.create_catalog_undo_capture()
         family_category = self.catalog.add_category("Architecture")
         family_id = self.catalog.save_lod_family(
-            ("surface-hi", "surface-low"), "Stone arch LODs",
+            ("surface-low", "surface-hi"), "Stone arch LODs",
             "Shared notes about the arch surface.",
             category_ids=(family_category,), tags=("stone arch", "exterior"),
         )
@@ -613,8 +613,8 @@ class SQLiteImageFingerprintTests(unittest.TestCase):
         self.assertEqual(family["metadata"]["tags"], ["stone arch", "exterior"])
         self.assertEqual(self.catalog.search_entities("exterior")[1], 1)
         self.assertEqual(
-            {item["id"] for item in self.catalog.lod_family_members(family_id)},
-            {"surface-hi", "surface-low"},
+            [item["id"] for item in self.catalog.lod_family_members(family_id)],
+            ["surface-low", "surface-hi"],
         )
         self.assertEqual(
             {item["id"] for item in self.catalog.lod_families_for_texture("surface-hi")},
@@ -623,7 +623,10 @@ class SQLiteImageFingerprintTests(unittest.TestCase):
         self.catalog.apply_catalog_undo_capture(token, undo=True)
         self.assertIsNone(self.catalog.get_entity(family_id))
         self.catalog.apply_catalog_undo_capture(token, undo=False)
-        self.assertEqual(len(self.catalog.lod_family_members(family_id)), 2)
+        self.assertEqual(
+            [item["id"] for item in self.catalog.lod_family_members(family_id)],
+            ["surface-low", "surface-hi"],
+        )
 
         manifest_path = self.root / "lod-family.ps2tdb.json"
         self.catalog.export_manifest(manifest_path)
@@ -643,8 +646,8 @@ class SQLiteImageFingerprintTests(unittest.TestCase):
         with SQLiteCatalog(recipient_path) as recipient:
             recipient.import_manifest(manifest_path)
             self.assertEqual(
-                {item["id"] for item in recipient.lod_family_members(family_id)},
-                {"surface-hi", "surface-low"},
+                [item["id"] for item in recipient.lod_family_members(family_id)],
+                ["surface-low", "surface-hi"],
             )
             self.assertNotIn(
                 "surface-low",
@@ -665,8 +668,8 @@ class SQLiteImageFingerprintTests(unittest.TestCase):
         with SQLiteCatalog(self.root / "lod-merged.ps2tdb") as merged:
             merged.merge_from(self.catalog)
             self.assertEqual(
-                {item["id"] for item in merged.lod_family_members(family_id)},
-                {"surface-hi", "surface-low"},
+                [item["id"] for item in merged.lod_family_members(family_id)],
+                ["surface-low", "surface-hi"],
             )
             self.assertEqual(
                 merged.get_entity(family_id)["metadata"]["tags"],

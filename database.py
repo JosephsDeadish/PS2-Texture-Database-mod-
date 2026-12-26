@@ -6758,12 +6758,12 @@ class SQLiteCatalog:
             ).fetchone()
         ):
             raise ValueError("LOD family is missing a valid game-release identity.")
-        return [
+        members = [
             dict(row) for row in self.connection.execute(
                 """SELECT t.id,t.pcsx2_identifier,t.pcsx2_filename AS file_name,
                           t.width,t.height,t.image_format,t.alpha,
                           g.title AS game,g.disc_serial AS game_serial,g.region,g.revision,
-                          a.id AS association_id
+                          a.id AS association_id,a.metadata_json AS association_metadata_json
                    FROM texture_entity_associations a
                    JOIN textures t ON t.id=a.texture_id
                    JOIN games g ON g.id=t.game_id
@@ -6773,6 +6773,24 @@ class SQLiteCatalog:
                 (family_id, release_id),
             )
         ]
+        explicit_order: list[tuple[int, dict[str, Any]]] = []
+        for member in members:
+            try:
+                metadata = json.loads(member.pop("association_metadata_json") or "{}")
+            except (TypeError, json.JSONDecodeError):
+                metadata = {}
+            order = metadata.get("lod_order") if isinstance(metadata, dict) else None
+            if isinstance(order, int) and not isinstance(order, bool) and order >= 0:
+                explicit_order.append((order, member))
+        if len(explicit_order) == len(members):
+            return [
+                member for _order, member in sorted(
+                    explicit_order, key=lambda item: (item[0], item[1]["id"]),
+                )
+            ]
+        for member in members:
+            member.pop("association_metadata_json", None)
+        return members
 
     def save_lod_family(
         self, texture_ids: Iterable[str], name: str, description: str = "",
@@ -6885,7 +6903,7 @@ class SQLiteCatalog:
             for member in self.lod_family_members(family_id):
                 if member["id"] not in identifiers:
                     self.remove_texture_entity_association(member["association_id"])
-            for identifier in identifiers:
+            for order, identifier in enumerate(identifiers):
                 other_families = [
                     item for item in self.lod_families_for_texture(identifier)
                     if item["id"] != family_id
@@ -6894,9 +6912,29 @@ class SQLiteCatalog:
                     self.remove_texture_entity_association(
                         other_family["association_id"]
                     )
+                association_metadata = {}
+                existing_association = self.connection.execute(
+                    """SELECT metadata_json FROM texture_entity_associations
+                       WHERE texture_id=? AND entity_id=?
+                         AND role_id=(SELECT id FROM texture_roles
+                                      WHERE name=? COLLATE NOCASE)
+                         AND usage_context=''""",
+                    (identifier, family_id, role),
+                ).fetchone()
+                if existing_association is not None:
+                    try:
+                        association_metadata = json.loads(
+                            existing_association["metadata_json"] or "{}"
+                        )
+                    except (TypeError, json.JSONDecodeError):
+                        association_metadata = {}
+                if not isinstance(association_metadata, dict):
+                    association_metadata = {}
+                association_metadata["lod_order"] = order
                 self.associate_texture(
                     identifier, family_id, role=role,
                     confirmation_status="confirmed",
+                    metadata=association_metadata,
                 )
             for index, identifier in enumerate(identifiers):
                 for other_identifier in identifiers[index + 1:]:

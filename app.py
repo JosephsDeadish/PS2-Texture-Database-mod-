@@ -8509,6 +8509,17 @@ class TextureDatabaseApp:
         progress_queue: queue.Queue[tuple[Any, ...]] = queue.Queue(maxsize=1)
         cancel_event = threading.Event()
         active = {"running": False}
+        task: dict[str, Any] = {
+            "kind": "image_content_generation",
+            "filename": filename,
+            "closed": False,
+            "cancel_event": cancel_event,
+            "connection": None,
+            "thread": None,
+        }
+        background_tasks = getattr(self, "_sqlite_background_tasks", None)
+        if background_tasks is None:
+            background_tasks = self._sqlite_background_tasks = []
 
         def publish(update: tuple[Any, ...]) -> None:
             try:
@@ -8530,20 +8541,35 @@ class TextureDatabaseApp:
             else:
                 dialog.destroy()
 
+        def dialog_destroyed(event: Any) -> None:
+            if event.widget is dialog and active["running"]:
+                task["closed"] = True
+                cancel_event.set()
+
+        dialog.bind("<Destroy>", dialog_destroyed, add="+")
+
         def start() -> None:
             if active["running"]:
                 return
             active["running"] = True
+            task["closed"] = False
             cancel_event.clear()
             dialog.protocol("WM_DELETE_WINDOW", close_or_cancel)
             status.configure(text="Starting bounded background generation…")
 
             def worker() -> None:
+                processed = 0
+                total = 0
                 try:
-                    processed = 0
-                    total = 0
                     cancelled = False
                     with SQLiteCatalog(filename) as worker_catalog:
+                        task["connection"] = worker_catalog.connection
+                        worker_catalog.connection.set_progress_handler(
+                            lambda: int(
+                                task["closed"] or cancel_event.is_set()
+                            ),
+                            1000,
+                        )
                         offset = 0
                         while not cancel_event.is_set():
                             def report_page(
@@ -8572,11 +8598,32 @@ class TextureDatabaseApp:
                                  "cancelled": cancelled},
                     ))
                 except Exception as error:
-                    publish(("error", error))
+                    if cancel_event.is_set():
+                        publish((
+                            "done", {"processed": processed, "total": total,
+                                     "cancelled": True},
+                        ))
+                    else:
+                        publish(("error", error))
+                finally:
+                    task["connection"] = None
+                    try:
+                        background_tasks.remove(task)
+                    except ValueError:
+                        pass
 
-            threading.Thread(
+            worker_thread = threading.Thread(
                 target=worker, name="image-content-suggestion-generation", daemon=True,
-            ).start()
+            )
+            task["thread"] = worker_thread
+            background_tasks.append(task)
+            try:
+                worker_thread.start()
+            except RuntimeError as error:
+                background_tasks.remove(task)
+                active["running"] = False
+                status.configure(text=f"Generation could not start: {error}")
+                return
 
             def poll() -> None:
                 if not dialog.winfo_exists():
@@ -19232,10 +19279,18 @@ class TextureDatabaseApp:
             row=1, column=2, sticky="ew", padx=(5, 0),
         )
         ttk.Label(family_panel, text="Members").grid(row=2, column=0, sticky="nw", pady=(6, 0))
+        member_controls = ttk.Frame(family_panel)
         member_list = tk.Listbox(family_panel, height=3, exportselection=False)
-        member_list.grid(row=2, column=1, columnspan=2, sticky="ew", pady=(6, 0))
+        member_list.grid(row=2, column=1, sticky="ew", pady=(6, 0))
+        member_controls.grid(row=2, column=2, sticky="ns", pady=(6, 0))
+        family_panel.columnconfigure(1, weight=1)
+        ttk.Label(
+            family_panel,
+            text="Manual order is coarse to fine; legacy families retain size-based order.",
+            wraplength=660, justify="left",
+        ).grid(row=3, column=0, columnspan=3, sticky="w", pady=(4, 0))
         ttk.Label(family_panel, text="Shared categories").grid(
-            row=3, column=0, sticky="nw", pady=(6, 0),
+            row=4, column=0, sticky="nw", pady=(6, 0),
         )
         category_rows = database.categories()
         category_labels = {
@@ -19248,16 +19303,16 @@ class TextureDatabaseApp:
             family_panel, height=3, selectmode="extended", exportselection=False,
         )
         family_category_list.grid(
-            row=3, column=1, columnspan=2, sticky="ew", pady=(6, 0),
+            row=4, column=1, columnspan=2, sticky="ew", pady=(6, 0),
         )
         for label in category_labels:
             family_category_list.insert("end", label)
         ttk.Label(family_panel, text="Shared tags").grid(
-            row=4, column=0, sticky="w", pady=(6, 0),
+            row=5, column=0, sticky="w", pady=(6, 0),
         )
         tags_var = tk.StringVar(value="")
         ttk.Entry(family_panel, textvariable=tags_var).grid(
-            row=4, column=1, columnspan=2, sticky="ew", pady=(6, 0),
+            row=5, column=1, columnspan=2, sticky="ew", pady=(6, 0),
         )
         family_members: list[str] = list(manual_members)
 
@@ -19331,6 +19386,38 @@ class TextureDatabaseApp:
             ]
             display_members()
 
+        def move_selected_member(direction: int) -> None:
+            indexes = list(member_list.curselection())
+            if len(indexes) != 1:
+                return
+            old_index = indexes[0]
+            new_index = old_index + direction
+            if not 0 <= new_index < len(family_members):
+                return
+            family_members[old_index], family_members[new_index] = (
+                family_members[new_index], family_members[old_index],
+            )
+            display_members()
+            member_list.selection_set(new_index)
+            member_list.activate(new_index)
+
+        def move_member_up(_event: Any = None) -> str:
+            move_selected_member(-1)
+            return "break"
+
+        def move_member_down(_event: Any = None) -> str:
+            move_selected_member(1)
+            return "break"
+
+        ttk.Button(
+            member_controls, text="Move up", command=move_member_up,
+        ).pack(fill="x")
+        ttk.Button(
+            member_controls, text="Move down", command=move_member_down,
+        ).pack(fill="x", pady=(3, 0))
+        member_list.bind("<Alt-Up>", move_member_up)
+        member_list.bind("<Alt-Down>", move_member_down)
+
         def save_family() -> None:
             family_id = family_label_to_id.get(family_var.get())
             token = database.create_catalog_undo_capture()
@@ -19399,20 +19486,20 @@ class TextureDatabaseApp:
         ttk.Button(
             family_panel, text="Add selected catalog textures / suggestions",
             command=add_selected_members,
-        ).grid(row=5, column=1, sticky="w", pady=(6, 0))
+        ).grid(row=6, column=1, sticky="w", pady=(6, 0))
         ttk.Button(
             family_panel, text="Remove selected member", command=remove_selected_members,
-        ).grid(row=5, column=1, sticky="e", pady=(6, 0))
+        ).grid(row=6, column=1, sticky="e", pady=(6, 0))
         ttk.Button(family_panel, text="Save family", command=save_family).grid(
-            row=5, column=2, sticky="e", pady=(6, 0),
+            row=6, column=2, sticky="e", pady=(6, 0),
         )
         ttk.Button(
             family_panel, text="Reject selected suggestion(s)", command=reject_selected,
-        ).grid(row=5, column=0, sticky="w", pady=(6, 0))
+        ).grid(row=6, column=0, sticky="w", pady=(6, 0))
         ttk.Button(
             family_panel, text="Open family documentation in Encyclopedia",
             command=open_family_documentation,
-        ).grid(row=6, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        ).grid(row=7, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
         candidate_table.bind("<<TreeviewSelect>>", lambda _event: show_candidate())
         family_picker.bind("<<ComboboxSelected>>", load_family_members)

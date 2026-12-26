@@ -4196,6 +4196,49 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             time.sleep(0.01)
         self.assertFalse(Path(working_directory.name).exists())
 
+    def test_shutdown_cancels_and_tracks_image_suggestion_generation(self):
+        generation_started = threading.Event()
+
+        def wait_for_cancel(_catalog, **options):
+            generation_started.set()
+            while not options["cancel_check"]():
+                time.sleep(0.005)
+            return {
+                "processed": 0, "total": 1, "cancelled": True,
+                "next_offset": None,
+            }
+
+        with patch.object(
+            app.SQLiteCatalog, "generate_image_content_suggestions", wait_for_cancel,
+        ):
+            self.window._review_center_generate_image_suggestions()
+            dialog = next(
+                child for child in self.root.winfo_children()
+                if isinstance(child, app.tk.Toplevel)
+                and child.title() == "Generate image-content suggestions"
+            )
+            generate_button = next(
+                child for child in dialog.winfo_children()[0].winfo_children()
+                if isinstance(child, app.ttk.Frame)
+            )
+            start_button = generate_button.children["start"]
+            start_button.invoke()
+            deadline = time.monotonic() + 3
+            while not generation_started.is_set() and time.monotonic() < deadline:
+                self.root.update()
+                time.sleep(0.005)
+            self.assertTrue(generation_started.is_set())
+            worker_task = next(
+                task for task in self.window._sqlite_background_tasks
+                if task.get("kind") == "image_content_generation"
+            )
+            worker = worker_task["thread"]
+            self.window._cleanup_working_database()
+
+        self.assertTrue(worker_task["cancel_event"].is_set())
+        self.assertFalse(worker.is_alive())
+        self.assertNotIn(worker_task, self.window._sqlite_background_tasks)
+
     def test_shutdown_joins_thumbnail_workers_and_prevents_restart(self):
         self.window._ensure_thumbnail_workers()
         self.window._ensure_game_cover_workers()

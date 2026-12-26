@@ -73,6 +73,16 @@ class ReverseImageSearchGuiTests(unittest.TestCase):
                 item for item in controls if isinstance(item, app.ttk.Button)
                 and item.cget("text") == "Add selected catalog textures / suggestions"
             ).invoke()
+            member_list = next(
+                item for item in controls if isinstance(item, app.tk.Listbox)
+                and item.master.winfo_class() == "TLabelframe"
+                and int(item.grid_info()["row"]) == 2
+            )
+            member_list.selection_set(1)
+            next(
+                item for item in controls if isinstance(item, app.ttk.Button)
+                and item.cget("text") == "Move up"
+            ).invoke()
             entries = {
                 (int(item.grid_info()["row"]), int(item.grid_info()["column"])): item
                 for item in controls if isinstance(item, app.ttk.Entry)
@@ -82,11 +92,11 @@ class ReverseImageSearchGuiTests(unittest.TestCase):
             entries[(0, 2)].insert(0, "Stone arch family")
             entries[(1, 2)].delete(0, "end")
             entries[(1, 2)].insert(0, "Shared arch surface documentation")
-            entries[(4, 1)].insert(0, "stone arch, exterior")
+            entries[(5, 1)].insert(0, "stone arch, exterior")
             category_list = next(
                 item for item in controls if isinstance(item, app.tk.Listbox)
                 and item.master.winfo_class() == "TLabelframe"
-                and int(item.grid_info()["row"]) == 3
+                and int(item.grid_info()["row"]) == 4
             )
             architecture_index = next(
                 index for index in range(category_list.size())
@@ -100,6 +110,15 @@ class ReverseImageSearchGuiTests(unittest.TestCase):
             family = window.sqlite_catalog.lod_families_for_texture("surface-hi")
             self.assertEqual(len(family), 1)
             family_id = family[0]["id"]
+            self.assertEqual(
+                [item["id"] for item in window.sqlite_catalog.lod_family_members(family_id)],
+                ["surface-low", "surface-hi"],
+            )
+            self.assertEqual(
+                [member_list.get(index).split(" · ")[0]
+                 for index in range(member_list.size())],
+                ["surface-low.png", "surface-hi.png"],
+            )
             self.assertEqual(
                 window.sqlite_catalog.get_entity(family_id)["description"],
                 "Shared arch surface documentation",
