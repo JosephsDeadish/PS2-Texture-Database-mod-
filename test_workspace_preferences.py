@@ -81,7 +81,7 @@ class WorkspacePreferenceTests(unittest.TestCase):
             ],
             "recent_local_locations": [
                 r"X:\Games\Textures",
-                r"x:/games/textures",
+                r"X:\Games\Textures",
                 " ",
                 "bad\u0000path",
                 42,

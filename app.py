@@ -573,6 +573,10 @@ def _workspace_preferences_path() -> Path:
     return _appearance_config_path().with_name("workspace-preferences.json")
 
 
+def _local_directory_key(value: str) -> str:
+    return os.path.normcase(os.path.normpath(value)).replace("\\", "/")
+
+
 def _read_workspace_preferences() -> dict[str, Any]:
     try:
         payload = json.loads(_workspace_preferences_path().read_text(encoding="utf-8"))
@@ -654,7 +658,7 @@ def _read_workspace_preferences() -> dict[str, Any]:
             ):
                 continue
             value = value.strip()
-            key = os.path.normpath(value).replace("\\", "/").casefold()
+            key = _local_directory_key(value)
             if key and key not in seen_locations:
                 seen_locations.add(key)
                 locations.append(value)
@@ -6781,11 +6785,11 @@ class TextureDatabaseApp:
             value = str(path)
             if not value or len(value) > 4096 or "\x00" in value:
                 return
-            key = os.path.normpath(value).replace("\\", "/").casefold()
+            key = _local_directory_key(value)
             locations = getattr(self, "_recent_local_locations", [])
             retained = [
                 previous for previous in locations
-                if os.path.normpath(previous).replace("\\", "/").casefold() != key
+                if _local_directory_key(previous) != key
             ]
             self._recent_local_locations = [value, *retained][:12]
             self._save_workspace_preferences()
@@ -6814,12 +6818,12 @@ class TextureDatabaseApp:
             if path is None:
                 continue
             value = str(path)
-            key = os.path.normpath(value).replace("\\", "/").casefold()
+            key = _local_directory_key(value)
             if key and key not in seen:
                 choices.append((label, value))
                 seen.add(key)
-        for index, value in enumerate(getattr(self, "_recent_local_locations", ())):
-            key = os.path.normpath(value).replace("\\", "/").casefold()
+        for value in getattr(self, "_recent_local_locations", ()):
+            key = _local_directory_key(value)
             if key and key not in seen:
                 recent_name = Path(value).name or value
                 choices.append((f"Recent · {recent_name}", value))
@@ -29709,7 +29713,11 @@ class TextureDatabaseApp:
                 *getattr(self, "_recent_local_locations", ()),
             ),
             filetypes=(
-                ("Texture images", "*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.webp"),
+                (
+                    "Supported texture files",
+                    "*.bmp *.dds *.gif *.jpeg *.jpg *.png *.psd *.tga *.tif "
+                    "*.tiff *.tm2 *.webp *.tex",
+                ),
                 ("All files", "*.*"),
             ),
         )
