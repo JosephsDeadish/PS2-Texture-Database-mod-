@@ -21,6 +21,14 @@ previews are tested with DXT1/BC1, DXT3/BC2 and DXT5/BC3 compression; unsupporte
 or corrupt files show a placeholder. Source images are never modified or added
 to catalogs or contributions.
 
+In **Review Center → Catalog corrections**, search and select correction rows
+on the current page to inspect their evidence and local preview. Select multiple
+eligible rows to mark generated descriptions as suggestions or apply their
+individual folder-source suggestions. Mixed or ineligible selections cannot be
+applied. The entire batch is rejected if its evidence has changed; successful
+decisions can be undone or redone. Confirmed file-version classifications are
+preserved. These folder-based suggestions still require human review.
+
 ## Download a ready-to-run app
 
 Desktop builds are manually dispatched, defaulting to Windows. Linux and macOS

@@ -1961,6 +1961,7 @@ class TextureDatabaseApp:
         self._thumbnail_generations = {
             "main": 0, "entity": 0, "coverage": 0,
             "main-detail": 0, "entity-detail": 0, "review-center": 0,
+            "hierarchy-detail": 0,
         }
         self._semantic_review_preview_targets: dict[str, dict[str, Any]] = {}
         self._thumbnail_tasks: queue.Queue[tuple[Any, ...] | None] = queue.Queue(
@@ -1976,6 +1977,7 @@ class TextureDatabaseApp:
         self._thumbnail_pending: dict[str, set[str]] = {
             "main": set(), "entity": set(), "coverage": set(),
             "main-detail": set(), "entity-detail": set(), "review-center": set(),
+            "hierarchy-detail": set(),
         }
         self._preview_messages: dict[str, str] = {}
         self._gallery_entries: dict[str, dict[str, dict[str, Any]]] = {
@@ -2798,15 +2800,19 @@ class TextureDatabaseApp:
                 )
                 self._review_center_preview_image = image
                 continue
-            if context in ("main-detail", "entity-detail"):
+            if context in ("main-detail", "entity-detail", "hierarchy-detail"):
                 expected_id = (
                     getattr(self, "_detail_id", None)
                     if context == "main-detail"
+                    else getattr(self, "_encyclopedia_hierarchy_preview_id", None)
+                    if context == "hierarchy-detail"
                     else next(iter(self._encyclopedia_collection.selection()), None)
                 )
                 canvas = (
                     getattr(self, "_detail_preview_canvas", None)
                     if context == "main-detail"
+                    else getattr(self, "_encyclopedia_hierarchy_preview", None)
+                    if context == "hierarchy-detail"
                     else getattr(self, "_encyclopedia_preview", None)
                 )
                 if texture_id != expected_id or canvas is None or not canvas.winfo_exists():
@@ -2841,6 +2847,8 @@ class TextureDatabaseApp:
                 )
                 if context == "main-detail":
                     self._detail_preview_image = image
+                elif context == "hierarchy-detail":
+                    self._encyclopedia_hierarchy_preview_image = image
                 else:
                     self._encyclopedia_preview_image = image
                 continue
@@ -2985,6 +2993,8 @@ class TextureDatabaseApp:
             return getattr(self, "_detail_preview_canvas", None)
         if context == "review-center":
             return getattr(self, "_review_center_preview", None)
+        if context == "hierarchy-detail":
+            return getattr(self, "_encyclopedia_hierarchy_preview", None)
         return getattr(self, "_encyclopedia_preview", None)
 
     def _draw_preview_checkerboard(self, canvas: Any) -> None:
@@ -3010,6 +3020,8 @@ class TextureDatabaseApp:
             context = "main-detail"
         elif canvas is getattr(self, "_review_center_preview", None):
             context = "review-center"
+        elif canvas is getattr(self, "_encyclopedia_hierarchy_preview", None):
+            context = "hierarchy-detail"
         else:
             context = "entity-detail"
         self._preview_messages[context] = text
@@ -3033,12 +3045,15 @@ class TextureDatabaseApp:
             selected = self._review_center_table.selection()
             row = self._review_center_rows.get(selected[0]) if selected else None
             texture_id = row.get("id") if row else None
+        elif context == "hierarchy-detail":
+            texture_id = getattr(self, "_encyclopedia_hierarchy_preview_id", None)
         else:
             texture_id = next(iter(self._encyclopedia_collection.selection()), None)
         image = {
             "main-detail": getattr(self, "_detail_preview_image", None),
             "review-center": getattr(self, "_review_center_preview_image", None),
             "entity-detail": getattr(self, "_encyclopedia_preview_image", None),
+            "hierarchy-detail": getattr(self, "_encyclopedia_hierarchy_preview_image", None),
         }[context]
         if image is not None and texture_id:
             canvas.create_image(
@@ -5827,14 +5842,18 @@ class TextureDatabaseApp:
         )
         self._review_center_mark_suggestion_button = ttk.Button(
             self._review_center_decision_buttons,
-            text="Mark text as suggestion",
-            command=lambda: self._review_center_apply_correction("description"),
+            text="Mark selected text as suggestions",
+            command=lambda: self._review_center_apply_correction(
+                "description", self._review_center_selected_rows(),
+            ),
         )
         self._review_center_mark_suggestion_button.pack(side="left", padx=(0, 4))
         self._review_center_use_folder_source_button = ttk.Button(
             self._review_center_decision_buttons,
-            text="Use folder source",
-            command=lambda: self._review_center_apply_correction("source"),
+            text="Use selected folder sources",
+            command=lambda: self._review_center_apply_correction(
+                "source", self._review_center_selected_rows(),
+            ),
         )
         self._review_center_use_folder_source_button.pack(side="left", padx=4)
         self._review_center_semantic_buttons = ttk.Frame(queue_details)
@@ -8335,9 +8354,13 @@ class TextureDatabaseApp:
         )
         self._review_center_mark_suggestion_button.configure(state="disabled")
         self._review_center_use_folder_source_button.configure(state="disabled")
+        self._review_center_open_button.configure(state="disabled")
         self._cancel_thumbnail_requests("review-center")
         self._review_center_preview_image = None
         if row is None:
+            self._review_center_detail.set(
+                "Select an item to inspect its evidence and local preview."
+            )
             self._set_preview_canvas_text(
                 self._review_center_preview, "Select an item for a local preview.",
             )
@@ -8380,22 +8403,26 @@ class TextureDatabaseApp:
                     detail += f"\nFolder hint for {label.lower()}: {row[key]}"
         elif row["review_source"] == "corrections":
             detail += (
+                f"\nSelected: {len(selected_rows):,} item(s)"
+                f"\nCurrent source: {row.get('source_kind') or 'unknown'}"
                 f"\nSuggested source: {row.get('suggested_source_kind') or '—'}"
                 f"\nGenerated description match: "
                 f"{'yes' if row.get('generated_description_match') else 'no'}"
             )
             self._review_center_mark_suggestion_button.configure(
                 state=(
-                    "normal" if len(selected_rows) == 1
-                    and row.get("generated_description_match") else "disabled"
+                    "normal" if all(
+                        self._review_center_correction_eligible(item, "description")
+                        for item in selected_rows
+                    ) else "disabled"
                 ),
             )
             self._review_center_use_folder_source_button.configure(
                 state=(
-                    "normal" if len(selected_rows) == 1
-                    and row.get("suggested_source_kind")
-                    and row.get("suggested_source_kind") != row.get("source_kind")
-                    else "disabled"
+                    "normal" if all(
+                        self._review_center_correction_eligible(item, "source")
+                        for item in selected_rows
+                    ) else "disabled"
                 ),
             )
         self._review_center_detail.set(detail)
@@ -8521,39 +8548,87 @@ class TextureDatabaseApp:
         self.redo_catalog_change()
         self._review_center_reset_page()
 
-    def _review_center_apply_correction(self, action: str) -> None:
-        row = self._review_center_selected_row()
+    @staticmethod
+    def _review_center_correction_eligible(row: dict[str, Any], action: str) -> bool:
+        if row.get("review_source") != "corrections":
+            return False
+        if action == "description":
+            return bool(
+                row.get("generated_description_match")
+                and (row.get("metadata") or {}).get("description_origin")
+                != "folder_filename_suggestion"
+            )
+        return bool(
+            action == "source" and row.get("suggested_source_kind") in ("dump", "replacement")
+            and row["suggested_source_kind"] != (row.get("source_kind") or "")
+        )
+
+    def _review_center_apply_correction(
+        self, action: str, selected_rows: list[dict[str, Any]] | None = None,
+    ) -> None:
+        if selected_rows is None:
+            row = self._review_center_selected_row()
+            selected_rows = [row] if row is not None else []
         database = self._active_sqlite_catalog()
         if (
-            row is None or database is None or row["review_source"] != "corrections"
-            or action not in ("description", "source")
+            database is None or not selected_rows
+            or database is not getattr(self, "_review_center_database", None)
+            or not all(self._review_center_correction_eligible(row, action)
+                       for row in selected_rows)
+            or len({row["id"] for row in selected_rows}) != len(selected_rows)
         ):
             return
         if action == "description":
-            if not row.get("generated_description_match"):
-                return
-            decision = {
-                "texture_id": row["id"], "mark_generated_description": True,
-            }
+            decisions = [
+                {"texture_id": row["id"], "mark_generated_description": True}
+                for row in selected_rows
+            ]
             label = "mark generated text as a suggestion"
         else:
-            source_kind = row.get("suggested_source_kind")
-            if not source_kind or source_kind == row.get("source_kind"):
-                return
-            decision = {
-                "texture_id": row["id"], "source_kind": source_kind,
-                "expected_source_kind": row.get("source_kind") or "",
-            }
-            label = f"apply the {source_kind} source suggestion"
+            decisions = [
+                {
+                    "texture_id": row["id"],
+                    "source_kind": row["suggested_source_kind"],
+                    "expected_source_kind": row.get("source_kind") or "",
+                }
+                for row in selected_rows
+            ]
+            label = "apply the folder source suggestions"
         if not messagebox.askyesno(
             "Confirm review decision",
-            f"Do you want to {label} for this texture? This change can be undone.",
+            f"Do you want to {label} for {len(selected_rows):,} selected "
+            "texture(s)? All selected items must still match their review evidence. "
+            "This change can be undone.",
             parent=self.root,
         ):
             return
+        if self._active_sqlite_catalog() is not database:
+            return
         token = database.create_catalog_undo_capture()
         try:
-            changed = database.apply_catalog_corrections([decision])
+            rules = [
+                {"name": str(rule.get("name", "")), "source_kind": rule.get("source_kind")}
+                for rule in getattr(self, "_folder_classification_rules", ())
+                if isinstance(rule, dict) and rule.get("source_kind") in ("dump", "replacement")
+            ]
+            with database.transaction() as connection:
+                for row in selected_rows:
+                    current = connection.execute(
+                        """SELECT folder,pcsx2_filename,
+                                  catalog_suggest_source_kind(folder,?) AS suggested
+                           FROM textures WHERE id=?""",
+                        (json.dumps(rules), row["id"]),
+                    ).fetchone()
+                    if (
+                        current is None or current["folder"] != row.get("folder")
+                        or current["pcsx2_filename"] != row.get("pcsx2_filename")
+                        or (action == "source"
+                            and current["suggested"] != row["suggested_source_kind"])
+                    ):
+                        raise ValueError(
+                            "Folder evidence changed since review; refresh before applying."
+                        )
+                changed = database.apply_catalog_corrections(decisions)
         except (ValueError, sqlite3.DatabaseError) as error:
             database.discard_catalog_undo_capture(token)
             messagebox.showerror(
@@ -8568,7 +8643,7 @@ class TextureDatabaseApp:
             self.refresh()
             self._review_center_load_page()
             self._review_center_queue_status.set(
-                f"Applied review decision. Use Edit → Undo to revert."
+                f"Applied {changed:,} review decision(s). Use Undo or Redo to revert or restore."
             )
         else:
             database.discard_catalog_undo_capture(token)
@@ -11480,30 +11555,67 @@ class TextureDatabaseApp:
         window = tk.Toplevel(self.root)
         window.title("Community databases")
         window.transient(self.root)
-        window.minsize(460, 220)
+        window.minsize(520, 390)
         body = ttk.Frame(window, padding=16)
         body.pack(fill="both", expand=True)
         ttk.Label(
-            body, text="Community catalog tools",
+            body, text="Import, compare, and share",
             font=("TkDefaultFont", 14, "bold"),
         ).pack(anchor="w", pady=(0, 8))
         ttk.Label(
             body,
-            text="Compare, import, and export portable metadata files locally. "
-                 "Source images and private paths are not shared by default.",
-            wraplength=420, justify="left",
+            text="Community files are handled locally. Portable contributions use the "
+                 "existing manifest format and never include source images or private "
+                 "local file paths.",
+            wraplength=470, justify="left",
+        ).pack(anchor="w", pady=(0, 10))
+
+        formats = ttk.LabelFrame(body, text="Choose the right file", padding=8)
+        formats.pack(fill="x", pady=(0, 10))
+        ttk.Label(
+            formats,
+            text="Portable contribution (.ps2tdb.json): metadata for sharing. Texture "
+                 "scope is selected rows first, otherwise active game/release filters "
+                 "and a selected named folder, or the full texture catalog when "
+                 "nothing is selected or scoped. Supported classification, encyclopedia, "
+                 "contributor, and "
+                 "revision metadata is preserved; images and local paths are not.",
+            wraplength=450, justify="left",
+        ).pack(anchor="w", pady=(0, 7))
+        ttk.Label(
+            formats,
+            text="Full backup (.ps2tdb): use Save database or automatic backups. A local "
+                 "database can contain private paths and device-specific state; keep it "
+                 "private rather than sharing it as a contribution.",
+            wraplength=450, justify="left",
+        ).pack(anchor="w", pady=(0, 7))
+        ttk.Label(
+            formats,
+            text="Comparison: a view-only report of additions, matches, and differences; "
+                 "it is not a backup or an import.",
+            wraplength=450, justify="left",
+        ).pack(anchor="w")
+
+        ttk.Label(
+            body,
+            text="Import and merge stages the source without changing it, previews "
+                 "matches and conflicts, and asks before applying reviewed choices. "
+                 "Contributor attribution and revision history travel with supported "
+                 "metadata; unresolved conflicts are not silently overwritten.",
+            wraplength=470, justify="left",
         ).pack(anchor="w", pady=(0, 12))
+
         actions = ttk.Frame(body)
         actions.pack(fill="x")
         ttk.Button(
             actions, text="Compare database…", command=self.compare_database,
-        ).pack(side="left")
+        ).pack(side="left", fill="x", expand=True)
         ttk.Button(
             actions, text="Import and merge…", command=self.merge_database,
-        ).pack(side="left", padx=6)
+        ).pack(side="left", fill="x", expand=True, padx=6)
         ttk.Button(
             actions, text="Export portable contribution…", command=self.export_contribution,
-        ).pack(side="left")
+        ).pack(side="left", fill="x", expand=True)
         ttk.Button(body, text="Close", command=window.destroy).pack(anchor="e", pady=(16, 0))
 
     def open_encyclopedia(self) -> None:
@@ -11726,6 +11838,28 @@ class TextureDatabaseApp:
             entity_paging, text="→", command=lambda: self._encyclopedia_search(page_delta=1)
         ).pack(side="right")
         self._encyclopedia_hierarchy_frame = ttk.Frame(listing)
+        hierarchy_preview_frame = ttk.LabelFrame(
+            self._encyclopedia_hierarchy_frame, text="Local example",
+        )
+        hierarchy_preview_frame.pack(side="bottom", fill="x", pady=(6, 0))
+        self._encyclopedia_hierarchy_preview = tk.Canvas(
+            hierarchy_preview_frame, width=96, height=80, highlightthickness=0,
+        )
+        self._encyclopedia_hierarchy_preview.pack(side="left", padx=4, pady=4)
+        self._encyclopedia_hierarchy_preview_note = tk.StringVar(
+            value="Select a category or entity in a release."
+        )
+        ttk.Label(
+            hierarchy_preview_frame, textvariable=self._encyclopedia_hierarchy_preview_note,
+            wraplength=170, style="Hint.TLabel",
+        ).pack(side="left", fill="x", expand=True, padx=4)
+        self._encyclopedia_hierarchy_preview_id = None
+        self._encyclopedia_hierarchy_preview_image = None
+        self._encyclopedia_hierarchy_preview.bind(
+            "<Configure>",
+            lambda event: self._preview_canvas_resized(event, "hierarchy-detail"),
+        )
+        self._set_preview_canvas_text(self._encyclopedia_hierarchy_preview, "No preview")
         self._encyclopedia_hierarchy_tree = ttk.Treeview(
             self._encyclopedia_hierarchy_frame,
             columns=("type", "textures", "context"),
@@ -12625,6 +12759,7 @@ class TextureDatabaseApp:
                 getattr(self, "_encyclopedia_entities", []),
             )
         else:
+            self._cancel_thumbnail_requests("hierarchy-detail")
             self._encyclopedia_hierarchy_frame.pack_forget()
             self._encyclopedia_list.pack(fill="both", expand=True)
             self._encyclopedia_entity_paging.pack(
@@ -12643,6 +12778,13 @@ class TextureDatabaseApp:
         database = self._active_sqlite_catalog()
         if tree is None or database is None:
             return
+        self._cancel_thumbnail_requests("hierarchy-detail")
+        self._encyclopedia_hierarchy_preview_id = None
+        self._encyclopedia_hierarchy_preview_image = None
+        self._encyclopedia_hierarchy_preview_note.set(
+            "Select a category or entity in a release."
+        )
+        self._set_preview_canvas_text(self._encyclopedia_hierarchy_preview, "No preview")
         tree.delete(*tree.get_children())
         self._encyclopedia_hierarchy_iids.clear()
         self._encyclopedia_hierarchy_more.clear()
@@ -12955,6 +13097,7 @@ class TextureDatabaseApp:
             )
             self._encyclopedia_hierarchy_iids[item_iid] = entity["id"]
             self._encyclopedia_hierarchy_nodes[item_iid]["browse_scope"] = True
+            self._encyclopedia_hierarchy_nodes[item_iid]["release_id"] = category["release_id"]
         next_offset = offset + len(entities)
         if next_offset < entity_total:
             self._encyclopedia_hierarchy_add_more(
@@ -12997,6 +13140,7 @@ class TextureDatabaseApp:
                 has_children=bool(entity["child_count"]),
             )
             self._encyclopedia_hierarchy_iids[item_iid] = entity["id"]
+            self._encyclopedia_hierarchy_nodes[item_iid]["release_id"] = parent["release_id"]
         next_offset = offset + len(entities)
         if next_offset < total:
             self._encyclopedia_hierarchy_add_more(
@@ -13056,6 +13200,7 @@ class TextureDatabaseApp:
             self._encyclopedia_hierarchy_nodes[child_iid] = {
                 "kind": "entity",
                 "browse_scope": bool(parent_node.get("browse_scope")),
+                "release_id": parent_node.get("release_id"),
             }
             if child["child_count"]:
                 self._encyclopedia_hierarchy_add_placeholder(child_iid)
@@ -13078,9 +13223,11 @@ class TextureDatabaseApp:
     def _encyclopedia_hierarchy_select(self, _event: Any = None) -> None:
         selected = self._encyclopedia_hierarchy_tree.selection()
         if not selected:
+            self._encyclopedia_hierarchy_show_example("", {})
             return
         item_iid = selected[0]
         node = self._encyclopedia_hierarchy_nodes.get(item_iid, {})
+        self._encyclopedia_hierarchy_show_example(item_iid, node)
         if node.get("kind") == "more":
             tree = self._encyclopedia_hierarchy_tree
             parent_iid = tree.parent(item_iid)
@@ -13152,6 +13299,59 @@ class TextureDatabaseApp:
             self._encyclopedia_open_entity(
                 entity_id, search_if_missing=False,
             )
+
+    def _encyclopedia_hierarchy_show_example(
+        self, item_iid: str, node: dict[str, Any],
+    ) -> None:
+        self._cancel_thumbnail_requests("hierarchy-detail")
+        self._encyclopedia_hierarchy_preview_id = None
+        self._encyclopedia_hierarchy_preview_image = None
+        canvas = self._encyclopedia_hierarchy_preview
+        kind = node.get("kind")
+        if kind not in ("category", "entity"):
+            self._encyclopedia_hierarchy_preview_note.set(
+                "Select a category or entity in a release."
+            )
+            self._set_preview_canvas_text(canvas, "No preview")
+            return
+        release_id = node.get("release_id") or self._encyclopedia_release_filter_ids.get(
+            self._encyclopedia_release_filter.get()
+        )
+        if not release_id:
+            self._encyclopedia_hierarchy_preview_note.set(
+                "Choose a release to see a local example."
+            )
+            self._set_preview_canvas_text(canvas, "No preview")
+            return
+        database = self._active_sqlite_catalog()
+        if database is None:
+            return
+        try:
+            example = database.encyclopedia_representative_texture(
+                release_id,
+                category_id=node.get("category_id") if kind == "category" else None,
+                entity_id=self._encyclopedia_hierarchy_iids.get(item_iid)
+                if kind == "entity" else None,
+            )
+        except (sqlite3.Error, ValueError) as error:
+            self._encyclopedia_hierarchy_preview_note.set(
+                f"Could not load local example: {error}"
+            )
+            self._set_preview_canvas_text(canvas, "No preview")
+            return
+        if example is None:
+            self._encyclopedia_hierarchy_preview_note.set(
+                "No local example found in the bounded search."
+            )
+            self._set_preview_canvas_text(canvas, "No preview")
+            return
+        self._encyclopedia_hierarchy_preview_note.set(
+            "Example from this release or a nested collection; not an identity decision."
+        )
+        self._encyclopedia_hierarchy_preview_id = example["id"]
+        self._queue_local_preview(
+            "hierarchy-detail", example["id"], Path(example["local_path"]), 80,
+        )
 
     def _encyclopedia_select_browse_game(
         self, identity: tuple[str, str],
@@ -13469,6 +13669,39 @@ class TextureDatabaseApp:
         events_frame.grid(row=2, column=0, sticky="nsew", padx=10, pady=(0, 8))
         events_frame.rowconfigure(0, weight=1)
         events_frame.columnconfigure(0, weight=1)
+        details_frame = ttk.LabelFrame(events_frame, text="Selected activity", padding=8)
+        details_frame.grid(row=0, column=2, sticky="nsew", padx=(8, 0))
+        preview = ttk.Label(details_frame, text="Select an activity for a local preview.")
+        preview.pack(anchor="w")
+        details = ttk.Label(
+            details_frame, text="No activity selected.", justify="left", wraplength=265,
+        )
+        details.pack(anchor="w", fill="x", pady=(6, 0))
+        entity_var = tk.StringVar()
+        entity_picker = ttk.Combobox(
+            details_frame, textvariable=entity_var, state="readonly", width=28,
+        )
+        entity_picker.pack(anchor="w", fill="x", pady=(6, 0))
+        state.update({
+            "preview": preview, "details": details, "entity_var": entity_var,
+            "entity_picker": entity_picker, "entity_choices": {}, "detail_key": None,
+            "texture_id": None,
+            "preview_context": f"semantic-review-monitor-{id(dialog)}",
+        })
+        context = state["preview_context"]
+        self._thumbnail_generations[context] = 0
+        self._thumbnail_pending[context] = set()
+        self._semantic_review_preview_targets[context] = {
+            "dialog": dialog, "database": database, "label": preview, "image": None,
+        }
+        ttk.Button(
+            details_frame, text="Open catalog record",
+            command=lambda: self._open_monitored_event(events),
+        ).pack(anchor="w", pady=(6, 0))
+        ttk.Button(
+            details_frame, text="Open selected entity",
+            command=lambda: self._open_monitored_entity(),
+        ).pack(anchor="w", pady=(4, 0))
         events = ttk.Treeview(
             events_frame, columns=("time", "event", "release", "path"),
             show="headings", height=10, selectmode="browse",
@@ -13487,6 +13720,7 @@ class TextureDatabaseApp:
         state["events"] = events
         state["selected_events"] = {}
         events.bind("<Double-1>", lambda _event: self._open_monitored_event(events))
+        events.bind("<<TreeviewSelect>>", lambda _event: self._update_monitor_details())
         event_filters = ttk.Frame(events_frame)
         event_filters.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(6, 0))
         event_kind = tk.StringVar(value="All activity")
@@ -13505,7 +13739,10 @@ class TextureDatabaseApp:
         ttk.Label(event_filters, text="Status").pack(side="left")
         status_picker = ttk.Combobox(
             event_filters, textvariable=event_status, state="readonly", width=18,
-            values=("All statuses", "Pending recognition", "Review queued", "Errors", "Completed"),
+            values=(
+                "All statuses", "Pending recognition", "Review queued",
+                "Errors", "Canceled", "Removed", "Completed",
+            ),
         )
         status_picker.pack(side="left", padx=(5, 10))
         ttk.Label(event_filters, text="Path / details").pack(side="left")
@@ -13716,27 +13953,35 @@ class TextureDatabaseApp:
         def review_selected_event() -> None:
             selection = events.selection()
             event = state.get("selected_events", {}).get(selection[0]) if selection else None
-            if event is None or event.path not in self._monitor_pending_reviews:
+            filename = None
+            if event is not None:
+                filename = next((
+                    review for review in self._monitor_pending_reviews
+                    if review == event.path or event in getattr(
+                        self, "_monitor_review_batches", {}
+                    ).get(review, ())
+                ), None)
+            if filename is None:
                 messagebox.showinfo(
                     "No review for selected event",
                     "Select an activity whose file is queued for review, or use Open review queue.",
                     parent=dialog,
                 )
                 return
-            self._monitor_pending_reviews.remove(event.path)
+            self._monitor_pending_reviews.remove(filename)
             self._monitor_pending_review = (
                 self._monitor_pending_reviews[0]
                 if self._monitor_pending_reviews else None
             )
-            if not Path(event.path).is_file():
+            if not Path(filename).is_file():
                 messagebox.showerror(
-                    "Monitored file is unavailable",
-                    "The selected file is no longer available locally; it was removed from the "
+                    "Review is unavailable",
+                    "The selected review is no longer available locally; it was removed from the "
                     "pending review queue.",
                     parent=dialog,
                 )
                 return
-            self._show_scan_review_dialog(event.path)
+            self._show_scan_review_dialog(filename)
 
         ttk.Button(directory_buttons, text="Add directory…", command=add_directory).pack(
             side="left",
@@ -13776,12 +14021,17 @@ class TextureDatabaseApp:
         ).grid(row=3, column=0, sticky="w", padx=(240, 0))
 
         def close_workspace() -> None:
+            self._cancel_thumbnail_requests(context)
+            self._thumbnail_generations.pop(context, None)
+            self._thumbnail_pending.pop(context, None)
+            self._semantic_review_preview_targets.pop(context, None)
             state["dialog"] = None
             dialog.destroy()
             if self._directory_monitor.running:
                 self._schedule_monitor_poll()
 
         dialog.protocol("WM_DELETE_WINDOW", close_workspace)
+        dialog.bind("<FocusIn>", lambda _event: self._schedule_monitor_poll(), add="+")
         refresh_directories()
         if self._monitor_settings_error:
             status.configure(text=f"Settings warning: {self._monitor_settings_error}")
@@ -13801,12 +14051,42 @@ class TextureDatabaseApp:
                 pass
         self._monitor_poll_after = None
         state = self._monitor_workspace
+        review_batches = getattr(self, "_monitor_review_batches", None)
+        if review_batches is None:
+            review_batches = self._monitor_review_batches = {}
+        pending_reviews = set(self._monitor_pending_reviews)
+        for review in set(review_batches) - pending_reviews:
+            del review_batches[review]
+        active_events = {event for event, _outcome in self._monitor_activity}
+        for review, batch in list(review_batches.items()):
+            remaining = tuple(event for event in batch if event in active_events)
+            if remaining:
+                review_batches[review] = remaining
+            else:
+                del review_batches[review]
+        outcome_batch = getattr(self, "_monitor_outcome_batch", None)
+        if outcome_batch and self._monitor_import_batch is None:
+            batch_outcome = next((
+                outcome for event, outcome in reversed(self._monitor_activity)
+                if event == outcome_batch[-1] and outcome != "Pending recognition"
+            ), "Recognition ended; see review queue")
+            new_reviews = pending_reviews - self._monitor_batch_previous_reviews
+            for review in new_reviews:
+                review_batches[review] = tuple(outcome_batch)
+            if new_reviews:
+                batch_outcome += " · Batch review created"
+            for event in outcome_batch:
+                self._monitor_set_event_outcome(event, f"Batch result: {batch_outcome}")
+            self._monitor_outcome_batch = None
         while len(self._monitor_pending_events) < self._monitor_pending_events.maxlen:
             try:
                 event = self._directory_monitor.events.get_nowait()
             except queue.Empty:
                 break
-            self._monitor_activity.append((event, "Pending recognition"))
+            self._monitor_activity.append((
+                event, "File removed; catalog unchanged" if event.kind == "removed"
+                else "Pending recognition",
+            ))
             self._monitor_pending_events.append(event)
             if event.kind == "created":
                 self._monitor_counts["created"] += 1
@@ -13821,6 +14101,7 @@ class TextureDatabaseApp:
                 batch.append(self._monitor_pending_events.popleft())
             self._monitor_capture_active = True
             self._monitor_capture_cancel.clear()
+            self._monitor_capture_batch = list(batch)
 
             def capture() -> None:
                 spool = tempfile.TemporaryFile(mode="w+t", encoding="utf-8")
@@ -13880,6 +14161,8 @@ class TextureDatabaseApp:
             and self._monitor_capture_cancel.is_set()
             and getattr(self, "_monitor_capture_activity_key", None) is not None
         ):
+            for event in getattr(self, "_monitor_capture_batch", ()):
+                self._monitor_set_event_outcome(event, "Recognition canceled")
             self._set_fingerprint_activity(
                 self._monitor_capture_activity_key, "", None,
             )
@@ -13894,8 +14177,13 @@ class TextureDatabaseApp:
             for error in errors:
                 self._monitor_error_status = error
                 self.status.set(f"Monitoring read warning: {error}")
+                for event, outcome in list(self._monitor_activity):
+                    if outcome == "Pending recognition" and error.startswith(event.path + ": "):
+                        self._monitor_set_event_outcome(event, f"Read warning: {error}")
             if scanned_events and not self._scan_active:
                 self._monitor_import_batch = scanned_events
+                self._monitor_outcome_batch = list(scanned_events)
+                self._monitor_batch_previous_reviews = set(self._monitor_pending_reviews)
                 self._scan_active = True
                 self._scan_phase = "scanning"
                 self._scan_cancel_event = threading.Event()
@@ -13984,6 +14272,9 @@ class TextureDatabaseApp:
                     state["selected_event_outcomes"] = {}
                     activity = list(self._monitor_activity)[-100:]
                     pending_review_paths = set(self._monitor_pending_reviews)
+                    pending_review_events = {
+                        event for batch in review_batches.values() for event in batch
+                    }
                     kind_filter = state["event_kind"].get()
                     status_filter = state["event_status"].get()
                     query_filter = state["event_query"].get().strip().casefold()
@@ -13992,16 +14283,25 @@ class TextureDatabaseApp:
                         if kind_filter != "All activity" and event.kind.casefold() != kind_filter.casefold():
                             continue
                         is_pending = "Pending recognition" in outcome
-                        is_review = event.path in pending_review_paths
+                        is_review = (
+                            event.path in pending_review_paths
+                            or event in pending_review_events
+                        )
                         is_error = any(
                             marker in outcome.casefold()
                             for marker in ("error", "failed", "warning")
                         )
+                        is_canceled = "cancel" in outcome.casefold()
+                        is_removed = event.kind == "removed"
                         if (
                             (status_filter == "Pending recognition" and not is_pending)
                             or (status_filter == "Review queued" and not is_review)
                             or (status_filter == "Errors" and not is_error)
-                            or (status_filter == "Completed" and (is_pending or is_error))
+                            or (status_filter == "Canceled" and not is_canceled)
+                            or (status_filter == "Removed" and not is_removed)
+                            or (status_filter == "Completed" and (
+                                is_pending or is_error or is_review or is_canceled or is_removed
+                            ))
                         ):
                             continue
                         searchable = " ".join((
@@ -14025,6 +14325,7 @@ class TextureDatabaseApp:
                         visible_count += 1
                         if pair == selected_pair:
                             event_table.selection_set(row_id)
+                    empty_events = state["empty_events"]
                     empty_events.configure(
                         text=(
                             "No monitoring activity yet. Start monitoring a local directory."
@@ -14037,6 +14338,7 @@ class TextureDatabaseApp:
                         empty_events.grid_remove()
                     else:
                         empty_events.grid()
+                    self._update_monitor_details()
                     if self._directory_monitor.running:
                         monitor_status = "Paused" if self._directory_monitor.paused else "Monitoring"
                     else:
@@ -14079,6 +14381,154 @@ class TextureDatabaseApp:
         ):
             self._schedule_monitor_poll()
 
+    def _monitor_set_event_outcome(self, event: MonitorEvent, outcome: str) -> None:
+        for index in range(len(self._monitor_activity) - 1, -1, -1):
+            if self._monitor_activity[index] == (event, "Pending recognition"):
+                self._monitor_activity[index] = (event, outcome)
+                break
+
+    def _monitor_event_texture(self, event: MonitorEvent) -> Any:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            return None
+        # A local path alone is not a texture identity: it can be associated with
+        # multiple releases or targets. Never guess between matching records.
+        if not event.game_id:
+            return None
+        rows = database.connection.execute(
+            """SELECT DISTINCT v.texture_id,g.disc_serial,g.executable_crc,g.region,g.revision
+               FROM texture_file_versions v
+               JOIN textures t ON t.id=v.texture_id
+               JOIN games g ON g.id=t.game_id
+               WHERE v.local_path_key=catalog_path_key(?) AND t.game_id=?
+               LIMIT 2""",
+            (event.path, event.game_id),
+        ).fetchall()
+        if len(rows) != 1:
+            return None
+        row = rows[0]
+        serial_key = lambda value: re.sub(r"[\s_.-]", "", value).casefold()
+        if event.game_serial and serial_key(event.game_serial) != serial_key(row["disc_serial"]):
+            return None
+        for expected, column in (
+            (event.executable_crc, "executable_crc"), (event.region, "region"),
+            (event.revision, "revision"),
+        ):
+            if expected and expected.strip().casefold() != row[column].strip().casefold():
+                return None
+        return row["texture_id"]
+
+    def _update_monitor_details(self) -> None:
+        state = self._monitor_workspace or {}
+        table = state.get("events")
+        if table is None:
+            return
+        selection = table.selection()
+        row_id = selection[0] if selection else None
+        event = state.get("selected_events", {}).get(row_id)
+        outcome = state.get("selected_event_outcomes", {}).get(row_id, "")
+        database = self._active_sqlite_catalog()
+        catalog_revision = (
+            (database.connection.total_changes,
+             database.connection.execute("PRAGMA data_version").fetchone()[0])
+            if database is not None else None
+        )
+        try:
+            stat = Path(event.path).stat() if event and event.kind != "removed" else None
+        except OSError:
+            stat = None
+        preview_key = (event.path, stat.st_mtime_ns, stat.st_size) if stat else None
+        key = (event, outcome, database, catalog_revision, preview_key)
+        if state.get("detail_key") == key:
+            return
+        state["detail_key"] = key
+        state["texture_id"] = None
+        previous_entity = state["entity_var"].get()
+        state["entity_choices"] = {}
+        state["entity_var"].set("")
+        state["entity_picker"].configure(values=())
+        context = state["preview_context"]
+        target = self._semantic_review_preview_targets[context]
+        target["database"] = database
+        preview_changed = state.get("preview_key") != preview_key
+        if preview_changed:
+            self._cancel_thumbnail_requests(context)
+            state["preview"].configure(image="", text="No local preview.")
+            target["image"] = None
+            state["preview_key"] = preview_key
+        if event is None:
+            state["details"].configure(text="No activity selected.")
+            return
+        texture_id = self._monitor_event_texture(event)
+        state["texture_id"] = texture_id
+        release = " · ".join(filter(None, (
+            event.game_title, event.game_serial, event.executable_crc,
+            event.region, f"Rev {event.revision}" if event.revision else "",
+        ))) or "Unassociated"
+        lines = [
+            f"Activity: {event.kind.title()} · {outcome}",
+            f"Directory source: {event.classification}",
+            f"Release: {release}",
+            f"Local file: {event.path}",
+        ]
+        if event.old_path:
+            lines.append(f"Previous path: {event.old_path}")
+        if texture_id:
+            version = database.connection.execute(
+                """SELECT classification, source_kind, available FROM texture_file_versions
+                   WHERE texture_id=? AND local_path_key=catalog_path_key(?)
+                   ORDER BY available DESC, id LIMIT 1""", (texture_id, event.path),
+            ).fetchone()
+            record = database.get_texture(texture_id)
+            if version is None or record is None:
+                texture_id = None
+                state["texture_id"] = None
+        if texture_id:
+            lines.extend((
+                f"Catalog target: {record.get('pcsx2_identifier') or '(not specified)'}",
+                f"Saved version: {version['classification']} · source "
+                f"{version['source_kind'] or 'unknown'} · "
+                f"{'available' if version['available'] else 'unavailable'}",
+                "Path/release link may predate this event.",
+            ))
+            associations, total = database.texture_entity_evidence_page(texture_id, limit=20)
+            choices = {
+                f"{item['entity_name']} · {item['role']} · {item['link_id']}":
+                    item["entity_id"] for item in associations
+            }
+            state["entity_choices"] = choices
+            state["entity_picker"].configure(values=tuple(choices))
+            if choices:
+                state["entity_var"].set(
+                    previous_entity if previous_entity in choices else next(iter(choices))
+                )
+            lines.append(f"Entity links: {total}" + (" (first 20 shown)" if total > 20 else ""))
+        else:
+            lines.append("No unique catalog record for this path and release.")
+        state["details"].configure(text="\n".join(lines))
+        if preview_key is None:
+            state["preview"].configure(text="Local file unavailable.")
+            return
+        if not preview_changed:
+            return
+        state["preview"].configure(text="Loading local preview…")
+        self._ensure_thumbnail_workers()
+        try:
+            self._thumbnail_tasks.put_nowait((
+                context, self._thumbnail_generations[context], event.path, event.path, 160,
+            ))
+            self._thumbnail_pending[context].add(event.path)
+        except queue.Full:
+            state["preview"].configure(text="Preview queue is full.")
+
+    def _open_monitored_entity(self) -> None:
+        state = self._monitor_workspace or {}
+        self._update_monitor_details()
+        entity_id = state.get("entity_choices", {}).get(state["entity_var"].get())
+        if entity_id:
+            self.open_encyclopedia()
+            self._encyclopedia_open_entity(entity_id)
+
     def _open_monitored_event(self, table: Any) -> None:
         state = self._monitor_workspace or {}
         selection = table.selection()
@@ -14088,18 +14538,9 @@ class TextureDatabaseApp:
         database = self._active_sqlite_catalog()
         if database is None:
             return
-        row = database.connection.execute(
-            """SELECT texture_id FROM texture_file_versions
-               WHERE local_path=? ORDER BY available DESC,id LIMIT 1""",
-            (event.path,),
-        ).fetchone()
-        if row is not None:
-            self.search_var.set("")
-            if hasattr(self, "game_filter"):
-                self.game_filter.set("All games")
-            self.refresh()
-            self._set_current_main_selection((row["texture_id"],))
-            self.on_select()
+        texture_id = self._monitor_event_texture(event)
+        if texture_id:
+            self.open_texture_by_id(texture_id)
             return
         if event.path in self._monitor_pending_reviews and Path(event.path).is_file():
             self._monitor_pending_reviews.remove(event.path)

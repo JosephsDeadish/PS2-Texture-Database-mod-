@@ -38,7 +38,21 @@ def _folder_location_evidence(path: str | Path, source_kind: str | None = None) 
 def _label(version: dict[str, Any]) -> str:
     role = (version.get("classification") or "unknown").capitalize()
     dimensions = f"{version.get('width') or '?'}×{version.get('height') or '?'}"
-    return f"{local_file_name(version['local_path'])} · {role} · {dimensions}"
+    workflow = _recorded_workflow(version)
+    return f"{local_file_name(version['local_path'])} · {role} · {workflow} · {dimensions}"
+
+
+def _recorded_workflow(version: dict[str, Any]) -> str:
+    role = version.get("classification")
+    field = (
+        "dump_organization" if role == "original" else
+        "replacement_location" if role == "replacement" else ""
+    )
+    value = str(version.get(field) or "unknown") if field else "unknown"
+    if value == "unknown":
+        return "Workflow unspecified"
+    status = str(version.get("workflow_status") or "unverified")
+    return f"{value.capitalize()} ({status})"
 
 
 def _texture_documentation(texture: dict[str, Any] | None) -> str:
@@ -90,8 +104,9 @@ class CollapsibleSection(ttk.Frame):
         super().__init__(parent)
         self.title = title
         self.expanded = expanded
+        ttk.Style(self).configure("InspectorSection.TButton", anchor="w")
         self.toggle_button = ttk.Button(
-            self, anchor="w", command=self.toggle,
+            self, style="InspectorSection.TButton", command=self.toggle,
         )
         self.toggle_button.pack(fill="x")
         self.content = ttk.Frame(self, padding=(6, 3))
@@ -256,7 +271,7 @@ class TextureInspectorWindow:
                 documentation_actions, text="Review LOD family…",
                 command=self.on_review_lod,
             ).pack(anchor="e", pady=(4, 0))
-        self._refresh_documentation()
+        self._refresh_documentation(fetch=False)
 
         status = ttk.Frame(self.window)
         status.pack(fill="x")
@@ -289,8 +304,8 @@ class TextureInspectorWindow:
     def _version_label(self, index: int) -> str:
         return f"{_label(self.versions[index])} · #{index + 1}"
 
-    def _refresh_documentation(self) -> None:
-        if self.on_refresh_documentation:
+    def _refresh_documentation(self, *, fetch: bool = True) -> None:
+        if fetch and self.on_refresh_documentation:
             try:
                 refreshed = self.on_refresh_documentation()
                 if refreshed is not None:
@@ -400,8 +415,6 @@ class TextureInspectorWindow:
         self.metadata = {}
         self.image_box = (0.0, 0.0, 0.0, 0.0)
         self.image_info.set("")
-        self.file_hash.set("")
-        self.pixel_hash.set("")
         self.canvas.delete("image")
         self.status.set(f"Loading {local_file_name(version['local_path'])}…")
 
@@ -464,6 +477,7 @@ class TextureInspectorWindow:
         )
         self.image_info.set(
             f"{version.get('classification', 'unknown').capitalize()} · "
+            f"{_recorded_workflow(version)} · Folder hint: "
             f"{_folder_location_evidence(version['local_path'], version.get('source_kind'))} "
             "· "
             f"{self.metadata['width']} × {self.metadata['height']} · "
@@ -939,19 +953,22 @@ class FileVersionReviewWindow:
         table_frame = ttk.Frame(container)
         table_frame.pack(fill="both", expand=True, pady=6)
         self.table = ttk.Treeview(
-            table_frame, columns=("role", "location", "status", "preferred", "path"),
+            table_frame, columns=("role", "location", "workflow", "status", "preferred", "path"),
             show="headings", selectmode="extended", height=7,
         )
         for column, title, width in (
             ("role", "Role", 120), ("status", "Availability", 100),
             ("location", "Folder evidence", 150), ("preferred", "Preview", 85),
+            ("workflow", "Recorded workflow", 170),
             ("path", "Local path", 600),
         ):
             self.table.heading(column, text=title)
             self.table.column(column, width=width, stretch=column == "path")
         scrollbar = ttk.Scrollbar(table_frame, orient="vertical", command=self.table.yview)
-        self.table.configure(yscrollcommand=scrollbar.set)
+        horizontal = ttk.Scrollbar(table_frame, orient="horizontal", command=self.table.xview)
+        self.table.configure(yscrollcommand=scrollbar.set, xscrollcommand=horizontal.set)
         scrollbar.pack(side="right", fill="y")
+        horizontal.pack(side="bottom", fill="x")
         self.table.pack(fill="both", expand=True)
         self.table.bind("<<TreeviewSelect>>", self._selection_changed)
 
@@ -1015,6 +1032,7 @@ class FileVersionReviewWindow:
             self.table.insert("", "end", iid=item_id, values=(
                 item.get("classification") or "unknown",
                 _folder_location_evidence(item["local_path"], item.get("source_kind")),
+                _recorded_workflow(item),
                 "Available" if item.get("available") else "Unavailable",
                 "Preferred" if item.get("is_preferred") else "",
                 item.get("local_path") or "",

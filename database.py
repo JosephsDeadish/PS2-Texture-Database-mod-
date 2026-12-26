@@ -8506,6 +8506,73 @@ class SQLiteCatalog:
         )
         return [dict(row) for row in rows], total
 
+    def encyclopedia_representative_texture(
+        self, release_id: str, *, category_id: str | None = None,
+        entity_id: str | None = None,
+    ) -> dict[str, str] | None:
+        """Find a local example in one release, including hierarchical descendants.
+
+        This is a bounded best-effort preview, not a persisted classification or
+        an exhaustive search for every locally available image.
+        """
+        if not release_id or bool(category_id) == bool(entity_id):
+            raise ValueError("Choose a release and exactly one category or entity.")
+        if category_id:
+            scope = """category_scope(id) AS (
+                           SELECT id FROM categories WHERE id=?
+                           UNION
+                           SELECT c.id FROM categories c
+                           JOIN category_scope p ON c.parent_id=p.id
+                           LIMIT 1000
+                       ),
+                       entity_scope(id) AS (
+                           SELECT ec.entity_id FROM entity_games eg
+                           JOIN entity_categories ec ON ec.entity_id=eg.entity_id
+                           JOIN category_scope c ON c.id=ec.category_id
+                           WHERE eg.game_id=?
+                           UNION
+                           SELECT r.source_entity_id FROM entity_relationships r
+                           JOIN entity_scope p ON p.id=r.target_entity_id
+                           JOIN entity_relation_types rt
+                             ON rt.name=r.relation_type AND rt.hierarchical=1
+                           JOIN entity_games eg ON eg.entity_id=r.source_entity_id
+                             AND eg.game_id=?
+                           LIMIT 1000
+                       )"""
+            parameters: tuple[Any, ...] = (category_id, release_id, release_id)
+            direct = """SELECT t.id,t.local_path FROM category_scope c
+                        JOIN texture_categories tc ON tc.category_id=c.id
+                        JOIN textures t ON t.id=tc.texture_id
+                        WHERE t.game_id=? AND t.local_path!=''
+                        LIMIT 32"""
+        else:
+            scope = """entity_scope(id) AS (
+                           SELECT id FROM entities WHERE id=?
+                           UNION
+                           SELECT r.source_entity_id FROM entity_relationships r
+                           JOIN entity_scope p ON p.id=r.target_entity_id
+                           JOIN entity_relation_types rt
+                             ON rt.name=r.relation_type AND rt.hierarchical=1
+                           JOIN entity_games eg ON eg.entity_id=r.source_entity_id
+                             AND eg.game_id=?
+                           LIMIT 1000
+                       )"""
+            parameters = (entity_id, release_id)
+            direct = ""
+        associated = """SELECT t.id,t.local_path FROM entity_scope e
+                        JOIN texture_entity_associations a ON a.entity_id=e.id
+                        JOIN textures t ON t.id=a.texture_id
+                        WHERE t.game_id=? AND t.local_path!=''
+                        LIMIT 32"""
+        for query in filter(None, (direct, associated)):
+            rows = self.connection.execute(
+                f"WITH RECURSIVE {scope} {query}", (*parameters, release_id),
+            )
+            for row in rows:
+                if self._file_available(row["local_path"]):
+                    return {"id": row["id"], "local_path": row["local_path"]}
+        return None
+
     def encyclopedia_categories_page(
         self, release_id: str, *, parent_category_id: str | None = None,
         limit: int = 50, offset: int = 0,

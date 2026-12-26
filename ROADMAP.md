@@ -151,6 +151,41 @@ confirmation status and hidden-region labels. Focused Linux/Xvfb runs passed
 row, not representative entity cards; inline folder/image recognition
 evidence and native Windows and real-catalog acceptance remain open.
 
+The local-version inspector and review table now distinguish recorded workflow
+state and its confirmation status from folder-name hints. The inspector's
+collapsible sections now use a valid ttk style instead of an unsupported
+button option, retain the selected version's hashes, and preserve the initial
+documentation until refresh is requested. Nineteen focused inspector and
+version-review GUI tests passed on Linux/Xvfb; Windows acceptance remains open.
+
+Selecting a release-scoped encyclopedia hierarchy category or nested entity
+now shows a lazy local example where a bounded best-effort lookup finds an
+available associated texture. Missing examples retain a placeholder.
+Fifteen focused hierarchy/query tests passed. These are examples rather than
+proof of identity; full coverage, image/folder recognition evidence, and real
+catalog and Windows acceptance remain open.
+
+The community hub now explains the actual portable-export scope precedence,
+metadata and attribution, conflict review, and the difference between a
+shareable manifest, a private full backup, and a comparison report. Four
+focused Linux/Xvfb community GUI and import/export tests passed. This is
+guidance for existing exchange, not a new interoperability format or full
+redesign of scope selection.
+
+The Review Center can apply eligible generated-description and folder-source
+corrections to multiple selected records as one stale-checked, undoable
+transaction. It preserves confirmed version classifications and disables
+mixed or ineligible selections. Ten focused correction tests passed; other
+review types and universal bulk rejection/undo remain incomplete.
+
+Live Monitoring now shows a local preview and contextual source, release,
+catalog-version and entity-link information for the selected event. Navigation
+requires an unambiguous path and release match; changed catalog/file state
+refreshes the details without repeatedly decoding unchanged images. Activity
+outcomes describe recognition batches rather than claiming per-file matches.
+Eighteen focused monitoring tests passed. Per-file recognition evidence,
+broader event distinctions, and Windows/real-catalog acceptance remain open.
+
 The encyclopedia entity workspace now exposes a paginated, searchable-context
 parent picker using only explicitly hierarchical relationships. This enables
 direct navigation from a selected room/location to its building or other

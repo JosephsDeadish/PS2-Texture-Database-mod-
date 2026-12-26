@@ -56,6 +56,37 @@ and 13 encyclopedia/documentation tests. Representative entity cards,
 folder/image recognition evidence, and real Windows catalog acceptance remain
 unverified or unimplemented.
 
+The local-version inspector and review table separately display recorded
+workflow state/confirmation and folder-name hints. Fixes also restore ttk
+inspector construction, selected-version hashes, and initial documentation
+display. Nineteen focused GUI tests passed on Linux/Xvfb; native Windows
+verification remains outstanding.
+
+Selecting a category or nested entity in the release-scoped encyclopedia
+hierarchy displays a lazy local example where bounded lookup finds an
+available linked texture; 15 focused hierarchy/query tests passed. These
+examples do not prove classification or guarantee that every collection has
+a thumbnail.
+
+The community hub explains current portable-export scope precedence and
+distinguishes metadata sharing from private backups and comparison reports.
+Four focused Linux/Xvfb GUI and import/export tests passed. Real contributions,
+native Windows layouts, and interoperability with the separate Mod Manager
+remain unvalidated in this session.
+
+The Review Center supports a single undoable transaction for eligible selected
+generated-description or folder-source corrections, rejecting changed
+evidence and mixed ineligible selections. Ten focused correction tests passed;
+this is not yet unified bulk review for all suggestion types, and real-catalog
+and native Windows verification remain open.
+
+Live Monitoring now presents the selected event's local preview, source,
+release, catalog-version and entity links, with conservative navigation and
+refreshed context after file or catalog changes. Eighteen focused monitoring
+tests passed. Recognition outcomes are aggregate batch results, not proof of
+per-file recognition; per-file evidence and real Windows validation remain
+open.
+
 The first implementation slice compacts the Review Center, separates search
 and filtering controls, adds horizontal table scrolling and a scrollable
 selection inspector, and places secondary tools behind an explicit disclosure.

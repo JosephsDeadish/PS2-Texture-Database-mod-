@@ -2080,10 +2080,18 @@ class ReviewCenterQueueTests(unittest.TestCase):
         catalog = Mock()
         catalog.create_catalog_undo_capture.return_value = "capture"
         catalog.apply_catalog_corrections.return_value = 1
+        connection = Mock()
+        connection.execute.return_value.fetchone.return_value = {
+            "folder": "Dumps/Characters", "pcsx2_filename": "texture.png",
+            "suggested": "dump",
+        }
+        catalog.transaction.return_value = nullcontext(connection)
         window._active_sqlite_catalog = Mock(return_value=catalog)
+        window._review_center_database = catalog
         window._review_center_selected_row = Mock(return_value={
             "id": "correction-1", "review_source": "corrections",
             "generated_description_match": True,
+            "folder": "Dumps/Characters", "pcsx2_filename": "texture.png",
         })
         window.root = object()
         window._push_sqlite_catalog_capture = Mock(return_value=True)
@@ -2095,6 +2103,9 @@ class ReviewCenterQueueTests(unittest.TestCase):
             dialogs.askyesno.return_value = True
             window._review_center_apply_correction("description")
 
+        catalog.transaction.assert_called_once_with()
+        self.assertIn("catalog_suggest_source_kind", connection.execute.call_args.args[0])
+        self.assertEqual(connection.execute.call_args.args[1], ("[]", "correction-1"))
         catalog.apply_catalog_corrections.assert_called_once_with([{
             "texture_id": "correction-1", "mark_generated_description": True,
         }])
@@ -5023,6 +5034,65 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
                          "Hall wall")
         self.assertNotIn("display_name", database.get_texture("document-other")["metadata"])
         dialog.destroy()
+
+    def test_encyclopedia_hierarchy_local_example_tracks_selection(self):
+        database = self.window.sqlite_catalog
+        image_path = Path(self.temporary.name) / "nested.png"
+        write_test_png(image_path)
+        original = image_path.read_bytes()
+        database.import_records([
+            self.record(id="local-example", path=str(image_path),
+                        file_name="nested.png", related=[]),
+        ])
+        release_id = database.connection.execute("SELECT id FROM games").fetchone()["id"]
+        building = database.create_entity("Building", "Building")
+        room = database.create_entity("Room", "Room")
+        with database.transaction() as connection:
+            for entity_id in (building, room):
+                connection.execute(
+                    "INSERT INTO entity_games(entity_id,game_id) VALUES(?,?)",
+                    (entity_id, release_id),
+                )
+        database.add_entity_relationship(room, building, "part of")
+        category = database.add_category("Buildings")
+        database.assign_entity_category(building, category)
+        database.associate_texture("local-example", room)
+
+        self.window.open_encyclopedia()
+        self.window._encyclopedia_toggle_hierarchy()
+        tree = self.window._encyclopedia_hierarchy_tree
+        game = tree.get_children()[0]
+        tree.focus(game)
+        self.window._encyclopedia_hierarchy_open(SimpleNamespace(widget=tree))
+        release = tree.get_children(game)[0]
+        tree.focus(release)
+        self.window._encyclopedia_hierarchy_open(SimpleNamespace(widget=tree))
+        category_item = tree.get_children(release)[0]
+        tree.selection_set(category_item)
+        self.window._encyclopedia_hierarchy_select()
+        self._pump_until(lambda: self.window._encyclopedia_hierarchy_preview_image is not None)
+        self.assertEqual(self.window._encyclopedia_hierarchy_preview_id, "local-example")
+        self.assertIn("nested collection", self.window._encyclopedia_hierarchy_preview_note.get())
+        tree.focus(category_item)
+        self.window._encyclopedia_hierarchy_open(SimpleNamespace(widget=tree))
+        entity_item = next(iid for iid in tree.get_children(category_item)
+                           if tree.item(iid, "text") == "Building")
+        tree.selection_set(entity_item)
+        self.window._encyclopedia_hierarchy_select()
+        self._pump_until(lambda: self.window._encyclopedia_hierarchy_preview_image is not None)
+        self.assertEqual(self.window._encyclopedia_hierarchy_preview_id, "local-example")
+        tree.selection_set(release)
+        self.window._encyclopedia_hierarchy_select()
+        self.root.update()
+        self.assertIsNone(self.window._encyclopedia_hierarchy_preview_id)
+        self.assertIsNone(self.window._encyclopedia_hierarchy_preview_image)
+        tree.selection_set(category_item)
+        self.window._encyclopedia_hierarchy_select()
+        tree.selection_set(release)
+        self.window._encyclopedia_hierarchy_select()
+        self.root.update()
+        self.assertIsNone(self.window._encyclopedia_hierarchy_preview_image)
+        self.assertEqual(image_path.read_bytes(), original)
 
     def test_encyclopedia_hierarchy_expands_without_losing_search_context(self):
         database = self.window.sqlite_catalog

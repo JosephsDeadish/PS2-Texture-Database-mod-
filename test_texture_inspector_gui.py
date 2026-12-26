@@ -16,6 +16,7 @@ from texture_inspector import (
     AtlasRegionSearchWindow,
     TextureComparisonWindow,
     TextureInspectorWindow,
+    _recorded_workflow,
 )
 
 
@@ -182,6 +183,26 @@ class TextureInspectorGuiTests(unittest.TestCase):
         inspector.background.set("Checkerboard")
         inspector._background_changed()
         self.assertTrue(inspector.canvas.find_withtag("background"))
+
+    def test_inspector_labels_recorded_workflow_separately_from_folder_hint(self):
+        version = dict(
+            self.versions[-1], classification="replacement",
+            classification_status="confirmed", replacement_location="backup",
+            workflow_status="confirmed",
+        )
+        inspector = self._track_window(TextureInspectorWindow(self.root, [version]))
+        self._pump_until(lambda: inspector.image is not None)
+        self.assertIn("Replacement · Backup (confirmed)", inspector.version.get())
+        self.assertIn("Backup (confirmed) · Folder hint:", inspector.image_info.get())
+        self.assertEqual(version["replacement_location"], "backup")
+        self.assertEqual(_recorded_workflow({
+            "classification": "original", "dump_organization": "organized",
+            "workflow_status": "suggested",
+        }), "Organized (suggested)")
+        self.assertEqual(_recorded_workflow({
+            "classification": "unknown", "replacement_location": "backup",
+            "workflow_status": "confirmed",
+        }), "Workflow unspecified")
 
     def test_comparison_supports_different_layouts_overlay_and_cleanup(self):
         before = self.original_path.read_bytes(), self.replacement_path.read_bytes()

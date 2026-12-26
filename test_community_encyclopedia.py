@@ -494,6 +494,65 @@ class EncyclopediaHierarchyQueryTests(unittest.TestCase):
         self.catalog = SQLiteCatalog(":memory:")
         self.addCleanup(self.catalog.close)
 
+    def test_representative_is_release_scoped_and_follows_only_nested_hierarchy(self):
+        with tempfile.TemporaryDirectory(dir=".") as directory:
+            local_a = Path(directory) / "a.png"
+            local_b = Path(directory) / "b.png"
+            local_a.write_bytes(b"local a")
+            local_b.write_bytes(b"local b")
+            self.catalog.import_records([
+                {"id": "0-missing", "game": "Game", "game_serial": "SLUS-11111",
+                 "region": "NTSC-U", "path": str(Path(directory) / "missing.png"),
+                 "file_name": "missing.png", "pcsx2_identifier": "missing",
+                 "related": []},
+                {"id": "a", "game": "Game", "game_serial": "SLUS-11111",
+                 "region": "NTSC-U", "path": str(local_a), "file_name": "a.png",
+                 "pcsx2_identifier": "same-target", "related": []},
+                {"id": "b", "game": "Game", "game_serial": "SLUS-11111",
+                 "region": "PAL", "path": str(local_b), "file_name": "b.png",
+                 "pcsx2_identifier": "same-target", "related": []},
+            ])
+            releases = {row["region"]: row["id"] for row in
+                        self.catalog.connection.execute("SELECT id,region FROM games")}
+            root = self.catalog.create_entity("Building", "Building")
+            child = self.catalog.create_entity("Room", "Room")
+            nearby = self.catalog.create_entity("Nearby", "Room")
+            with self.catalog.transaction() as connection:
+                for entity in (root, child, nearby):
+                    for release in releases.values():
+                        connection.execute(
+                            "INSERT INTO entity_games(entity_id,game_id) VALUES(?,?)",
+                            (entity, release),
+                        )
+            self.catalog.add_entity_relationship(child, root, "part of")
+            self.catalog.add_entity_relationship(nearby, root, "near")
+            category = self.catalog.add_category("World")
+            nested = self.catalog.add_category("Buildings", parent_id=category)
+            self.catalog.assign_entity_category(root, nested)
+            self.catalog.associate_texture("0-missing", child)
+            self.catalog.associate_texture("a", child)
+            self.catalog.associate_texture("b", nearby)
+            for kind, identifier in (("entity_id", root), ("category_id", category)):
+                self.assertEqual(
+                    self.catalog.encyclopedia_representative_texture(
+                        releases["NTSC-U"], **{kind: identifier},
+                    )["id"], "a",
+                )
+                self.assertIsNone(self.catalog.encyclopedia_representative_texture(
+                    releases["PAL"], **{kind: identifier},
+                ))
+            self.catalog.set_texture_category("b", nested)
+            self.assertEqual(self.catalog.encyclopedia_representative_texture(
+                releases["PAL"], category_id=category,
+            )["id"], "b")
+            local_a.unlink()
+            self.assertIsNone(self.catalog.encyclopedia_representative_texture(
+                releases["NTSC-U"], entity_id=root,
+            ))
+            for kwargs in ({}, {"category_id": category, "entity_id": root}):
+                with self.assertRaises(ValueError):
+                    self.catalog.encyclopedia_representative_texture(releases["PAL"], **kwargs)
+
     def test_texture_evidence_pages_preserve_exact_links_and_atlas_status(self):
         self.catalog.import_records([
             {"id": "evidence", "game": "Game", "file_name": "a.png",

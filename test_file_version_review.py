@@ -92,6 +92,7 @@ class FileVersionReviewTests(unittest.TestCase):
         self.assertEqual(rows["version-0.png"][1], "organized")
         self.assertEqual(rows["version-1.png"][1], "active")
         self.assertEqual(rows["version-2.png"][1], "backup")
+        self.assertTrue(self.review.table.cget("xscrollcommand"))
         self.review.table.selection_set(replacements)
         self.review._selection_changed()
         for widget in self.review.details:
@@ -199,6 +200,9 @@ class FileVersionReviewTests(unittest.TestCase):
         self.assertIn("confirmed", self.review.status.get())
         self.assertEqual(self.review.versions[item_id]["replacement_location"],
                          "work in progress")
+        values = self.review.table.item(item_id, "values")
+        self.assertIn(values[1], ("active", "backup"))
+        self.assertEqual(values[2], "Work in progress (confirmed)")
         stale = self.review.versions[item_id]
         self.catalog.set_file_version_classification(
             "target", item_id, expected=stale, classification="replacement",
