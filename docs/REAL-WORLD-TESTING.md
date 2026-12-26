@@ -97,18 +97,20 @@ and real-catalog and native Windows verification remain open.
 After `a884ac3`, separate Review Center filters page missing game serials and
 unavailable preferred local images, and selected queue textures can open quick
 documentation, version review, or LOD comparison. A rejected image suggestion
-can be reconsidered from its own queue; bulk image decisions recheck every
-selected suggestion's status and evidence transactionally. Version
+is visible in its own queue but cannot be directly confirmed from historical
+evidence. Bulk image decisions recheck every selected suggestion's stored status
+and evidence transactionally, not the current image fingerprint. Version
 classification through the Review Center records an undoable catalog change.
 Ninety-three focused Linux/Xvfb Review Center, version, semantic, and
 image-classification tests passed, including rendered queue actions and
-rejection/undo, stale-batch rollback, and version undo/redo.
+rejection/undo, stored-evidence stale-batch rollback, and version undo/redo.
 
 This is not completion of the consolidation milestone. Serial assignment and
 relinking remain specialized workflows, missing-image filtering describes the
 preferred path rather than all local versions, and duplicate-target, LOD,
 version, and conflict candidates are not all unified queue sources. Persistent
-correction exceptions and other bulk decisions remain open, as do the
+correction exceptions, safe reconsideration of rejected image suggestions,
+and other bulk decisions remain open, as do the
 monitoring, community-interoperability, and application-wide UX milestones.
 Native Windows/DPI and real-catalog acceptance were not performed.
 

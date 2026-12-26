@@ -240,7 +240,7 @@ class ReviewCenterCorrectionTests(unittest.TestCase):
             self.window._review_center_apply_semantic_decision(decision)
         return dialogs
 
-    def test_rejected_image_suggestions_can_be_reconsidered_and_undone(self):
+    def test_rejected_image_suggestions_are_visible_and_cannot_be_confirmed(self):
         self.add_image_suggestions()
         rows, total = self.window._review_center_page(
             self.catalog, "image_content", "alpha", 1, 0,
@@ -254,13 +254,13 @@ class ReviewCenterCorrectionTests(unittest.TestCase):
         self.assertEqual(rejected[0]["status"], "rejected")
         self.image_decision(rejected, "confirm")
         self.assertEqual(self.catalog.image_content_suggestions("alpha")[0]["status"],
-                         "confirmed")
+                         "rejected")
         self.catalog.apply_catalog_undo_capture(self.tokens[-1], undo=True)
         self.assertEqual(self.catalog.image_content_suggestions("alpha")[0]["status"],
-                         "rejected")
+                         "suggested")
         self.catalog.apply_catalog_undo_capture(self.tokens[-1], undo=False)
         self.assertEqual(self.catalog.image_content_suggestions("alpha")[0]["status"],
-                         "confirmed")
+                         "rejected")
 
     def test_changed_image_evidence_rolls_back_whole_batch(self):
         category = self.add_image_suggestions()
@@ -319,7 +319,7 @@ class ReviewCenterCorrectionTests(unittest.TestCase):
 
 
 class ReviewCenterCorrectionGuiTests(unittest.TestCase):
-    def test_queue_reconsiders_rejection_and_documents_selected_texture(self):
+    def test_queue_shows_rejection_and_documents_selected_texture(self):
         with patch("app._read_workspace_preferences", return_value={}), \
              patch("app._write_workspace_preferences"):
             try:
@@ -353,20 +353,11 @@ class ReviewCenterCorrectionGuiTests(unittest.TestCase):
                 window._review_center_selection_changed()
                 self.assertIn("Decision: rejected", window._review_center_detail.get())
                 self.assertEqual(str(window._review_center_reject_button["state"]), "disabled")
-                self.assertEqual(str(window._review_center_confirm_button["state"]), "normal")
+                self.assertEqual(str(window._review_center_confirm_button["state"]), "disabled")
+                self.assertIn("image may have changed", window._review_center_detail.get())
                 with patch.object(window, "open_quick_documentation") as document:
                     window._review_center_document_selected_button.invoke()
                 document.assert_called_once_with(texture_ids=["review-image"])
-                with patch("app.messagebox.askyesno", return_value=True), \
-                     patch.object(window, "refresh"), \
-                     patch.object(window, "_review_center_load_page"):
-                    window._review_center_confirm_button.invoke()
-                self.assertEqual(
-                    catalog.image_content_suggestions("review-image")[0]["status"],
-                    "confirmed",
-                )
-                token = window._sqlite_undo_history[-1][2]["token"]
-                catalog.apply_catalog_undo_capture(token, undo=True)
                 self.assertEqual(
                     catalog.image_content_suggestions("review-image")[0]["status"],
                     "rejected",

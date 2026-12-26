@@ -205,21 +205,23 @@ queues for missing game serials and unavailable preferred local images, in
 addition to its existing indexed queues. Selected queue records can open
 multi-texture quick documentation, local-version review, and LOD comparison
 directly. Rejected image-content suggestions have a separate searchable queue:
-users may explicitly reconsider and confirm them, with the existing protection
-against conflicting confirmed categories. Bulk image decisions now verify
+they remain visible but cannot be directly confirmed from historical evidence,
+which may describe an image that has since changed. Bulk image decisions verify
 the persisted status and displayed evidence for every selected suggestion in
-one transaction; changed evidence rejects the entire batch. Local-version
+one transaction; changed stored evidence rejects the entire batch, although
+these checks do not verify current image fingerprints. Local-version
 classifications made from the Review Center now join its catalog undo/redo
 history, while file verification and specialized review remain unchanged.
 
 Focused Linux/Xvfb coverage passed 93 Review Center, local-version, semantic,
-and image-classification tests, including rejected-suggestion reconsideration,
+and image-classification tests, including rejected-suggestion visibility,
 stale-batch rollback, documentation routing, and version undo/redo. Missing
 images here refer to the preferred local path, not necessarily every saved
 version. Full Review Center consolidation is **not complete**: serial assignment
 and file relinking still use their specialized workflows; duplicate-target, LOD,
 local-version and conflict candidates are not all unified queue sources;
-correction exceptions and broader bulk decisions remain open. Live Monitoring,
+safe reconsideration of rejected image suggestions, correction exceptions,
+and broader bulk decisions remain open. Live Monitoring,
 community import/merge interoperability, and application-wide UX milestones
 remain open. Native Windows/DPI and real-catalog acceptance have not been
 performed for these changes.

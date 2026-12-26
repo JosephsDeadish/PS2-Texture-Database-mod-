@@ -8501,19 +8501,13 @@ class TextureDatabaseApp:
         semantic_batch = (
             bool(selected_rows)
             and len({item["review_source"] for item in selected_rows}) == 1
-            and selected_rows[0]["review_source"] in (
-                "semantic", "image_content", "image_rejected",
-            )
+            and selected_rows[0]["review_source"] in ("semantic", "image_content")
         )
         self._review_center_confirm_button.configure(
             state="normal" if semantic_batch else "disabled",
         )
         self._review_center_reject_button.configure(
-            state=(
-                "normal" if semantic_batch
-                and selected_rows[0]["review_source"] != "image_rejected"
-                else "disabled"
-            ),
+            state="normal" if semantic_batch else "disabled",
         )
         self._review_center_mark_suggestion_button.configure(state="disabled")
         self._review_center_use_folder_source_button.configure(state="disabled")
@@ -8571,6 +8565,11 @@ class TextureDatabaseApp:
             ):
                 if row.get(key):
                     detail += f"\nFolder hint for {label.lower()}: {row[key]}"
+            if row["review_source"] == "image_rejected":
+                detail += (
+                    "\nThis persisted rejection is historical evidence. It cannot "
+                    "be confirmed from this queue because the image may have changed."
+                )
         elif row["review_source"] == "missing_serial":
             detail += (
                 "\nThe serial is missing. Open the texture and use the game serial "
@@ -8635,9 +8634,8 @@ class TextureDatabaseApp:
         if (
             database is None or database is not self._review_center_database
             or not suggestions
-            or source not in ("semantic", "image_content", "image_rejected")
+            or source not in ("semantic", "image_content")
             or any(item["review_source"] != source for item in suggestions)
-            or (source == "image_rejected" and decision != "confirm")
         ):
             return
         verb = "confirm" if decision == "confirm" else "reject"
