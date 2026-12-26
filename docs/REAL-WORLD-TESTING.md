@@ -7,6 +7,29 @@ scope, not release readiness.
 
 ## Current checkpoint follow-up
 
+Scan recognition review now offers paginated navigation to committed textures,
+saved entity/location associations (including atlas-region links), directly
+assigned texture categories, and LOD review. Links show their confirmation
+status and are rechecked against the current catalog before opening; ambiguous
+scan decisions and uncommitted folder suggestions cannot navigate as records.
+The review uses a resizable results/evidence split, both table scrollbars,
+reflowing navigation, and theme-aware evidence text; destroying the dialog
+also closes and removes its temporary review database.
+
+On Linux/Xvfb with temporary Tk/Pillow support,
+`python -m unittest -v test_live_scan_gallery test_scan_streaming
+test_scan_evidence test_scan_staging` passed **50 tests**, including real
+encyclopedia navigation, atlas links, stale-link and wrong-catalog protection,
+page boundaries, dialog destruction, and 760×650 theme checks. A separate
+`python -m unittest -v test_scan_recognition test_game_identity` run passed
+**54 tests**. Populated 760×650 review layouts were visually inspected in
+both themes. The combined GUI run emitted ignored Tkinter `Variable`
+finalizer warnings; the cross-thread lifecycle issue is not resolved.
+Windows/DPI, real catalogs, and very large numbers of associations per
+texture remain untested. Atlas-only category links are not yet listed, and
+interactive contributor collision resolution and the remaining cross-workspace
+UI overhaul remain open.
+
 Conflict review now separates filters and decisions into readable rows,
 adds horizontal scrolling for both tables, and supports copying selected
 rows. The texture inspector improves narrow-window controls, documentation
@@ -114,8 +137,7 @@ Windows or real-catalog acceptance.
 The gallery agent also reported 11 focused Linux/Xvfb tests passing across
 the live gallery, asynchronous scan/review integration, and LOD evidence.
 After integration, scan review can open the committed texture, game overview,
-or game encyclopedia. Direct navigation to a specific associated entity or
-documentation entry is not yet provided.
+game encyclopedia, and saved associated entity and texture-category links.
 
 Release-scoped folder rules can be suggested when the catalog release resolves
 unambiguously. Background catalog evidence identifies exact targets and known

@@ -28706,10 +28706,10 @@ class TextureDatabaseApp:
         )
         for column, title, width in (
             ("action", "Decision", 110),
-            ("game_serial", "Game serial", 100),
-            ("identifier", "PCSX2 identifier evidence", 190),
-            ("source", "Source kind", 100),
-            ("location", "Folder state evidence", 190),
+            ("game_serial", "Game serial", 125),
+            ("identifier", "PCSX2 identifier evidence", 235),
+            ("source", "Source kind", 125),
+            ("location", "Folder state evidence", 215),
             ("filename", "Local file", 180),
             ("reason", "Recognition evidence", 360),
         ):
@@ -29133,18 +29133,33 @@ class TextureDatabaseApp:
             page_state["page"] = 0
             display_page()
 
-        def close_review() -> None:
+        closed = False
+
+        def cleanup_review() -> None:
+            nonlocal closed
+            if closed:
+                return
+            closed = True
             try:
                 connection.close()
             finally:
                 monitor_events_changed = self._forget_monitor_review(filename)
                 self._remove_scan_review_database(filename)
-                self._scan_review_filename = None
-                dialog.destroy()
-                if monitor_events_changed:
+                if self._scan_review_filename == filename:
+                    self._scan_review_filename = None
+                if monitor_events_changed and not self._application_shutdown_event.is_set():
                     self._schedule_monitor_poll()
 
+        def close_review() -> None:
+            cleanup_review()
+            dialog.destroy()
+
         dialog.protocol("WM_DELETE_WINDOW", close_review)
+        dialog.bind(
+            "<Destroy>",
+            lambda event: cleanup_review() if event.widget is dialog else None,
+            add="+",
+        )
         display_page()
         target_iid = (
             str(selected_record_number) if selected_record_number is not None else None

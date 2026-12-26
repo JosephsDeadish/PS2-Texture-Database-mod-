@@ -23,6 +23,21 @@ separately.
 
 ## Current checkpoint follow-up
 
+- Scan recognition review now navigates a successfully committed texture to
+  its saved entity and location associations (including atlas-region links),
+  direct texture categories, its texture documentation, and LOD review.
+  Links are paginated, labeled with confirmation status, rechecked before
+  opening, and disabled for ambiguous or stale scan decisions. Category links
+  open the texture collection for the exact release; folder guesses are never
+  treated as associations. The review dialog has a resizable evidence/table
+  split, horizontal and vertical scrolling, reflowing navigation, and themed
+  evidence text. Closing or destroying the dialog closes its temporary review
+  database. Populated 760×650 light/dark Linux/Xvfb layouts were inspected.
+  Fifty focused scan/evidence/GUI tests and 54 recognition/identity tests
+  passed; intermittent Tk finalizer warnings still occurred. Atlas-only
+  category links, native Windows/DPI, large per-texture association lists,
+  interactive contributor collision resolution, and the wider workspace
+  overhaul remain open.
 - The conflict-review workspace now separates filters and decision controls
   into readable rows, provides horizontal scrolling for both result tables,
   and supports copying selected rows. The texture inspector improves
@@ -60,8 +75,8 @@ separately.
   known versions, possible competing replacements, and review-only LOD
   candidates when sufficient evidence exists. Ambiguous or incomplete
   identities remain unconfirmed. After integration, the scan review can open
-  the committed texture, game overview, or game encyclopedia. Direct navigation
-  to a specific associated entity or documentation entry remains open.
+  the committed texture, game overview, or game encyclopedia, as well as saved
+  texture and atlas entity links and direct texture categories.
   Native Windows validation, real-catalog acceptance, and the remaining
   cross-workspace overhaul remain open.
 - Monitoring adds release-scoped LOD review for a uniquely resolved event,

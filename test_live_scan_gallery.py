@@ -424,7 +424,9 @@ class LiveScanGalleryTests(unittest.TestCase):
         buttons["Open link"].invoke()
         self.root.update()
         self.assertEqual(self.window._encyclopedia_entity_id, location_id)
-        review.tk.call(review.protocol("WM_DELETE_WINDOW"))
+        review.destroy()
+        self.assertFalse(Path(filename).exists())
+        self.assertIsNone(self.window._scan_review_filename)
 
     def test_review_documentation_links_are_paginated_without_guessing(self):
         database = self.window.sqlite_catalog
