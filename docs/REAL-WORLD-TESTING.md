@@ -73,6 +73,19 @@ still executes on the Tk thread; large-catalog latency, native Windows behavior
 and comprehensive queue coverage remain open. Twenty-eight conflict-review
 tests passed under Linux/Xvfb, including the conflict-review GUI tests.
 
+Local browser navigation now remembers up to 12 validated recent directories
+in workspace-only preferences, alongside configured PCSX2 texture and cover
+paths. Guided setup offers those paths as quick first-scan shortcuts; scan,
+monitored-directory, and local texture-file pickers start from a usable
+configured or recent location. The texture picker exposes all formats already
+supported by the application. The recent list is not part of portable
+contributions. `xvfb-run -a python -m unittest -v
+test_workspace_preferences` passed **16 tests**, including rendered shortcut
+selection, custom PCSX2 paths, validation/deduplication, preference persistence,
+and existing responsive-window behavior. This is synthetic Linux evidence;
+native Windows file-dialog behavior, redirected Documents/OneDrive locations,
+external drives, and actual PCSX2 installations still require acceptance.
+
 The local-version verification worker no longer retains its Tk review window;
 dialog destruction cancels its polling callback and variable trace. Focused
 real-Tk lifecycle checks passed, but a combined file-version/inspector/reverse

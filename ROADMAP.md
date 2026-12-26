@@ -170,6 +170,10 @@ real-catalog and application-wide acceptance remain open.
 - [x] Add a guided setup workflow with PCSX2 profiles, custom configuration
   discovery, editable effective-directory overrides, path diagnostics, and a
   recommended first-scan flow.
+- [x] Keep up to 12 validated recent local directories in workspace-only
+  preferences; provide configured/recent quick access in guided first-scan
+  setup, and open scan, monitored-directory, and texture-file pickers at a
+  useful configured or recent location.
 - [x] Reorganize image inspection around readable version/image details,
   expandable documentation and advanced identifiers, and connect documentation
   editing and LOD review to the selected texture.
