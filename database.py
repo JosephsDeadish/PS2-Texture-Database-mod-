@@ -8927,7 +8927,11 @@ class SQLiteCatalog:
                           ON rt.name=r.relation_type AND rt.hierarchical=1
                     ),
                     entity_counts AS (
-                        SELECT scope.root_id,COUNT(DISTINCT a.texture_id) AS texture_count
+                        SELECT scope.root_id,COUNT(DISTINCT a.texture_id) AS texture_count,
+                               COUNT(DISTINCT CASE
+                                   WHEN a.confirmation_status='confirmed'
+                                   THEN a.texture_id END
+                               ) AS confirmed_association_count
                         FROM entity_scope scope
                         JOIN texture_entity_associations a ON a.entity_id=scope.id
                         JOIN textures t ON t.id=a.texture_id
@@ -8963,6 +8967,8 @@ class SQLiteCatalog:
                 SELECT e.id,e.name AS entity_name,et.name AS entity_type,
                        e.confirmation_status,
                        COALESCE(entity_counts.texture_count,0) AS texture_count,
+                       COALESCE(entity_counts.confirmed_association_count,0)
+                           AS confirmed_association_count,
                        ranked.texture_id AS representative_texture_id,
                        ranked.local_path AS path,
                        ranked.pcsx2_filename AS file_name,

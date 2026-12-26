@@ -3450,7 +3450,9 @@ class TextureDatabaseApp:
                 role_line = (
                     f"{row.get('entity_type') or 'Entity'} · "
                     f"{row.get('texture_count', 0):,} linked texture(s) · "
-                    f"{row.get('confirmation_status', 'unverified')} documentation"
+                    f"{row.get('confirmation_status', 'unverified')} entity · "
+                    f"{row.get('confirmed_association_count', 0):,} "
+                    "confirmed documentation association(s)"
                 )
                 info.configure(
                     text=(
