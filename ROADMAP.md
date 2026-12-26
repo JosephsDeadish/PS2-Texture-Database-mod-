@@ -183,8 +183,10 @@ catalog-version and entity-link information for the selected event. Navigation
 requires an unambiguous path and release match; changed catalog/file state
 refreshes the details without repeatedly decoding unchanged images. Activity
 outcomes describe recognition batches rather than claiming per-file matches.
-Eighteen focused monitoring tests passed. Per-file recognition evidence,
-broader event distinctions, and Windows/real-catalog acceptance remain open.
+Cancellation before integration now discards the queued capture, and previews
+discarded during catalog changes are retried. Twenty-two focused monitoring
+tests passed. Per-file recognition evidence, broader event distinctions, and
+Windows/real-catalog acceptance remain open.
 
 The encyclopedia entity workspace now exposes a paginated, searchable-context
 parent picker using only explicitly hierarchical relationships. This enables

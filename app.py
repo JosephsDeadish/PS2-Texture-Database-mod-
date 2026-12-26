@@ -14131,10 +14131,6 @@ class TextureDatabaseApp:
                         errors.append(f"{event.path}: {error}")
                         if "still being written" in str(error):
                             self._directory_monitor.retry(event)
-                if self._monitor_capture_cancel.is_set():
-                    spool.close()
-                    self._monitor_capture_active = False
-                    return
                 spool.seek(0)
                 self._monitor_capture_results.put((spool, scanned_events, errors))
 
@@ -14156,17 +14152,6 @@ class TextureDatabaseApp:
             spool = None
             scanned_events = []
             errors = []
-        if (
-            not self._monitor_capture_active
-            and self._monitor_capture_cancel.is_set()
-            and getattr(self, "_monitor_capture_activity_key", None) is not None
-        ):
-            for event in getattr(self, "_monitor_capture_batch", ()):
-                self._monitor_set_event_outcome(event, "Recognition canceled")
-            self._set_fingerprint_activity(
-                self._monitor_capture_activity_key, "", None,
-            )
-            self._monitor_capture_activity_key = None
         if spool is not None:
             self._monitor_capture_active = False
             if getattr(self, "_monitor_capture_activity_key", None) is not None:
@@ -14174,13 +14159,19 @@ class TextureDatabaseApp:
                     self._monitor_capture_activity_key, "", None,
                 )
                 self._monitor_capture_activity_key = None
-            for error in errors:
-                self._monitor_error_status = error
-                self.status.set(f"Monitoring read warning: {error}")
-                for event, outcome in list(self._monitor_activity):
-                    if outcome == "Pending recognition" and error.startswith(event.path + ": "):
-                        self._monitor_set_event_outcome(event, f"Read warning: {error}")
-            if scanned_events and not self._scan_active:
+            canceled = self._monitor_capture_cancel.is_set()
+            if not canceled:
+                for error in errors:
+                    self._monitor_error_status = error
+                    self.status.set(f"Monitoring read warning: {error}")
+                    for event, outcome in list(self._monitor_activity):
+                        if outcome == "Pending recognition" and error.startswith(event.path + ": "):
+                            self._monitor_set_event_outcome(event, f"Read warning: {error}")
+            if canceled:
+                spool.close()
+                for event in getattr(self, "_monitor_capture_batch", ()):
+                    self._monitor_set_event_outcome(event, "Recognition canceled")
+            elif scanned_events and not self._scan_active:
                 self._monitor_import_batch = scanned_events
                 self._monitor_outcome_batch = list(scanned_events)
                 self._monitor_batch_previous_reviews = set(self._monitor_pending_reviews)
@@ -14439,7 +14430,14 @@ class TextureDatabaseApp:
             stat = None
         preview_key = (event.path, stat.st_mtime_ns, stat.st_size) if stat else None
         key = (event, outcome, database, catalog_revision, preview_key)
-        if state.get("detail_key") == key:
+        context = state["preview_context"]
+        target = self._semantic_review_preview_targets[context]
+        preview_lost = (
+            event is not None and preview_key is not None and target["image"] is None
+            and state["preview"].cget("text") == "Loading local preview…"
+            and event.path not in self._thumbnail_pending[context]
+        )
+        if state.get("detail_key") == key and not preview_lost:
             return
         state["detail_key"] = key
         state["texture_id"] = None
@@ -14447,8 +14445,6 @@ class TextureDatabaseApp:
         state["entity_choices"] = {}
         state["entity_var"].set("")
         state["entity_picker"].configure(values=())
-        context = state["preview_context"]
-        target = self._semantic_review_preview_targets[context]
         target["database"] = database
         preview_changed = state.get("preview_key") != preview_key
         if preview_changed:
@@ -14509,7 +14505,7 @@ class TextureDatabaseApp:
         if preview_key is None:
             state["preview"].configure(text="Local file unavailable.")
             return
-        if not preview_changed:
+        if not preview_changed and not preview_lost:
             return
         state["preview"].configure(text="Loading local preview…")
         self._ensure_thumbnail_workers()

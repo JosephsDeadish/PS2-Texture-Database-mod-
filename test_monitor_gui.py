@@ -1,7 +1,9 @@
 import gc
 import hashlib
+import io
 import json
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -159,6 +161,60 @@ class MonitoringGuiTests(unittest.TestCase):
         self.assertNotIn("Pending recognition", outcomes)
         self.assertTrue(any("Batch review created" in outcome for outcome in outcomes))
 
+    def test_cancel_after_capture_queued_discards_spool_without_integration(self):
+        event = MonitorEvent(kind="created", root=".", path="captured.png")
+        spool = io.StringIO("{}\n")
+        self.window._monitor_activity.append((event, "Pending recognition"))
+        self.window._monitor_capture_active = True
+        self.window._monitor_capture_batch = [event]
+        self.window._monitor_capture_activity_key = ("monitor-capture", 1)
+        self.window._monitor_capture_results.put((spool, [event], []))
+        self.window._monitor_capture_cancel.set()
+        with patch.object(self.window, "_start_scan_integration") as integrate:
+            self.window._poll_monitor_workspace()
+        integrate.assert_not_called()
+        self.assertTrue(spool.closed)
+        self.assertEqual(list(self.window._monitor_activity), [(event, "Recognition canceled")])
+        self.assertFalse(self.window._monitor_capture_active)
+        self.assertIsNone(self.window._monitor_capture_activity_key)
+
+    def test_canceled_worker_finishes_before_next_capture_starts(self):
+        first = MonitorEvent(kind="created", root=".", path="first.png")
+        second = MonitorEvent(kind="created", root=".", path="second.png")
+        started = threading.Event()
+        release = threading.Event()
+
+        def scan(path, *_args, **_kwargs):
+            if path == first.path:
+                started.set()
+                self.assertTrue(release.wait(5))
+            return {"game": "Game", "game_serial": ""}
+
+        self.window._directory_monitor.events.put(first)
+        with patch.object(app.TextureCatalog, "scan_path_entry", side_effect=scan), \
+             patch.object(self.window, "_start_scan_integration") as integrate:
+            self.window._poll_monitor_workspace()
+            self.assertTrue(started.wait(5))
+            self.window._directory_monitor.events.put(second)
+            self.window._monitor_capture_cancel.set()
+            release.set()
+            self.window._monitor_capture_thread.join(5)
+            self.assertFalse(self.window._monitor_capture_thread.is_alive())
+            self.assertTrue(self.window._monitor_capture_active)
+            self.window._poll_monitor_workspace()
+            integrate.assert_not_called()
+            self.assertIn((first, "Recognition canceled"), self.window._monitor_activity)
+            self.assertIn((second, "Pending recognition"), self.window._monitor_activity)
+            self.window._poll_monitor_workspace()
+            self.window._monitor_capture_thread.join(5)
+            self.assertFalse(self.window._monitor_capture_thread.is_alive())
+            self.window._poll_monitor_workspace()
+            integrate.assert_called_once()
+            integrate.call_args.args[0].close()
+            self.assertFalse(self.window._monitor_capture_cancel.is_set())
+            self.assertEqual(self.window._monitor_import_batch, [second])
+            self.assertIn((first, "Recognition canceled"), self.window._monitor_activity)
+
     def test_selected_activity_preview_and_catalog_entity_navigation(self):
         image = Path(self.temporary.name) / "target.png"
         image.write_bytes(self.png_bytes())
@@ -244,6 +300,59 @@ class MonitoringGuiTests(unittest.TestCase):
                 self.assertEqual(self.window._thumbnail_generations[context], generation)
         self.window._update_monitor_details()
         self.assertIn("Catalog target: target", state["details"].cget("text"))
+
+    def test_catalog_switch_requeues_discarded_pending_preview_only(self):
+        image = Path(self.temporary.name) / "preview.png"
+        image.write_bytes(self.png_bytes())
+        event = MonitorEvent(kind="created", root=str(image.parent), path=str(image))
+        self.window._monitor_activity.append((event, "Recognition complete"))
+        self.window.open_monitoring_workspace()
+        self.window._poll_monitor_workspace()
+        state = self.window._monitor_workspace
+        state["events"].selection_set("0")
+        with patch.object(self.window, "_ensure_thumbnail_workers"):
+            self.window._update_monitor_details()
+            context, generation, texture_id, path, size = self.window._thumbnail_tasks.get_nowait()
+            encoded, metadata = app._decode_preview_bytes(image.read_bytes(), size)
+            result = (context, generation, texture_id, (path, 1, size), encoded, metadata, "")
+            self.window._thumbnail_results.put(result)
+            with app.SQLiteCatalog(Path(self.temporary.name) / "other.sqlite") as other:
+                with patch.object(self.window, "_active_sqlite_catalog", return_value=other):
+                    self.window._poll_thumbnail_results()
+                    self.assertFalse(self.window._thumbnail_pending[context])
+                    self.window._update_monitor_details()
+                    self.assertEqual(self.window._thumbnail_tasks.get_nowait(),
+                                     (context, generation, texture_id, path, size))
+                    self.window._thumbnail_results.put(result)
+                    self.root.after_cancel(self.window._thumbnail_poll_after)
+                    self.window._poll_thumbnail_results()
+                    self.assertTrue(state["preview"].cget("image"))
+        self.window._update_monitor_details()
+        self.assertTrue(self.window._thumbnail_tasks.empty())
+        self.assertEqual(self.window._thumbnail_generations[context], generation)
+
+    def test_preview_requeues_if_catalog_switches_back_before_details_refresh(self):
+        image = Path(self.temporary.name) / "preview.png"
+        image.write_bytes(self.png_bytes())
+        event = MonitorEvent(kind="created", root=str(image.parent), path=str(image))
+        self.window._monitor_activity.append((event, "Recognition complete"))
+        self.window.open_monitoring_workspace()
+        self.window._poll_monitor_workspace()
+        state = self.window._monitor_workspace
+        state["events"].selection_set("0")
+        with patch.object(self.window, "_ensure_thumbnail_workers"):
+            self.window._update_monitor_details()
+            task = self.window._thumbnail_tasks.get_nowait()
+            context, generation, texture_id, path, size = task
+            encoded, metadata = app._decode_preview_bytes(image.read_bytes(), size)
+            self.window._thumbnail_results.put(
+                (context, generation, texture_id, (path, 1, size), encoded, metadata, "")
+            )
+            with app.SQLiteCatalog(Path(self.temporary.name) / "other.sqlite") as other:
+                with patch.object(self.window, "_active_sqlite_catalog", return_value=other):
+                    self.window._poll_thumbnail_results()
+            self.window._update_monitor_details()
+            self.assertEqual(self.window._thumbnail_tasks.get_nowait(), task)
 
     def test_monitor_navigation_rejects_wrong_release_and_ambiguous_targets(self):
         image = Path(self.temporary.name) / "shared.png"

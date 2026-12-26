@@ -82,10 +82,11 @@ and native Windows verification remain open.
 
 Live Monitoring now presents the selected event's local preview, source,
 release, catalog-version and entity links, with conservative navigation and
-refreshed context after file or catalog changes. Eighteen focused monitoring
-tests passed. Recognition outcomes are aggregate batch results, not proof of
-per-file recognition; per-file evidence and real Windows validation remain
-open.
+refreshed context after file or catalog changes. Queued captures are discarded
+if canceled before integration, and previews lost on catalog switches are
+retried. Twenty-two focused monitoring tests passed. Recognition outcomes are
+aggregate batch results, not proof of per-file recognition; per-file evidence
+and real Windows validation remain open.
 
 The first implementation slice compacts the Review Center, separates search
 and filtering controls, adds horizontal table scrolling and a scrollable
