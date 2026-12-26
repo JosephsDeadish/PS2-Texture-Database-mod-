@@ -1619,6 +1619,7 @@ class BackgroundScanTests(unittest.TestCase):
         self.window._pcsx2_cover_directory = Path("/pcsx2/covers")
         self.window._game_overview_cover = Mock()
         self.window._cover_thumbnail_generation = 4
+        self.window._cover_thumbnail_deferred = {}
         self.window._cover_card_labels = {}
         self.window._cover_card_images = {}
         self.window._cover_card_signatures = {}

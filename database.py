@@ -5240,15 +5240,23 @@ class SQLiteCatalog:
             if cursor is None:
                 return count
 
-    def accept_semantic_folder_suggestions(self, suggestions: Iterable[dict[str, str]]) -> int:
+    def accept_semantic_folder_suggestions(
+        self, suggestions: Iterable[dict[str, str]], *,
+        cancel_event: Any | None = None, progress_callback: Any = None,
+    ) -> int:
         """Confirm selected folder evidence and its release-scoped entity associations."""
         selected = list(suggestions)
         if len(selected) > 5000:
             raise ValueError("Select at most 5,000 folder suggestions at a time.")
         categories: set[tuple[str, str]] = set()
         entity_suggestions: list[dict[str, Any]] = []
+        def check_cancelled() -> None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Folder suggestion review was cancelled.")
+
         with self.transaction() as connection:
-            for item in selected:
+            for index, item in enumerate(selected, start=1):
+                check_cancelled()
                 if not isinstance(item, dict):
                     raise ValueError("A selected folder suggestion is malformed.")
                 texture_id = item.get("texture_id")
@@ -5325,9 +5333,12 @@ class SQLiteCatalog:
                          AND folder_component=? AND path_key=?""",
                     (texture_id, version_id, category_id, component, path_key),
                 )
+                if callable(progress_callback):
+                    progress_callback(index)
             count = 0
             related_changes = 0
             for texture_id, category_id in categories:
+                check_cancelled()
                 inserted = connection.execute(
                     """INSERT OR IGNORE INTO texture_categories(
                            texture_id,category_id,confirmation_status
@@ -5345,6 +5356,7 @@ class SQLiteCatalog:
 
             entity_ids: dict[tuple[str, str, str], str] = {}
             for suggestion in entity_suggestions:
+                check_cancelled()
                 entity_key = (
                     suggestion["game_id"], suggestion["entity_type"].casefold(),
                     suggestion["name"].casefold(),
@@ -5413,6 +5425,7 @@ class SQLiteCatalog:
                     if part.strip()
                 )) or [""]
                 for usage_context in contexts:
+                    check_cancelled()
                     existing = connection.execute(
                         """SELECT id,confirmation_status
                            FROM texture_entity_associations
@@ -5442,7 +5455,8 @@ class SQLiteCatalog:
         return count or int(bool(related_changes))
 
     def reject_semantic_folder_suggestions(
-        self, suggestions: Iterable[dict[str, str]],
+        self, suggestions: Iterable[dict[str, str]], *,
+        cancel_event: Any | None = None, progress_callback: Any = None,
     ) -> int:
         """Persist rejection for only the selected evidence on its current version."""
         selected = list(suggestions)
@@ -5450,7 +5464,9 @@ class SQLiteCatalog:
             raise ValueError("Select at most 5,000 folder suggestions at a time.")
         rejected = 0
         with self.transaction() as connection:
-            for item in selected:
+            for index, item in enumerate(selected, start=1):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("Folder suggestion review was cancelled.")
                 texture_id = str(item["texture_id"])
                 version_id = str(item["version_id"])
                 category_id = str(item["category_id"])
@@ -5487,6 +5503,8 @@ class SQLiteCatalog:
                        ) VALUES(?,?,?,?,?)""",
                     (texture_id, version_id, category_id, component, path_key),
                 ).rowcount
+                if callable(progress_callback):
+                    progress_callback(index)
         return rejected
 
     def apply_organization_associations(self, files: Iterable[Any], mode: str) -> int:

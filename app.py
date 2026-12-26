@@ -7195,6 +7195,47 @@ class TextureDatabaseApp:
             status.set("The active catalog changed. Close this review and reopen it.")
             return False
 
+        def start_background_decision(
+            decision: str, selected: list[dict[str, Any]],
+        ) -> None:
+            page_cursor = cursor
+            page_rules = tuple(getattr(self, "_semantic_folder_rules", ()))
+            scope = {
+                "root": str(root), "cursor": page_cursor, "limit": 200,
+                "rules": page_rules, "query": "",
+            }
+
+            def scope_is_current() -> bool:
+                try:
+                    return (
+                        bool(dialog.winfo_exists()) and cursor == page_cursor
+                        and tuple(getattr(self, "_semantic_folder_rules", ())) == page_rules
+                    )
+                except tk.TclError:
+                    return False
+
+            def completed(_count: int, error: Exception | None) -> None:
+                if error is not None:
+                    if not isinstance(error, InterruptedError):
+                        messagebox.showerror(
+                            "Folder review failed", str(error), parent=dialog,
+                        )
+                    else:
+                        status.set("Folder review canceled; no decisions were saved.")
+                else:
+                    status.set(
+                        f"{'Confirmed' if decision == 'confirm' else 'Rejected'} "
+                        f"{_count:,} selected file-version suggestion(s)."
+                    )
+                if error is None or not isinstance(error, InterruptedError):
+                    self.refresh()
+                load_page()
+
+            self._start_review_classification_worker(
+                database, "semantic", decision, selected, scope,
+                scope_is_current=scope_is_current, on_complete=completed,
+            )
+
         def load_page() -> None:
             nonlocal next_cursor
             table.delete(*table.get_children())
@@ -7261,7 +7302,15 @@ class TextureDatabaseApp:
             if not category_id:
                 return
             for iid in table.selection():
-                rows[iid]["category_id"] = category_id
+                item = rows[iid]
+                original_category_id = (
+                    item.get("rejected_category_id") or item["category_id"]
+                )
+                if category_id == original_category_id:
+                    item.pop("rejected_category_id", None)
+                else:
+                    item["rejected_category_id"] = original_category_id
+                item["category_id"] = category_id
                 table.set(iid, "category", names[category_id])
 
         def reject_selected() -> None:
@@ -7269,6 +7318,9 @@ class TextureDatabaseApp:
                 return
             selected = [rows[iid] for iid in table.selection() if iid in rows]
             if not selected:
+                return
+            if database.filename != ":memory:":
+                start_background_decision("reject", selected)
                 return
             token = None
             try:
@@ -7610,6 +7662,9 @@ class TextureDatabaseApp:
                 return
             selected = [rows[iid] for iid in table.selection()]
             if not selected:
+                return
+            if database.filename != ":memory:":
+                start_background_decision("confirm", selected)
                 return
             token = None
             try:
@@ -9355,6 +9410,296 @@ class TextureDatabaseApp:
                 self._review_center_preview, "No local image is available for preview.",
             )
 
+    @staticmethod
+    def _review_classification_worker_run(
+        filename: str, source: str, decision: str, rows: list[dict[str, Any]],
+        semantic_scope: dict[str, Any], cancellation: threading.Event,
+        ready: threading.Event, messages: queue.Queue, progress: queue.Queue,
+    ) -> None:
+        token = ""
+        changed = 0
+        error = None
+        committed = False
+
+        def report(count: int) -> None:
+            try:
+                progress.put_nowait(count)
+            except queue.Full:
+                try:
+                    progress.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    progress.put_nowait(count)
+                except queue.Full:
+                    pass
+
+        writer = None
+        try:
+            writer = SQLiteCatalog(filename)
+            writer.connection.set_progress_handler(
+                lambda: int(cancellation.is_set()), 1000,
+            )
+            token = writer.create_catalog_undo_capture()
+            with writer.transaction() as connection:
+                if source == "semantic":
+                    current_rows, _ = writer.semantic_folder_suggestions_page(
+                        semantic_scope["root"],
+                        cursor=semantic_scope["cursor"],
+                        limit=semantic_scope["limit"],
+                        rules=semantic_scope["rules"],
+                        query=semantic_scope["query"],
+                    )
+                    current = {
+                        (row["version_id"], row["category_id"]): row
+                        for row in current_rows
+                    }
+                    for row in rows:
+                        if cancellation.is_set():
+                            raise InterruptedError(
+                                "Review canceled; no decisions were saved."
+                            )
+                        evidence_category = (
+                            row.get("rejected_category_id") or row["category_id"]
+                        )
+                        refreshed = current.get((row["version_id"], evidence_category))
+                        evidence_keys = (
+                            "texture_id", "path_key", "folder_component", "evidence",
+                            "confidence", "folder_label", "entity_name", "entity_type",
+                            "game_id", "role", "usage_context",
+                        )
+                        if refreshed is None or any(
+                            refreshed.get(key) != row.get(key) for key in evidence_keys
+                        ):
+                            raise ValueError(
+                                "Folder evidence changed since review; refresh before applying."
+                            )
+                    changed = (
+                        writer.accept_semantic_folder_suggestions(
+                            rows, cancel_event=cancellation, progress_callback=report,
+                        )
+                        if decision == "confirm" else
+                        writer.reject_semantic_folder_suggestions(
+                            rows, cancel_event=cancellation, progress_callback=report,
+                        )
+                    )
+                else:
+                    for index, row in enumerate(rows, start=1):
+                        if cancellation.is_set():
+                            raise InterruptedError(
+                                "Review canceled; no decisions were saved."
+                            )
+                        current = next(
+                            (item for item in writer.image_content_suggestions(
+                                row["texture_id"]
+                            ) if item["category_id"] == row["category_id"]),
+                            None,
+                        )
+                        evidence_keys = (
+                            "status", "confidence", "evidence", "role",
+                            "usage_context", "entity_name", "entity_type",
+                            "detail_source", "fingerprint_signature",
+                        )
+                        if current is None or any(
+                            current.get(key) != row.get(key) for key in evidence_keys
+                        ):
+                            raise ValueError(
+                                "Image suggestion evidence changed; refresh the review."
+                            )
+                        changed += bool(writer.review_image_content_suggestion(
+                            row["texture_id"], row["category_id"],
+                            status="confirmed" if decision == "confirm" else "rejected",
+                        ))
+                        report(index)
+                cursor = connection.execute(
+                    """SELECT table_name,key_json,before_json,after_json
+                       FROM temp.gui_catalog_undo_rows
+                       WHERE token=? AND before_json IS NOT after_json
+                       ORDER BY sequence""",
+                    (token,),
+                )
+                while batch := cursor.fetchmany(100):
+                    if cancellation.is_set():
+                        raise InterruptedError(
+                            "Review canceled; no decisions were saved."
+                        )
+                    messages.put(("capture", token, [tuple(row) for row in batch]))
+                messages.put(("prepared", token, changed))
+                while not ready.wait(0.05):
+                    if cancellation.is_set():
+                        raise InterruptedError(
+                            "Review canceled; no decisions were saved."
+                        )
+                if cancellation.is_set():
+                    raise InterruptedError("Review canceled; no decisions were saved.")
+            committed = True
+        except Exception as caught:
+            error = (
+                InterruptedError("Review canceled; no decisions were saved.")
+                if cancellation.is_set() else caught
+            )
+        finally:
+            if writer is not None:
+                try:
+                    writer.connection.set_progress_handler(None, 0)
+                    writer.close()
+                except Exception as caught:
+                    if error is None and not committed:
+                        error = caught
+        messages.put(("done", token, changed, error))
+
+    def _start_review_classification_worker(
+        self, database: SQLiteCatalog, source: str, decision: str,
+        rows: list[dict[str, Any]], semantic_scope: dict[str, Any],
+        scope_is_current: Callable[[], bool] | None = None,
+        on_complete: Callable[[int, Exception | None], None] | None = None,
+    ) -> None:
+        if getattr(self, "_bulk_edit_active", False):
+            messagebox.showinfo(
+                "Review busy", "Wait for the current bulk operation to finish.",
+                parent=self.root,
+            )
+            return
+        try:
+            database._ensure_catalog_undo_capture()
+        except (ValueError, sqlite3.Error) as error:
+            messagebox.showerror("Review decision not applied", str(error), parent=self.root)
+            return
+        cancellation = threading.Event()
+        ready = threading.Event()
+        messages: queue.Queue = queue.Queue(maxsize=3)
+        progress: queue.Queue = queue.Queue(maxsize=1)
+        self._bulk_edit_active = True
+        label = "folder" if source == "semantic" else "image"
+        self._set_fingerprint_activity(
+            "review-classification",
+            f"Reviewing 0 of {len(rows):,} {label} suggestions…",
+            cancellation.set, cancel_label="Cancel review",
+        )
+        worker = threading.Thread(
+            target=TextureDatabaseApp._review_classification_worker_run,
+            args=(database.filename, source, decision, rows, semantic_scope,
+                  cancellation, ready, messages, progress),
+            name="review-classifications", daemon=True,
+        )
+        try:
+            worker.start()
+        except RuntimeError as error:
+            self._bulk_edit_active = False
+            self._set_fingerprint_activity("review-classification", "", None)
+            messagebox.showerror("Review decision not applied", str(error), parent=self.root)
+            return
+        import_error: Exception | None = None
+        latest = 0
+
+        def poll() -> None:
+            nonlocal import_error, latest
+            while True:
+                try:
+                    latest = progress.get_nowait()
+                except queue.Empty:
+                    break
+            self._set_fingerprint_activity(
+                "review-classification",
+                f"{'Canceling' if cancellation.is_set() else 'Reviewing'} "
+                f"{latest:,} of {len(rows):,} {label} suggestions…",
+                None if cancellation.is_set() else cancellation.set,
+                cancel_label="Cancel review",
+            )
+            try:
+                message = messages.get_nowait()
+            except queue.Empty:
+                self.root.after(35, poll)
+                return
+            kind, token = message[:2]
+            if kind == "capture":
+                if import_error is None and not cancellation.is_set():
+                    try:
+                        database.connection.executemany(
+                            """INSERT INTO temp.gui_catalog_undo_rows(
+                                   token,table_name,key_json,before_json,after_json
+                               ) VALUES(?,?,?,?,?)""",
+                            ((token, *row) for row in message[2]),
+                        )
+                        database.connection.commit()
+                    except (ValueError, sqlite3.Error) as error:
+                        database.connection.rollback()
+                        import_error = error
+                        cancellation.set()
+            elif kind == "prepared":
+                current_rules = tuple(getattr(self, "_semantic_folder_rules", ()))
+                if (
+                    self._active_sqlite_catalog() is not database
+                    or (scope_is_current is not None and not scope_is_current())
+                    or (scope_is_current is None and source == "semantic" and (
+                        current_rules != semantic_scope["rules"]
+                        or self._review_center_semantic_root.get().strip()
+                        != semantic_scope["root"]
+                        or self._review_center_search.get().strip()
+                        != semantic_scope["query"]
+                        or self._review_center_semantic_cursor_stack[-1]
+                        != semantic_scope["cursor"]
+                    ))
+                ):
+                    import_error = ValueError(
+                        "The catalog or review scope changed; refresh before applying."
+                    )
+                    cancellation.set()
+                ready.set()
+            else:
+                self._bulk_edit_active = False
+                self._set_fingerprint_activity("review-classification", "", None)
+                changed, error = message[2:]
+                error = import_error or error
+                if on_complete is not None:
+                    if error is None and changed:
+                        self._register_sqlite_catalog_capture(
+                            database,
+                            ("Confirm" if decision == "confirm" else "Reject")
+                            + (" folder category suggestions" if source == "semantic"
+                               else " image-content suggestions"),
+                            token,
+                        )
+                    elif token:
+                        database.discard_catalog_undo_capture(token)
+                    on_complete(changed, error)
+                    return
+                if error is not None or not changed:
+                    if token:
+                        database.discard_catalog_undo_capture(token)
+                    if error is not None and not isinstance(error, InterruptedError):
+                        messagebox.showerror(
+                            "Review decision not applied", str(error), parent=self.root,
+                        )
+                    else:
+                        self._review_center_queue_status.set(
+                            "Review canceled; no decisions were saved."
+                            if error else "No new decision was recorded."
+                        )
+                    self._review_center_load_page()
+                    return
+                self._register_sqlite_catalog_capture(
+                    database,
+                    ("Confirm" if decision == "confirm" else "Reject")
+                    + (" folder category suggestions" if source == "semantic"
+                       else " image-content suggestions"),
+                    token,
+                )
+                self.refresh()
+                self._review_center_semantic_cursor_stack = [None]
+                self._review_center_semantic_next_cursor = None
+                self._review_center_load_page()
+                outcome = "Confirmed" if decision == "confirm" else "Rejected"
+                self._review_center_queue_status.set(
+                    f"{outcome} {len(rows):,} selected "
+                    f"{source.replace('_', ' ')} suggestion(s). "
+                    "Use Undo or Redo to reverse or restore this decision."
+                )
+                return
+            self.root.after(35, poll)
+
+        self.root.after(35, poll)
+
     def _review_center_apply_semantic_decision(self, decision: str) -> None:
         if decision not in ("confirm", "reject"):
             return
@@ -9378,6 +9723,24 @@ class TextureDatabaseApp:
         ):
             return
         if self._active_sqlite_catalog() is not database:
+            return
+        semantic_scope: dict[str, Any] = {}
+        if source == "semantic":
+            try:
+                page_size = int(self._review_center_page_size.get())
+            except (AttributeError, TypeError, ValueError):
+                page_size = 100
+            semantic_scope = {
+                "root": self._review_center_semantic_root.get().strip(),
+                "cursor": self._review_center_semantic_cursor_stack[-1],
+                "limit": page_size,
+                "rules": tuple(getattr(self, "_semantic_folder_rules", ())),
+                "query": self._review_center_search.get().strip(),
+            }
+        if database.filename != ":memory:":
+            self._start_review_classification_worker(
+                database, source, decision, suggestions, semantic_scope,
+            )
             return
         token = database.create_catalog_undo_capture()
         try:
