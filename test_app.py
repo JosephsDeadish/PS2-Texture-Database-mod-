@@ -4993,7 +4993,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         database.add_entity_relationship(kitchen, farm, "part of")
         category = database.add_category("Buildings")
         database.assign_entity_category(farm, category)
-        database.assign_entity_category(kitchen, category)
+        database.set_texture_category("browse-hierarchy-texture", category)
         database.associate_texture(
             "browse-hierarchy-texture", kitchen, role="Wall",
             usage_context="Interior", confirmation_status="confirmed",
@@ -5019,6 +5019,16 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.window._encyclopedia_hierarchy_select()
         tree.focus(category_iid)
         self.window._encyclopedia_hierarchy_open(SimpleNamespace(widget=tree))
+        category_textures_iid = next(
+            iid for iid in tree.get_children(category_iid)
+            if tree.item(iid, "text").startswith("Browse category textures")
+        )
+        tree.selection_set(category_textures_iid)
+        with patch.object(self.window, "open_virtual_collection") as open_collection:
+            self.window._encyclopedia_hierarchy_select()
+        open_collection.assert_called_once_with(
+            "category", category, f"Buildings · {release_id}",
+        )
         entity_iid = next(
             iid for iid in tree.get_children(category_iid)
             if tree.item(iid, "text") == "Farm House"
@@ -5052,6 +5062,10 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
                 if isinstance(widget, app.ttk.Button)
             ),
         )
+        tree.selection_set(category_textures_iid)
+        self.window._encyclopedia_hierarchy_select()
+        self._pump_until(lambda: self.window.table.exists("browse-hierarchy-texture"))
+        self.assertEqual(self.window._virtual_collection_filter, ("category", category))
 
     def test_encyclopedia_location_navigation_contexts_and_off_page_edit(self):
         database = self.window.sqlite_catalog

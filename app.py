@@ -12153,8 +12153,8 @@ class TextureDatabaseApp:
         for parent in reversed(ancestry):
             ttk.Button(
                 self._encyclopedia_breadcrumbs, text=parent["name"],
-                command=lambda parent_entity_id=parent["id"]: self._encyclopedia_open_entity(
-                    parent_entity_id, search_if_missing=False,
+                command=lambda parent_entity_id=parent["id"]: self._encyclopedia_open_breadcrumb(
+                    parent_entity_id,
                 ),
             ).pack(side="left", padx=(0, 3))
         ttk.Label(
@@ -12176,6 +12176,16 @@ class TextureDatabaseApp:
                     self._encyclopedia_breadcrumbs, text=entity["name"],
                     command=lambda position=index: self._encyclopedia_visit_history(position),
                 ).pack(side="left", padx=(0, 3))
+
+    def _encyclopedia_open_breadcrumb(self, entity_id: str) -> None:
+        try:
+            history_index = self._encyclopedia_navigation.index(entity_id)
+        except ValueError:
+            self._encyclopedia_open_entity(
+                entity_id, remember=False, search_if_missing=False,
+            )
+        else:
+            self._encyclopedia_visit_history(history_index)
 
     def _encyclopedia_load_parents(self, *, reset: bool = False) -> None:
         database = self._active_sqlite_catalog()
@@ -12515,8 +12525,13 @@ class TextureDatabaseApp:
             if children:
                 tree.delete(*children)
         try:
+            selected_release_id = self._encyclopedia_release_filter_ids.get(
+                self._encyclopedia_release_filter.get()
+            )
             rows, total = database.game_library_page(
-                game_identity=game["identity"], limit=50, offset=offset,
+                game_identity=game["identity"],
+                release_id=selected_release_id,
+                limit=50, offset=offset,
             )
         except (sqlite3.Error, ValueError) as error:
             self.status.set(f"Could not load game releases: {error}")
@@ -12560,10 +12575,7 @@ class TextureDatabaseApp:
             if children:
                 tree.delete(*children)
         try:
-            rows, total = database.encyclopedia_categories_page(
-                release["release_id"], limit=50, offset=offset,
-            )
-            uncategorized, uncategorized_total = (
+            _uncategorized, uncategorized_total = (
                 database.encyclopedia_entity_roots_page(
                     release["release_id"], limit=1, offset=0,
                 )
@@ -12573,26 +12585,9 @@ class TextureDatabaseApp:
             return
         if offset == 0:
             self._encyclopedia_hierarchy_loaded.add(release_iid)
-        for category in rows:
-            self._encyclopedia_hierarchy_add_node(
-                release_iid, kind="category", text=category["name"],
-                values=(
-                    "Category", f"{category['texture_count']:,}",
-                    f"{category['entity_count']:,} entities",
-                ),
-                has_children=bool(category["child_count"] or category["entity_count"]),
-                category_id=category["id"], release_id=release["release_id"],
-                identity=release["identity"],
-            )
-        next_offset = offset + len(rows)
-        if next_offset < total:
-            self._encyclopedia_hierarchy_add_more(
-                release_iid, "categories", {
-                    "release_id": release["release_id"],
-                    "identity": release["identity"],
-                    "parent_category_id": None,
-                }, next_offset, total, label="categories",
-            )
+        self._encyclopedia_hierarchy_load_category_page(
+            release_iid, release["release_id"], None, release["identity"], offset,
+        )
         if offset == 0 and uncategorized_total:
             self._encyclopedia_hierarchy_add_node(
                 release_iid, kind="uncategorized",
@@ -12600,6 +12595,47 @@ class TextureDatabaseApp:
                 values=("Entities", "", f"{uncategorized_total:,}"),
                 has_children=True, release_id=release["release_id"],
                 identity=release["identity"],
+            )
+
+    def _encyclopedia_hierarchy_load_category_page(
+        self, parent_iid: str, release_id: str,
+        parent_category_id: str | None,
+        identity: tuple[str, str], offset: int,
+    ) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            return
+        try:
+            rows, total = database.encyclopedia_categories_page(
+                release_id, parent_category_id=parent_category_id,
+                limit=50, offset=offset,
+            )
+        except (sqlite3.Error, ValueError) as error:
+            self.status.set(f"Could not load category page: {error}")
+            return
+        for category in rows:
+            self._encyclopedia_hierarchy_add_node(
+                parent_iid, kind="category", text=category["name"],
+                values=(
+                    "Category", f"{category['texture_count']:,}",
+                    f"{category['entity_count']:,} entities",
+                ),
+                has_children=bool(
+                    category["child_count"] or category["entity_count"]
+                    or category["texture_count"]
+                ),
+                category_id=category["id"], release_id=release_id,
+                identity=identity, texture_count=category["texture_count"],
+            )
+        next_offset = offset + len(rows)
+        if next_offset < total:
+            self._encyclopedia_hierarchy_add_more(
+                parent_iid, "categories_under", {
+                    "release_id": release_id,
+                    "identity": identity,
+                    "parent_category_id": parent_category_id,
+                    "parent_iid": parent_iid,
+                }, next_offset, total, label="categories",
             )
 
     def _encyclopedia_hierarchy_load_category_contents(
@@ -12617,10 +12653,6 @@ class TextureDatabaseApp:
             if children:
                 tree.delete(*children)
         try:
-            category_rows, category_total = database.encyclopedia_categories_page(
-                category["release_id"], parent_category_id=category["category_id"],
-                limit=50, offset=0,
-            )
             entities, entity_total = database.encyclopedia_entity_roots_page(
                 category["release_id"], category_id=category["category_id"],
                 limit=50, offset=offset,
@@ -12630,17 +12662,16 @@ class TextureDatabaseApp:
             return
         if offset == 0:
             self._encyclopedia_hierarchy_loaded.add(category_iid)
-            for child_category in category_rows:
+            self._encyclopedia_hierarchy_load_category_page(
+                category_iid, category["release_id"],
+                category["category_id"], category["identity"], 0,
+            )
+            if category.get("texture_count"):
                 self._encyclopedia_hierarchy_add_node(
-                    category_iid, kind="category", text=child_category["name"],
-                    values=(
-                        "Category", f"{child_category['texture_count']:,}",
-                        f"{child_category['entity_count']:,} entities",
-                    ),
-                    has_children=bool(
-                        child_category["child_count"] or child_category["entity_count"]
-                    ),
-                    category_id=child_category["id"],
+                    category_iid, kind="category_textures",
+                    text=f"Browse category textures · {category['texture_count']:,} direct",
+                    values=("Textures", f"{category['texture_count']:,}", ""),
+                    category_id=category["category_id"],
                     release_id=category["release_id"],
                     identity=category["identity"],
                 )
@@ -12654,6 +12685,7 @@ class TextureDatabaseApp:
                 has_children=bool(entity["child_count"]),
             )
             self._encyclopedia_hierarchy_iids[item_iid] = entity["id"]
+            self._encyclopedia_hierarchy_nodes[item_iid]["browse_scope"] = True
         next_offset = offset + len(entities)
         if next_offset < entity_total:
             self._encyclopedia_hierarchy_add_more(
@@ -12712,6 +12744,7 @@ class TextureDatabaseApp:
         database = self._active_sqlite_catalog()
         entity_id = self._encyclopedia_hierarchy_iids.get(parent_iid)
         tree = self._encyclopedia_hierarchy_tree
+        parent_node = self._encyclopedia_hierarchy_nodes.get(parent_iid, {})
         if database is None or entity_id is None or not tree.exists(parent_iid):
             return
         if offset == 0:
@@ -12727,8 +12760,11 @@ class TextureDatabaseApp:
                 release_id=self._encyclopedia_release_filter_ids.get(
                     self._encyclopedia_release_filter.get()
                 ),
-                category_id=self._encyclopedia_category_filter_ids.get(
-                    self._encyclopedia_category_filter.get()
+                category_id=(
+                    None if parent_node.get("browse_scope") else
+                    self._encyclopedia_category_filter_ids.get(
+                        self._encyclopedia_category_filter.get()
+                    )
                 ),
             )
         except (sqlite3.Error, ValueError) as error:
@@ -12750,6 +12786,7 @@ class TextureDatabaseApp:
             self._encyclopedia_hierarchy_iids[child_iid] = child["id"]
             self._encyclopedia_hierarchy_nodes[child_iid] = {
                 "kind": "entity",
+                "browse_scope": bool(parent_node.get("browse_scope")),
             }
             if child["child_count"]:
                 self._encyclopedia_hierarchy_add_placeholder(child_iid)
@@ -12777,6 +12814,7 @@ class TextureDatabaseApp:
         node = self._encyclopedia_hierarchy_nodes.get(item_iid, {})
         if node.get("kind") == "more":
             tree = self._encyclopedia_hierarchy_tree
+            parent_iid = tree.parent(item_iid)
             tree.selection_remove(item_iid)
             tree.delete(item_iid)
             self._encyclopedia_hierarchy_nodes.pop(item_iid, None)
@@ -12794,19 +12832,24 @@ class TextureDatabaseApp:
                 )
             elif loader == "releases":
                 self._encyclopedia_hierarchy_load_releases(
-                    self._encyclopedia_hierarchy_parent(item_iid), offset,
+                    parent_iid, offset,
                 )
             elif loader == "categories":
                 self._encyclopedia_hierarchy_load_categories(
-                    self._encyclopedia_hierarchy_parent(item_iid), offset,
+                    parent_iid, offset,
+                )
+            elif loader == "categories_under":
+                self._encyclopedia_hierarchy_load_category_page(
+                    details["parent_iid"], details["release_id"],
+                    details["parent_category_id"], details["identity"], offset,
                 )
             elif loader == "category_entities":
                 self._encyclopedia_hierarchy_load_category_contents(
-                    self._encyclopedia_hierarchy_parent(item_iid), offset,
+                    parent_iid, offset,
                 )
             elif loader == "uncategorized_entities":
                 self._encyclopedia_hierarchy_load_entity_roots(
-                    self._encyclopedia_hierarchy_parent(item_iid), offset,
+                    parent_iid, offset,
                 )
             return
         if node.get("kind") == "game":
@@ -12826,14 +12869,20 @@ class TextureDatabaseApp:
             )
             if label:
                 self._encyclopedia_category_filter.set(label)
+        elif node.get("kind") == "category_textures":
+            self._collection_game_id = node["release_id"]
+            category_label = self._encyclopedia_hierarchy_tree.item(
+                self._encyclopedia_hierarchy_tree.parent(item_iid), "text",
+            )
+            self.open_virtual_collection(
+                "category", node["category_id"],
+                f"{category_label} · {node['release_id']}",
+            )
         entity_id = self._encyclopedia_hierarchy_iids.get(item_iid)
         if node.get("kind") == "entity" and entity_id is not None:
             self._encyclopedia_open_entity(
                 entity_id, search_if_missing=False,
             )
-
-    def _encyclopedia_hierarchy_parent(self, item_iid: str) -> str:
-        return self._encyclopedia_hierarchy_tree.parent(item_iid)
 
     def _encyclopedia_select_browse_game(
         self, identity: tuple[str, str],
@@ -17100,6 +17149,19 @@ class TextureDatabaseApp:
         elif selected_id:
             self.clear_details()
             self._encyclopedia_inspector_active = False
+        preview_row = next(
+            (row for row in rows if row["id"] == selected_id),
+            rows[0] if rows else None,
+        )
+        if preview_row is None:
+            self._set_preview_canvas_text(
+                self._encyclopedia_preview, "No linked texture preview is available.",
+            )
+        else:
+            self._queue_local_preview(
+                "entity-detail", preview_row["id"],
+                Path(preview_row.get("path") or ""), 240,
+            )
         if self._gallery_entity_view:
             selected = set(self._encyclopedia_collection.selection())
             self._render_gallery(

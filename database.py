@@ -8507,8 +8507,7 @@ class SQLiteCatalog:
                            )"""
         parent_clause = "c.parent_id IS ?" if parent_category_id is None else "c.parent_id=?"
         parameters: list[Any] = [release_id, release_id]
-        if parent_category_id is not None:
-            parameters.append(parent_category_id)
+        parameters.append(parent_category_id)
         total = int(self.connection.execute(
             f"""{category_tree}
                 SELECT COUNT(*) FROM categories c
@@ -8535,7 +8534,8 @@ class SQLiteCatalog:
                 WHERE {parent_clause}
                 ORDER BY c.name COLLATE NOCASE,c.id
                 LIMIT ? OFFSET ?""",
-            (*parameters[:2], release_id, release_id, *parameters[2:], limit, offset),
+            (release_id, release_id, release_id, release_id,
+             parent_category_id, limit, offset),
         )
         return [dict(row) for row in rows], total
 
@@ -8604,20 +8604,25 @@ class SQLiteCatalog:
                 SELECT root.*,
                        (SELECT COUNT(DISTINCT a.texture_id)
                         FROM texture_entity_associations a
-                        WHERE a.entity_id=root.id) AS texture_count,
+                        JOIN textures t ON t.id=a.texture_id
+                        WHERE a.entity_id=root.id AND t.game_id=?) AS texture_count,
                        (SELECT COUNT(DISTINCT a.texture_id)
                         FROM texture_entity_associations a
-                        WHERE a.entity_id=root.id
+                        JOIN textures t ON t.id=a.texture_id
+                        WHERE a.entity_id=root.id AND t.game_id=?
                           AND a.confirmation_status='confirmed') AS documented_count,
                        (SELECT COUNT(DISTINCT r.source_entity_id)
                         FROM entity_relationships r
                         JOIN entity_relation_types rt
                           ON rt.name=r.relation_type AND rt.hierarchical=1
+                        JOIN entity_games child_game
+                          ON child_game.entity_id=r.source_entity_id
+                         AND child_game.game_id=?
                         WHERE r.target_entity_id=root.id) AS child_count
                 FROM roots root
                 ORDER BY root.name COLLATE NOCASE,root.id
                 LIMIT ? OFFSET ?""",
-            (*parameters, limit, offset),
+            (*parameters, release_id, release_id, release_id, limit, offset),
         )
         return [dict(row) for row in rows], total
 
@@ -8725,20 +8730,65 @@ class SQLiteCatalog:
         total = int(self.connection.execute(
             f"SELECT COUNT(*) FROM ({children})", parameters,
         ).fetchone()[0])
+        texture_scope = ""
+        texture_parameters: list[Any] = []
+        if release_id:
+            texture_scope = " AND t.game_id=?"
+            texture_parameters.append(release_id)
+        elif game_identity:
+            game_clause, game_parameters = self._game_identity_where(game_identity)
+            texture_scope = (
+                f" AND EXISTS(SELECT 1 FROM games g WHERE g.id=t.game_id AND {game_clause})"
+            )
+            texture_parameters.extend(game_parameters)
+        child_scope: list[str] = []
+        child_parameters: list[Any] = []
+        if release_id:
+            child_scope.append(
+                "EXISTS(SELECT 1 FROM entity_games eg WHERE eg.entity_id=r.source_entity_id "
+                "AND eg.game_id=?)"
+            )
+            child_parameters.append(release_id)
+        elif game_identity:
+            game_clause, game_parameters = self._game_identity_where(game_identity)
+            child_scope.append(
+                "EXISTS(SELECT 1 FROM entity_games eg JOIN games g ON g.id=eg.game_id "
+                f"WHERE eg.entity_id=r.source_entity_id AND {game_clause})"
+            )
+            child_parameters.extend(game_parameters)
+        if category_id:
+            child_scope.append(
+                """EXISTS(SELECT 1 FROM entity_categories ec
+                   WHERE ec.entity_id=r.source_entity_id AND ec.category_id IN (
+                     WITH RECURSIVE descendants(id) AS (
+                       SELECT ? UNION SELECT c.id FROM categories c
+                       JOIN descendants d ON c.parent_id=d.id
+                     ) SELECT id FROM descendants
+                   ))"""
+            )
+            child_parameters.append(category_id)
+        scoped_child_filter = (
+            " AND " + " AND ".join(child_scope) if child_scope else ""
+        )
         rows = self.connection.execute(
             f"""SELECT child.*,
                        (SELECT COUNT(DISTINCT a.texture_id)
-                        FROM texture_entity_associations a
-                        WHERE a.entity_id=child.id) AS texture_count,
+                        FROM texture_entity_associations a JOIN textures t
+                          ON t.id=a.texture_id
+                        WHERE a.entity_id=child.id{texture_scope}) AS texture_count,
                        (SELECT COUNT(DISTINCT r.source_entity_id)
                         FROM entity_relationships r
                         JOIN entity_relation_types rt ON rt.name=r.relation_type
-                        WHERE r.target_entity_id=child.id AND rt.hierarchical=1)
+                        WHERE r.target_entity_id=child.id AND rt.hierarchical=1
+                          {scoped_child_filter})
                            AS child_count
                 FROM ({children}) child
                 ORDER BY child.name COLLATE NOCASE,child.id
                 LIMIT ? OFFSET ?""",
-            [*parameters, limit, offset],
+            [
+                    *texture_parameters, *child_parameters, *parameters,
+                limit, offset,
+            ],
         )
         return [dict(row) for row in rows], total
 

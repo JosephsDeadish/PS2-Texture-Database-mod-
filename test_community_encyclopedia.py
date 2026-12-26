@@ -616,14 +616,21 @@ class EncyclopediaHierarchyQueryTests(unittest.TestCase):
         self.catalog.add_entity_relationship(child, parent, "part of")
         environment = self.catalog.add_category("Environment")
         interior = self.catalog.add_category("Interiors", parent_id=environment)
+        later_category = self.catalog.add_category("Z Extras")
         self.catalog.assign_entity_category(parent, environment)
         self.catalog.assign_entity_category(child, interior)
+        self.catalog.set_texture_category("tree-release-a", later_category)
 
         categories, category_total = self.catalog.encyclopedia_categories_page(
             releases["NTSC-U"], limit=1,
         )
-        self.assertEqual(category_total, 1)
+        self.assertEqual(category_total, 2)
         self.assertEqual(categories[0]["id"], environment)
+        later_page, later_total = self.catalog.encyclopedia_categories_page(
+            releases["NTSC-U"], limit=1, offset=1,
+        )
+        self.assertEqual(later_total, 2)
+        self.assertEqual(later_page[0]["id"], later_category)
         nested, nested_total = self.catalog.encyclopedia_categories_page(
             releases["NTSC-U"], parent_category_id=environment,
         )

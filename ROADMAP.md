@@ -91,6 +91,20 @@ populated-catalog GUI regression run passed with Tk 8.6 and the repository's
 Pillow 13.0.0. This adds contextual parent navigation, not a complete
 game/release/category root hierarchy or real-catalog acceptance.
 
+The encyclopedia hierarchy now starts from paginated game identities and
+releases when no entity search is active, then expands release-scoped category
+branches and top-level entities before following only explicit hierarchical
+entity relationships. Category, entity, game, and release pages remain bounded
+in SQLite; category-linked textures can open the existing paginated virtual
+collection, while selecting an entity opens its linked texture gallery. The
+entity view now shows a lazy local representative texture preview, confirmation
+status and release-scoped counts, plus game/category/ancestor breadcrumbs.
+Existing nested-entity contexts, interior/exterior usage filters, local-version
+review and LOD comparison remain connected from that entity workflow. Synthetic
+database and Tk regressions cover the new browse path. Representative card
+thumbnails, broader responsive workspace improvements, native Windows/DPI
+review and real-catalog acceptance remain open.
+
 ## Real-world Windows retest follow-up
 
 - Latest user-reported Sly 3 (`SCUS-97464`) testing imported 2,449 textures,
