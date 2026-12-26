@@ -9910,8 +9910,17 @@ class TextureDatabaseApp:
             wraplength=590,
         ).pack(anchor="w", pady=(0, 10))
         installations = list(self._pcsx2_installations)
+
         def installation_label(item: Any) -> str:
-            return f"{item.name} — {item.covers_directory}"
+            label = f"{item.name} — {item.covers_directory}"
+            duplicates = sum(
+                candidate.name == item.name
+                and candidate.covers_directory == item.covers_directory
+                for candidate in installations
+            )
+            if duplicates > 1:
+                label += f" · {item.config_path.parent}"
+            return label
 
         installation_names = [installation_label(item) for item in installations]
         selected_installation = tk.StringVar()
@@ -10059,13 +10068,17 @@ class TextureDatabaseApp:
         ).pack(side="left", padx=(6, 0))
 
         def refresh_detected() -> None:
-            selected_config = next(
+            previous = next(
                 (
-                    item.config_path for item, option in zip(
-                        installations, installation_names,
-                    ) if option == selected_installation.get()
+                    item for item, option in zip(installations, installation_names)
+                    if option == selected_installation.get()
                 ),
                 None,
+            )
+            selected_config = previous.config_path if previous is not None else None
+            manual_paths = previous is not None and (
+                directory.get() != str(previous.covers_directory)
+                or texture_directory.get() != str(previous.textures_directory or "")
             )
             installations[:] = discover_installations()
             self._pcsx2_installations = installations.copy()
@@ -10083,7 +10096,13 @@ class TextureDatabaseApp:
             )
             if selected is not None:
                 selected_installation.set(installation_label(selected))
-                select_detected()
+                if manual_paths:
+                    discovery_status.set(
+                        f"Read-only configuration: {selected.config_path}. "
+                        "Your manual directory overrides remain in place."
+                    )
+                else:
+                    select_detected()
             else:
                 selected_installation.set("")
                 discovery_status.set(
@@ -18053,6 +18072,11 @@ class TextureDatabaseApp:
             if self._detail_id not in {entry["id"] for entry in page_rows}:
                 if not self._confirm_detail_draft():
                     self._restore_view_state()
+                    performance_page_size = getattr(
+                        self, "_performance_page_size_var", None,
+                    )
+                    if performance_page_size is not None:
+                        performance_page_size.set(str(self.page_size))
                     return
         for row in self.table.get_children():
             self.table.delete(row)

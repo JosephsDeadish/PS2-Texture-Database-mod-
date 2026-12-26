@@ -205,6 +205,12 @@ class ResponsiveWindowGuiTests(unittest.TestCase):
             self.window.change_page_size()
         self.assertEqual(self.window.page_size, 250)
         self.assertEqual(self.window._performance_page_size_var.get(), "250")
+        self.window.page_size_picker.set("500")
+        with patch.object(self.window, "_confirm_detail_draft", return_value=False), \
+                patch.object(self.window, "_restore_view_state"):
+            self.window.change_page_size()
+        self.assertEqual(self.window.page_size, 250)
+        self.assertEqual(self.window._performance_page_size_var.get(), "250")
 
     def test_theme_updates_secondary_windows_and_classic_tk_widgets(self):
         self.window.dark_mode.set(False)

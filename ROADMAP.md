@@ -33,6 +33,14 @@ encyclopedia, performance and real-catalog requirements remain open.
   comparisons and inspector details cohesive and responsive.
 - [ ] Improve Review Center layout, contextual actions, keyboard access,
   onboarding, settings and empty/error guidance.
+- [x] Group Settings actions into appearance/layout, PCSX2, scanning,
+  recognition, fingerprinting, gallery, performance, storage, backups and
+  community-sharing categories; persist PCSX2 paths and page size.
+- [x] Explain reverse-search scopes with no indexed candidates and offer
+  cancellable scoped fingerprint generation followed by an automatic search
+  refresh.
+- [ ] Complete setup diagnostics, guided first scans, and native validation of
+  multiple PCSX2 installations and manual overrides.
 - [ ] Keep scanning, recognition, fingerprinting and other background
   operations visible and cancellable across workspaces.
 - [ ] Investigate Tk thread lifecycle warnings and the full-suite monitoring
@@ -255,6 +263,22 @@ review and real-catalog acceptance remain open.
   explicit manual overrides. Folder browsing can start at an existing
   configured texture directory. Discovery is read-only; synthetic tests do
   not establish behavior on the user's Windows installation.
+- Settings now separate appearance/layout, PCSX2 configuration, scanning,
+  recognition, fingerprinting, gallery behavior, performance, storage,
+  backups, and community sharing. Page size and bounded, NUL-free PCSX2
+  cover/texture paths are restored from workspace preferences; the Settings
+  page-size radio choice stays synchronized with the toolbar. PCSX2
+  re-detection preserves a selected configuration by config path, matches
+  initial selections on both effective directories, distinguishes installations
+  sharing cover paths, and leaves manual overrides untouched during re-detection.
+- Reverse image search now explains when its selected scope has no indexed
+  fingerprints and opens the existing cancellable generation workflow. It
+  reruns the local search after generation, and the integration regression
+  verifies that a previously empty search finds the newly indexed candidate.
+  `xvfb-run -a python -m unittest -v test_workspace_preferences
+  test_reverse_image_search_gui` passed all 14 focused tests. This does not
+  complete the broader inspector, setup wizard, or secondary-workspace
+  overhaul.
 - Responsive-layout follow-up addressed wrapped gallery metadata, inspector
   action labels, game-library/overview controls, encyclopedia filters, and the
   nested linked-collection toolbar. The latter stacks its toggle and narrows
