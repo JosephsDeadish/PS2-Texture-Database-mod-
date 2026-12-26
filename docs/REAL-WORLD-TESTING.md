@@ -88,12 +88,12 @@ and manifest v1 behavior are unchanged.
 test_scan_recognition test_game_identity` — **78 tests passed** with temporary
 Tk/Pillow support. This focused run includes the staged-batch worker regression
 and a rendered browser regression covering live refresh, search, organization
-filters, and non-modal operation. The combined sequence emitted ignored
-Tkinter `Variable`/`PhotoImage` finalizer warnings during an earlier attempt;
-the final repeated 78-test run completed without them. The new browser test
-also passed independently. These focused runs do not establish that the known
-Tk lifecycle issue is resolved. No full suite, native Windows/DPI, large
-real-catalog, or user-data scan was run.
+filters, and non-modal operation. Repeated runs all passed; some combined
+sequences emitted ignored Tkinter `Variable`/`PhotoImage` finalizer warnings,
+while another completed without them. The new browser test also passed
+independently. The warning cause remains undetermined, and these focused runs
+do not establish that the known Tk lifecycle issue is resolved. No full suite,
+native Windows/DPI, large real-catalog, or user-data scan was run.
 
 Known limits: semantic folder rules scoped only to a local release ID cannot
 be matched before catalog integration; live per-row catalog matches appear
