@@ -2,15 +2,301 @@ import gc
 import hashlib
 import io
 import json
+import queue
 import tempfile
 import threading
 import time
 import unittest
+from collections import deque
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import app
 from pcsx2_monitor import MonitorEvent, MonitoredDirectory
+
+
+class MonitoringOutcomeTests(unittest.TestCase):
+    def make_window(self, events):
+        window = app.TextureDatabaseApp.__new__(app.TextureDatabaseApp)
+        window._monitor_activity = deque(
+            ((event, "Pending recognition") for event in events), maxlen=500
+        )
+        window._monitor_import_batch = list(events)
+        window._monitor_event_evidence = {}
+        window._monitor_review_records = {}
+        window._monitor_pending_reviews = deque()
+        window._monitor_pending_review = None
+        window._monitor_counts = dict.fromkeys(
+            ("recognized", "undocumented", "ambiguous", "conflicting"), 0
+        )
+        window._monitor_workspace = None
+        window._active_sqlite_catalog = Mock(return_value=object())
+        window.refresh = Mock()
+        window.status = Mock()
+        return window
+
+    def test_mixed_decisions_keep_file_specific_outcomes_and_evidence(self):
+        events = [
+            MonitorEvent(kind="created", root=".", path=f"file-{i}.png")
+            for i in range(4)
+        ]
+        window = self.make_window(events)
+        candidate = {"texture_id": "target-2", "game_serial": "SLUS-22222"}
+        rows = [
+            {"record_number": 1, "action": "recognized", "reason": "exact",
+             "texture_id": "target-1", "evidence_json": "[]"},
+            {"record_number": 2, "action": "ambiguous", "reason": "two releases",
+             "texture_id": "", "evidence_json": json.dumps([candidate])},
+        ]
+        connection = Mock()
+        connection.execute.return_value = rows
+        connection.__enter__ = Mock(return_value=connection)
+        connection.__exit__ = Mock(return_value=False)
+        result = SimpleNamespace(
+            undo_token=None, total_scanned=4, recognized=1, linked=1, ambiguous=1,
+            imported=0, skipped=1, conflicts=0, versions_added=1,
+            decisions=[SimpleNamespace(record_number=3, action="skipped",
+                                       reason="invalid identifier", texture_id=None)],
+        )
+        with patch.object(app.sqlite3, "connect", return_value=connection), \
+             patch.object(Path, "is_file", return_value=True):
+            window._complete_scan_integration(result, 0, "review.sqlite", quiet=True)
+        outcomes = dict(window._monitor_activity)
+        self.assertIn("Recognized", outcomes[events[0]])
+        self.assertIn("Ambiguous", outcomes[events[1]])
+        self.assertIn("invalid identifier", outcomes[events[2]])
+        self.assertEqual(outcomes[events[3]], "Recognition outcome unavailable")
+        self.assertEqual(window._monitor_event_evidence[events[1]]["candidates"], [candidate])
+        self.assertIsNone(window._monitor_event_evidence[events[2]]["candidates"])
+        self.assertEqual(window._monitor_review_records, {events[1]: ("review.sqlite", 2)})
+
+    def test_real_scan_decisions_map_to_their_own_events(self):
+        events = [
+            MonitorEvent(kind="created", root=".", path=path)
+            for path in ("known.png", "new.png", "invalid.png")
+        ]
+        window = self.make_window(events)
+        with app.SQLiteCatalog(":memory:") as catalog, app.sqlite3.connect(":memory:") as review:
+            record = {
+                "id": "known", "game": "Game", "game_serial": "SLUS-12345",
+                "executable_crc": "AB12CD34", "region": "NTSC-U", "revision": "1.00",
+                "path": "", "file_name": "known.png", "pcsx2_identifier": "known",
+                "pcsx2_identifier_explicit": True, "related": [],
+            }
+            catalog.import_records([record])
+            review.execute(
+                "CREATE TABLE review_items(record_number INTEGER, action TEXT, reason TEXT, "
+                "texture_id TEXT, evidence_json TEXT)"
+            )
+
+            def save(decision, _record, evidence):
+                review.execute(
+                    "INSERT INTO review_items VALUES(?,?,?,?,?)",
+                    (decision.record_number, decision.action, decision.reason,
+                     decision.texture_id, json.dumps(evidence)),
+                )
+
+            result = catalog.integrate_scanned_records([
+                {**record, "id": "scan"},
+                {**record, "id": "new", "file_name": "new.png", "pcsx2_identifier": "new"},
+                {**record, "id": "invalid", "game_serial": ""},
+            ], review_callback=save)
+            window._active_sqlite_catalog.return_value = catalog
+            window._sqlite_undo_history = []
+            window._sqlite_redo_history = []
+            with patch.object(app.sqlite3, "connect", return_value=review), \
+                 patch.object(Path, "is_file", return_value=True):
+                window._complete_scan_integration(result, 0, "review.sqlite", quiet=True)
+            outcomes = dict(window._monitor_activity)
+            self.assertIn("Recognized", outcomes[events[0]])
+            self.assertIn("undocumented", outcomes[events[1]])
+            self.assertIn("Not cataloged", outcomes[events[2]])
+            self.assertEqual(window._monitor_review_records, {events[1]: ("review.sqlite", 2)})
+            self.assertEqual(window._monitor_event_evidence[events[0]]["candidates"][0]["texture_id"],
+                             "known")
+
+    def test_integration_cancellation_and_failure_update_each_event_once(self):
+        events = [
+            MonitorEvent(kind="created", root=".", path=f"file-{i}.png")
+            for i in range(2)
+        ]
+        for error, expected in (
+            (InterruptedError(), "Canceled; database changes rolled back"),
+            (ValueError("broken"), "Recognition failed: broken"),
+        ):
+            with self.subTest(error=error):
+                window = self.make_window(events)
+                window._scan_phase = "integrating"
+                window._scan_integration_progress = queue.Queue()
+                window._scan_integration_results = queue.Queue()
+                window._scan_integration_results.put((None, 0, error, None))
+                window._finish_scan_controls = Mock()
+                window._poll_scan_result()
+                self.assertEqual(list(window._monitor_activity),
+                                 [(event, expected) for event in events])
+                self.assertIsNone(window._monitor_import_batch)
+
+    def test_missing_active_catalog_does_not_leave_events_pending(self):
+        event = MonitorEvent(kind="created", root=".", path="file.png")
+        window = self.make_window([event])
+        window._active_sqlite_catalog.return_value = None
+        with patch.object(window, "_remove_scan_review_database") as remove:
+            window._complete_scan_integration(None, 0, "review.sqlite", quiet=True)
+        remove.assert_called_once_with("review.sqlite")
+        self.assertIn("outcome unavailable", window._monitor_activity[0][1])
+        self.assertIsNone(window._monitor_import_batch)
+
+    def test_unavailable_review_does_not_claim_review_was_queued(self):
+        event = MonitorEvent(kind="created", root=".", path="new.png")
+        window = self.make_window([event])
+        result = SimpleNamespace(
+            undo_token=None, total_scanned=1, recognized=0, linked=0, ambiguous=0,
+            imported=1, skipped=0, conflicts=0, versions_added=0,
+            decisions=[SimpleNamespace(record_number=1, action="imported",
+                                       reason="new", texture_id="new-target")],
+        )
+        with patch.object(Path, "is_file", return_value=False):
+            window._complete_scan_integration(result, 0, "missing.sqlite", quiet=True)
+        self.assertIn("review details unavailable", window._monitor_activity[0][1])
+        self.assertFalse(window._monitor_pending_reviews)
+        self.assertFalse(window._monitor_review_records)
+        self.assertIsNone(window._monitor_event_evidence[event]["candidates"])
+        self.assertEqual(window._monitor_event_evidence[event]["texture_id"], "new-target")
+
+    def test_closing_review_preserves_decisions_and_updates_only_its_events(self):
+        events = [
+            MonitorEvent(kind="created", root=".", path="same.png", game_serial=serial)
+            for serial in ("SLUS-11111", "SLUS-22222", "SLUS-33333")
+        ]
+        window = self.make_window([])
+        window._monitor_activity.extend([
+            (events[0], "Ambiguous recognition · review queued"),
+            (events[1], "Replacement · Conflicting release identity · review queued"),
+            (events[2], "New undocumented target · review queued"),
+        ])
+        window._monitor_review_records = {
+            events[0]: ("first.sqlite", 1),
+            events[1]: ("first.sqlite", 2),
+            events[2]: ("other.sqlite", 1),
+        }
+        evidence = {"action": "ambiguous", "reason": "two candidates", "candidates": []}
+        window._monitor_event_evidence[events[0]] = evidence
+        window._monitor_pending_reviews.extend(("first.sqlite", "other.sqlite"))
+        window._monitor_pending_review = "first.sqlite"
+
+        self.assertTrue(window._forget_monitor_review("first.sqlite"))
+
+        self.assertEqual(list(window._monitor_activity), [
+            (events[0], "Ambiguous recognition · review closed; decision may need attention"),
+            (events[1], "Replacement · Conflicting release identity · "
+             "review closed; decision may need attention"),
+            (events[2], "New undocumented target · review queued"),
+        ])
+        self.assertEqual(window._monitor_review_records, {events[2]: ("other.sqlite", 1)})
+        self.assertEqual(window._monitor_event_evidence[events[0]], evidence)
+        self.assertEqual(list(window._monitor_pending_reviews), ["other.sqlite"])
+        self.assertEqual(window._monitor_pending_review, "other.sqlite")
+
+    def test_capture_waits_for_other_scan_and_warns_only_its_own_event(self):
+        events = [
+            MonitorEvent(kind="created", root=".", path="same.png", game_serial=serial)
+            for serial in ("SLUS-11111", "SLUS-22222")
+        ]
+        window = self.make_window(events)
+        window._monitor_import_batch = None
+        window._monitor_poll_after = None
+        window._monitor_pending_events = deque(maxlen=256)
+        window._directory_monitor = SimpleNamespace(
+            events=queue.Queue(), running=False, retry=Mock()
+        )
+        window._monitor_capture_active = True
+        window._monitor_capture_batch = events
+        window._monitor_capture_cancel = threading.Event()
+        window._monitor_capture_activity_key = None
+        window._monitor_capture_results = queue.Queue()
+        spool = io.StringIO("{}\n")
+        window._monitor_capture_results.put((spool, [events[1]], [(events[0], "unreadable")]))
+        window._monitor_fingerprint_progress = queue.Queue()
+        window._monitor_fingerprint_result = queue.Queue()
+        window._monitor_fingerprint_active = False
+        window._scan_active = True
+        window._schedule_monitor_poll = Mock()
+        window._set_scan_activity = Mock()
+        window._start_scan_integration = Mock()
+        window.root = object()
+
+        with patch.object(app, "_schedule_owned_callback"):
+            window._poll_monitor_workspace()
+            self.assertFalse(spool.closed)
+            window._start_scan_integration.assert_not_called()
+            self.assertEqual(len(window._monitor_activity), 2)
+            window._scan_active = False
+            window._poll_monitor_workspace()
+
+        self.assertEqual(window._monitor_import_batch, [events[1]])
+        self.assertEqual(list(window._monitor_activity), [
+            (events[0], "Read warning: unreadable"),
+            (events[1], "Pending recognition"),
+        ])
+        window._start_scan_integration.assert_called_once_with(spool, 1, quiet=True)
+        spool.close()
+
+    def test_canceled_capture_closes_spool_even_after_shutdown_timeout(self):
+        for shutdown in (False, True):
+            with self.subTest(shutdown=shutdown):
+                event = MonitorEvent(kind="created", root=".", path="file.png")
+                window = self.make_window([])
+                window._monitor_import_batch = None
+                window._monitor_counts.update(created=0, changed=0, missing=0, replacement=0)
+                window._monitor_poll_after = None
+                window._monitor_pending_events = deque(maxlen=256)
+                window._directory_monitor = SimpleNamespace(
+                    events=queue.Queue(), running=False, retry=Mock()
+                )
+                window._directory_monitor.events.put(event)
+                window._monitor_capture_active = False
+                window._monitor_capture_cancel = threading.Event()
+                window._monitor_capture_lock = threading.Lock()
+                window._application_shutdown_event = threading.Event()
+                window._monitor_capture_results = queue.Queue(maxsize=1)
+                window._monitor_fingerprint_progress = queue.Queue()
+                window._monitor_fingerprint_result = queue.Queue()
+                window._monitor_fingerprint_active = False
+                window._scan_active = False
+                window._schedule_monitor_poll = Mock()
+                window._set_fingerprint_activity = Mock()
+                window.root = object()
+                started, release = threading.Event(), threading.Event()
+                spool = io.StringIO()
+
+                def scan(*_args, **_kwargs):
+                    started.set()
+                    if not release.wait(5):
+                        raise RuntimeError("capture test timed out")
+                    return {"game": "Game", "game_serial": ""}
+
+                with patch.object(app.tempfile, "TemporaryFile", return_value=spool), \
+                     patch.object(app.TextureCatalog, "scan_path_entry", side_effect=scan):
+                    window._poll_monitor_workspace()
+                    self.assertTrue(started.wait(5))
+                    window._monitor_capture_cancel.set()
+                    if shutdown:
+                        window._application_shutdown_event.set()
+                        window._monitor_capture_thread.join(timeout=0.01)
+                        self.assertTrue(window._monitor_capture_thread.is_alive())
+                        with window._monitor_capture_lock:
+                            self.assertTrue(window._monitor_capture_results.empty())
+                    release.set()
+                    window._monitor_capture_thread.join(timeout=5)
+                    self.assertFalse(window._monitor_capture_thread.is_alive())
+                    if shutdown:
+                        self.assertTrue(window._monitor_capture_results.empty())
+                    else:
+                        window._poll_monitor_workspace()
+                        self.assertEqual(list(window._monitor_activity),
+                                         [(event, "Recognition canceled")])
+                    self.assertTrue(spool.closed)
 
 
 @unittest.skipIf(app.tk is None, "Tkinter is unavailable")
@@ -62,14 +348,13 @@ class MonitoringGuiTests(unittest.TestCase):
         first_path.write_bytes(b"first")
         second_path.write_bytes(b"second")
         self.window._monitor_pending_reviews.extend((str(first_path), str(second_path)))
-        for path in (first_path, second_path):
-            self.window._monitor_activity.append((
-                MonitorEvent(
-                    kind="created", root=str(directory), path=str(path),
-                    detected_at=time.time(),
-                ),
-                "Recognition complete",
-            ))
+        for number, path in enumerate((first_path, second_path), 1):
+            event = MonitorEvent(
+                kind="created", root=str(directory), path=str(path),
+                detected_at=time.time(),
+            )
+            self.window._monitor_activity.append((event, "Ambiguous recognition · review queued"))
+            self.window._monitor_review_records[event] = (str(path), number)
         self.window.open_monitoring_workspace()
         state = self.window._monitor_workspace
         self.window._poll_monitor_workspace()
@@ -100,7 +385,7 @@ class MonitoringGuiTests(unittest.TestCase):
         self.assertIsNotNone(review_button)
         with patch.object(self.window, "_show_scan_review_dialog") as show_review:
             review_button.invoke()
-        show_review.assert_called_once_with(str(second_path))
+        show_review.assert_called_once_with(str(second_path), selected_record_number=2)
         self.assertEqual(list(self.window._monitor_pending_reviews), [str(first_path)])
 
     def test_stable_monitored_file_uses_existing_recognition_and_review_queue(self):
@@ -159,7 +444,8 @@ class MonitoringGuiTests(unittest.TestCase):
         self.assertTrue(self.window._monitor_pending_review)
         outcomes = [outcome for _event, outcome in self.window._monitor_activity]
         self.assertNotIn("Pending recognition", outcomes)
-        self.assertTrue(any("Batch review created" in outcome for outcome in outcomes))
+        self.assertTrue(self.window._monitor_event_evidence)
+        self.assertFalse(any("Batch result" in outcome for outcome in outcomes))
 
     def test_cancel_after_capture_queued_discards_spool_without_integration(self):
         event = MonitorEvent(kind="created", root=".", path="captured.png")
@@ -398,31 +684,28 @@ class MonitoringGuiTests(unittest.TestCase):
             self.window._open_monitored_event(state["events"])
         open_texture.assert_not_called()
 
-    def test_batch_statuses_and_removed_events_filter_separately(self):
+    def test_review_and_removed_events_filter_separately(self):
         events = [
             MonitorEvent(kind="created", root=".", path=f"file-{index}.png")
             for index in range(2)
         ]
-        for event in events:
-            self.window._monitor_activity.append((event, "Pending recognition"))
-        self.window._monitor_outcome_batch = events
-        self.window._monitor_batch_previous_reviews = set()
+        self.window._monitor_activity.append((events[0], "Recognized existing replacement target"))
+        self.window._monitor_activity.append((events[1], "Ambiguous recognition · review queued"))
         review = Path(self.temporary.name) / "review.sqlite"
         review.write_bytes(b"review")
         self.window._monitor_pending_reviews.append(str(review))
-        self.window._monitor_activity.append((events[-1], "Matched 1; ambiguous 1"))
+        self.window._monitor_review_records[events[1]] = (str(review), 2)
         removed = MonitorEvent(kind="removed", root=".", path="gone.png")
         self.window._directory_monitor.events.put(removed)
         self.window.open_monitoring_workspace()
         self.window._poll_monitor_workspace()
         state = self.window._monitor_workspace
         outcomes = [outcome for _event, outcome in self.window._monitor_activity]
-        self.assertEqual(sum("Batch review created" in outcome for outcome in outcomes), 2)
         self.assertIn("File removed; catalog unchanged", outcomes)
         state["event_status"].set("Review queued")
         self.window._poll_monitor_workspace()
         self.assertEqual({event.path for event in state["selected_events"].values()},
-                         {"file-0.png", "file-1.png"})
+                         {"file-1.png"})
         state["events"].selection_set(next(iter(state["selected_events"])))
         widgets = [state["dialog"]]
         while widgets:
@@ -434,12 +717,27 @@ class MonitoringGuiTests(unittest.TestCase):
             self.fail("Review selected file button not found")
         with patch.object(self.window, "_show_scan_review_dialog") as show_review:
             widget.invoke()
-        show_review.assert_called_once_with(str(review))
+        show_review.assert_called_once_with(str(review), selected_record_number=2)
         self.window._poll_monitor_workspace()
         self.assertFalse(state["selected_events"])
         state["event_status"].set("Removed")
         self.window._poll_monitor_workspace()
         self.assertEqual([event.path for event in state["selected_events"].values()], ["gone.png"])
+
+    def test_closed_review_is_not_filtered_as_completed(self):
+        event = MonitorEvent(kind="created", root=".", path="uncertain.png")
+        self.window._monitor_activity.append((event, "Ambiguous recognition · review queued"))
+        self.window._monitor_review_records[event] = ("review.sqlite", 1)
+        self.window.open_monitoring_workspace()
+        self.window._forget_monitor_review("review.sqlite")
+        self.window._poll_monitor_workspace()
+        state = self.window._monitor_workspace
+        self.assertIn("decision may need attention", next(iter(
+            state["selected_event_outcomes"].values()
+        )))
+        state["event_status"].set("Completed")
+        self.window._poll_monitor_workspace()
+        self.assertFalse(state["selected_events"])
 
     def test_full_coverage_export_runs_in_background_and_omits_local_paths(self):
         destination = Path(self.temporary.name) / "coverage.json"

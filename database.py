@@ -3029,7 +3029,8 @@ class SQLiteCatalog:
                            ORDER BY t.id""",
                         (staged_row["serial_key"], record["pcsx2_identifier"]),
                     ):
-                        if _pcsx2_filename_key(candidate["pcsx2_filename"]) != target_filename:
+                        if (_pcsx2_filename_key(candidate["pcsx2_filename"])
+                                != staged_row["target_filename"]):
                             continue
                         if len(current_evidence) < 50:
                             current_evidence.append({
@@ -3063,7 +3064,8 @@ class SQLiteCatalog:
                        ORDER BY t.id""",
                     (staged_row["serial_key"], record["pcsx2_identifier"]),
                 ):
-                    if _pcsx2_filename_key(candidate["pcsx2_filename"]) != target_filename:
+                    if (_pcsx2_filename_key(candidate["pcsx2_filename"])
+                            != staged_row["target_filename"]):
                         continue
                     candidate_count += 1
                     status = self._scan_release_status(record, candidate)
@@ -13870,6 +13872,53 @@ class SQLiteCatalog:
             },
         }
 
+    @staticmethod
+    def _plan_contributor_mappings(
+        incoming: Sequence[sqlite3.Row], existing: dict[str, str],
+    ) -> list[dict[str, Any]]:
+        """Plan the same deterministic attribution mapping used by comparison and merge."""
+        incoming_ids = {row["id"] for row in incoming}
+        available = dict(existing)
+        claimed_targets: dict[str, str] = {}
+        plans: list[dict[str, Any]] = []
+        for row in incoming:
+            source_id = row["id"]
+            display_name = _portable(row["display_name"])
+            source_name = available.get(source_id)
+            mapped_id = source_id
+            incoming_id_collision = False
+            mapping_conflicts = False
+            if source_name is not None and source_name != display_name:
+                mapped_id = (
+                    f"{source_id}:"
+                    f"{hashlib.sha256(display_name.encode('utf-8')).hexdigest()[:12]}"
+                )
+                incoming_id_collision = (
+                    mapped_id != source_id and mapped_id in incoming_ids
+                )
+                mapped_name = available.get(mapped_id)
+                mapping_conflicts = incoming_id_collision or (
+                    mapped_name is not None and mapped_name != display_name
+                )
+            claimed_source = claimed_targets.get(mapped_id)
+            if claimed_source is not None and claimed_source != source_id:
+                mapping_conflicts = True
+            mapped_name = available.get(mapped_id)
+            if mapped_name is not None and mapped_name != display_name:
+                mapping_conflicts = True
+            if not mapping_conflicts:
+                available.setdefault(mapped_id, display_name)
+                claimed_targets[mapped_id] = source_id
+            plans.append({
+                "incoming_id": source_id,
+                "incoming_display_name": display_name,
+                "current_display_name": source_name,
+                "mapped_id": mapped_id,
+                "mapping_conflicts": mapping_conflicts,
+                "incoming_id_collision": incoming_id_collision,
+            })
+        return plans
+
     def compare(
         self, other: "SQLiteCatalog", detail_limit: int = 1000, *, detail_offset: int = 0
     ) -> dict[str, Any]:
@@ -14133,6 +14182,8 @@ class SQLiteCatalog:
             "new_count": 0, "shared_count": 0, "different_count": 0,
             "ambiguous_count": 0, "new_entities": [], "differences": [],
             "ambiguous": [], "details_truncated": False,
+            "source_contributor_count": 0, "contributor_conflict_count": 0,
+            "contributor_conflicts": [], "contributor_conflicts_truncated": False,
         }
         tables = (
             "entity_types", "texture_roles", "categories", "entity_relation_types",
@@ -14144,6 +14195,32 @@ class SQLiteCatalog:
             table: other.connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
             for table in tables
         }
+        incoming_contributors = list(other.connection.execute(
+            "SELECT id,display_name FROM contributors ORDER BY id"
+        ))
+        current_contributors = {
+            row["id"]: row["display_name"]
+            for row in self.connection.execute("SELECT id,display_name FROM contributors")
+        }
+        contributor_plans = self._plan_contributor_mappings(
+            incoming_contributors, current_contributors,
+        )
+        result["source_contributor_count"] = len(incoming_contributors)
+        for plan in contributor_plans:
+            if (plan["mapped_id"] == plan["incoming_id"]
+                    and not plan["mapping_conflicts"]):
+                continue
+            result["contributor_conflict_count"] += 1
+            if len(result["contributor_conflicts"]) < limit:
+                result["contributor_conflicts"].append({
+                    **plan,
+                    "current_display_name": _portable(plan["current_display_name"])
+                    if plan["current_display_name"] is not None else None,
+                })
+            else:
+                result["contributor_conflicts_truncated"] = True
+        if result["contributor_conflicts_truncated"]:
+            result["details_truncated"] = True
         mapping_source = other._catalog_identity() + ":"
         for entity in other.connection.execute("SELECT * FROM entities ORDER BY id"):
             source_type = other.connection.execute(
@@ -15258,25 +15335,24 @@ class SQLiteCatalog:
             )
             try:
                 contributor_map: dict[str, str] = {}
-                for contributor in other.connection.execute(
+                incoming_contributors = list(other.connection.execute(
                     "SELECT id, display_name FROM contributors ORDER BY id"
-                ):
+                ))
+                existing_contributors = {
+                    row["id"]: row["display_name"]
+                    for row in connection.execute(
+                        "SELECT id, display_name FROM contributors"
+                    )
+                }
+                contributor_plans = self._plan_contributor_mappings(
+                    incoming_contributors, existing_contributors,
+                )
+                if any(plan["mapping_conflicts"] for plan in contributor_plans):
+                    raise ValueError("Contributor identity collision during merge.")
+                for contributor, plan in zip(incoming_contributors, contributor_plans):
                     source_contributor_id = contributor["id"]
-                    display_name = _portable(contributor["display_name"])
-                    existing = connection.execute(
-                        "SELECT display_name FROM contributors WHERE id=?", (source_contributor_id,)
-                    ).fetchone()
-                    if existing is not None and existing["display_name"] != display_name:
-                        suffix = hashlib.sha256(display_name.encode("utf-8")).hexdigest()[:12]
-                        mapped_contributor_id = f"{source_contributor_id}:{suffix}"
-                        collision = connection.execute(
-                            "SELECT display_name FROM contributors WHERE id=?",
-                            (mapped_contributor_id,),
-                        ).fetchone()
-                        if collision is not None and collision["display_name"] != display_name:
-                            raise ValueError("Contributor identity collision during merge.")
-                    else:
-                        mapped_contributor_id = source_contributor_id
+                    display_name = plan["incoming_display_name"]
+                    mapped_contributor_id = plan["mapped_id"]
                     connection.execute(
                         "INSERT OR IGNORE INTO contributors(id, display_name) VALUES (?, ?)",
                         (mapped_contributor_id, display_name),

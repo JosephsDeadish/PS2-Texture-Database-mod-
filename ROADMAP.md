@@ -21,6 +21,43 @@ separately.
 - Defer macOS compatibility investigation, including the recorded native
   test exit code 139, until final release preparation.
 
+## Current checkpoint follow-up
+
+- Folder recognition now treats additional explicit organized/organised
+  texture-dump labels consistently with existing dump labels. Conflicting
+  organization evidence remains unresolved for review. Four focused folder
+  and serial tests passed; broader real-folder acceptance remains open.
+- Mixed scan batches now compare each staged record's own target filename
+  during exact-match and conflict lookup, rather than reusing the final
+  staged filename. A focused regression covers recognized, conflicting and
+  new targets in the same batch.
+- Catalog comparison now previews contributor-ID remapping and collisions;
+  comparison and merge use the same attribution mapping plan, and unsafe
+  collisions reject the merge. Fourteen focused community/scan tests passed
+  under Linux/Xvfb. The import dialog does not yet present these new preview
+  details; interactive resolution and external manager interoperability
+  remain open. Portable manifest v1 was not changed.
+- Monitoring now retains each file's own recognition outcome, evidence and
+  review destination instead of replacing all results with the last event's
+  batch status. Workspace initialization, cancellation reporting and
+  shutdown-time capture cleanup were also corrected. Eight focused headless
+  monitoring/scan tests passed; the changed monitoring GUI was not rerun.
+  LOD navigation, broader event explanations and real-catalog acceptance
+  remain open.
+- Filtered conflict-queue bulk decisions remain open: the existing background
+  reader uses a separate SQLite connection, while undo capture is bound to the
+  catalog connection. A synchronous full-queue operation was not retained
+  because it could block the UI on large catalogs. Existing hash-guarded
+  selected-record decisions remain available.
+- A targeted Linux/Xvfb checkpoint investigation found that thumbnail workers
+  decode image data without creating Tk images; Tk image creation occurs in
+  the UI polling callback. Shutdown uses bounded joins, and the reported
+  cross-thread abort's cause is still unproven. The Tk-cycle cleanup and
+  encyclopedia-card tests passed in a targeted run with the pinned Pillow
+  version; this does not establish full-suite or Windows lifecycle stability.
+  The same checkpoint run exposed monitoring workspace initialization and
+  per-file status regressions; see the implementation notes below for fixes.
+
 ## Application-wide UI, GUI, UX and responsive layout overhaul
 
 This milestone improves the existing Tk workspaces incrementally without

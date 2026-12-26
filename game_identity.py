@@ -556,9 +556,15 @@ def classify_folder_location(
     dump_organized = {
         "organized", "organised", "organized dump", "organized dumps",
         "organised dump", "organised dumps", "sorted dump", "sorted dumps",
+        "organized texture", "organized textures",
+        "organised texture", "organised textures",
         "organized dumped textures", "organised dumped textures",
+        "organized texture dump", "organised texture dump",
         "organized texture dumps", "organised texture dumps",
         "dumps organized", "dumps organised", "dump organized", "dump organised",
+        "dumped textures organized", "dumped textures organised",
+        "texture dump organized", "texture dump organised",
+        "texture dumps organized", "texture dumps organised",
     }
     dump_unorganized = {
         "unorganized", "unorganised", "unorganized dump", "unorganized dumps",

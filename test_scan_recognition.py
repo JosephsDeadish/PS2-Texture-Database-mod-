@@ -643,6 +643,36 @@ class SQLiteScanRecognitionTests(unittest.TestCase):
         self.assertEqual(result.imported, 0)
         self.assertEqual(self.catalog.table_count("textures"), 0)
 
+    def test_mixed_batch_uses_each_staged_filename_for_matching_and_conflict_evidence(self):
+        self.catalog.import_records([
+            self.record(id="existing-a", file_name="first.png", pcsx2_identifier="shared"),
+            self.record(id="existing-b", file_name="second.png", pcsx2_identifier="shared"),
+        ])
+        reviews = {}
+        result = self.catalog.integrate_scanned_records([
+            self.record(id="scan-a", file_name="first.png", pcsx2_identifier="shared"),
+            self.record(
+                id="conflict-a", file_name="second.png",
+                pcsx2_identifier="shared", revision="1.01",
+            ),
+            self.record(
+                id="conflict-b", file_name="second.png",
+                pcsx2_identifier="shared", revision="2.00",
+            ),
+            self.record(id="scan-new", file_name="third.png", pcsx2_identifier="shared"),
+        ], review_callback=lambda decision, record, evidence: reviews.update(
+            {decision.record_number: (decision, evidence)}
+        ))
+
+        self.assertEqual((result.imported, result.recognized, result.conflicts), (1, 1, 2))
+        self.assertEqual(reviews[1][0].texture_id, "existing-a")
+        for number in (2, 3):
+            self.assertEqual(
+                [item["texture_id"] for item in reviews[number][1]], ["existing-b"],
+            )
+        self.assertEqual(self.catalog.table_count("textures"), 3)
+        self.assertIsNotNone(self.catalog.get_texture("scan-new"))
+
     def test_scan_duplicate_target_with_different_content_creates_local_versions(self):
         first = self.record(id="scan-a", path="/root-a/target.png")
         second = self.record(

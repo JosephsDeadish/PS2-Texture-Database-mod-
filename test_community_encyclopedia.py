@@ -384,6 +384,77 @@ class CommunityEncyclopediaMergeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unresolved encyclopedia entity"):
             target.merge_from(unrelated_source)
 
+    def test_comparison_previews_contributor_remapping_and_merge_preserves_attribution(self):
+        self.current.register_contributor("curator", "Local Curator")
+        incoming_name = "Community Curator /home/community/curator"
+        normalized_name = "Community Curator [local path omitted]"
+        self.incoming.register_contributor("curator", incoming_name)
+        self.incoming.import_records([
+            self.texture_record("community-texture", "community.png", "community-target"),
+        ])
+        entity_id = self.incoming.create_entity(
+            "Community building", "Building", contributor_id="curator",
+        )
+        self.incoming.associate_texture(
+            "community-texture", entity_id, role="Wall",
+            contributor_id="curator", confirmation_status="suggested",
+        )
+        current_before = self.logical_snapshot(self.current)
+        incoming_before = self.logical_snapshot(self.incoming)
+
+        preview = self.current.compare(self.incoming)["encyclopedia"]
+        expected_id = "curator:" + hashlib.sha256(normalized_name.encode()).hexdigest()[:12]
+        self.assertEqual(preview["source_contributor_count"], 1)
+        self.assertEqual(preview["contributor_conflict_count"], 1)
+        self.assertEqual(preview["contributor_conflicts"], [{
+            "incoming_id": "curator",
+            "current_display_name": "Local Curator",
+            "incoming_display_name": normalized_name,
+            "mapped_id": expected_id,
+            "mapping_conflicts": False,
+            "incoming_id_collision": False,
+        }])
+        self.assertEqual(self.logical_snapshot(self.current), current_before)
+        self.assertEqual(self.logical_snapshot(self.incoming), incoming_before)
+
+        self.current.merge_from(self.incoming)
+        self.assertEqual(
+            self.current.get_entity(entity_id)["contributor_id"], expected_id,
+        )
+        association = self.current.connection.execute(
+            """SELECT contributor_id FROM texture_entity_associations
+               WHERE texture_id='community-texture' AND entity_id=?""",
+            (entity_id,),
+        ).fetchone()
+        self.assertEqual(association["contributor_id"], expected_id)
+        self.assertEqual(self.logical_snapshot(self.incoming), incoming_before)
+
+    def test_comparison_flags_contributor_remap_collision_before_atomic_merge_rejection(self):
+        self.current.register_contributor("curator", "Local Curator")
+        self.incoming.register_contributor("curator", "Community Curator")
+        mapped_id = "curator:" + hashlib.sha256(
+            b"Community Curator"
+        ).hexdigest()[:12]
+        self.incoming.register_contributor(mapped_id, "Another Contributor")
+        self.incoming.import_records([
+            self.texture_record("unsafe-texture", "unsafe.png", "unsafe-target"),
+        ])
+        entity_id = self.incoming.create_entity(
+            "Unsafe building", "Building", contributor_id="curator",
+        )
+        self.current.register_contributor(mapped_id, "Unrelated Contributor")
+        current_before = self.logical_snapshot(self.current)
+
+        preview = self.current.compare(self.incoming)["encyclopedia"]
+        self.assertTrue(preview["contributor_conflicts"][0]["mapping_conflicts"])
+        self.assertTrue(preview["contributor_conflicts"][0]["incoming_id_collision"])
+        self.assertEqual(preview["contributor_conflicts"][0]["mapped_id"], mapped_id)
+        with self.assertRaisesRegex(ValueError, "Contributor identity collision"):
+            self.current.merge_from(self.incoming)
+        self.assertEqual(self.logical_snapshot(self.current), current_before)
+        self.assertIsNone(self.current.get_texture("unsafe-texture"))
+        self.assertIsNone(self.current.get_entity(entity_id))
+
     def test_entity_comparison_supports_bounded_offset_pages(self):
         for index in range(55):
             entity_id = self.current.create_entity(f"Entity {index}", "Other")

@@ -5,6 +5,40 @@ synthetic acceptance tests. A backend API or isolated test is not evidence that
 a complete real-catalog workflow is usable. Statuses below describe verified
 scope, not release readiness.
 
+## Current checkpoint follow-up
+
+Additional explicit organized/organised texture-dump folder labels now produce
+organized-dump evidence; conflicting folder and serial evidence is not
+silently resolved. Four focused folder and serial tests passed. Real folder
+trees and Windows acceptance remain outstanding.
+
+Mixed scan batches use each staged filename for exact matching and conflict
+evidence. Catalog comparison also reports contributor remapping and collisions
+using the same attribution plan as merge. Fourteen community and scan tests
+passed under Linux/Xvfb, including read-only comparison and atomic rejection.
+The new contributor details are not yet displayed in the import dialog;
+interactive conflict resolution and real Mod Manager interoperability remain
+unvalidated. Manifest v1 is unchanged.
+
+Filtered conflict-queue decisions remain open. The existing background reader
+uses a separate connection from the catalog's undo capture; a synchronous
+full-queue operation was not retained because it could block large catalogs.
+Existing selected-record, hash-guarded decisions remain available.
+
+Monitoring now reports outcomes and available recognition evidence for each
+file rather than copying the last batch result to every event. It also fixes
+workspace initialization and canceled-capture cleanup. Eight focused
+headless monitoring/scan tests passed; the changed monitoring GUI was not
+rerun. LOD navigation, broader event explanations and populated Windows
+validation remain open.
+
+In a targeted Linux/Xvfb run on the committed checkpoint, the Tk-cycle cleanup
+and encyclopedia-card tests passed with Pillow 13. Thumbnail workers decode
+bytes and the UI poller creates Tk images, but their bounded shutdown joins do
+not establish the cause of the historical cross-thread abort. The same run
+exposed monitoring workspace initialization and status regressions. It is not
+a full-suite or native Windows result.
+
 ## Application-wide UI, GUI, UX and responsive layout milestone
 
 - [ ] Inspect cohesive navigation, game, encyclopedia, gallery, inspector and
@@ -146,8 +180,9 @@ Focused Linux/Xvfb Review Center, local-version, semantic, image-classification,
 hierarchy, gallery, and serial-routing regressions pass after fixes for the
 reported queue overlap, legacy fingerprint, and stale-action findings.
 Implementation remains partial: universal bulk
-confirmation/correction/rejection, persistent correction exceptions, and
-transactional decisions across every specialized review type remain open.
+confirmation/correction/rejection, persistent exceptions beyond the supported
+evidence-specific corrections, and transactional decisions across every
+specialized review type remain open.
 Monitoring, community interoperability, and broader application-wide UX
 milestones remain open. Native Windows/DPI and real-catalog acceptance were not
 performed.
@@ -166,9 +201,9 @@ Encyclopedia. Pending recognition rows route to scan review; unknown or
 ambiguous paths are not guessed.
 Queued captures are discarded if canceled before integration, and previews lost
 on catalog switches are retried. Twenty-two focused monitoring tests passed.
-Recognition batch outcomes are still aggregate status, not conclusive per-file
-identity; richer candidate explanations, Windows validation, and populated
-real-catalog acceptance remain open.
+Recognition outcomes now follow individual scan decisions; they are evidence,
+not proof of identity. Richer candidate explanations, Windows validation, and
+populated real-catalog acceptance remain open.
 
 The first implementation slice compacts the Review Center, separates search
 and filtering controls, adds horizontal table scrolling and a scrollable

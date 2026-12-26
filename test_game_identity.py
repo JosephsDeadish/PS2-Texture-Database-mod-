@@ -162,6 +162,31 @@ class SerialTests(unittest.TestCase):
 
 
 class FolderTests(unittest.TestCase):
+    def test_recognized_organized_dump_labels_report_organization(self):
+        labels = (
+            "Organized Texture", "Organized Textures", "Organized Texture Dump",
+            "Dumped Textures Organized", "Texture Dump Organized",
+            "Texture Dumps Organized",
+            "Organised Texture", "Organised Textures", "Organised Texture Dump",
+            "Dumped Textures Organised", "Texture Dump Organised",
+            "Texture Dumps Organised",
+        )
+        for label in labels:
+            with self.subTest(label=label):
+                result = classify_folder_location(f"/games/SLUS-20312/{label}")
+                self.assertEqual(result["source_kind"], "dump")
+                self.assertEqual(result["dump_organization"], "organized")
+                self.assertEqual(extract_serial(f"/games/SLUS-20312/{label}"), "SLUS-20312")
+
+        result = classify_folder_location(
+            "/games/SLUS-20312/Texture Dumps Organized/Unorganized"
+        )
+        self.assertEqual(result["dump_organization"], "conflicting evidence")
+        self.assertEqual(
+            extract_serial("/games/SLUS-20312/SLES-53702/Texture Dumps Organized"),
+            None,
+        )
+
     def test_folder_location_evidence_separates_dump_and_replacement_states(self):
         cases = (
             (
