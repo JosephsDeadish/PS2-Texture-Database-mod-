@@ -8438,11 +8438,17 @@ class SQLiteCatalog:
         return [dict(row) for row in rows], total
 
     def game_identity_page(
-        self, *, limit: int = 50, offset: int = 0,
+        self, *, game_identity: tuple[str, str] | None = None,
+        limit: int = 50, offset: int = 0,
     ) -> tuple[list[dict[str, Any]], int]:
         """Return a bounded page of game identities with release and texture counts."""
         if not 1 <= limit <= 100 or offset < 0:
             raise ValueError("Game identity pages must contain 1–100 rows.")
+        where = ""
+        parameters: tuple[str, ...] = ()
+        if game_identity is not None:
+            clause, parameters = self._game_identity_where(game_identity)
+            where = " WHERE " + clause
         identities = """SELECT
                             CASE WHEN g.disc_serial!='' THEN 'serial' ELSE 'name' END
                                 AS identity_kind,
@@ -8458,16 +8464,16 @@ class SQLiteCatalog:
                             MIN(g.disc_serial) AS disc_serial,
                             COUNT(DISTINCT g.id) AS release_count,
                             COUNT(t.id) AS texture_count
-                         FROM games g LEFT JOIN textures t ON t.game_id=g.id
+                         FROM games g LEFT JOIN textures t ON t.game_id=g.id""" + where + """
                          GROUP BY identity_kind,identity_value"""
         total = int(self.connection.execute(
-            f"SELECT COUNT(*) FROM ({identities})", (),
+            f"SELECT COUNT(*) FROM ({identities})", parameters,
         ).fetchone()[0])
         rows = self.connection.execute(
             f"""SELECT * FROM ({identities})
                 ORDER BY title COLLATE NOCASE,identity_kind,identity_value
                 LIMIT ? OFFSET ?""",
-            (limit, offset),
+            (*parameters, limit, offset),
         )
         return [dict(row) for row in rows], total
 

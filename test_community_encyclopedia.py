@@ -572,6 +572,84 @@ class EncyclopediaHierarchyQueryTests(unittest.TestCase):
             with self.subTest(parent_kwargs=kwargs), self.assertRaises(ValueError):
                 self.catalog.entity_hierarchy_parents_page(room, **kwargs)
 
+    def test_game_category_and_entity_root_pages_form_a_release_scoped_tree(self):
+        self.catalog.import_records([
+            {
+                "id": "tree-release-a", "game": "Tree Game",
+                "game_serial": "SLUS-11111", "region": "NTSC-U", "revision": "1",
+                "file_name": "a.png", "pcsx2_identifier": "tree-a", "related": [],
+            },
+            {
+                "id": "tree-release-b", "game": "Tree Game",
+                "game_serial": "SLUS-11111", "region": "PAL", "revision": "2",
+                "file_name": "b.png", "pcsx2_identifier": "tree-b", "related": [],
+            },
+            {
+                "id": "tree-release-c", "game": "Other Game",
+                "game_serial": "SLUS-22222", "region": "NTSC-U",
+                "file_name": "c.png", "pcsx2_identifier": "tree-c", "related": [],
+            },
+        ])
+        releases = {
+            row["region"]: row["id"]
+            for row in self.catalog.connection.execute(
+                "SELECT id,region FROM games WHERE disc_serial='SLUS-11111'"
+            )
+        }
+        game_rows, game_total = self.catalog.game_identity_page(limit=1)
+        self.assertEqual(game_total, 2)
+        self.assertEqual(len(game_rows), 1)
+        identity_rows, _ = self.catalog.game_identity_page(
+            game_identity=("serial", "SLUS-11111"),
+        )
+        self.assertEqual(identity_rows[0]["release_count"], 2)
+
+        parent = self.catalog.create_entity("Farm", "Location")
+        child = self.catalog.create_entity("Kitchen", "Room")
+        uncategorized = self.catalog.create_entity("Old Shed", "Building")
+        with self.catalog.transaction() as connection:
+            for entity_id in (parent, child, uncategorized):
+                connection.execute(
+                    "INSERT INTO entity_games(entity_id,game_id) VALUES(?,?)",
+                    (entity_id, releases["NTSC-U"]),
+                )
+        self.catalog.add_entity_relationship(child, parent, "part of")
+        environment = self.catalog.add_category("Environment")
+        interior = self.catalog.add_category("Interiors", parent_id=environment)
+        self.catalog.assign_entity_category(parent, environment)
+        self.catalog.assign_entity_category(child, interior)
+
+        categories, category_total = self.catalog.encyclopedia_categories_page(
+            releases["NTSC-U"], limit=1,
+        )
+        self.assertEqual(category_total, 1)
+        self.assertEqual(categories[0]["id"], environment)
+        nested, nested_total = self.catalog.encyclopedia_categories_page(
+            releases["NTSC-U"], parent_category_id=environment,
+        )
+        self.assertEqual(nested_total, 1)
+        self.assertEqual(nested[0]["id"], interior)
+        roots, root_total = self.catalog.encyclopedia_entity_roots_page(
+            releases["NTSC-U"], category_id=environment,
+        )
+        self.assertEqual(root_total, 1)
+        self.assertEqual(roots[0]["id"], parent)
+        untagged, untagged_total = self.catalog.encyclopedia_entity_roots_page(
+            releases["NTSC-U"],
+        )
+        self.assertEqual(untagged_total, 1)
+        self.assertEqual(untagged[0]["id"], uncategorized)
+        self.assertEqual(
+            self.catalog.encyclopedia_categories_page(releases["PAL"])[1], 0,
+        )
+        for kwargs in ({"limit": 0}, {"limit": 101}, {"offset": -1}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                self.catalog.game_identity_page(**kwargs)
+            with self.subTest(category_kwargs=kwargs), self.assertRaises(ValueError):
+                self.catalog.encyclopedia_categories_page(releases["NTSC-U"], **kwargs)
+            with self.subTest(entity_kwargs=kwargs), self.assertRaises(ValueError):
+                self.catalog.encyclopedia_entity_roots_page(releases["NTSC-U"], **kwargs)
+
 
 class EncyclopediaMergeDialogTests(unittest.TestCase):
     def test_real_tk_dialog_returns_explicit_keep_and_add_decisions(self):

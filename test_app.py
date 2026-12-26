@@ -4969,6 +4969,90 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             51,
         )
 
+    def test_encyclopedia_browses_release_categories_and_textures_without_search(self):
+        database = self.window.sqlite_catalog
+        database.import_records([
+            self.record(
+                id="browse-hierarchy-texture", game="Browse Game",
+                game_serial="SLUS-76543", region="NTSC-U", revision="1",
+                file_name="kitchen.png", pcsx2_identifier="browse-kitchen",
+                related=[],
+            ),
+        ])
+        release_id = database.connection.execute(
+            "SELECT id FROM games WHERE disc_serial='SLUS-76543'"
+        ).fetchone()["id"]
+        farm = database.create_entity("Farm House", "Building")
+        kitchen = database.create_entity("Kitchen", "Room")
+        with database.transaction() as connection:
+            for entity_id in (farm, kitchen):
+                connection.execute(
+                    "INSERT INTO entity_games(entity_id,game_id) VALUES(?,?)",
+                    (entity_id, release_id),
+                )
+        database.add_entity_relationship(kitchen, farm, "part of")
+        category = database.add_category("Buildings")
+        database.assign_entity_category(farm, category)
+        database.assign_entity_category(kitchen, category)
+        database.associate_texture(
+            "browse-hierarchy-texture", kitchen, role="Wall",
+            usage_context="Interior", confirmation_status="confirmed",
+        )
+
+        self.window.open_encyclopedia()
+        self.assertEqual(self.window._encyclopedia_search_var.get(), "")
+        self.window._encyclopedia_toggle_hierarchy()
+        tree = self.window._encyclopedia_hierarchy_tree
+        game_iid = tree.get_children()[0]
+        self.assertEqual(tree.item(game_iid, "text"), "Browse Game · SLUS-76543")
+        tree.focus(game_iid)
+        self.window._encyclopedia_hierarchy_open(SimpleNamespace(widget=tree))
+        release_iid = tree.get_children(game_iid)[0]
+        self.assertIn("NTSC-U", tree.item(release_iid, "text"))
+        tree.selection_set(release_iid)
+        self.window._encyclopedia_hierarchy_select()
+        tree.focus(release_iid)
+        self.window._encyclopedia_hierarchy_open(SimpleNamespace(widget=tree))
+        category_iid = tree.get_children(release_iid)[0]
+        self.assertEqual(tree.item(category_iid, "text"), "Buildings")
+        tree.selection_set(category_iid)
+        self.window._encyclopedia_hierarchy_select()
+        tree.focus(category_iid)
+        self.window._encyclopedia_hierarchy_open(SimpleNamespace(widget=tree))
+        entity_iid = next(
+            iid for iid in tree.get_children(category_iid)
+            if tree.item(iid, "text") == "Farm House"
+        )
+        tree.focus(entity_iid)
+        self.window._encyclopedia_hierarchy_open(SimpleNamespace(widget=tree))
+        child_iid = next(
+            iid for iid in tree.get_children(entity_iid)
+            if tree.item(iid, "text") == "Kitchen"
+        )
+        tree.selection_set(child_iid)
+        self.window._encyclopedia_hierarchy_select()
+        self.assertEqual(self.window._encyclopedia_entity_id, kitchen)
+        self.assertEqual(
+            self.window._encyclopedia_parent_picker["values"][0].split(" · ")[0],
+            "Farm House",
+        )
+        self.assertEqual(
+            self.window._encyclopedia_hierarchy_tree.item(child_iid, "values")[0],
+            "Room",
+        )
+        self.assertIn(
+            "browse-hierarchy-texture",
+            self.window._encyclopedia_collection.get_children(),
+        )
+        self.assertIn(
+            "Browse Game",
+            " ".join(
+                widget.cget("text")
+                for widget in self.window._encyclopedia_breadcrumbs.winfo_children()
+                if isinstance(widget, app.ttk.Button)
+            ),
+        )
+
     def test_encyclopedia_location_navigation_contexts_and_off_page_edit(self):
         database = self.window.sqlite_catalog
         database.import_records([
