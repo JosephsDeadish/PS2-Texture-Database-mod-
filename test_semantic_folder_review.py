@@ -1007,6 +1007,20 @@ class SemanticFolderReviewTests(unittest.TestCase):
             {tuple(row) for row in categories},
             {("builtin:objects", "confirmed"), ("builtin:effects", "confirmed")},
         )
+        tree.selection_set(tree.get_children()[0])
+        completed_callbacks = []
+        with patch.object(self.catalog, "filename", "fixture.sqlite"), patch.object(
+            window, "_start_review_classification_worker",
+            side_effect=lambda *args, **kwargs: completed_callbacks.append(
+                kwargs["on_complete"]
+            ),
+        ):
+            buttons["Accept selected"].invoke()
+        self.assertEqual(len(completed_callbacks), 1)
+        dialog.destroy()
+        root.update_idletasks()
+        completed_callbacks[0](1, None)
+
         accepted_token = catalog_capture_tokens[-1]
         self.catalog.apply_catalog_undo_capture(accepted_token, undo=True)
         categories = self.catalog.connection.execute(
@@ -1023,7 +1037,8 @@ class SemanticFolderReviewTests(unittest.TestCase):
             {tuple(row) for row in categories},
             {("builtin:objects", "confirmed"), ("builtin:effects", "confirmed")},
         )
-        dialog.destroy()
+        if dialog.winfo_exists():
+            dialog.destroy()
 
     @unittest.skipIf(tk is None, "Tk is unavailable")
     def test_responsive_toolbar_reflows_and_restores_controls(self):

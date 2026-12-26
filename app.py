@@ -7215,6 +7215,13 @@ class TextureDatabaseApp:
                     return False
 
             def completed(_count: int, error: Exception | None) -> None:
+                if error is None or not isinstance(error, InterruptedError):
+                    self.refresh()
+                try:
+                    if not dialog.winfo_exists():
+                        return
+                except tk.TclError:
+                    return
                 if error is not None:
                     if not isinstance(error, InterruptedError):
                         messagebox.showerror(
@@ -7227,8 +7234,6 @@ class TextureDatabaseApp:
                         f"{'Confirmed' if decision == 'confirm' else 'Rejected'} "
                         f"{_count:,} selected file-version suggestion(s)."
                     )
-                if error is None or not isinstance(error, InterruptedError):
-                    self.refresh()
                 load_page()
 
             self._start_review_classification_worker(

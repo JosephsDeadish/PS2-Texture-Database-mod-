@@ -909,6 +909,69 @@ class ConflictReviewTests(unittest.TestCase):
         window._display_filtered_snapshot(result)
         self.assertEqual(applied, [])
 
+    def test_close_waits_for_filtered_decision_before_discarding_undo(self):
+        stopped = []
+        withdrawn = []
+        scheduled = []
+        registered = []
+        discarded = []
+        worker = SimpleNamespace(
+            parent_token="pending-capture",
+            stop=lambda: stopped.append(True),
+            cancel=threading.Event(),
+            messages=queue.Queue(),
+            progress=queue.Queue(),
+            groups=[{}],
+            decision="keep-both",
+            error=None,
+        )
+        window = object.__new__(ConflictReviewWindow)
+        window._closed = False
+        window._close_requested = False
+        window._bulk_decision_worker = worker
+        window._preference_window = None
+        window._poll_after = None
+        window._comparisons = []
+        window._workers = []
+        window._pending_worker = None
+        window._generation = 0
+        window._bulk_snapshot_pending = True
+        window._bulk_snapshot_revision = (1, 1)
+        window._bulk_imported_undo_rows = 0
+        window._bulk_writer_revision = (1, 1)
+        window._bulk_apply_arguments = {}
+        window.cancel_bulk_button = SimpleNamespace(configure=lambda **_kwargs: None)
+        window.status = SimpleNamespace(set=lambda _message: None)
+        window.on_change = lambda label, token: registered.append((label, token))
+        window._update_filtered_button = lambda: None
+        window._update_decision_button = lambda: None
+        window._request_page = lambda **_kwargs: self.fail("closed workspace refreshed")
+        window.catalog = SimpleNamespace(
+            discard_catalog_undo_capture=discarded.append,
+        )
+        window.window = SimpleNamespace(
+            withdraw=lambda: withdrawn.append(True),
+            destroy=lambda: scheduled.append(("destroy", None)),
+            after_cancel=lambda _after_id: None,
+        )
+        window._schedule_poll = lambda: scheduled.append(("poll", None))
+
+        window.close()
+
+        self.assertFalse(window._closed)
+        self.assertTrue(window._close_requested)
+        self.assertEqual(stopped, [True])
+        self.assertEqual(withdrawn, [True])
+        self.assertEqual(discarded, [])
+        self.assertEqual(scheduled, [("poll", None)])
+
+        worker.messages.put(("done", worker.parent_token, True, None))
+        window._poll_filtered_decision()
+        self.assertEqual(registered, [("Review local file conflict", "pending-capture")])
+        self.assertEqual(discarded, [])
+        self.assertTrue(window._closed)
+        self.assertEqual(scheduled[-1], ("destroy", None))
+
     def test_registered_background_reader_closes_its_connection(self):
         self.add_game("release-main", "Worker")
         self.add_target(

@@ -1860,6 +1860,7 @@ class ConflictReviewWindow:
         self.window.geometry("1120x760")
         self.window.minsize(800, 540)
         self._closed = False
+        self._close_requested = False
         self._generation = 0
         self._workers: list[_ReviewWorker] = []
         self._pending_worker: tuple[str, dict[str, Any], int] | None = None
@@ -2650,7 +2651,10 @@ class ConflictReviewWindow:
                 except (ValueError, sqlite3.Error) as error:
                     self.status.set(f"Decision saved, but undo registration failed: {error}")
             if not self._closed:
-                self._request_page(reset=True)
+                if self._close_requested:
+                    self.close()
+                else:
+                    self._request_page(reset=True)
             return
         if not self._closed:
             self._schedule_poll()
@@ -2767,6 +2771,16 @@ class ConflictReviewWindow:
         preference_window = getattr(self, "_preference_window", None)
         if preference_window is not None:
             preference_window.close()
+        bulk_worker = getattr(self, "_bulk_decision_worker", None)
+        if bulk_worker is not None:
+            bulk_worker.stop()
+            self._close_requested = True
+            try:
+                self.window.withdraw()
+            except tk.TclError:
+                pass
+            self._schedule_poll()
+            return
         self._closed = True
         self._bulk_snapshot_pending = False
         self._bulk_snapshot_revision = None
@@ -2774,15 +2788,6 @@ class ConflictReviewWindow:
         self._pending_worker = None
         for worker in self._workers:
             worker.stop()
-        bulk_worker = getattr(self, "_bulk_decision_worker", None)
-        if bulk_worker is not None:
-            bulk_worker.stop()
-            if bulk_worker.parent_token:
-                try:
-                    self.catalog.discard_catalog_undo_capture(bulk_worker.parent_token)
-                except (ValueError, sqlite3.Error):
-                    pass
-            self._bulk_decision_worker = None
         if self._poll_after is not None:
             try:
                 self.window.after_cancel(self._poll_after)
