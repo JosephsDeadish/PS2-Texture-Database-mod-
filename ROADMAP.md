@@ -23,6 +23,23 @@ separately.
 
 ## Current checkpoint follow-up
 
+- Selected Review Center catalog corrections for folder source, generated
+  description provenance, and evidence rejection now run on a background
+  SQLite writer for file-backed catalogs. The reviewed rows and folder rules
+  are rechecked before commit; cancellation during processing or undo-capture
+  transfer rolls back the entire batch. Row-delta undo is streamed in bounded
+  batches to the main connection before commit, and Undo/Redo still rejects
+  divergent data. The shared activity strip shows progress and cancellation;
+  the result reports updated or already-matching textures, or rejected
+  evidence counts. Correction buttons now explain their effects, and Return
+  opens the selected texture from the queue. In-memory catalogs retain the
+  existing synchronous path.
+- This is a focused correction-review improvement, not completion of all
+  background review work. Semantic/image classification and conflict-review
+  bulk operations still require equivalent background execution, and the
+  other workspace overhaul, interoperability with the external Mod Manager,
+  cross-thread Tk lifecycle issue, native Windows, and real-catalog acceptance
+  remain open. Local favorites and recent paths were not changed.
 - Scan recognition review now navigates a successfully committed texture to
   its saved entity and location associations (including atlas-region links),
   direct texture categories, its texture documentation, and LOD review.

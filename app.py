@@ -6247,6 +6247,21 @@ class TextureDatabaseApp:
             ),
         )
         self._review_center_reject_correction_button.pack(side="left", padx=4)
+        self._attach_tooltip(
+            self._review_center_mark_suggestion_button,
+            "Mark matching generated descriptions as suggestions, without changing their text. "
+            "The reviewed batch can be canceled and undone.",
+        )
+        self._attach_tooltip(
+            self._review_center_use_folder_source_button,
+            "Apply the reviewed folder source hints; confirmed local version classifications "
+            "are preserved. The reviewed batch can be canceled and undone.",
+        )
+        self._attach_tooltip(
+            self._review_center_reject_correction_button,
+            "Remember rejection of the exact selected evidence. Changed evidence can "
+            "be reviewed again; the decision can be undone.",
+        )
         self._review_center_semantic_buttons = ttk.Frame(queue_details)
         self._review_center_semantic_buttons.grid(
             row=5, column=0, sticky="ew", pady=(4, 0),
@@ -6360,6 +6375,9 @@ class TextureDatabaseApp:
         )
         self._review_center_table.bind(
             "<<TreeviewSelect>>", self._review_center_selection_changed,
+        )
+        self._review_center_table.bind(
+            "<Return>", lambda _event: self._review_center_open_button.invoke(),
         )
 
         review_tools_toggle = ttk.Button(self._review_center_frame, text="More review tools ▾")
@@ -9618,6 +9636,218 @@ class TextureDatabaseApp:
             and row["suggested_source_kind"] != (row.get("source_kind") or "")
         )
 
+    @staticmethod
+    def _review_correction_worker_run(
+        filename: str, action: str, rows: list[dict[str, Any]],
+        decisions: list[dict[str, Any]], rules: list[dict[str, str]],
+        cancellation: threading.Event, ready: threading.Event,
+        messages: queue.Queue, progress: queue.Queue,
+    ) -> None:
+        token = ""
+        changed = 0
+        error = None
+        committed = False
+
+        def report(count: int) -> None:
+            try:
+                progress.put_nowait(count)
+            except queue.Full:
+                try:
+                    progress.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    progress.put_nowait(count)
+                except queue.Full:
+                    pass
+
+        writer = None
+        try:
+            writer = SQLiteCatalog(filename)
+            token = writer.create_catalog_undo_capture()
+            with writer.transaction() as connection:
+                for row in rows:
+                    if cancellation.is_set():
+                        raise InterruptedError("Review canceled; no decisions were saved.")
+                    current = connection.execute(
+                        """SELECT folder,pcsx2_filename,
+                                  catalog_suggest_source_kind(folder,?) AS suggested
+                           FROM textures WHERE id=?""",
+                        (json.dumps(rules), row["id"]),
+                    ).fetchone()
+                    if (
+                        current is None or current["folder"] != row.get("folder")
+                        or current["pcsx2_filename"] != row.get("pcsx2_filename")
+                        or (action == "source"
+                            and current["suggested"] != row["suggested_source_kind"])
+                    ):
+                        raise ValueError(
+                            "Folder evidence changed since review; refresh before applying."
+                        )
+                if action == "reject":
+                    changed = writer.reject_catalog_corrections(
+                        decisions, folder_rules=rules, cancel_event=cancellation,
+                        progress_callback=report,
+                    )
+                else:
+                    changed = writer.apply_catalog_corrections(
+                        decisions, cancel_event=cancellation, progress_callback=report,
+                    )
+                cursor = connection.execute(
+                    """SELECT table_name,key_json,before_json,after_json
+                       FROM temp.gui_catalog_undo_rows
+                       WHERE token=? AND before_json IS NOT after_json
+                       ORDER BY sequence""",
+                    (token,),
+                )
+                while batch := cursor.fetchmany(100):
+                    if cancellation.is_set():
+                        raise InterruptedError("Review canceled; no decisions were saved.")
+                    messages.put(("capture", token, [tuple(row) for row in batch]))
+                messages.put(("prepared", token, changed))
+                while not ready.wait(0.05):
+                    if cancellation.is_set():
+                        raise InterruptedError("Review canceled; no decisions were saved.")
+                if cancellation.is_set():
+                    raise InterruptedError("Review canceled; no decisions were saved.")
+            committed = True
+        except Exception as caught:
+            error = caught
+        finally:
+            if writer is not None:
+                try:
+                    writer.close()
+                except Exception as caught:
+                    if error is None and not committed:
+                        error = caught
+        messages.put(("done", token, changed, error))
+
+    def _start_review_correction_worker(
+        self, database: SQLiteCatalog, action: str, rows: list[dict[str, Any]],
+        decisions: list[dict[str, Any]], rules: list[dict[str, str]],
+    ) -> None:
+        if getattr(self, "_bulk_edit_active", False):
+            messagebox.showinfo(
+                "Review busy", "Wait for the current bulk operation to finish.",
+                parent=self.root,
+            )
+            return
+        try:
+            database._ensure_catalog_undo_capture()
+        except (ValueError, sqlite3.Error) as error:
+            messagebox.showerror("Review decision not applied", str(error), parent=self.root)
+            return
+        cancellation = threading.Event()
+        ready = threading.Event()
+        messages: queue.Queue = queue.Queue(maxsize=3)
+        progress: queue.Queue = queue.Queue(maxsize=1)
+        self._bulk_edit_active = True
+        self._set_fingerprint_activity(
+            "review-correction", f"Reviewing 0 of {len(rows):,} corrections…",
+            cancellation.set, cancel_label="Cancel review",
+        )
+        worker = threading.Thread(
+            target=TextureDatabaseApp._review_correction_worker_run,
+            args=(database.filename, action, rows, decisions, rules, cancellation,
+                  ready, messages, progress),
+            name="review-corrections", daemon=True,
+        )
+        try:
+            worker.start()
+        except RuntimeError as error:
+            self._bulk_edit_active = False
+            self._set_fingerprint_activity("review-correction", "", None)
+            messagebox.showerror("Review decision not applied", str(error), parent=self.root)
+            return
+        import_error: Exception | None = None
+        latest = 0
+
+        def poll() -> None:
+            nonlocal import_error, latest
+            while True:
+                try:
+                    latest = progress.get_nowait()
+                except queue.Empty:
+                    break
+            self._set_fingerprint_activity(
+                "review-correction",
+                f"{'Canceling' if cancellation.is_set() else 'Reviewing'} "
+                f"{latest:,} of {len(rows):,} corrections…",
+                None if cancellation.is_set() else cancellation.set,
+                cancel_label="Cancel review",
+            )
+            try:
+                message = messages.get_nowait()
+            except queue.Empty:
+                self.root.after(35, poll)
+                return
+            kind, token = message[:2]
+            if kind == "capture":
+                if import_error is None and not cancellation.is_set():
+                    try:
+                        database.connection.executemany(
+                            """INSERT INTO temp.gui_catalog_undo_rows(
+                                   token,table_name,key_json,before_json,after_json
+                               ) VALUES(?,?,?,?,?)""",
+                            ((token, *row) for row in message[2]),
+                        )
+                        database.connection.commit()
+                    except (ValueError, sqlite3.Error) as error:
+                        database.connection.rollback()
+                        import_error = error
+                        cancellation.set()
+            elif kind == "prepared":
+                current_rules = [
+                    {"name": str(rule.get("name", "")), "source_kind": rule.get("source_kind")}
+                    for rule in getattr(self, "_folder_classification_rules", ())
+                    if isinstance(rule, dict)
+                    and rule.get("source_kind") in ("dump", "replacement")
+                ]
+                if self._active_sqlite_catalog() is not database or current_rules != rules:
+                    import_error = ValueError(
+                        "The catalog or folder rules changed; refresh the review."
+                    )
+                    cancellation.set()
+                ready.set()
+            else:
+                self._bulk_edit_active = False
+                self._set_fingerprint_activity("review-correction", "", None)
+                changed, error = message[2:]
+                error = import_error or error
+                if error is not None or not changed:
+                    if token:
+                        database.discard_catalog_undo_capture(token)
+                    if error is not None and not isinstance(error, InterruptedError):
+                        messagebox.showerror(
+                            "Review decision not applied", str(error), parent=self.root,
+                        )
+                    else:
+                        self._review_center_queue_status.set(
+                            "Review canceled; no decisions were saved."
+                            if error else "No new decisions were recorded."
+                        )
+                    self._review_center_load_page()
+                    return
+                self._register_sqlite_catalog_capture(
+                    database, "Review catalog correction", token,
+                )
+                self.refresh()
+                self._review_center_load_page()
+                summary = (
+                    f"Saved {changed:,} rejected evidence item(s) for "
+                    f"{len(rows):,} selected textures."
+                    if action == "reject" else
+                    f"Updated {changed:,} of {len(rows):,} selected textures; "
+                    f"{len(rows) - changed:,} already matched the decision."
+                )
+                self._review_center_queue_status.set(
+                    f"{summary} Use Undo or Redo to revert or restore."
+                )
+                return
+            self.root.after(1, poll)
+
+        self.root.after(35, poll)
+
     def _review_center_apply_correction(
         self, action: str, selected_rows: list[dict[str, Any]] | None = None,
     ) -> None:
@@ -9672,13 +9902,18 @@ class TextureDatabaseApp:
             return
         if self._active_sqlite_catalog() is not database:
             return
+        rules = [
+            {"name": str(rule.get("name", "")), "source_kind": rule.get("source_kind")}
+            for rule in getattr(self, "_folder_classification_rules", ())
+            if isinstance(rule, dict) and rule.get("source_kind") in ("dump", "replacement")
+        ]
+        if database.filename != ":memory:":
+            self._start_review_correction_worker(
+                database, action, selected_rows, decisions, rules,
+            )
+            return
         token = database.create_catalog_undo_capture()
         try:
-            rules = [
-                {"name": str(rule.get("name", "")), "source_kind": rule.get("source_kind")}
-                for rule in getattr(self, "_folder_classification_rules", ())
-                if isinstance(rule, dict) and rule.get("source_kind") in ("dump", "replacement")
-            ]
             with database.transaction() as connection:
                 for row in selected_rows:
                     current = connection.execute(
@@ -22161,14 +22396,20 @@ class TextureDatabaseApp:
         database = self._active_sqlite_catalog()
         if database is None:
             return False
-        if not hasattr(self, "_sqlite_undo_history"):
-            self._sqlite_undo_history = []
-        if not hasattr(self, "_sqlite_redo_history"):
-            self._sqlite_redo_history = []
         count = database.finalize_catalog_undo_capture(token)
         if not count:
             database.discard_catalog_undo_capture(token)
             return False
+        self._register_sqlite_catalog_capture(database, label, token)
+        return True
+
+    def _register_sqlite_catalog_capture(
+        self, database: SQLiteCatalog, label: str, token: str,
+    ) -> None:
+        if not hasattr(self, "_sqlite_undo_history"):
+            self._sqlite_undo_history = []
+        if not hasattr(self, "_sqlite_redo_history"):
+            self._sqlite_redo_history = []
         self._sqlite_undo_history.append(
             ("sqlite catalog", label, {"token": token}, {})
         )
@@ -22180,7 +22421,6 @@ class TextureDatabaseApp:
                 database, self._sqlite_undo_history.pop(0)
             )
         self._sqlite_dirty = True
-        return True
 
     def _push_simple_sqlite_action(self, action: tuple[str, str, dict[str, Any], dict[str, Any]]) -> None:
         database = self._active_sqlite_catalog()

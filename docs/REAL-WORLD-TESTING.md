@@ -7,6 +7,27 @@ scope, not release readiness.
 
 ## Current checkpoint follow-up
 
+File-backed SQLite Review Center corrections now run on a background writer
+for source classification, generated-description provenance, and rejection
+of exact correction evidence. The activity strip exposes progress and
+cancel; row-delta undo is transferred in bounded batches before the writer
+commits. A changed folder, filename, source, applicable folder rule, or
+rejection signature aborts the transaction. Confirmed local-version
+classifications remain untouched. Review correction buttons explain their
+effects, and Return opens the selected texture from the queue. In-memory
+catalogs retain the existing synchronous path.
+
+On Linux/Xvfb with temporary Tk/Pillow support,
+`python -m unittest -v test_review_center_corrections` passed **20 tests**,
+including rendered selection, a responsive event-loop heartbeat, background
+commit and undo/redo, cancellation after undo transfer, rollback after
+progress, and stale-folder rejection. Five additional focused database
+correction/migration tests passed. No native Windows, large real-catalog, or
+full-suite validation was performed. Semantic/image and conflict-review bulk
+operations are not yet backgrounded; other workspace improvements, external
+Mod Manager interoperability, and the known Tk finalization defect remain
+open. Directory favorites and recent paths were preserved.
+
 Scan recognition review now offers paginated navigation to committed textures,
 saved entity/location associations (including atlas-region links), directly
 assigned texture categories, and LOD review. Links show their confirmation

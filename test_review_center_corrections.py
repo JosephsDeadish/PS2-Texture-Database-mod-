@@ -1,4 +1,9 @@
 import unittest
+import threading
+import time
+import queue
+import tempfile
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import app
@@ -186,6 +191,49 @@ class ReviewCenterCorrectionTests(unittest.TestCase):
         self.assertEqual(self.catalog.get_texture("alpha")["source_kind"], "")
         self.catalog.apply_catalog_undo_capture(self.tokens[-1], undo=False)
         self.assertEqual(self.catalog.get_texture("alpha")["source_kind"], "dump")
+
+    def test_cancelled_source_batch_rolls_back_after_progress(self):
+        cancellation = threading.Event()
+        decisions = [
+            {"texture_id": item["id"], "source_kind": "dump", "expected_source_kind": ""}
+            for item in self.rows()
+        ]
+        progress = []
+
+        def cancel_after_first(count):
+            progress.append(count)
+            cancellation.set()
+
+        with self.assertRaises(InterruptedError):
+            self.catalog.apply_catalog_corrections(
+                decisions, cancel_event=cancellation,
+                progress_callback=cancel_after_first,
+            )
+        self.assertEqual(progress, [1])
+        self.assertEqual(self.catalog.get_texture("alpha")["source_kind"], "")
+        self.assertEqual(self.catalog.get_texture("beta")["source_kind"], "")
+
+    def test_cancelled_rejection_batch_does_not_save_exceptions(self):
+        cancellation = threading.Event()
+        decisions = [
+            {
+                "texture_id": row["id"],
+                "evidence_signatures": {
+                    "description": row["description_evidence_signature"],
+                    "source": row["source_evidence_signature"],
+                },
+            }
+            for row in self.rows()
+        ]
+        with self.assertRaises(InterruptedError):
+            self.catalog.reject_catalog_corrections(
+                decisions, cancel_event=cancellation,
+                progress_callback=lambda _count: cancellation.set(),
+            )
+        count = self.catalog.connection.execute(
+            "SELECT count(*) FROM catalog_correction_exceptions"
+        ).fetchone()[0]
+        self.assertEqual(count, 0)
 
     def test_missing_serial_and_missing_image_queues_are_independently_paged(self):
         self.catalog.import_records([
@@ -404,13 +452,117 @@ class ReviewCenterCorrectionGuiTests(unittest.TestCase):
                      patch.object(window, "refresh"), \
                      patch.object(window, "_review_center_load_page"):
                     window._review_center_use_folder_source_button.invoke()
+                    self.assertTrue(window._bulk_edit_active)
+                    heartbeat = []
+                    root.after(0, lambda: heartbeat.append(True))
+                    deadline = time.monotonic() + 10
+                    while window._bulk_edit_active and time.monotonic() < deadline:
+                        root.update()
+                        time.sleep(0.01)
+                    self.assertFalse(window._bulk_edit_active)
+                    self.assertTrue(heartbeat)
                 self.assertEqual(catalog.get_texture("alpha")["source_kind"], "dump")
                 self.assertEqual(catalog.get_texture("beta")["source_kind"], "dump")
                 self.assertTrue(window._sqlite_undo_history)
+                token = window._sqlite_undo_history[-1][2]["token"]
+                catalog.apply_catalog_undo_capture(token, undo=True)
+                self.assertEqual(catalog.get_texture("alpha")["source_kind"], "")
+                catalog.apply_catalog_undo_capture(token, undo=False)
+                self.assertEqual(catalog.get_texture("alpha")["source_kind"], "dump")
             finally:
                 if window is not None:
                     window._cleanup_working_database()
                 root.destroy()
+
+
+class ReviewCorrectionWorkerTests(unittest.TestCase):
+    def test_worker_rechecks_folder_evidence_before_changing_records(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            filename = str(Path(temporary) / "catalog.sqlite")
+            catalog = SQLiteCatalog(filename)
+            try:
+                catalog.import_records([
+                    {
+                        "id": texture_id, "game": "Example", "game_serial": "SLUS-12345",
+                        "file_name": f"{texture_id}.png", "source_kind": "",
+                        "folder": "Dumps Not Organized/Characters",
+                    }
+                    for texture_id in ("alpha", "beta")
+                ])
+                rows, _ = catalog.catalog_correction_page(limit=50)
+                decisions = [
+                    {"texture_id": row["id"], "source_kind": row["suggested_source_kind"],
+                     "expected_source_kind": ""}
+                    for row in rows
+                ]
+                catalog.connection.execute(
+                    "UPDATE textures SET folder='Replacements' WHERE id='beta'"
+                )
+                catalog.connection.commit()
+                messages = queue.Queue()
+                TextureDatabaseApp._review_correction_worker_run(
+                    filename, "source", rows, decisions, [], threading.Event(),
+                    threading.Event(), messages, queue.Queue(),
+                )
+                result = messages.get_nowait()
+                self.assertEqual(result[0], "done")
+                self.assertIsInstance(result[3], ValueError)
+                self.assertEqual(catalog.get_texture("alpha")["source_kind"], "")
+                self.assertEqual(catalog.get_texture("beta")["source_kind"], "")
+            finally:
+                catalog.close()
+
+    def test_cancellation_after_undo_capture_rolls_back_whole_batch(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            filename = str(Path(temporary) / "catalog.sqlite")
+            catalog = SQLiteCatalog(filename)
+            catalog.import_records([
+                {
+                    "id": texture_id, "game": "Example", "game_serial": "SLUS-12345",
+                    "file_name": f"{texture_id}.png", "source_kind": "",
+                    "folder": "Dumps Not Organized/Characters",
+                }
+                for texture_id in ("alpha", "beta")
+            ])
+            rows, _ = catalog.catalog_correction_page(limit=50)
+            decisions = [
+                {"texture_id": row["id"], "source_kind": row["suggested_source_kind"],
+                 "expected_source_kind": ""}
+                for row in rows
+            ]
+            messages = queue.Queue(maxsize=3)
+            progress = queue.Queue(maxsize=1)
+            cancellation = threading.Event()
+            ready = threading.Event()
+            worker = threading.Thread(
+                target=TextureDatabaseApp._review_correction_worker_run,
+                args=(filename, "source", rows, decisions, [], cancellation, ready,
+                      messages, progress),
+                daemon=True,
+            )
+            worker.start()
+            try:
+                captures = []
+                while True:
+                    message = messages.get(timeout=10)
+                    if message[0] == "capture":
+                        captures.extend(message[2])
+                    elif message[0] == "prepared":
+                        self.assertTrue(captures)
+                        cancellation.set()
+                        ready.set()
+                    else:
+                        self.assertIsInstance(message[3], InterruptedError)
+                        break
+                worker.join(timeout=10)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(catalog.get_texture("alpha")["source_kind"], "")
+                self.assertEqual(catalog.get_texture("beta")["source_kind"], "")
+            finally:
+                cancellation.set()
+                ready.set()
+                worker.join(timeout=10)
+                catalog.close()
 
 
 if __name__ == "__main__":

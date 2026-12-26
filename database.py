@@ -10649,6 +10649,8 @@ class SQLiteCatalog:
     def reject_catalog_corrections(
         self, decisions: Iterable[dict[str, Any]], *,
         folder_rules: Iterable[dict[str, str]] = (),
+        cancel_event: Any = None,
+        progress_callback: Any = None,
     ) -> int:
         """Persist rejection of exact description/source evidence, not future evidence."""
         selected = list(decisions)
@@ -10667,7 +10669,9 @@ class SQLiteCatalog:
         ]
         rules_json = _json(rules)
         with self.transaction() as connection:
-            for item in selected:
+            for index, item in enumerate(selected, 1):
+                if self._scan_cancelled(cancel_event):
+                    raise InterruptedError("Review canceled; no decisions were saved.")
                 texture_id = str(item.get("texture_id") or "")
                 row = connection.execute(
                     """SELECT id,description,metadata_json,source_kind,folder,
@@ -10711,10 +10715,16 @@ class SQLiteCatalog:
                            ) VALUES(?,?,?)""",
                         (texture_id, kind, signature),
                     ).rowcount
+                if progress_callback is not None:
+                    progress_callback(index)
+            if self._scan_cancelled(cancel_event):
+                raise InterruptedError("Review canceled; no decisions were saved.")
         return changed
 
     def apply_catalog_corrections(
-        self, decisions: Iterable[dict[str, Any]],
+        self, decisions: Iterable[dict[str, Any]], *,
+        cancel_event: Any = None,
+        progress_callback: Any = None,
     ) -> int:
         """Apply only explicitly reviewed, stale-checked source/provenance choices."""
         selected = list(decisions)
@@ -10726,7 +10736,9 @@ class SQLiteCatalog:
             raise ValueError("A texture may appear only once in a correction batch.")
         changed = 0
         with self.transaction() as connection:
-            for item in selected:
+            for index, item in enumerate(selected, 1):
+                if self._scan_cancelled(cancel_event):
+                    raise InterruptedError("Review canceled; no decisions were saved.")
                 texture_id = str(item.get("texture_id") or "")
                 row = connection.execute(
                     """SELECT id,description,metadata_json,source_kind,folder,
@@ -10794,6 +10806,10 @@ class SQLiteCatalog:
                             ),
                         )
                         changed += 1
+                if progress_callback is not None:
+                    progress_callback(index)
+            if self._scan_cancelled(cancel_event):
+                raise InterruptedError("Review canceled; no decisions were saved.")
         return changed
 
     @staticmethod
