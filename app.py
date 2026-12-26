@@ -153,7 +153,7 @@ COVER_PLACEHOLDER_TEXT = "Cover artwork\nnot found locally"
 MAX_THUMBNAIL_PIXELS = 4_000_000
 THUMBNAIL_WORKERS = 2
 THUMBNAIL_RESULT_QUEUE_SIZE = 4
-THUMBNAIL_SIZE_OPTIONS = (144, 224, 320)
+THUMBNAIL_SIZE_OPTIONS = (144, 160, 224, 320)
 PREVIEW_EXTENSIONS = {".png", ".gif", ".dds", ".jpg", ".jpeg", ".bmp", ".tga", ".webp"}
 CSV_FIELDS = (
     "record_type", "id", "game", "game_serial", "source_kind", "path", "file_name", "description", "tags",
@@ -13686,20 +13686,22 @@ class TextureDatabaseApp:
         self._encyclopedia_cancel_entity_cards()
         if self._encyclopedia_entity_cards_visible:
             self._encyclopedia_list.pack_forget()
+            self._encyclopedia_entity_paging.pack_forget()
+            self._encyclopedia_entity_cards_frame.pack(fill="both", expand=True)
             self._encyclopedia_entity_paging.pack(
                 fill="x", before=self._encyclopedia_entity_cards_frame, pady=(4, 0),
             )
-            self._encyclopedia_entity_cards_frame.pack(fill="both", expand=True)
             self._encyclopedia_card_size_scale.pack(side="right", padx=(0, 3))
             self._encyclopedia_card_size_label.pack(side="right", padx=(0, 4))
             self._encyclopedia_entity_cards_button.configure(text="List")
             self._encyclopedia_render_entity_cards()
         else:
             self._encyclopedia_entity_cards_frame.pack_forget()
+            self._encyclopedia_entity_paging.pack_forget()
+            self._encyclopedia_list.pack(fill="both", expand=True)
             self._encyclopedia_entity_paging.pack(
                 fill="x", before=self._encyclopedia_list, pady=(4, 0),
             )
-            self._encyclopedia_list.pack(fill="both", expand=True)
             self._encyclopedia_card_size_scale.pack_forget()
             self._encyclopedia_card_size_label.pack_forget()
             self._encyclopedia_entity_cards_button.configure(text="Cards")
