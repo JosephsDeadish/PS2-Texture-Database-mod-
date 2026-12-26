@@ -2008,6 +2008,8 @@ class TextureDatabaseApp:
         self._scan_phase = ""
         self._scan_progress_dialog: Any = None
         self._scan_review_filename: str | None = None
+        self._scan_folder_thread: threading.Thread | None = None
+        self._scan_integration_thread: threading.Thread | None = None
         self._scan_activity_state: tuple[str, bool] = ("", True)
         self._fingerprint_activities: dict[object, dict[str, Any]] = {}
         self._fingerprint_generation_running = False
@@ -2091,6 +2093,7 @@ class TextureDatabaseApp:
         self._sqlite_query_poll_after: str | None = None
         self._sqlite_search_debounce_after: str | None = None
         self._working_database_shutdown = False
+        self._application_shutdown_event = threading.Event()
         self._sqlite_retired_working_directories: list[
             tuple[threading.Thread, tempfile.TemporaryDirectory[str]]
         ] = []
@@ -2179,6 +2182,21 @@ class TextureDatabaseApp:
             and isinstance(task.get("thread"), threading.Thread)
             and task["thread"].is_alive()
         ]
+        for thread_attribute, filename_attribute in (
+            ("_scan_folder_thread", "_scan_cache_filename"),
+            ("_scan_integration_thread", None),
+        ):
+            worker = getattr(self, thread_attribute, None)
+            filename = (
+                getattr(self, filename_attribute, None)
+                if filename_attribute else getattr(catalog, "filename", None)
+            )
+            if (
+                isinstance(worker, threading.Thread) and worker.is_alive()
+                and filename and _same_report_path(Path(filename).parent, directory_path)
+            ):
+                background_threads.append(worker)
+        background_threads = list(dict.fromkeys(background_threads))
         if background_threads:
             def cleanup_after_readers() -> None:
                 for worker in background_threads:
@@ -2188,7 +2206,7 @@ class TextureDatabaseApp:
             threading.Thread(
                 target=cleanup_after_readers,
                 name="sqlite-workdir-cleanup",
-                daemon=False,
+                daemon=True,
             ).start()
             return
         task = getattr(self, "_sqlite_query_task", None)
@@ -2511,6 +2529,14 @@ class TextureDatabaseApp:
         if getattr(self, "_working_database_shutdown", False):
             return
         self._working_database_shutdown = True
+        self._application_shutdown_event.set()
+        self._scan_cancel_event.set()
+        for worker in (
+            getattr(self, "_scan_folder_thread", None),
+            getattr(self, "_scan_integration_thread", None),
+        ):
+            if isinstance(worker, threading.Thread) and worker.is_alive():
+                worker.join(timeout=0.5)
         for after_id in self._gallery_visibility_after.values():
             try:
                 self.root.after_cancel(after_id)
@@ -2598,7 +2624,7 @@ class TextureDatabaseApp:
         self._monitor_capture_cancel.set()
         capture_thread = self._monitor_capture_thread
         if capture_thread is not None and capture_thread.is_alive():
-            capture_thread.join()
+            capture_thread.join(timeout=0.5)
         self._stop_sqlite_background_tasks(wait=True)
         try:
             pending_capture = self._monitor_capture_results.get_nowait()
@@ -2607,7 +2633,7 @@ class TextureDatabaseApp:
         except queue.Empty:
             pass
         try:
-            self._directory_monitor.stop()
+            self._directory_monitor.stop(timeout=1.0)
         except TimeoutError:
             pass
         self._stop_thumbnail_workers()
@@ -2619,7 +2645,7 @@ class TextureDatabaseApp:
                 break
         for worker in self._cover_thumbnail_workers:
             if worker.is_alive():
-                worker.join()
+                worker.join(timeout=0.5)
         self._cover_thumbnail_workers.clear()
         database = getattr(self, "sqlite_catalog", None)
         if database is not None:
@@ -2919,7 +2945,7 @@ class TextureDatabaseApp:
                 pass
             self._thumbnail_poll_after = None
         for thread in threads:
-            thread.join()
+            thread.join(timeout=0.5)
         threads.clear()
 
     def _cancel_thumbnail_requests(self, context: str) -> None:
@@ -15237,13 +15263,16 @@ class TextureDatabaseApp:
             self._monitor_capture_active = True
             self._monitor_capture_cancel.clear()
             self._monitor_capture_batch = list(batch)
+            capture_cancel = self._monitor_capture_cancel
+            directory_monitor = self._directory_monitor
+            capture_results = self._monitor_capture_results
 
             def capture() -> None:
                 spool = tempfile.TemporaryFile(mode="w+t", encoding="utf-8")
                 errors: list[str] = []
                 scanned_events = []
                 for event in batch:
-                    if self._monitor_capture_cancel.is_set():
+                    if capture_cancel.is_set():
                         break
                     if event.kind == "removed":
                         continue
@@ -15265,9 +15294,12 @@ class TextureDatabaseApp:
                     except (OSError, ValueError) as error:
                         errors.append(f"{event.path}: {error}")
                         if "still being written" in str(error):
-                            self._directory_monitor.retry(event)
+                            directory_monitor.retry(event)
                 spool.seek(0)
-                self._monitor_capture_results.put((spool, scanned_events, errors))
+                if capture_cancel.is_set():
+                    spool.close()
+                else:
+                    capture_results.put((spool, scanned_events, errors))
 
             self._monitor_capture_thread = threading.Thread(
                 target=capture, name="pcsx2-monitor-recognition", daemon=True,
@@ -26138,13 +26170,15 @@ class TextureDatabaseApp:
         self._set_scan_activity("Scanning local textures…")
         self.status.set(f"Scanning {folder}… The app remains available while files are read.")
         worker = threading.Thread(
-            target=self._scan_folder_worker,
-            args=(folder, game.strip()),
+            target=TextureDatabaseApp._scan_folder_worker_run,
+            kwargs=self._scan_folder_worker_options(folder, game.strip()),
             daemon=True,
         )
+        self._scan_folder_thread = worker
         try:
             worker.start()
         except RuntimeError as error:
+            self._scan_folder_thread = None
             self._scan_active = False
             self.scan_button.configure(state="normal")
             if hasattr(self, "cancel_scan_button"):
@@ -26251,63 +26285,103 @@ class TextureDatabaseApp:
         if dialog is not None and dialog.winfo_exists():
             dialog.status_label.configure(text=text)
 
+    def _scan_folder_worker_options(self, folder: str, game: str) -> dict[str, Any]:
+        return {
+            "folder": folder,
+            "game": game,
+            "use_sqlite": getattr(self, "_scan_use_sqlite", False),
+            "cache_filename": getattr(self, "_scan_cache_filename", None),
+            "force_rescan": getattr(self, "_scan_force_rescan", False),
+            "include_replacements": getattr(
+                self, "_scan_include_replacements", False,
+            ),
+            "title_suggestions": dict(
+                getattr(self, "_scan_title_suggestions", {}),
+            ),
+            "dumps_only": getattr(self, "_scan_dumps_only", False),
+            "folder_rules": tuple(
+                dict(rule) for rule in getattr(self, "_scan_folder_rules", ())
+            ),
+            "cancel_event": getattr(self, "_scan_cancel_event", threading.Event()),
+            "shutdown_event": getattr(
+                self, "_application_shutdown_event", threading.Event(),
+            ),
+            "results": self._scan_results,
+            "progress": self._scan_progress,
+        }
+
     def _scan_folder_worker(self, folder: str, game: str) -> None:
-        def progress(processed: int) -> None:
+        TextureDatabaseApp._scan_folder_worker_run(
+            **self._scan_folder_worker_options(folder, game),
+        )
+
+    @staticmethod
+    def _scan_folder_worker_run(
+        *, folder: str, game: str, use_sqlite: bool,
+        cache_filename: str | None, force_rescan: bool,
+        include_replacements: bool, title_suggestions: dict[str, str],
+        dumps_only: bool, folder_rules: tuple[dict[str, str], ...],
+        cancel_event: threading.Event, shutdown_event: threading.Event,
+        results: queue.Queue, progress: queue.Queue,
+    ) -> None:
+        def report_progress(processed: int) -> None:
             try:
-                self._scan_progress.put_nowait(processed)
+                progress.put_nowait(processed)
             except queue.Full:
                 pass
+
+        def publish(
+            scanned: Any, skipped: int, error: Exception | None,
+            suggestions: list[dict[str, Any]], skipped_reasons: Counter[str],
+        ) -> None:
+            if shutdown_event.is_set():
+                if scanned is not None and not isinstance(scanned, TextureCatalog):
+                    scanned.close()
+                return
+            results.put((scanned, skipped, error, suggestions, skipped_reasons))
 
         spool = None
         scan_cache_reader = None
         folder_suggestions: Counter[tuple[str, str]] = Counter()
         suggestion_labels: dict[tuple[str, str], str] = {}
+        skipped_reasons: Counter[str] = Counter()
         known_folder_names = {
-            normalize_folder_component(rule["name"])
-            for rule in getattr(self, "_scan_folder_rules", ())
+            normalize_folder_component(rule["name"]) for rule in folder_rules
         }
         try:
-            if getattr(self, "_scan_use_sqlite", False):
-                if (
-                    not getattr(self, "_scan_force_rescan", False)
-                    and getattr(self, "_scan_cache_filename", None)
-                ):
+            if use_sqlite:
+                if not force_rescan and cache_filename:
                     try:
-                        scan_cache_reader = SQLiteCatalog.open_reader(
-                            self._scan_cache_filename
-                        )
+                        scan_cache_reader = SQLiteCatalog.open_reader(cache_filename)
                     except (OSError, sqlite3.Error):
                         scan_cache_reader = None
                 spool = tempfile.TemporaryFile(mode="w+t", encoding="utf-8")
                 skipped = [0]
-                skipped_reasons: Counter[str] = Counter()
                 for entry in TextureCatalog.scan_entries(
-                    folder, game,
-                    include_replacements=getattr(self, "_scan_include_replacements", False),
-                    title_suggestions=getattr(self, "_scan_title_suggestions", {}),
-                    dumps_only=getattr(self, "_scan_dumps_only", False),
-                    progress_callback=progress,
-                    cancel_event=self._scan_cancel_event, skipped=skipped,
-                    folder_rules=getattr(self, "_scan_folder_rules", ()),
+                    folder, game, include_replacements=include_replacements,
+                    title_suggestions=title_suggestions, dumps_only=dumps_only,
+                    progress_callback=report_progress, cancel_event=cancel_event,
+                    skipped=skipped, folder_rules=folder_rules,
                     scan_cache_lookup=(
                         scan_cache_reader.scan_cache_entry
                         if scan_cache_reader is not None else None
                     ),
-                    force_rescan=getattr(self, "_scan_force_rescan", False),
-                    skipped_reasons=skipped_reasons,
+                    force_rescan=force_rescan, skipped_reasons=skipped_reasons,
                 ):
                     for suggestion in suggest_folder_classifications(
                         [entry.get("folder", "")],
                         known_folder_names=known_folder_names,
                     ):
-                        key = (str(suggestion["name"]).casefold(),
-                               str(suggestion["source_kind"]))
+                        key = (
+                            str(suggestion["name"]).casefold(),
+                            str(suggestion["source_kind"]),
+                        )
                         if key in folder_suggestions or len(folder_suggestions) < 100:
                             folder_suggestions[key] += 1
                             suggestion_labels.setdefault(key, str(suggestion["name"]))
                     spool.write(json.dumps(entry, ensure_ascii=False) + "\n")
                 spool.seek(0)
-                self._scan_folder_suggestions = [
+                suggestions = [
                     {
                         "name": suggestion_labels[key],
                         "source_kind": key[1],
@@ -26315,35 +26389,28 @@ class TextureDatabaseApp:
                     }
                     for key, count in folder_suggestions.most_common()
                 ]
-                self._scan_skipped_reasons = skipped_reasons
-                self._scan_results.put((spool, skipped[0], None))
+                publish(spool, skipped[0], None, suggestions, skipped_reasons)
                 return
+
             scanned = TextureCatalog()
-            skipped_reasons = Counter()
             _, skipped = scanned.scan(
-                folder, game, include_replacements=getattr(self, "_scan_include_replacements", False),
-                title_suggestions=getattr(self, "_scan_title_suggestions", {}),
-                dumps_only=getattr(self, "_scan_dumps_only", False),
-                progress_callback=progress,
-                cancel_event=self._scan_cancel_event,
-                folder_rules=getattr(self, "_scan_folder_rules", ()),
-                skipped_reasons=skipped_reasons,
+                folder, game, include_replacements=include_replacements,
+                title_suggestions=title_suggestions, dumps_only=dumps_only,
+                progress_callback=report_progress, cancel_event=cancel_event,
+                folder_rules=folder_rules, skipped_reasons=skipped_reasons,
             )
-            self._scan_skipped_reasons = skipped_reasons
-            self._scan_folder_suggestions = suggest_folder_classifications(
-                [entry.get("folder", "") for entry in scanned.textures],
-                getattr(self, "_scan_folder_rules", ()),
+            suggestions = suggest_folder_classifications(
+                [entry.get("folder", "") for entry in scanned.textures], folder_rules,
             )
         except Exception as error:
-            self._scan_skipped_reasons = Counter()
             if spool is not None:
                 spool.close()
-            self._scan_results.put((None, 0, error))
+            publish(None, 0, error, [], Counter())
             return
         finally:
             if scan_cache_reader is not None:
                 scan_cache_reader.close()
-        self._scan_results.put((scanned, skipped, None))
+        publish(scanned, skipped, None, suggestions, skipped_reasons)
 
     def _show_scan_integration_progress(self) -> None:
         dialog = tk.Toplevel(self.root)
@@ -26394,14 +26461,25 @@ class TextureDatabaseApp:
         if not quiet:
             self._show_scan_integration_progress()
         worker = threading.Thread(
-            target=self._scan_integration_worker,
-            args=(spool, skipped, database.filename, review_path),
+            target=TextureDatabaseApp._scan_integration_worker_run,
+            kwargs={
+                "spool": spool,
+                "skipped": skipped,
+                "database_filename": database.filename,
+                "review_filename": review_path,
+                "cancel_event": self._scan_cancel_event,
+                "shutdown_event": self._application_shutdown_event,
+                "results": self._scan_integration_results,
+                "progress_queue": self._scan_integration_progress,
+            },
             name="texture-scan-integration",
             daemon=True,
         )
+        self._scan_integration_thread = worker
         try:
             worker.start()
         except RuntimeError as error:
+            self._scan_integration_thread = None
             spool.close()
             self._remove_scan_review_database(review_path)
             self._scan_integration_results.put((None, skipped, error, None))
@@ -26417,7 +26495,26 @@ class TextureDatabaseApp:
                 pass
 
     def _scan_integration_worker(
-        self, spool: Any, skipped: int, database_filename: str, review_filename: str
+        self, spool: Any, skipped: int, database_filename: str,
+        review_filename: str,
+    ) -> None:
+        TextureDatabaseApp._scan_integration_worker_run(
+            spool=spool,
+            skipped=skipped,
+            database_filename=database_filename,
+            review_filename=review_filename,
+            cancel_event=self._scan_cancel_event,
+            shutdown_event=self._application_shutdown_event,
+            results=self._scan_integration_results,
+            progress_queue=self._scan_integration_progress,
+        )
+
+    @staticmethod
+    def _scan_integration_worker_run(
+        *, spool: Any, skipped: int, database_filename: str,
+        review_filename: str, cancel_event: threading.Event,
+        shutdown_event: threading.Event, results: queue.Queue,
+        progress_queue: queue.Queue,
     ) -> None:
         review_connection = None
         try:
@@ -26469,33 +26566,33 @@ class TextureDatabaseApp:
                     result.ambiguous, result.imported,
                 )
                 try:
-                    self._scan_integration_progress.put_nowait(values)
+                    progress_queue.put_nowait(values)
                 except queue.Full:
                     try:
-                        self._scan_integration_progress.get_nowait()
+                        progress_queue.get_nowait()
                     except queue.Empty:
                         pass
                     try:
-                        self._scan_integration_progress.put_nowait(values)
+                        progress_queue.put_nowait(values)
                     except queue.Full:
                         pass
 
             with SQLiteCatalog(database_filename) as worker_catalog:
                 result = worker_catalog.integrate_scanned_records(
                     (json.loads(line) for line in spool),
-                    cancel_check=self._scan_cancel_event,
+                    cancel_check=cancel_event,
                     progress_callback=progress,
                     review_callback=save_review,
                     before_commit_callback=review_connection.commit,
                 )
             review_connection.close()
             review_connection = None
-            self._scan_integration_results.put((result, skipped, None, review_filename))
+            results.put((result, skipped, None, review_filename))
         except Exception as error:
             if review_connection is not None:
                 review_connection.close()
-            self._remove_scan_review_database(review_filename)
-            self._scan_integration_results.put((None, skipped, error, None))
+            TextureDatabaseApp._remove_scan_review_database(review_filename)
+            results.put((None, skipped, error, None))
         finally:
             spool.close()
 
@@ -26794,11 +26891,18 @@ class TextureDatabaseApp:
             self.status.set(text)
             self._set_scan_activity(text)
         try:
-            scanned, skipped, error = self._scan_results.get_nowait()
+            scan_result = self._scan_results.get_nowait()
         except queue.Empty:
             if self._scan_active:
                 _schedule_owned_callback(self.root, 100, self._poll_scan_result)
             return
+        if len(scan_result) == 3:
+            scanned, skipped, error = scan_result
+        else:
+            (
+                scanned, skipped, error, self._scan_folder_suggestions,
+                self._scan_skipped_reasons,
+            ) = scan_result
         if self._scan_cancel_event.is_set():
             if scanned is not None and not isinstance(scanned, TextureCatalog):
                 scanned.close()

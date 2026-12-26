@@ -1656,11 +1656,19 @@ class BackgroundScanTests(unittest.TestCase):
         ):
             self.window.scan_folder()
 
-        thread_type.assert_called_once_with(
-            target=self.window._scan_folder_worker,
-            args=("/textures", "Example Game"),
-            daemon=True,
+        thread_type.assert_called_once()
+        self.assertIs(
+            thread_type.call_args.kwargs["target"],
+            TextureDatabaseApp._scan_folder_worker_run,
         )
+        self.assertEqual(
+            thread_type.call_args.kwargs["kwargs"]["folder"], "/textures",
+        )
+        self.assertEqual(
+            thread_type.call_args.kwargs["kwargs"]["game"], "Example Game",
+        )
+        self.assertNotIn("self", thread_type.call_args.kwargs["kwargs"])
+        self.assertTrue(thread_type.call_args.kwargs["daemon"])
         thread_type.return_value.start.assert_called_once_with()
         self.window.root.after.assert_called_once()
         delay, callback = self.window.root.after.call_args.args
@@ -1701,10 +1709,16 @@ class BackgroundScanTests(unittest.TestCase):
                 self.window.scan_folder(folder=temporary, game=app.AUTO_DETECT_GAME)
         dialogs.askdirectory.assert_not_called()
         prompts.askstring.assert_not_called()
-        thread_type.assert_called_once_with(
-            target=self.window._scan_folder_worker,
-            args=(temporary, app.AUTO_DETECT_GAME),
-            daemon=True,
+        thread_type.assert_called_once()
+        self.assertIs(
+            thread_type.call_args.kwargs["target"],
+            TextureDatabaseApp._scan_folder_worker_run,
+        )
+        self.assertEqual(
+            thread_type.call_args.kwargs["kwargs"]["folder"], temporary,
+        )
+        self.assertEqual(
+            thread_type.call_args.kwargs["kwargs"]["game"], app.AUTO_DETECT_GAME,
         )
         thread_type.return_value.start.assert_called_once_with()
 
@@ -5301,22 +5315,37 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
 
     def test_encyclopedia_recognition_evidence_and_decisions_are_undoable(self):
         database = self.window.sqlite_catalog
+        image_path = Path(self.temporary.name) / "textures" / "recognized.png"
+        write_test_png(image_path)
         database.import_records([
             self.record(
                 id="recognition-gui", related=[], folder="World/Rooms",
-                source_kind="dump",
+                source_kind="dump", path=str(image_path),
+                file_name=image_path.name,
             ),
         ])
+        database.generate_missing_fingerprints(["recognition-gui"])
         entity_id = database.create_entity("Boiler Room", "Room")
         database.associate_texture("recognition-gui", entity_id)
         category_id = database.add_category("Room surfaces")
+        fingerprint = database._image_content_fingerprint(
+            "recognition-gui", require_available=True,
+        )
+        self.assertIsNotNone(fingerprint)
+        details = {
+            "role": "Wall", "detail_source": "folder",
+            "fingerprint_signature":
+                database._image_content_fingerprint_signature(fingerprint),
+        }
         with database.transaction() as connection:
             connection.execute(
                 """INSERT INTO texture_image_content_suggestions(
                        texture_id,category_id,confidence,evidence_json,status,details_json
-                   ) VALUES(?,?,?,'["Repeated wall-like pattern"]','suggested',
-                            '{"role":"Wall","detail_source":"folder"}')""",
-                ("recognition-gui", category_id, 0.72),
+                   ) VALUES(?,?,?,'["Repeated wall-like pattern"]','suggested',?)""",
+                (
+                    "recognition-gui", category_id, 0.72,
+                    json.dumps(details),
+                ),
             )
 
         self.window.open_encyclopedia()
