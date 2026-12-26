@@ -14991,6 +14991,7 @@ class TextureDatabaseApp:
                         raise OrganizationError("Select one or more textures first.")
                     items, total = database.organization_page(
                         texture_ids=identifiers, limit=100,
+                        query=search.get().strip(),
                         offset=page_state["number"] * 100,
                     )
                 elif current_scope == "Current page":
@@ -14999,6 +15000,7 @@ class TextureDatabaseApp:
                         raise OrganizationError("The current page has no textures.")
                     items, total = database.organization_page(
                         texture_ids=identifiers, limit=100,
+                        query=search.get().strip(),
                         offset=page_state["number"] * 100,
                     )
                 elif current_scope == "Local directory":
@@ -15007,6 +15009,7 @@ class TextureDatabaseApp:
                         raise OrganizationError("Choose a local source directory.")
                     items, total = database.organization_page(
                         source_directory=folder_path, limit=100,
+                        query=search.get().strip(),
                         offset=page_state["number"] * 100,
                     )
                 else:
@@ -15016,14 +15019,6 @@ class TextureDatabaseApp:
                     items, total = database.organization_page(
                         **values, limit=100, offset=page_state["number"] * 100,
                     )
-                if current_scope in (
-                    "Selected textures", "Current page", "Local directory",
-                ) and search.get().strip():
-                    query = search.get().strip().casefold()
-                    items = [
-                        item for item in items
-                        if query in json.dumps(item, ensure_ascii=False).casefold()
-                    ]
                 state["items"] = items
                 page_state["total"] = total
                 raw_rules = current_rules()
@@ -15111,6 +15106,11 @@ class TextureDatabaseApp:
                 )
             except (OrganizationError, OSError, ValueError, sqlite3.Error) as error:
                 state["plan"] = None
+                state["items"] = []
+                state["rows"] = {}
+                preview.delete(*preview.get_children())
+                folder_tree.delete(*folder_tree.get_children())
+                page_label.set("No preview")
                 summary.set(f"Preview unavailable: {error}")
 
         header = ttk.Frame(dialog, padding=10)

@@ -4736,16 +4736,21 @@ class SQLiteCatalog:
             prefix = _path_key(str(Path(source_directory).expanduser().absolute())).rstrip("/")
             pattern = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             pattern = pattern + "/%"
+            search_join, search_params = self._search_sql(query)
+            version_scope = (
+                """FROM texture_file_versions v
+                   JOIN textures t ON t.id=v.texture_id
+                   JOIN games g ON g.id=t.game_id """ + search_join +
+                " WHERE v.local_path_key LIKE ? ESCAPE '\\'"
+            )
             total = self.connection.execute(
-                """SELECT COUNT(*) FROM texture_file_versions
-                   WHERE local_path_key LIKE ? ESCAPE '\\'""",
-                (pattern,),
+                "SELECT COUNT(*) " + version_scope,
+                [*search_params, pattern],
             ).fetchone()[0]
             version_rows = self.connection.execute(
-                """SELECT * FROM texture_file_versions
-                   WHERE local_path_key LIKE ? ESCAPE '\\'
-                   ORDER BY local_path_key,texture_id,id LIMIT ? OFFSET ?""",
-                (pattern, limit, offset),
+                """SELECT v.* """ + version_scope +
+                """ ORDER BY v.local_path_key,v.texture_id,v.id LIMIT ? OFFSET ?""",
+                [*search_params, pattern, limit, offset],
             )
             for version_row in version_rows:
                 version = dict(version_row)
@@ -4767,8 +4772,32 @@ class SQLiteCatalog:
             identifiers = list(dict.fromkeys(str(value) for value in texture_ids))
             if len(identifiers) > 500:
                 raise ValueError("Organization selection is limited to 500 textures per page.")
-            count = len(identifiers)
-            selected = identifiers[offset:offset + limit]
+            if query.strip() and identifiers:
+                search_join, search_params = self._search_sql(query)
+                placeholders = ",".join("?" for _ in identifiers)
+                selection_order = "CASE t.id " + " ".join(
+                    "WHEN ? THEN ?" for _ in identifiers
+                ) + " ELSE ? END"
+                ordered_params = [
+                    value for index, identifier in enumerate(identifiers)
+                    for value in (identifier, index)
+                ]
+                matches = self.connection.execute(
+                    f"""SELECT t.id FROM textures t JOIN games g ON g.id=t.game_id
+                        {search_join}
+                        WHERE t.id IN ({placeholders})
+                        ORDER BY {selection_order}""",
+                    [
+                        *search_params, *identifiers, *ordered_params,
+                        len(identifiers),
+                    ],
+                ).fetchall()
+                matching_ids = [row["id"] for row in matches]
+                count = len(matching_ids)
+                selected = matching_ids[offset:offset + limit]
+            else:
+                count = len(identifiers)
+                selected = identifiers[offset:offset + limit]
             for identifier in selected:
                 record = self.get_texture(identifier)
                 if record is None:

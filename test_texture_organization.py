@@ -567,6 +567,63 @@ class TextureOrganizationTests(unittest.TestCase):
             self.assertEqual(len(items), 1)
             self.assertEqual(items[0]["id"], "inside")
 
+    def test_selected_texture_search_filters_before_pagination(self):
+        paths = [
+            self.write_source(f"selected/{name}.png", name.encode())
+            for name in ("no-match", "needle-late", "needle-last")
+        ]
+        records = [
+            self.catalog_record(path, texture_id)
+            for path, texture_id in zip(paths, ("other", "match-late", "match-last"))
+        ]
+        records[1]["description"] = "A needle in the description"
+        records[2]["description"] = "Another needle"
+        with SQLiteCatalog(self.root / "selected-search.sqlite") as catalog:
+            catalog.import_records(records)
+            first_page, total = catalog.organization_page(
+                texture_ids=["other", "match-late", "match-last"],
+                query="needle", limit=1, offset=0,
+            )
+            second_page, second_total = catalog.organization_page(
+                texture_ids=["other", "match-late", "match-last"],
+                query="needle", limit=1, offset=1,
+            )
+            self.assertEqual(total, 2)
+            self.assertEqual(second_total, 2)
+            self.assertEqual([item["id"] for item in first_page], ["match-late"])
+            self.assertEqual([item["id"] for item in second_page], ["match-last"])
+
+    def test_local_directory_search_filters_scope_and_counts_before_pagination(self):
+        paths = [
+            self.write_source("review/match-one.png", b"one"),
+            self.write_source("review/no-match.png", b"two"),
+            self.write_source("review/match-two.png", b"three"),
+            self.write_source("elsewhere/outside-match.png", b"four"),
+        ]
+        records = [
+            self.catalog_record(path, texture_id)
+            for path, texture_id in zip(
+                paths, ("inside-one", "inside-other", "inside-two", "outside"),
+            )
+        ]
+        records[0]["description"] = "needle one"
+        records[2]["description"] = "needle two"
+        records[3]["description"] = "needle outside"
+        with SQLiteCatalog(self.root / "directory-search.sqlite") as catalog:
+            catalog.import_records(records)
+            first_page, total = catalog.organization_page(
+                source_directory=self.source_root / "review",
+                query="needle", limit=1, offset=0,
+            )
+            second_page, second_total = catalog.organization_page(
+                source_directory=self.source_root / "review",
+                query="needle", limit=1, offset=1,
+            )
+            self.assertEqual(total, 2)
+            self.assertEqual(second_total, 2)
+            self.assertEqual([item["id"] for item in first_page], ["inside-one"])
+            self.assertEqual([item["id"] for item in second_page], ["inside-two"])
+
 
 if __name__ == "__main__":
     unittest.main()
