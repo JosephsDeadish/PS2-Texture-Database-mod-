@@ -48,6 +48,12 @@ encyclopedia, performance and real-catalog requirements remain open.
 - [x] Keep scan/fingerprint work visible across workspaces and include
   cancellable monitoring recognition and texture-organization progress in the
   shared activity strip.
+- [x] Preserve per-job progress in the shared activity strip and let users
+  select the exact concurrent operation targeted by cancellation.
+- [x] Filter monitoring history by event, status, and path/details; retain event
+  selection across refreshes and review the selected queued file.
+- [x] Apply organization search within selected-texture and local-directory
+  scopes in SQLite before pagination, with accurate filtered counts.
 - [ ] Unify remaining background jobs and complete native validation of
   multiple PCSX2 installations, manual overrides, and guided first scans.
 - [ ] Investigate Tk thread lifecycle warnings and the full-suite monitoring
@@ -111,6 +117,15 @@ collapsed advanced-details section. The shared activity strip also reports
 monitor-file recognition and organization progress with operation-specific
 cancellation. Focused source regressions were added; native Windows/DPI and
 rendered GUI acceptance remain pending.
+
+The monitoring activity table now supports event, status, and text filters,
+keeps its selected event through refreshes, and directs review to that event's
+queued file instead of an unrelated next item. Concurrent background jobs keep
+their individual progress visible and expose a selected cancellation target.
+Organization search for selected textures and local directories now filters
+and counts the complete scoped result in SQLite before paging. Focused
+organization regressions pass; the new GUI regressions are present but could
+not run in this environment because Tkinter is unavailable.
 
 The encyclopedia entity workspace now exposes a paginated, searchable-context
 parent picker using only explicitly hierarchical relationships. This enables

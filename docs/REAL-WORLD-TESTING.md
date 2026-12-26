@@ -27,6 +27,13 @@ scope, not release readiness.
   profiles, manual directory overrides, and a recommended first-scan flow.
 - [ ] Validate the guided setup against actual Windows PCSX2 configurations,
   redirected/custom roots, and multiple installations.
+- [x] Filter monitoring history by event, status, and local-path/details text,
+  preserve selection while refreshing, and route review to the selected queued
+  file.
+- [x] Keep concurrent background-job progress visible and select which job the
+  shared cancellation control targets.
+- [x] Apply selected-texture and local-directory organization searches in
+  SQLite before paging, with filtered counts and page results.
 
 The first implementation slice compacts the Review Center, separates search
 and filtering controls, adds horizontal table scrolling and a scrollable
@@ -49,6 +56,12 @@ single/batch documentation workflow and refreshed in place; LOD review opens
 for the selected catalog record. These changes have source regressions, but no
 rendered GUI, native Windows/DPI, or actual PCSX2 configuration acceptance has
 been performed in this run.
+
+Focused organization regressions passed (22 tests), along with Python
+compilation and diff-whitespace checks. GUI regressions were added for selected
+monitor-event review and concurrent job cancellation, but could not run here:
+the environment's Python lacks Tkinter. Linux/Xvfb, populated-catalog,
+light/dark-theme, and native Windows acceptance remain pending.
 
 Rendered synthetic Review Center captures (light / dark):
 [1280×720](https://github.com/user-attachments/assets/b9d96a87-5227-49e5-9e8e-26ca5b51c100) /

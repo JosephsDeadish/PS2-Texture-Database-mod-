@@ -90,7 +90,7 @@ class MonitoringGuiTests(unittest.TestCase):
             widget = widgets.pop()
             if (
                 isinstance(widget, app.ttk.Button)
-                and widget.cget("text") == "Open review queue"
+                and widget.cget("text") == "Review selected file"
             ):
                 review_button = widget
                 break

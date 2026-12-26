@@ -5142,8 +5142,11 @@ class TextureDatabaseApp:
         self._scan_activity_text = tk.StringVar()
         activity_label = ttk.Label(
             self._scan_activity_frame, textvariable=self._scan_activity_text,
-            style="Card.TLabel",
+            style="Card.TLabel", wraplength=700, justify="left",
         )
+        ttk.Label(
+            self._scan_activity_frame, text="Cancel target:", style="Card.TLabel",
+        ).pack(side="left", padx=(8, 0))
         self._scan_activity_selection = tk.StringVar()
         self._scan_activity_picker = ttk.Combobox(
             self._scan_activity_frame, textvariable=self._scan_activity_selection,
@@ -13657,16 +13660,7 @@ class TextureDatabaseApp:
                 messagebox.showerror("Could not stop monitoring", str(error), parent=dialog)
 
         def open_review() -> None:
-            selection = events.selection()
-            event = state.get("selected_events", {}).get(selection[0]) if selection else None
-            pending = self._monitor_pending_reviews
-            filename = None
-            if event is not None and event.path in pending and Path(event.path).is_file():
-                pending.remove(event.path)
-                self._monitor_pending_review = pending[0] if pending else None
-                filename = event.path
-            if filename is None:
-                filename = self._take_monitor_review()
+            filename = self._take_monitor_review()
             if filename:
                 self._show_scan_review_dialog(filename)
             else:
@@ -13676,6 +13670,31 @@ class TextureDatabaseApp:
                     "files to finish recognition.",
                     parent=dialog,
                 )
+
+        def review_selected_event() -> None:
+            selection = events.selection()
+            event = state.get("selected_events", {}).get(selection[0]) if selection else None
+            if event is None or event.path not in self._monitor_pending_reviews:
+                messagebox.showinfo(
+                    "No review for selected event",
+                    "Select an activity whose file is queued for review, or use Open review queue.",
+                    parent=dialog,
+                )
+                return
+            self._monitor_pending_reviews.remove(event.path)
+            self._monitor_pending_review = (
+                self._monitor_pending_reviews[0]
+                if self._monitor_pending_reviews else None
+            )
+            if not Path(event.path).is_file():
+                messagebox.showerror(
+                    "Monitored file is unavailable",
+                    "The selected file is no longer available locally; it was removed from the "
+                    "pending review queue.",
+                    parent=dialog,
+                )
+                return
+            self._show_scan_review_dialog(event.path)
 
         ttk.Button(directory_buttons, text="Add directory…", command=add_directory).pack(
             side="left",
@@ -13693,6 +13712,9 @@ class TextureDatabaseApp:
         ttk.Button(buttons, text="Open review queue", command=open_review).pack(
             side="left", padx=5,
         )
+        ttk.Button(
+            buttons, text="Review selected file", command=review_selected_event,
+        ).pack(side="left")
         ttk.Button(buttons, text="Replacement coverage…", command=self.open_texture_coverage).pack(
             side="left",
         )
