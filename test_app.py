@@ -1888,9 +1888,10 @@ class ReviewCenterQueueTests(unittest.TestCase):
         with patch.object(app, "FileVersionReviewWindow", create=True) as review_window:
             window._review_center_open_versions()
 
-        review_window.assert_called_once_with(
-            window.root, database, "review-texture",
+        self.assertEqual(
+            review_window.call_args.args, (window.root, database, "review-texture"),
         )
+        self.assertTrue(callable(review_window.call_args.kwargs["classification_callback"]))
 
     def test_monitoring_event_opens_versions_only_for_its_current_catalog(self):
         window = TextureDatabaseApp.__new__(TextureDatabaseApp)

@@ -185,8 +185,197 @@ class ReviewCenterCorrectionTests(unittest.TestCase):
         self.catalog.apply_catalog_undo_capture(self.tokens[-1], undo=False)
         self.assertEqual(self.catalog.get_texture("alpha")["source_kind"], "dump")
 
+    def test_missing_serial_and_missing_image_queues_are_independently_paged(self):
+        self.catalog.import_records([
+            {
+                "id": "missing-serial", "game": "Unknown release",
+                "file_name": "missing.png", "pcsx2_identifier": "missing",
+                "path": "/not-present/review-center-missing.png",
+            },
+        ])
+        rows, total = self.window._review_center_page(
+            self.catalog, "missing_serial", "", 1, 0,
+        )
+        self.assertEqual(total, 1)
+        self.assertEqual(rows[0]["id"], "missing-serial")
+        self.assertEqual(rows[0]["review_kind"], "Missing game serial")
+        rows, total = self.window._review_center_page(
+            self.catalog, "missing_image", "missing", 1, 0,
+        )
+        self.assertEqual(total, 1)
+        self.assertEqual(rows[0]["id"], "missing-serial")
+        self.assertEqual(rows[0]["review_kind"], "Missing local image")
+
+    def test_document_selected_uses_only_distinct_queue_textures(self):
+        self.window.open_quick_documentation = Mock()
+        self.window._review_center_selected_rows = Mock(return_value=[
+            {"id": "alpha"}, {"id": "alpha"}, {"id": "beta"},
+        ])
+        self.window._review_center_document_selected()
+        self.window.open_quick_documentation.assert_called_once_with(
+            texture_ids=["alpha", "beta"],
+        )
+        self.window._review_center_database = object()
+        self.window._review_center_document_selected()
+        self.window.open_quick_documentation.assert_called_once()
+
+    def add_image_suggestions(self):
+        category = self.catalog.add_category("Review category")
+        with self.catalog.transaction() as connection:
+            for texture_id in ("alpha", "beta"):
+                connection.execute(
+                    """INSERT INTO texture_image_content_suggestions(
+                           texture_id,category_id,confidence,evidence_json,status,details_json
+                       ) VALUES(?,?,?,'["Pattern evidence"]','suggested','{}')""",
+                    (texture_id, category, 0.6),
+                )
+        return category
+
+    def image_decision(self, rows, decision):
+        self.window._review_center_selected_rows = Mock(return_value=rows)
+        self.window._review_center_semantic_cursor_stack = [None]
+        self.window._review_center_semantic_next_cursor = None
+        with patch("app.messagebox") as dialogs:
+            dialogs.askyesno.return_value = True
+            self.window._review_center_apply_semantic_decision(decision)
+        return dialogs
+
+    def test_rejected_image_suggestions_can_be_reconsidered_and_undone(self):
+        self.add_image_suggestions()
+        rows, total = self.window._review_center_page(
+            self.catalog, "image_content", "alpha", 1, 0,
+        )
+        self.assertEqual(total, 1)
+        self.image_decision(rows, "reject")
+        rejected, total = self.window._review_center_page(
+            self.catalog, "image_rejected", "alpha", 1, 0,
+        )
+        self.assertEqual(total, 1)
+        self.assertEqual(rejected[0]["status"], "rejected")
+        self.image_decision(rejected, "confirm")
+        self.assertEqual(self.catalog.image_content_suggestions("alpha")[0]["status"],
+                         "confirmed")
+        self.catalog.apply_catalog_undo_capture(self.tokens[-1], undo=True)
+        self.assertEqual(self.catalog.image_content_suggestions("alpha")[0]["status"],
+                         "rejected")
+        self.catalog.apply_catalog_undo_capture(self.tokens[-1], undo=False)
+        self.assertEqual(self.catalog.image_content_suggestions("alpha")[0]["status"],
+                         "confirmed")
+
+    def test_changed_image_evidence_rolls_back_whole_batch(self):
+        category = self.add_image_suggestions()
+        rows, total = self.window._review_center_page(
+            self.catalog, "image_content", "", 50, 0,
+        )
+        self.assertEqual(total, 2)
+        with self.catalog.transaction() as connection:
+            connection.execute(
+                """UPDATE texture_image_content_suggestions SET evidence_json=?
+                   WHERE texture_id=? AND category_id=?""",
+                ('["New evidence"]', "beta", category),
+            )
+        dialogs = self.image_decision(rows, "confirm")
+        dialogs.showerror.assert_called_once()
+        self.assertEqual(self.tokens, [])
+        self.assertEqual(self.catalog.image_content_suggestions("alpha")[0]["status"],
+                         "suggested")
+        self.assertEqual(self.catalog.connection.execute(
+            "SELECT COUNT(*) FROM texture_categories",
+        ).fetchone()[0], 0)
+
+    def test_version_review_decision_uses_catalog_undo_and_redo(self):
+        self.catalog.attach_file_versions([(
+            "alpha", {
+                "id": "alpha", "game": "Example", "game_serial": "SLUS-12345",
+                "file_name": "alpha.png", "pcsx2_identifier": "alpha",
+                "path": "/not-present/alpha.png", "source_kind": "replacement",
+            },
+        )])
+        version = self.catalog.file_versions("alpha")[0]
+        self.window._review_center_selected_row = Mock(return_value={"id": "alpha"})
+        self.window._review_center_refresh_history_buttons = Mock()
+        with patch("app.FileVersionReviewWindow") as review:
+            self.window._review_center_open_versions()
+        callback = review.call_args.kwargs["classification_callback"]
+        callback(
+            "alpha", version["id"], expected=version, verified_signature=None,
+            classification="replacement", dump_organization="unknown",
+            replacement_location="backup",
+        )
+        self.assertEqual(self.catalog.file_versions("alpha")[0]["replacement_location"], "backup")
+        self.catalog.apply_catalog_undo_capture(self.tokens[-1], undo=True)
+        self.assertEqual(
+            self.catalog.file_versions("alpha")[0]["classification_status"],
+            version["classification_status"],
+        )
+        self.catalog.apply_catalog_undo_capture(self.tokens[-1], undo=False)
+        self.assertEqual(self.catalog.file_versions("alpha")[0]["replacement_location"], "backup")
+        self.window._active_sqlite_catalog = Mock(return_value=object())
+        with self.assertRaisesRegex(ValueError, "active catalog changed"):
+            callback(
+                "alpha", version["id"], expected=version, verified_signature=None,
+                classification="replacement",
+            )
+
 
 class ReviewCenterCorrectionGuiTests(unittest.TestCase):
+    def test_queue_reconsiders_rejection_and_documents_selected_texture(self):
+        with patch("app._read_workspace_preferences", return_value={}), \
+             patch("app._write_workspace_preferences"):
+            try:
+                root = app.tk.Tk()
+            except app.tk.TclError as error:
+                self.skipTest(f"Tk display unavailable: {error}")
+            window = None
+            try:
+                root.withdraw()
+                window = TextureDatabaseApp(root)
+                catalog = window.sqlite_catalog
+                catalog.import_records([{
+                    "id": "review-image", "game": "Example", "game_serial": "SLUS-12345",
+                    "file_name": "review.png", "pcsx2_identifier": "review",
+                }])
+                category = catalog.add_category("Review category")
+                with catalog.transaction() as connection:
+                    connection.execute(
+                        """INSERT INTO texture_image_content_suggestions(
+                               texture_id,category_id,confidence,evidence_json,status,details_json
+                           ) VALUES(?,?,?,'["Pattern evidence"]','rejected','{}')""",
+                        ("review-image", category, 0.6),
+                    )
+                rows, total = window._review_center_page(
+                    catalog, "image_rejected", "", 50, 0,
+                )
+                window._review_center_display_page(catalog, rows, total, 50)
+                window._review_center_table.selection_set(
+                    window._review_center_table.get_children(),
+                )
+                window._review_center_selection_changed()
+                self.assertIn("Decision: rejected", window._review_center_detail.get())
+                self.assertEqual(str(window._review_center_reject_button["state"]), "disabled")
+                self.assertEqual(str(window._review_center_confirm_button["state"]), "normal")
+                with patch.object(window, "open_quick_documentation") as document:
+                    window._review_center_document_selected_button.invoke()
+                document.assert_called_once_with(texture_ids=["review-image"])
+                with patch("app.messagebox.askyesno", return_value=True), \
+                     patch.object(window, "refresh"), \
+                     patch.object(window, "_review_center_load_page"):
+                    window._review_center_confirm_button.invoke()
+                self.assertEqual(
+                    catalog.image_content_suggestions("review-image")[0]["status"],
+                    "confirmed",
+                )
+                token = window._sqlite_undo_history[-1][2]["token"]
+                catalog.apply_catalog_undo_capture(token, undo=True)
+                self.assertEqual(
+                    catalog.image_content_suggestions("review-image")[0]["status"],
+                    "rejected",
+                )
+            finally:
+                if window is not None:
+                    window._cleanup_working_database()
+                root.destroy()
+
     def test_selected_corrections_can_be_applied_from_workspace_buttons(self):
         with patch("app._read_workspace_preferences", return_value={}), \
              patch("app._write_workspace_preferences"):
