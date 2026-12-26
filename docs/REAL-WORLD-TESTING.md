@@ -48,6 +48,17 @@ after a page-load failure.
 The focused Linux/Xvfb review suite passed 26 tests; review-type consolidation,
 universal undo/redo, and native Windows validation remain open.
 
+Review Center catalog corrections now support bulk rejection of the exact
+generated-description and folder-source evidence shown in the queue. SQLite
+schema v20 stores rejection signatures locally; changes to the description,
+folder, filename, or proposed source evidence make a new suggestion eligible
+again. Rejection is stale-checked and transactional, with catalog undo/redo.
+The focused regression run passed all 117 SQLite catalog tests and all 30
+Review Center queue/count tests under Linux/Xvfb with temporary Tk/Pillow
+dependencies. This does not establish review usability on the reported real
+catalogs or native Windows; broad queue-level bulk decisions and specialized
+review workflows remain outstanding.
+
 The encyclopedia implementation now includes release-scoped entity cards for
 character, creature, object, building, and location types, plus paginated
 category/nested-collection cards. Cards show local representative previews
@@ -563,6 +574,10 @@ complete acceptance for the broader requirements above.
 - Perform the remaining UI, review-center, large-scan, export-memory, and
   Windows DPI workflows listed above. Do not report synthetic Linux scaling as
   native Windows verification.
+- On a copy of a populated catalog, reject generated-description and
+  folder-source evidence, verify that unchanged evidence stays suppressed and
+  changed evidence returns for review, then exercise undo/redo. Keep the
+  original catalog untouched.
 - The prior Tk teardown crash did not recur in the current complete suite.
   Continue to treat its historical root cause as unknown until reproduced and
   isolated on a representative platform.

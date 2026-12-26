@@ -197,8 +197,14 @@ corrections to multiple selected records as one stale-checked, undoable
 transaction. It preserves confirmed version classifications and disables
 mixed or ineligible selections. Selected queue records now open their local
 version review directly, and the tools menu exposes the existing missing-file
-documentation review. Ten focused correction tests passed; other review types
-and universal bulk rejection/undo remain incomplete.
+documentation review. It also supports bulk rejection of the exact current
+description/source evidence. Schema v20 stores these local exceptions by
+evidence signature, so changed descriptions, folder/filename evidence, or
+source suggestions can be reviewed again. Rejection revalidates the evidence
+inside a transaction and participates in catalog undo/redo. All 117 SQLite
+catalog tests and 30 Review Center queue/count tests passed locally with
+Linux/Xvfb and temporary Tk/Pillow dependencies. Other review types and
+universal bulk decision coverage remain incomplete.
 
 Following `a884ac3`, the Review Center has separate, searchable SQLite-paged
 queues for missing game serials, unavailable preferred images, textures with
@@ -232,11 +238,12 @@ GUI setup/assertion failures. A full Linux/Xvfb suite attempt aborted after
 synthetic results, not a full-suite result. Full Review Center consolidation is
 **not complete**: conflict candidates now have a searchable, paginated
 Review Center source, while their hash-guarded decisions remain in the
-specialized workspace. Universal bulk decisions, persistent correction
-exceptions, and queue-level decisions for every specialized review type remain
-open. Live Monitoring, community import/merge interoperability, and broader
-application-wide UX remain open. Native Windows/DPI and real-catalog acceptance
-have not been performed for these changes.
+specialized workspace. Generated-description and source correction exceptions
+are now implemented; universal bulk decisions and queue-level decisions for
+every specialized review type remain open. Live Monitoring, community
+import/merge interoperability, and broader application-wide UX remain open.
+Native Windows/DPI and real-catalog acceptance have not been performed for
+these changes.
 
 Earlier Linux/Xvfb runs reported PNG fixture parent-directory errors, empty
 Encyclopedia paned-window insertions, an outdated hierarchy-preview assertion,
