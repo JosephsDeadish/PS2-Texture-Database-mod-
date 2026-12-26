@@ -604,6 +604,16 @@ def _read_workspace_preferences() -> dict[str, Any]:
         minimum = 180 if key == "entity_results_width" else 120
         if type(value) is int and minimum <= value <= 900:
             preferences[key] = value
+    page_size = payload.get("page_size")
+    if type(page_size) is int and page_size in PAGE_SIZE_OPTIONS:
+        preferences["page_size"] = page_size
+    for key in ("pcsx2_cover_directory", "pcsx2_texture_directory"):
+        value = payload.get(key)
+        if (
+            isinstance(value, str) and len(value) <= 4096
+            and "\x00" not in value
+        ):
+            preferences[key] = value
     inspector_tab = payload.get("inspector_tab")
     if inspector_tab in {"Details", "Edit", "Versions", "Advanced"}:
         preferences["inspector_tab"] = inspector_tab
@@ -2037,7 +2047,7 @@ class TextureDatabaseApp:
         )
         self._scan_cancel_event = threading.Event()
         self._comparison_texts: set[Any] = set()
-        self.page_size = 100
+        self.page_size = self._workspace_preferences.get("page_size", 100)
         self.current_page = 1
         self._suppress_search_refresh = False
         self._sqlite_query_generation = 0
@@ -4133,14 +4143,6 @@ class TextureDatabaseApp:
             self._sidebar_contents, text="ADDITIONAL", style="SidebarHeading.TLabel"
         ).pack(anchor="w", pady=(8, 4))
         settings_menu = tk.Menu(self.root, tearoff=False)
-        review_menu = tk.Menu(settings_menu, tearoff=False)
-        for label, command in (
-            ("Replacement coverage…", self.open_texture_coverage),
-            ("Generate missing fingerprints…", self.generate_missing_fingerprints),
-            ("Generate image-content suggestions…", self._review_center_generate_image_suggestions),
-            ("Review catalog corrections…", self.open_catalog_corrections),
-        ):
-            review_menu.add_command(label=label, command=command)
         self._fingerprint_auto_after_scan = tk.BooleanVar(
             master=self.root,
             value=bool(self._workspace_preferences.get(
@@ -4154,11 +4156,6 @@ class TextureDatabaseApp:
             )
             self._save_workspace_preferences()
 
-        review_menu.add_checkbutton(
-            label="Auto-fingerprint after successful scans",
-            variable=self._fingerprint_auto_after_scan,
-            command=save_fingerprint_preference,
-        )
         self._image_content_auto_after_scan = tk.BooleanVar(
             master=self.root,
             value=bool(self._workspace_preferences.get(
@@ -4172,27 +4169,121 @@ class TextureDatabaseApp:
             )
             self._save_workspace_preferences()
 
-        review_menu.add_checkbutton(
-            label="After auto-fingerprinting, suggest scan categories",
-            variable=self._image_content_auto_after_scan,
-            command=save_image_content_preference,
-        )
-        settings_menu.add_cascade(label="Review & identification", menu=review_menu)
         appearance_menu = tk.Menu(settings_menu, tearoff=False)
         appearance_menu.add_command(label="Switch theme", command=self.toggle_theme)
         appearance_menu.add_command(
             label="Reset workspace layout", command=self.reset_workspace_layout,
         )
         settings_menu.add_cascade(label="Appearance & layout", menu=appearance_menu)
-        safety_menu = tk.Menu(settings_menu, tearoff=False)
-        safety_menu.add_command(
-            label="Automatic backups…", command=self.open_automatic_backup_settings,
+        pcsx2_menu = tk.Menu(settings_menu, tearoff=False)
+        pcsx2_menu.add_command(
+            label="Detect installations and directories…",
+            command=self._configure_pcsx2_covers,
         )
-        safety_menu.add_command(label="Restore backup…", command=self.restore_backup)
-        safety_menu.add_command(
+        settings_menu.add_cascade(label="PCSX2 configuration", menu=pcsx2_menu)
+
+        scanning_menu = tk.Menu(settings_menu, tearoff=False)
+        scanning_menu.add_command(label="Scan texture folder…", command=self.scan_folder)
+        scanning_menu.add_command(
+            label="Folder classification rules…",
+            command=self._manage_folder_classification_rules,
+        )
+        scanning_menu.add_command(
+            label="Semantic folder rules…", command=self._manage_semantic_folder_rules,
+        )
+        settings_menu.add_cascade(label="Scanning", menu=scanning_menu)
+
+        recognition_menu = tk.Menu(settings_menu, tearoff=False)
+        recognition_menu.add_command(
+            label="Open Review Center", command=self._open_review_center,
+        )
+        recognition_menu.add_command(
+            label="Replacement coverage…", command=self.open_texture_coverage,
+        )
+        recognition_menu.add_command(
+            label="Catalog corrections…", command=self.open_catalog_corrections,
+        )
+        recognition_menu.add_command(
+            label="Reverse image search…", command=self.open_reverse_image_search,
+        )
+        settings_menu.add_cascade(label="Recognition", menu=recognition_menu)
+
+        fingerprint_menu = tk.Menu(settings_menu, tearoff=False)
+        fingerprint_menu.add_command(
+            label="Generate missing fingerprints…",
+            command=self.generate_missing_fingerprints,
+        )
+        fingerprint_menu.add_command(
+            label="Generate image-content suggestions…",
+            command=self._review_center_generate_image_suggestions,
+        )
+        fingerprint_menu.add_checkbutton(
+            label="Auto-fingerprint after successful scans",
+            variable=self._fingerprint_auto_after_scan,
+            command=save_fingerprint_preference,
+        )
+        fingerprint_menu.add_checkbutton(
+            label="Suggest categories after fingerprinting",
+            variable=self._image_content_auto_after_scan,
+            command=save_image_content_preference,
+        )
+        settings_menu.add_cascade(label="Fingerprinting", menu=fingerprint_menu)
+
+        gallery_menu = tk.Menu(settings_menu, tearoff=False)
+        gallery_menu.add_checkbutton(
+            label="Show gallery card details", variable=self.gallery_metadata_var,
+            command=self._toggle_gallery_metadata,
+        )
+        gallery_menu.add_command(
+            label="Toggle texture inspector", command=self._toggle_workspace_inspector,
+        )
+        gallery_menu.add_command(
+            label="Reset gallery and workspace layout",
+            command=self.reset_workspace_layout,
+        )
+        settings_menu.add_cascade(label="Gallery behavior", menu=gallery_menu)
+
+        performance_menu = tk.Menu(settings_menu, tearoff=False)
+        performance_page_size = tk.StringVar(
+            master=self.root, value=str(self.page_size),
+        )
+        self._performance_page_size_var = performance_page_size
+
+        def set_performance_page_size() -> None:
+            self.page_size_picker.set(performance_page_size.get())
+            self.change_page_size()
+
+        for size in PAGE_SIZE_OPTIONS:
+            performance_menu.add_radiobutton(
+                label=f"{size} textures per page",
+                variable=performance_page_size, value=str(size),
+                command=set_performance_page_size,
+            )
+        settings_menu.add_cascade(label="Performance", menu=performance_menu)
+
+        storage_menu = tk.Menu(settings_menu, tearoff=False)
+        storage_menu.add_command(label="Open catalog…", command=self.open_database)
+        storage_menu.add_command(
             label="Check catalog integrity…", command=self.check_database_integrity,
         )
-        settings_menu.add_cascade(label="Data safety", menu=safety_menu)
+        settings_menu.add_cascade(label="Storage", menu=storage_menu)
+
+        backup_menu = tk.Menu(settings_menu, tearoff=False)
+        backup_menu.add_command(
+            label="Automatic backups…", command=self.open_automatic_backup_settings,
+        )
+        backup_menu.add_command(label="Restore backup…", command=self.restore_backup)
+        settings_menu.add_cascade(label="Backups", menu=backup_menu)
+
+        community_menu = tk.Menu(settings_menu, tearoff=False)
+        community_menu.add_command(
+            label="Compare, import, or export…", command=self.open_community_databases,
+        )
+        community_menu.add_command(
+            label="Export portable contribution…", command=self.export_contribution,
+        )
+        settings_menu.add_cascade(label="Community sharing", menu=community_menu)
+        self._settings_menu = settings_menu
         ttk.Menubutton(
             self._sidebar_contents, text="Settings", menu=settings_menu,
         ).pack(fill="x", pady=1)
@@ -6210,6 +6301,7 @@ class TextureDatabaseApp:
                     and self.detail_tabs.select() else
                     preferences_before_save.get("inspector_tab", "Details")
                 ),
+                "page_size": getattr(self, "page_size", 100),
                 "recent_games": getattr(self, "_recent_games", [])[:5],
                 "favorite_games": sorted(getattr(self, "_favorite_games", ())),
                 "pcsx2_cover_directory": (
@@ -9897,6 +9989,8 @@ class TextureDatabaseApp:
                 if (
                     str(self._pcsx2_cover_directory or "")
                     == str(installation.covers_directory)
+                    and str(self._pcsx2_texture_directory or "")
+                    == str(installation.textures_directory or "")
                 ):
                     selected_installation.set(option)
                     select_detected()
@@ -9965,18 +10059,38 @@ class TextureDatabaseApp:
         ).pack(side="left", padx=(6, 0))
 
         def refresh_detected() -> None:
+            selected_config = next(
+                (
+                    item.config_path for item, option in zip(
+                        installations, installation_names,
+                    ) if option == selected_installation.get()
+                ),
+                None,
+            )
             installations[:] = discover_installations()
             self._pcsx2_installations = installations.copy()
             installation_names[:] = [
                 installation_label(item) for item in installations
             ]
             picker.configure(values=installation_names)
-            messagebox.showinfo(
-                "PCSX2 configurations",
-                f"Detected {len(installations)} configuration(s). "
-                "Choose one above to inspect its effective directories.",
-                parent=dialog,
+            selected = next(
+                (
+                    item for item in installations
+                    if selected_config is not None
+                    and item.config_path == selected_config
+                ),
+                None,
             )
+            if selected is not None:
+                selected_installation.set(installation_label(selected))
+                select_detected()
+            else:
+                selected_installation.set("")
+                discovery_status.set(
+                    f"Detected {len(installations)} configuration(s). "
+                    "Choose one to inspect its effective directories; manual paths "
+                    "remain unchanged until you select or save a configuration."
+                )
 
         ttk.Button(
             buttons, text="Re-detect", command=refresh_detected,
@@ -15350,11 +15464,21 @@ class TextureDatabaseApp:
         self, *, automatic: bool = False,
         texture_ids: Iterable[str] | None = None,
         path_root: str | Path | None = None,
+        on_complete: Callable[[], None] | None = None,
     ) -> None:
         current = getattr(self, "_fingerprint_generation_dialog", None)
         if current is not None:
             try:
                 if current.winfo_exists():
+                    if on_complete is not None:
+                        if getattr(self, "_fingerprint_generation_running", False):
+                            callbacks = getattr(
+                                current, "_fingerprint_completion_callbacks", [],
+                            )
+                            callbacks.append(on_complete)
+                            current._fingerprint_completion_callbacks = callbacks
+                        else:
+                            on_complete()
                     if not automatic:
                         current.deiconify()
                         current.lift()
@@ -15760,6 +15884,14 @@ class TextureDatabaseApp:
                     self.refresh()
                 if image_content_result and image_content_result["processed"]:
                     self._review_center_reset_page()
+                callbacks = getattr(
+                    dialog, "_fingerprint_completion_callbacks", [],
+                )
+                if on_complete is not None:
+                    callbacks = [*callbacks, on_complete]
+                dialog._fingerprint_completion_callbacks = []
+                for callback in callbacks:
+                    callback()
                 if dialog_exists:
                     buttons.children["close"].configure(text="Close")
 
@@ -16489,9 +16621,20 @@ class TextureDatabaseApp:
         )
 
         status_var = tk.StringVar(value="Search uses local fingerprints only.")
-        ttk.Label(dialog, textvariable=status_var, padding=(10, 0, 10, 6)).grid(
-            row=2, column=0, sticky="w"
-        )
+        fingerprint_help = ttk.Frame(dialog, padding=(10, 0, 10, 6))
+        fingerprint_help.grid(row=2, column=0, sticky="ew")
+        fingerprint_help.columnconfigure(0, weight=1)
+        ttk.Label(
+            fingerprint_help, textvariable=status_var, wraplength=660,
+        ).grid(row=0, column=0, sticky="w")
+        ttk.Label(
+            fingerprint_help,
+            text=(
+                "Only locally fingerprinted images can match. Generate fingerprints "
+                "for a game, folder, or catalog scope, then this search will rerun."
+            ),
+            style="Hint.TLabel", wraplength=700, justify="left",
+        ).grid(row=1, column=0, sticky="w", pady=(2, 0))
         results_frame = ttk.Frame(dialog, padding=(10, 0, 10, 6))
         results_frame.grid(row=3, column=0, sticky="nsew")
         results_frame.columnconfigure(0, weight=1)
@@ -16546,8 +16689,32 @@ class TextureDatabaseApp:
         footer_status.grid(row=0, column=0, sticky="w")
         buttons = ttk.Frame(footer)
         buttons.grid(row=0, column=1, sticky="e")
+        def generate_search_fingerprints() -> None:
+            if self._fingerprint_generation_running:
+                self.generate_missing_fingerprints()
+                status_var.set(
+                    "Fingerprint generation is already running; the search will not "
+                    "auto-refresh. Search again when it finishes."
+                )
+                return
+            self.generate_missing_fingerprints(
+                on_complete=lambda: (
+                    start_search(0, True) if dialog.winfo_exists() else None
+                ),
+            )
+
+        fingerprint_button = ttk.Button(
+            buttons, text="Generate fingerprints…",
+            command=generate_search_fingerprints,
+        )
+        fingerprint_button.pack(side="left")
+        self._attach_tooltip(
+            fingerprint_button,
+            "Open cancellable fingerprint generation with selected, page, game, "
+            "folder, and whole-catalog scopes. Search reruns after it completes.",
+        )
         search_button = ttk.Button(buttons, text="Search", command=lambda: start_search(0, True))
-        search_button.pack(side="left")
+        search_button.pack(side="left", padx=(8, 0))
         previous_button = ttk.Button(buttons, text="← Previous", state="disabled",
                                      command=lambda: start_search(max(0, query_offset - 25), False))
         previous_button.pack(side="left", padx=(8, 0))
@@ -16796,9 +16963,20 @@ class TextureDatabaseApp:
                         match_preview_label, None, "No matching records", "match"
                     )
                     match_info_var.set("Resolution: unknown")
-                    evidence_var.set(
-                        "No match exceeded the selected threshold. Try a higher distance."
-                    )
+                    if results["candidate_count"] == 0:
+                        status_var.set(
+                            "No indexed candidates in this scope. Generate local "
+                            "fingerprints, then search again."
+                        )
+                        evidence_var.set(
+                            "No catalog fingerprints were available for comparison. "
+                            "Use Generate fingerprints… to select a game, folder, "
+                            "current page, or catalog scope."
+                        )
+                    else:
+                        evidence_var.set(
+                            "No match exceeded the selected threshold. Try a higher distance."
+                        )
 
             _schedule_owned_callback(dialog, 100, poll)
 
@@ -18564,6 +18742,11 @@ class TextureDatabaseApp:
             self._restore_view_state()
             return
         self.page_size = page_size
+        performance_page_size = getattr(
+            self, "_performance_page_size_var", None,
+        )
+        if performance_page_size is not None:
+            performance_page_size.set(str(page_size))
         self.current_page = 1
         self.refresh()
 

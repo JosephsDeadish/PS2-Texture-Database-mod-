@@ -31,6 +31,9 @@ class WorkspacePreferenceTests(unittest.TestCase):
             "entity_results_visible": False,
             "entity_results_width": 300,
             "inspector_tab": "Versions",
+            "page_size": 250,
+            "pcsx2_cover_directory": r"X:\PCSX2 portable\covers",
+            "pcsx2_texture_directory": r"Y:\Games\PCSX2\textures",
             "recent_games": [{"id": "game-1", "title": "Game", "serial": "SLUS-00000"}],
             "folder_classification_rules": [
                 {"name": "My Texture Exports", "source_kind": "dump"},
@@ -51,6 +54,9 @@ class WorkspacePreferenceTests(unittest.TestCase):
             "toolbar_options_visible": 1,
             "view_mode": "unrecognized",
             "thumbnail_size": True,
+            "page_size": True,
+            "pcsx2_cover_directory": "bad\u0000path",
+            "pcsx2_texture_directory": 42,
             "window_geometry": "1x999999999+999999+999999",
             "sidebar_width": 1000,
             "recent_games": [
@@ -73,6 +79,24 @@ class WorkspacePreferenceTests(unittest.TestCase):
                     {"name": "Custom Dump", "source_kind": "dump"},
                 ],
             },
+        )
+
+    def test_pcsx2_paths_and_page_size_are_validated_and_restored(self):
+        self.path.write_text(json.dumps({
+            "version": 1,
+            "page_size": 500,
+            "pcsx2_cover_directory": str(Path(self.temporary.name) / "covers"),
+            "pcsx2_texture_directory": str(Path(self.temporary.name) / "external-drive" / "textures"),
+        }))
+        preferences = app._read_workspace_preferences()
+        self.assertEqual(preferences["page_size"], 500)
+        self.assertEqual(
+            preferences["pcsx2_cover_directory"],
+            str(Path(self.temporary.name) / "covers"),
+        )
+        self.assertEqual(
+            preferences["pcsx2_texture_directory"],
+            str(Path(self.temporary.name) / "external-drive" / "textures"),
         )
 
     def test_missing_or_unsupported_workspace_preferences_use_defaults(self):
@@ -173,6 +197,14 @@ class ResponsiveWindowGuiTests(unittest.TestCase):
         self.root.update_idletasks()
         remaining = set(self.root.tk.call("after", "info"))
         self.assertFalse(pending & remaining)
+
+    def test_toolbar_page_size_updates_the_settings_selection(self):
+        self.window.page_size_picker.set("250")
+        with patch.object(self.window, "_confirm_detail_draft", return_value=True), \
+                patch.object(self.window, "refresh"):
+            self.window.change_page_size()
+        self.assertEqual(self.window.page_size, 250)
+        self.assertEqual(self.window._performance_page_size_var.get(), "250")
 
     def test_theme_updates_secondary_windows_and_classic_tk_widgets(self):
         self.window.dark_mode.set(False)

@@ -257,6 +257,106 @@ class ReverseImageSearchGuiTests(unittest.TestCase):
                         entry.delete(0, "end")
                         entry.insert(0, str(path))
 
+    def test_reverse_search_generates_missing_fingerprints_then_refreshes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "shared.png"
+            Image.new("RGBA", (20, 20), (55, 130, 190, 255)).save(path)
+            try:
+                root = app.tk.Tk()
+            except app.tk.TclError as error:
+                self.skipTest(f"Tk display is unavailable: {error}")
+            root.withdraw()
+            window = app.TextureDatabaseApp(root)
+            self.addCleanup(root.destroy)
+            self.addCleanup(window._stop_thumbnail_workers)
+            self.addCleanup(window._sqlite_working_directory.cleanup)
+            self.addCleanup(window.sqlite_catalog.close)
+            window.sqlite_catalog.import_records([
+                {
+                    "id": "reference", "game": "Example", "game_serial": "SLUS-12345",
+                    "file_name": "reference.png", "pcsx2_identifier": "reference-target",
+                    "pcsx2_identifier_explicit": True, "source_kind": "dump",
+                    "path": str(path),
+                },
+                {
+                    "id": "candidate", "game": "Example", "game_serial": "SLUS-12345",
+                    "file_name": "candidate.png", "pcsx2_identifier": "candidate-target",
+                    "pcsx2_identifier_explicit": True, "source_kind": "replacement",
+                    "path": str(path),
+                },
+            ])
+            window._selected_texture_ids = {"reference"}
+            window.open_reverse_image_search()
+            search_dialog = next(
+                child for child in root.winfo_children()
+                if isinstance(child, app.tk.Toplevel)
+                and child.title() == "Local reverse image search"
+            )
+
+            def widgets(parent):
+                for child in parent.winfo_children():
+                    yield child
+                    yield from widgets(child)
+
+            controls = list(widgets(search_dialog))
+            next(
+                item for item in controls
+                if isinstance(item, app.ttk.Button)
+                and item.cget("text") == "Use selected texture"
+            ).invoke()
+            next(
+                item for item in controls
+                if isinstance(item, app.ttk.Button) and item.cget("text") == "Search"
+            ).invoke()
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                root.update()
+                if any(
+                    isinstance(item, app.ttk.Label)
+                    and "No indexed candidates" in item.cget("text")
+                    for item in widgets(search_dialog)
+                ):
+                    break
+                time.sleep(0.01)
+            self.assertTrue(any(
+                isinstance(item, app.ttk.Label)
+                and "Generate fingerprints" in item.cget("text")
+                for item in widgets(search_dialog)
+            ))
+            next(
+                item for item in controls if isinstance(item, app.ttk.Button)
+                and item.cget("text") == "Generate fingerprints…"
+            ).invoke()
+            fingerprint_dialog = next(
+                child for child in root.winfo_children()
+                if isinstance(child, app.tk.Toplevel)
+                and child.title() == "Generate image fingerprints"
+            )
+            fingerprint_controls = list(widgets(fingerprint_dialog))
+            next(
+                item for item in fingerprint_controls
+                if isinstance(item, app.ttk.Radiobutton)
+                and item.cget("text") == "All available local catalog images"
+            ).invoke()
+            next(
+                item for item in fingerprint_controls
+                if isinstance(item, app.ttk.Button) and item.cget("text") == "Generate"
+            ).invoke()
+
+            deadline = time.monotonic() + 12
+            table = next(
+                item for item in controls if isinstance(item, app.ttk.Treeview)
+            )
+            while not table.get_children() and time.monotonic() < deadline:
+                root.update()
+                time.sleep(0.01)
+            self.assertEqual(len(table.get_children()), 1)
+            self.assertEqual(
+                table.item(table.get_children()[0], "values")[3].split(" · ")[0],
+                "candidate-target",
+            )
+            self.assertEqual(len(window.sqlite_catalog.image_fingerprints("candidate")), 6)
+
     def test_selected_fingerprint_generation_runs_off_the_tk_thread(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "selected.png"
