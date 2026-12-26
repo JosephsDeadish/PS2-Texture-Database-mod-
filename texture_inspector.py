@@ -43,12 +43,27 @@ def _label(version: dict[str, Any]) -> str:
 
 def _texture_documentation(texture: dict[str, Any] | None) -> str:
     texture = texture or {}
+    categories = texture.get("categories") or ()
+    category_names = ", ".join(
+        str(item.get("name", ""))
+        for item in categories if isinstance(item, dict) and item.get("name")
+    ) or ", ".join(str(item) for item in categories if not isinstance(item, dict))
+    associations = texture.get("entity_associations") or texture.get("entities") or ()
+    entity_names = ", ".join(
+        " · ".join(str(value) for value in (
+            item.get("name"), item.get("role"), item.get("usage_context"),
+        ) if value)
+        for item in associations if isinstance(item, dict) and item.get("name")
+    )
     fields = (
+        ("Name", texture.get("display_name") or texture.get("name")),
         ("Description", texture.get("description")),
         ("Alpha behavior", texture.get("alpha_behavior")),
         ("Alpha notes", texture.get("alpha_notes")),
         ("Folder", texture.get("folder")),
         ("Tags", ", ".join(str(tag) for tag in texture.get("tags") or [])),
+        ("Categories", category_names),
+        ("Entity associations", entity_names),
     )
     return "\n".join(f"{label}: {value}" for label, value in fields if value)
 
@@ -68,6 +83,35 @@ def _show_documentation(parent: tk.Misc, texture: dict[str, Any] | None) -> None
     text.configure(state="disabled")
 
 
+class CollapsibleSection(ttk.Frame):
+    def __init__(
+        self, parent: tk.Misc, title: str, *, expanded: bool = False,
+    ) -> None:
+        super().__init__(parent)
+        self.title = title
+        self.expanded = expanded
+        self.toggle_button = ttk.Button(
+            self, anchor="w", command=self.toggle,
+        )
+        self.toggle_button.pack(fill="x")
+        self.content = ttk.Frame(self, padding=(6, 3))
+        self.set_expanded(expanded)
+
+    def toggle(self) -> None:
+        self.set_expanded(not self.expanded)
+
+    def set_expanded(self, expanded: bool) -> None:
+        self.expanded = expanded
+        self.toggle_button.configure(
+            text=f"{'▾' if expanded else '▸'}  {self.title}",
+            state="normal",
+        )
+        if expanded:
+            self.content.pack(fill="x")
+        else:
+            self.content.pack_forget()
+
+
 class TextureInspectorWindow:
     """Interactive zoomable inspector with local-only image and pixel inspection."""
 
@@ -77,10 +121,18 @@ class TextureInspectorWindow:
         versions: list[dict[str, Any]],
         *,
         on_annotate: Any = None,
+        texture: dict[str, Any] | None = None,
+        on_document: Any = None,
+        on_refresh_documentation: Any = None,
+        on_review_lod: Any = None,
     ) -> None:
         self.parent = parent
         self.versions = [item for item in versions if item.get("available")]
         self.on_annotate = on_annotate
+        self.texture = texture or {}
+        self.on_document = on_document
+        self.on_refresh_documentation = on_refresh_documentation
+        self.on_review_lod = on_review_lod
         self.window = tk.Toplevel(parent)
         self.window.title("Texture inspector")
         self.window.geometry("1000x760")
@@ -105,6 +157,7 @@ class TextureInspectorWindow:
         self.background = tk.StringVar(value="Checkerboard")
         self.version = tk.StringVar()
         self.compare_version = tk.StringVar()
+        self._advanced_values: dict[str, tk.StringVar] = {}
         self._compare_indices: list[int] = []
         self.fit = True
         self._build()
@@ -167,23 +220,85 @@ class TextureInspectorWindow:
         self.canvas.bind("<MouseWheel>", self._wheel_zoom)
         self.canvas.bind("<Button-4>", lambda event: self._zoom_at(event.x, event.y, 1.2))
         self.canvas.bind("<Button-5>", lambda event: self._zoom_at(event.x, event.y, 1 / 1.2))
+        self.documentation_section = CollapsibleSection(
+            self.window, "Documentation and classification", expanded=True,
+        )
+        self.documentation_section.pack(fill="x", padx=8, pady=(2, 0))
+        self.documentation_panel = self.documentation_section.content
+        self.documentation_text = tk.Text(
+            self.documentation_panel, height=3, wrap="word", state="disabled",
+        )
+        self.documentation_text.pack(side="left", fill="x", expand=True)
+        documentation_actions = ttk.Frame(self.documentation_panel)
+        documentation_actions.pack(side="right", padx=(8, 0))
+        if self.on_document:
+            ttk.Button(
+                documentation_actions, text="Edit documentation…",
+                command=self.on_document,
+            ).pack(anchor="e")
+        if self.on_refresh_documentation:
+            ttk.Button(
+                documentation_actions, text="Refresh",
+                command=self._refresh_documentation,
+            ).pack(anchor="e", pady=(4, 0))
+        if self.on_review_lod:
+            ttk.Button(
+                documentation_actions, text="Review LOD family…",
+                command=self.on_review_lod,
+            ).pack(anchor="e", pady=(4, 0))
+        self._refresh_documentation()
+
         status = ttk.Frame(self.window)
         status.pack(fill="x")
         ttk.Label(status, textvariable=self.image_info, anchor="w", padding=(8, 2)).pack(fill="x")
         ttk.Label(status, textvariable=self.status, anchor="w", padding=(8, 2)).pack(fill="x")
-        evidence = ttk.Frame(status, padding=(8, 2, 8, 4))
-        evidence.pack(fill="x")
-        evidence.columnconfigure(1, weight=1)
-        for row, (label, variable) in enumerate((
-            ("File SHA-256", self.file_hash), ("RGBA fingerprint", self.pixel_hash),
+        self.advanced_section = CollapsibleSection(
+            status, "Advanced identifiers and image fingerprints",
+        )
+        self.advanced_section.pack(fill="x", padx=8, pady=(0, 6))
+        self.advanced_panel = self.advanced_section.content
+        for row, label in enumerate((
+            "Texture ID", "Game / release identity", "Replacement target", "Local version ID",
+            "File SHA-256", "Decoded RGBA fingerprint", "RGB hash",
+            "Alpha hash", "Perceptual hash",
         )):
-            ttk.Label(evidence, text=label).grid(row=row, column=0, sticky="w", padx=(0, 6))
-            ttk.Entry(evidence, textvariable=variable, state="readonly").grid(
-                row=row, column=1, sticky="ew",
+            value = tk.StringVar(value="unavailable")
+            self._advanced_values[label] = value
+            ttk.Label(self.advanced_panel, text=label).grid(
+                row=row, column=0, sticky="w", padx=(0, 6), pady=1,
             )
+            ttk.Entry(
+                self.advanced_panel, textvariable=value, state="readonly",
+            ).grid(row=row, column=1, sticky="ew", pady=1)
+            ttk.Button(
+                self.advanced_panel, text="Copy",
+                command=lambda variable=value: self._copy_identifier(variable.get()),
+            ).grid(row=row, column=2, padx=(6, 0), pady=1)
+        self.advanced_panel.columnconfigure(1, weight=1)
 
     def _version_label(self, index: int) -> str:
         return f"{_label(self.versions[index])} · #{index + 1}"
+
+    def _refresh_documentation(self) -> None:
+        if self.on_refresh_documentation:
+            try:
+                refreshed = self.on_refresh_documentation()
+                if refreshed is not None:
+                    self.texture = refreshed
+            except (OSError, ValueError, sqlite3.Error) as error:
+                self.status.set(f"Could not refresh documentation: {error}")
+                return
+        self.documentation_text.configure(state="normal")
+        self.documentation_text.delete("1.0", "end")
+        self.documentation_text.insert(
+            "1.0", _texture_documentation(self.texture) or "No documentation recorded yet."
+        )
+        self.documentation_text.configure(state="disabled")
+
+    def _copy_identifier(self, value: str) -> None:
+        self.window.clipboard_clear()
+        self.window.clipboard_append(value)
+        self.status.set("Identifier copied to clipboard.")
 
     def _version_changed(self, _event: Any = None) -> None:
         selected = self.version_picker.current()
@@ -315,7 +430,32 @@ class TextureInspectorWindow:
         )
         self.file_hash.set(version.get("file_sha256") or "unavailable")
         self.pixel_hash.set(version.get("decoded_pixel_hash") or "unavailable")
+        values = {
+            "Texture ID": self.texture.get("id") or version.get("texture_id"),
+            "Game / release identity": " · ".join(
+                str(value) for value in (
+                    self.texture.get("game_serial"),
+                    self.texture.get("executable_crc"),
+                    self.texture.get("region"),
+                    self.texture.get("revision"),
+                ) if value
+            ),
+            "Replacement target": (
+                self.texture.get("pcsx2_identifier")
+                or self.texture.get("pcsx2_filename")
+                or version.get("pcsx2_identifier")
+            ),
+            "Local version ID": version.get("id"),
+            "File SHA-256": version.get("file_sha256"),
+            "Decoded RGBA fingerprint": version.get("decoded_pixel_hash"),
+            "RGB hash": version.get("rgb_hash"),
+            "Alpha hash": version.get("alpha_hash"),
+            "Perceptual hash": version.get("perceptual_hash"),
+        }
+        for label, value in values.items():
+            self._advanced_values[label].set(str(value or "unavailable"))
         self.status.set(
+            f"Source: {version.get('source_kind') or 'unknown'} · "
             "Wheel: zoom · middle-drag: pan · click: read RGBA pixel."
         )
         self.fit_to_view()

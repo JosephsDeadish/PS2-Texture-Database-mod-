@@ -1615,6 +1615,38 @@ class BackgroundScanTests(unittest.TestCase):
             )
             thread_type.return_value.start.assert_called_once_with()
 
+    def test_guided_first_scan_uses_validated_folder_without_prompts(self):
+        self.window._scan_active = False
+        with tempfile.TemporaryDirectory() as temporary:
+            with (
+                patch.object(self.window, "_confirm_detail_draft", return_value=True),
+                patch.object(self.window, "_title_suggestions", return_value=[]),
+                patch.object(app, "filedialog") as dialogs,
+                patch.object(app, "simpledialog") as prompts,
+                patch("app.threading.Thread") as thread_type,
+            ):
+                self.window.scan_folder(folder=temporary, game=app.AUTO_DETECT_GAME)
+        dialogs.askdirectory.assert_not_called()
+        prompts.askstring.assert_not_called()
+        thread_type.assert_called_once_with(
+            target=self.window._scan_folder_worker,
+            args=(temporary, app.AUTO_DETECT_GAME),
+            daemon=True,
+        )
+        thread_type.return_value.start.assert_called_once_with()
+
+    def test_guided_first_scan_rejects_a_folder_that_disappeared(self):
+        self.window._scan_active = False
+        messages = SimpleNamespace(showerror=Mock())
+        with (
+            patch.object(self.window, "_confirm_detail_draft", return_value=True),
+            patch.object(app, "messagebox", messages),
+            patch("app.threading.Thread") as thread_type,
+        ):
+            self.window.scan_folder(folder="/missing/texture-folder", game="")
+        messages.showerror.assert_called_once()
+        thread_type.assert_not_called()
+
 
 class ReviewCenterCountTests(unittest.TestCase):
     def test_review_counts_use_existing_bounded_sqlite_queries(self):

@@ -81,6 +81,7 @@ except ModuleNotFoundError as error:
 
 if tk is not None:
     from conflict_review import ConflictReviewWindow
+    from guided_setup import GuidedSetupWizard
     from texture_inspector import (
         AtlasAnnotationWindow, FileVersionReviewWindow, TextureInspectorWindow,
     )
@@ -614,6 +615,12 @@ def _read_workspace_preferences() -> dict[str, Any]:
             and "\x00" not in value
         ):
             preferences[key] = value
+    installation_configs = payload.get("pcsx2_installation_configs")
+    if isinstance(installation_configs, list):
+        preferences["pcsx2_installation_configs"] = list(dict.fromkeys(
+            value for value in installation_configs
+            if isinstance(value, str) and 0 < len(value) <= 4096 and "\x00" not in value
+        ))[:50]
     inspector_tab = payload.get("inspector_tab")
     if inspector_tab in {"Details", "Edit", "Versions", "Advanced"}:
         preferences["inspector_tab"] = inspector_tab
@@ -1809,7 +1816,9 @@ class TextureDatabaseApp:
         self._recent_games = self._workspace_preferences.get("recent_games", [])
         saved_favorites = self._workspace_preferences.get("favorite_games", [])
         self._favorite_games = set(saved_favorites if isinstance(saved_favorites, list) else [])
-        self._pcsx2_installations = discover_installations()
+        self._pcsx2_installations = discover_installations(
+            self._workspace_preferences.get("pcsx2_installation_configs", ())
+        )
         configured_cover_dir = self._workspace_preferences.get("pcsx2_cover_directory")
         configured_texture_dir = self._workspace_preferences.get("pcsx2_texture_directory")
         self._pcsx2_cover_directory = (
@@ -4185,6 +4194,9 @@ class TextureDatabaseApp:
         scanning_menu = tk.Menu(settings_menu, tearoff=False)
         scanning_menu.add_command(label="Scan texture folder…", command=self.scan_folder)
         scanning_menu.add_command(
+            label="Guided setup and first scan…", command=self.open_guided_setup,
+        )
+        scanning_menu.add_command(
             label="Folder classification rules…",
             command=self._manage_folder_classification_rules,
         )
@@ -5547,6 +5559,7 @@ class TextureDatabaseApp:
             style="CardHint.TLabel", wraplength=460, justify="left",
         ).pack(anchor="w", pady=(0, 8))
         for label, action in (
+            ("Guided setup and first scan…", self.open_guided_setup),
             ("Scan a local folder…", self.scan_folder),
             ("Open a catalog…", self.open_database),
             ("Community databases…", self.open_community_databases),
@@ -6312,6 +6325,10 @@ class TextureDatabaseApp:
                     str(self._pcsx2_texture_directory)
                     if getattr(self, "_pcsx2_texture_directory", None) else ""
                 ),
+                "pcsx2_installation_configs": [
+                    str(item.config_path)
+                    for item in getattr(self, "_pcsx2_installations", ())
+                ],
                 "game_cover_size": getattr(self, "_cover_size", 144),
                 "game_library_table_mode": getattr(
                     self, "_game_library_table_mode", False,
@@ -9894,6 +9911,37 @@ class TextureDatabaseApp:
         if self._browsing_game_library:
             self.run_universal_search(reset=False, game_library=True)
 
+    def open_guided_setup(self) -> None:
+        def save_setup(
+            installations: list[Any], covers: str, textures: str,
+        ) -> None:
+            self._pcsx2_installations = list(installations)
+            self._pcsx2_cover_directory = (
+                Path(covers).expanduser() if covers else None
+            )
+            self._pcsx2_texture_directory = (
+                Path(textures).expanduser() if textures else None
+            )
+            self._game_library_dir_signature = None
+            self._save_workspace_preferences()
+            if self._browsing_game_library:
+                self._refresh_game_library_artwork()
+
+        def start_scan(folder: str, game: str, options: dict[str, bool]) -> None:
+            self.include_replacements.set(options["include_replacements"])
+            self.dumps_only.set(options["dumps_only"])
+            self.force_rescan.set(options["force_rescan"])
+            self.scan_folder(folder=folder, game=game or AUTO_DETECT_GAME)
+
+        GuidedSetupWizard(
+            self.root,
+            self._pcsx2_installations,
+            self._pcsx2_cover_directory,
+            self._pcsx2_texture_directory,
+            on_save=save_setup,
+            on_start_scan=start_scan,
+        )
+
     def _configure_pcsx2_covers(self) -> None:
         dialog = tk.Toplevel(self.root)
         dialog.title("PCSX2 local directories")
@@ -10080,7 +10128,9 @@ class TextureDatabaseApp:
                 directory.get() != str(previous.covers_directory)
                 or texture_directory.get() != str(previous.textures_directory or "")
             )
-            installations[:] = discover_installations()
+            installations[:] = discover_installations(
+                str(item.config_path) for item in installations
+            )
             self._pcsx2_installations = installations.copy()
             installation_names[:] = [
                 installation_label(item) for item in installations
@@ -13659,6 +13709,13 @@ class TextureDatabaseApp:
                 target=capture, name="pcsx2-monitor-recognition", daemon=True,
             )
             self._monitor_capture_thread.start()
+            self._monitor_capture_activity_key = ("monitor-capture", id(batch))
+            self._set_fingerprint_activity(
+                self._monitor_capture_activity_key,
+                f"Preparing monitored files for review · {len(batch)} item(s)",
+                self._monitor_capture_cancel.set,
+                cancel_label="Cancel recognition",
+            )
 
         try:
             spool, scanned_events, errors = self._monitor_capture_results.get_nowait()
@@ -13666,8 +13723,22 @@ class TextureDatabaseApp:
             spool = None
             scanned_events = []
             errors = []
+        if (
+            not self._monitor_capture_active
+            and self._monitor_capture_cancel.is_set()
+            and getattr(self, "_monitor_capture_activity_key", None) is not None
+        ):
+            self._set_fingerprint_activity(
+                self._monitor_capture_activity_key, "", None,
+            )
+            self._monitor_capture_activity_key = None
         if spool is not None:
             self._monitor_capture_active = False
+            if getattr(self, "_monitor_capture_activity_key", None) is not None:
+                self._set_fingerprint_activity(
+                    self._monitor_capture_activity_key, "", None,
+                )
+                self._monitor_capture_activity_key = None
             for error in errors:
                 self._monitor_error_status = error
                 self.status.set(f"Monitoring read warning: {error}")
@@ -15350,10 +15421,21 @@ class TextureDatabaseApp:
             state["pre_backup_path"] = None
             self._organization_states.append(state)
             selected_mode = operation.get()
+            activity_key = ("organization", id(state))
+            state["activity_key"] = activity_key
+
+            def cancel_organization() -> None:
+                if not state["committing"]:
+                    state["cancel"].set()
+
             run_button.configure(state="disabled")
             cancel_button.configure(state="normal")
             progress.configure(value=0)
             summary.set("Preparing operation…")
+            self._set_fingerprint_activity(
+                activity_key, "Preparing texture organization…",
+                cancel_organization, cancel_label="Cancel organization",
+            )
 
             def progress_update(done: int, total: int) -> None:
                 try:
@@ -15413,12 +15495,23 @@ class TextureDatabaseApp:
                             f"Files copied and verified · {done}/{total} · "
                             "updating catalog associations"
                         )
+                        self._set_fingerprint_activity(
+                            activity_key,
+                            f"Updating catalog associations · {done}/{total}",
+                            None, cancel_label="Cancel organization",
+                        )
                     else:
                         summary.set(f"Organizing files · {done}/{total}")
+                        self._set_fingerprint_activity(
+                            activity_key,
+                            f"Organizing files · {done}/{total}",
+                            cancel_organization, cancel_label="Cancel organization",
+                        )
                     _schedule_owned_callback(dialog, 100, poll)
                     return
                 state["running"] = False
                 state["committing"] = False
+                self._set_fingerprint_activity(activity_key, "", None)
                 if state.get("pre_backup_path"):
                     self._record_successful_backup(state["pre_backup_path"])
                 if state in self._organization_states:
@@ -23516,7 +23609,9 @@ class TextureDatabaseApp:
         except (OSError, ValueError, sqlite3.Error) as error:
             messagebox.showerror("Could not export report", str(error))
 
-    def scan_folder(self) -> None:
+    def scan_folder(
+        self, folder: str | None = None, game: str | None = None,
+    ) -> None:
         if self._scan_active:
             return
         if not self._confirm_detail_draft():
@@ -23527,18 +23622,32 @@ class TextureDatabaseApp:
             if configured_textures is not None and configured_textures.is_dir()
             else None
         )
-        folder = filedialog.askdirectory(
-            title="Choose a texture folder to scan", initialdir=initialdir,
-        )
-        if not folder:
-            return
+        if folder is None:
+            folder = filedialog.askdirectory(
+                title="Choose a texture folder to scan", initialdir=initialdir,
+            )
+            if not folder:
+                return
+        else:
+            folder = str(Path(folder).expanduser())
+            try:
+                if not Path(folder).is_dir():
+                    raise OSError("The selected scan folder is no longer available.")
+                with os.scandir(folder):
+                    pass
+            except OSError as error:
+                messagebox.showerror("Cannot scan folder", str(error), parent=self.root)
+                return
         catalog_titles = self._title_suggestions()
         serial = extract_serial(folder)
         suggested_game = _suggest_game_title(serial, folder, catalog_titles) or AUTO_DETECT_GAME
-        game = simpledialog.askstring(
-            "Game name", "Enter a game name or serial, or use auto-detect for folders containing multiple games:",
-            initialvalue=suggested_game, parent=self.root,
-        )
+        if game is None:
+            game = simpledialog.askstring(
+                "Game name", "Enter a game name or serial, or use auto-detect for folders containing multiple games:",
+                initialvalue=suggested_game, parent=self.root,
+            )
+        elif not game.strip():
+            game = AUTO_DETECT_GAME
         if not game or not game.strip():
             return
         self._scan_root = folder
@@ -23601,12 +23710,15 @@ class TextureDatabaseApp:
 
     def _set_fingerprint_activity(
         self, key: object, text: str, cancel: Callable[[], None] | None,
+        *, cancel_label: str = "Cancel fingerprinting",
     ) -> None:
         activities = getattr(self, "_fingerprint_activities", None)
         if activities is None:
             activities = self._fingerprint_activities = {}
         if text:
-            activities[key] = {"text": text, "cancel": cancel}
+            activities[key] = {
+                "text": text, "cancel": cancel, "cancel_label": cancel_label,
+            }
         else:
             activities.pop(key, None)
         self._render_scan_activity()
@@ -23626,7 +23738,7 @@ class TextureDatabaseApp:
             for item in activities.values():
                 if item["cancel"] is not None:
                     cancel = item["cancel"]
-                    cancel_label = "Cancel fingerprinting"
+                    cancel_label = item.get("cancel_label", "Cancel fingerprinting")
                     break
         self._scan_activity_text.set("  |  ".join(texts))
         self._scan_activity_cancel.configure(
@@ -24657,12 +24769,32 @@ class TextureDatabaseApp:
         if available is None:
             return
         database, texture_id, versions = available
+
+        def documentation() -> dict[str, Any] | None:
+            texture = database.get_texture(texture_id)
+            if texture is None:
+                return None
+            texture["categories"] = [
+                dict(row) for row in database.connection.execute(
+                    """SELECT c.name FROM texture_categories tc
+                       JOIN categories c ON c.id=tc.category_id
+                       WHERE tc.texture_id=? ORDER BY c.name COLLATE NOCASE""",
+                    (texture_id,),
+                )
+            ]
+            texture["entity_associations"] = database.texture_entities(texture_id)
+            return texture
+
         TextureInspectorWindow(
             self.root,
             versions,
             on_annotate=lambda version: self._show_atlas_annotations(
                 database, texture_id, version,
             ),
+            texture=documentation(),
+            on_document=self.open_quick_documentation,
+            on_refresh_documentation=documentation,
+            on_review_lod=lambda: self.open_lod_review(texture_id),
         )
 
     def show_atlas_annotations(self) -> None:

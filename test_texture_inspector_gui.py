@@ -291,6 +291,57 @@ class TextureInspectorGuiTests(unittest.TestCase):
         self.assertLessEqual(inspector.image_box[2], inspector.canvas.winfo_width())
         self.assertLessEqual(inspector.image_box[3], inspector.canvas.winfo_height())
 
+    def test_inspector_groups_documentation_and_copyable_identifiers(self):
+        texture = {
+            "id": "target-id",
+            "game_serial": "SLUS-00001",
+            "executable_crc": "A1B2C3D4",
+            "region": "NTSC-U",
+            "revision": "1.00",
+            "pcsx2_identifier": "000000000000ABCD",
+            "description": "A documented atlas.",
+            "tags": ["synthetic", "atlas"],
+            "categories": [{"name": "Characters"}],
+            "entity_associations": [{
+                "name": "Hero", "role": "Character", "usage_context": "Portrait",
+            }],
+        }
+        refreshed = dict(texture, description="Updated atlas notes.")
+        actions = []
+        inspector = self._track_window(TextureInspectorWindow(
+            self.root, self.versions, texture=texture,
+            on_document=lambda: actions.append("edit"),
+            on_refresh_documentation=lambda: refreshed,
+            on_review_lod=lambda: actions.append("lod"),
+        ))
+        self._pump_until(lambda: inspector.image is not None)
+        documentation = inspector.documentation_text.get("1.0", "end")
+        for expected in (
+            "A documented atlas.", "synthetic, atlas", "Characters",
+            "Hero · Character · Portrait",
+        ):
+            self.assertIn(expected, documentation)
+        self.assertFalse(inspector.advanced_section.expanded)
+        inspector.advanced_section.toggle()
+        self.assertTrue(inspector.advanced_section.expanded)
+        self.assertEqual(
+            inspector._advanced_values["Texture ID"].get(), "target-id",
+        )
+        self.assertIn(
+            "SLUS-00001 · A1B2C3D4 · NTSC-U · 1.00",
+            inspector._advanced_values["Game / release identity"].get(),
+        )
+        inspector._copy_identifier(inspector._advanced_values["Texture ID"].get())
+        self.assertEqual(inspector.window.clipboard_get(), "target-id")
+        inspector._refresh_documentation()
+        self.assertIn(
+            "Updated atlas notes.",
+            inspector.documentation_text.get("1.0", "end"),
+        )
+        inspector.on_document()
+        inspector.on_review_lod()
+        self.assertEqual(actions, ["edit", "lod"])
+
     def test_comparison_requires_two_available_versions(self):
         for versions in ([], self.versions[:1]):
             inspector = self._track_window(TextureInspectorWindow(self.root, versions))

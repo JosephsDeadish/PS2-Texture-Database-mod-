@@ -182,6 +182,22 @@ class GlobalFingerprintActivityTests(unittest.TestCase):
             self.assertFalse(self.window._scan_activity_frame.winfo_manager())
             self.assertFalse(self.window._fingerprint_activities)
 
+    def test_organization_activity_is_global_and_uses_its_cancel_action(self):
+        cancelled = threading.Event()
+        self.window._set_fingerprint_activity(
+            "organization", "Organizing files · 2/5", cancelled.set,
+            cancel_label="Cancel organization",
+        )
+        self.assertTrue(self.window._scan_activity_frame.winfo_manager())
+        self.assertIn("Organizing files · 2/5", self.window._scan_activity_text.get())
+        self.assertEqual(
+            self.window._scan_activity_cancel.cget("text"), "Cancel organization",
+        )
+        self.window._scan_activity_cancel.invoke()
+        self.assertTrue(cancelled.is_set())
+        self.window._set_fingerprint_activity("organization", "", None)
+        self.assertFalse(self.window._scan_activity_frame.winfo_manager())
+
     def test_category_suggestion_phase_stays_visible_and_cancellable(self):
         entered = threading.Event()
         release = threading.Event()

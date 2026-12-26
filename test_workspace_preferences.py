@@ -34,6 +34,10 @@ class WorkspacePreferenceTests(unittest.TestCase):
             "page_size": 250,
             "pcsx2_cover_directory": r"X:\PCSX2 portable\covers",
             "pcsx2_texture_directory": r"Y:\Games\PCSX2\textures",
+            "pcsx2_installation_configs": [
+                r"X:\PCSX2 portable\inis\PCSX2.ini",
+                r"Y:\PCSX2\inis\PCSX2.ini",
+            ],
             "recent_games": [{"id": "game-1", "title": "Game", "serial": "SLUS-00000"}],
             "folder_classification_rules": [
                 {"name": "My Texture Exports", "source_kind": "dump"},
@@ -57,6 +61,12 @@ class WorkspacePreferenceTests(unittest.TestCase):
             "page_size": True,
             "pcsx2_cover_directory": "bad\u0000path",
             "pcsx2_texture_directory": 42,
+            "pcsx2_installation_configs": [
+                r"X:\PCSX2\inis\PCSX2.ini",
+                r"X:\PCSX2\inis\PCSX2.ini",
+                "bad\u0000path",
+                42,
+            ],
             "window_geometry": "1x999999999+999999+999999",
             "sidebar_width": 1000,
             "recent_games": [
@@ -75,6 +85,7 @@ class WorkspacePreferenceTests(unittest.TestCase):
             app._read_workspace_preferences(),
             {
                 "recent_games": [{"id": "valid", "title": "Title", "serial": ""}],
+                "pcsx2_installation_configs": [r"X:\PCSX2\inis\PCSX2.ini"],
                 "folder_classification_rules": [
                     {"name": "Custom Dump", "source_kind": "dump"},
                 ],
@@ -103,6 +114,59 @@ class WorkspacePreferenceTests(unittest.TestCase):
         self.assertEqual(app._read_workspace_preferences(), {})
         self.path.write_text('{"version": 2, "sidebar_visible": false}')
         self.assertEqual(app._read_workspace_preferences(), {})
+
+
+@unittest.skipIf(app.tk is None, "Tkinter is unavailable")
+class GuidedSetupGuiTests(unittest.TestCase):
+    def setUp(self):
+        self.root = app.tk.Tk()
+        self.addCleanup(self.root.destroy)
+        from guided_setup import GuidedSetupWizard
+        self.wizard_type = GuidedSetupWizard
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+
+    def test_path_diagnostics_distinguish_required_scan_and_manual_paths(self):
+        missing = Path(self.temporary.name) / "external" / "covers"
+        text, valid = self.wizard_type._check_directory(
+            str(missing), "PCSX2 covers", required=False,
+        )
+        self.assertTrue(valid)
+        self.assertIn("external or redirected", text)
+        text, valid = self.wizard_type._check_directory(
+            str(missing), "First-scan folder", required=True,
+        )
+        self.assertFalse(valid)
+        self.assertIn("does not exist", text)
+        file_path = Path(self.temporary.name) / "not-a-folder"
+        file_path.write_text("file")
+        text, valid = self.wizard_type._check_directory(
+            str(file_path), "First-scan folder", required=True,
+        )
+        self.assertFalse(valid)
+        self.assertIn("file, not a directory", text)
+
+    def test_starting_a_guided_scan_saves_profiles_and_passes_safe_defaults(self):
+        scan_folder = Path(self.temporary.name)
+        saved = []
+        scans = []
+        wizard = self.wizard_type(
+            self.root, [], None, None,
+            on_save=lambda *values: saved.append(values),
+            on_start_scan=lambda *values: scans.append(values),
+        )
+        wizard.scan_folder.set(str(scan_folder))
+        wizard.game.set("SLUS-00001")
+        wizard._start_scan()
+        self.root.update()
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(
+            scans,
+            [(str(scan_folder), "SLUS-00001", {
+                "include_replacements": False, "dumps_only": False,
+                "force_rescan": False,
+            })],
+        )
 
 
 @unittest.skipIf(app.tk is None, "Tkinter is unavailable")
