@@ -56,6 +56,17 @@ and 13 encyclopedia/documentation tests. Representative entity cards,
 folder/image recognition evidence, and real Windows catalog acceptance remain
 unverified or unimplemented.
 
+The selected linked-texture panel now presents the catalog folder label, stored
+source kind, and folder-rule source hint, as well as saved image-content
+suggestions with confidence, evidence, and status. Suggested image categories
+can be confirmed or persistently rejected without leaving the encyclopedia;
+these category-only decisions use catalog undo/redo, and folder-derived
+entity/role/context hints are not automatically applied. A focused GUI
+regression now covers this flow, but its execution is pending because this
+runtime lacks Tkinter. Representative entity/location cards and
+inline semantic-folder suggestion review remain incomplete; no Windows or
+real-catalog acceptance is claimed.
+
 The local-version inspector and review table separately display recorded
 workflow state/confirmation and folder-name hints. Fixes also restore ttk
 inspector construction, selected-version hashes, and initial documentation

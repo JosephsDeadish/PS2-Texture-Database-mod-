@@ -18076,12 +18076,22 @@ class TextureDatabaseApp:
             f"folder hint: {folder_hint or 'no match'} "
             "(folder names are clues, not confirmed usage)"
         )
-        category_names = {
-            item["id"]: item["name"] for item in database.categories()
-        }
         self._encyclopedia_image_suggestion_rows = (
             database.image_content_suggestions(texture_id)
         )
+        category_ids = tuple(dict.fromkeys(
+            row["category_id"] for row in self._encyclopedia_image_suggestion_rows
+        ))
+        category_names = {}
+        if category_ids:
+            placeholders = ",".join("?" for _ in category_ids)
+            category_names = {
+                row["id"]: row["name"]
+                for row in database.connection.execute(
+                    f"SELECT id,name FROM categories WHERE id IN ({placeholders})",
+                    category_ids,
+                )
+            }
         labels = [
             f"{category_names.get(row['category_id'], row['category_id'])} · "
             f"{row['confidence']:.0%} · {row['status']}"
@@ -21105,6 +21115,8 @@ class TextureDatabaseApp:
                 self._sqlite_dirty = True
                 self.clear_details()
                 self.refresh()
+                if getattr(self, "_encyclopedia_image_suggestion_picker", None):
+                    self._encyclopedia_load_recognition_evidence()
                 return
             if _action == "sqlite documentation":
                 token = before["token"]
@@ -21257,6 +21269,8 @@ class TextureDatabaseApp:
         self._sqlite_dirty = True
         self.clear_details()
         self.refresh()
+        if getattr(self, "_encyclopedia_image_suggestion_picker", None):
+            self._encyclopedia_load_recognition_evidence()
 
     def assign_selected_folder(self, _event: Any = None) -> None:
         if not self._confirm_detail_draft():

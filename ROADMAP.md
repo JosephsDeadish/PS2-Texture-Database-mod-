@@ -151,6 +151,17 @@ confirmation status and hidden-region labels. Focused Linux/Xvfb runs passed
 row, not representative entity cards; inline folder/image recognition
 evidence and native Windows and real-catalog acceptance remain open.
 
+The selected linked-texture view now shows its catalog folder label, stored
+source kind, and any folder-rule source hint alongside saved image-content
+suggestions with category, confidence, evidence, and decision status. Users can
+confirm or persistently reject a selected image suggestion in context; the
+category-only decision uses the catalog undo/redo capture, and folder-derived
+entity/role/context hints remain evidence rather than automatic associations.
+The focused GUI regression covers the evidence display and confirm/reject
+undo/redo path. Representative entity/location collection cards, inline review
+of semantic folder category suggestions, execution of this new GUI regression,
+and native Windows/real-catalog acceptance remain open.
+
 The local-version inspector and review table now distinguish recorded workflow
 state and its confirmation status from folder-name hints. The inspector's
 collapsible sections now use a valid ttk style instead of an unsupported

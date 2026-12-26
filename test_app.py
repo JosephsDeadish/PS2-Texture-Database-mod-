@@ -2292,6 +2292,8 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         )
         preferences_patch.start()
         self.addCleanup(preferences_patch.stop)
+        if app.tk is None:
+            self.skipTest("Tkinter is unavailable.")
         try:
             self.root = app.tk.Tk()
         except app.tk.TclError as error:
