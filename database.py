@@ -13927,6 +13927,60 @@ class SQLiteCatalog:
             })
         return plans
 
+    def plan_contributor_mappings(
+        self,
+        other: "SQLiteCatalog",
+        overrides: dict[str, str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Plan contributor attribution targets and mark collisions without catalog writes."""
+        if not isinstance(other, SQLiteCatalog):
+            raise TypeError("other must be an SQLiteCatalog.")
+        self._validate_merge_source(other)
+        if overrides is None:
+            overrides = {}
+        if not isinstance(overrides, dict):
+            raise TypeError("Contributor mappings must map incoming IDs to target IDs.")
+        incoming = list(other.connection.execute(
+            "SELECT id,display_name FROM contributors ORDER BY id"
+        ))
+        incoming_ids = {row["id"] for row in incoming}
+        unknown = set(overrides) - incoming_ids
+        if unknown:
+            raise ValueError("A contributor mapping refers to an unknown incoming identity.")
+        existing = {
+            row["id"]: row["display_name"]
+            for row in self.connection.execute("SELECT id,display_name FROM contributors")
+        }
+        plans = self._plan_contributor_mappings(incoming, existing)
+        claimed: dict[str, str] = {}
+        for plan in plans:
+            source_id = plan["incoming_id"]
+            target_id = overrides.get(source_id, plan["mapped_id"])
+            if (
+                not isinstance(target_id, str) or not target_id.strip()
+                or len(target_id) > 512 or "\x00" in target_id
+            ):
+                raise ValueError("Contributor IDs must be non-empty and at most 512 characters.")
+            target_id = target_id.strip()
+            display_name = plan["incoming_display_name"]
+            current_name = existing.get(target_id)
+            previous_source = claimed.get(target_id)
+            incoming_id_collision = (
+                previous_source is not None and previous_source != source_id
+            )
+            plan.update({
+                "mapped_id": target_id,
+                "current_display_name": current_name,
+                "incoming_id_collision": incoming_id_collision,
+                "mapping_conflicts": (
+                    incoming_id_collision
+                    or (current_name is not None and current_name != display_name)
+                ),
+            })
+            if not plan["mapping_conflicts"]:
+                claimed[target_id] = source_id
+        return plans
+
     def compare(
         self, other: "SQLiteCatalog", detail_limit: int = 1000, *, detail_offset: int = 0
     ) -> dict[str, Any]:
@@ -15286,6 +15340,7 @@ class SQLiteCatalog:
         include_folders: bool = True,
         contributor_id: str | None = None,
         entity_choices: dict[str, dict[str, Any]] | None = None,
+        contributor_mappings: dict[str, str] | None = None,
     ) -> dict[str, int]:
         """Apply explicit per-record merge decisions atomically.
 
@@ -15303,6 +15358,10 @@ class SQLiteCatalog:
         the target's entity fields while mapping incoming links to it. Missing
         choices only add new or map identical entities; unresolved encyclopedia
         conflicts raise ValueError and roll back the entire merge.
+
+        ``contributor_mappings`` optionally maps incoming contributor IDs to
+        explicitly reviewed target IDs. Targets must be unique across incoming
+        contributors and must not overwrite a differently named local contributor.
         """
         if not isinstance(other, SQLiteCatalog):
             raise TypeError("other must be an SQLiteCatalog.")
@@ -15325,6 +15384,10 @@ class SQLiteCatalog:
             entity_choices = {}
         if not isinstance(entity_choices, dict):
             raise TypeError("entity_choices must map incoming entity IDs to decisions.")
+        if contributor_mappings is None:
+            contributor_mappings = {}
+        if not isinstance(contributor_mappings, dict):
+            raise TypeError("contributor_mappings must map incoming IDs to target IDs.")
         for entity_id in entity_choices:
             if other.connection.execute(
                 "SELECT 1 FROM entities WHERE id=?", (entity_id,)
@@ -15342,18 +15405,12 @@ class SQLiteCatalog:
                 "CREATE TEMP TABLE merge_id_map(source_id TEXT PRIMARY KEY, target_id TEXT)"
             )
             try:
-                contributor_map: dict[str, str] = {}
                 incoming_contributors = list(other.connection.execute(
                     "SELECT id, display_name FROM contributors ORDER BY id"
                 ))
-                existing_contributors = {
-                    row["id"]: row["display_name"]
-                    for row in connection.execute(
-                        "SELECT id, display_name FROM contributors"
-                    )
-                }
-                contributor_plans = self._plan_contributor_mappings(
-                    incoming_contributors, existing_contributors,
+                contributor_map: dict[str, str] = {}
+                contributor_plans = self.plan_contributor_mappings(
+                    other, contributor_mappings,
                 )
                 if any(plan["mapping_conflicts"] for plan in contributor_plans):
                     raise ValueError("Contributor identity collision during merge.")

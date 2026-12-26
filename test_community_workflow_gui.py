@@ -147,6 +147,112 @@ class CommunityWorkflowGuiTests(unittest.TestCase):
                 self.assertIn("truncated", error.call_args.args[1])
                 self.assertIn("No merge or backup", error.call_args.args[1])
 
+    def test_contributor_collision_dialog_accepts_valid_ids_and_rejects_occupied_ids(self):
+        app = object.__new__(TextureDatabaseApp)
+        app.root = self.root
+        app._bind_copy_menu = Mock()
+        app._attach_tooltip = Mock()
+        plans = [
+            {
+                "incoming_id": "community-id",
+                "incoming_display_name": "Community Curator",
+                "current_display_name": "Local Curator",
+                "mapped_id": "community-id:collision",
+                "mapping_conflicts": True,
+            }
+        ]
+        current = SimpleNamespace(
+            connection=SimpleNamespace(
+                execute=Mock(return_value=[{"id": "local-id"}]),
+            ),
+            plan_contributor_mappings=Mock(),
+        )
+        imported = object()
+        statuses = []
+        checked_mappings = []
+        current.plan_contributor_mappings.side_effect = (
+            lambda _imported, mappings: (
+                checked_mappings.append(dict(mappings))
+                or (
+                    plans
+                    if mappings.get("community-id") == "local-id"
+                    else [{**plans[0], "mapping_conflicts": False,
+                           "mapped_id": mappings["community-id"]}]
+                )
+            )
+        )
+
+        def revise_and_accept():
+            window = next(
+                child for child in self.root.winfo_children()
+                if isinstance(child, tk.Toplevel)
+                and child.title() == "Resolve contributor identity collisions"
+            )
+            widgets = list(self.descendants(window))
+            table = next(widget for widget in widgets if isinstance(widget, ttk.Treeview))
+            entry = next(widget for widget in widgets if isinstance(widget, ttk.Entry))
+            buttons = {
+                str(widget.cget("text")): widget
+                for widget in widgets if isinstance(widget, ttk.Button)
+            }
+            table.selection_set("0")
+            window.update()
+            entry.delete(0, "end")
+            entry.insert(0, "local-id")
+            buttons["Apply ID"].invoke()
+            buttons["Use mappings"].invoke()
+            statuses.append(window.winfo_exists())
+            entry.delete(0, "end")
+            entry.insert(0, "community-curator-import")
+            buttons["Apply ID"].invoke()
+            buttons["Use mappings"].invoke()
+
+        self.root.after(50, revise_and_accept)
+        mappings = app._resolve_sqlite_contributor_conflicts(
+            current, imported, plans,
+        )
+
+        self.assertEqual(mappings, {"community-id": "community-curator-import"})
+        self.assertTrue(statuses[0])
+        self.assertEqual(
+            checked_mappings,
+            [
+                {"community-id": "local-id"},
+                {"community-id": "community-curator-import"},
+            ],
+        )
+
+    def test_contributor_collision_dialog_can_be_cancelled(self):
+        app = object.__new__(TextureDatabaseApp)
+        app.root = self.root
+        app._bind_copy_menu = Mock()
+        app._attach_tooltip = Mock()
+        current = SimpleNamespace(connection=SimpleNamespace(execute=Mock(return_value=[])))
+
+        def cancel_dialog():
+            window = next(
+                child for child in self.root.winfo_children()
+                if isinstance(child, tk.Toplevel)
+                and child.title() == "Resolve contributor identity collisions"
+            )
+            next(
+                widget for widget in self.descendants(window)
+                if isinstance(widget, ttk.Button) and widget.cget("text") == "Cancel"
+            ).invoke()
+
+        self.root.after(50, cancel_dialog)
+        result = app._resolve_sqlite_contributor_conflicts(
+            current, object(), [{
+                "incoming_id": "community-id",
+                "incoming_display_name": "Community",
+                "current_display_name": "Local",
+                "mapped_id": "collision",
+                "mapping_conflicts": True,
+            }],
+        )
+
+        self.assertIsNone(result)
+
     def test_comparison_supports_legacy_data_without_contributor_summary(self):
         app = object.__new__(TextureDatabaseApp)
         app.root = self.root
@@ -205,6 +311,95 @@ class CommunityWorkflowGuiTests(unittest.TestCase):
         workflow._merge_sqlite_import.assert_called_once_with(
             "incoming", texture_choices, entity_choices
         )
+
+    def test_merge_passes_interactively_resolved_contributor_mapping(self):
+        preview = Mock()
+        preview.winfo_exists.return_value = False
+        comparison = {
+            "new_count": 0, "shared_count": 0, "different_count": 0,
+            "ambiguous_count": 0,
+            "encyclopedia": {
+                "source_contributor_count": 1, "new_count": 0,
+                "different_count": 0, "ambiguous_count": 0,
+                "contributor_conflicts": [],
+            },
+        }
+        catalog = Mock()
+        catalog.compare.return_value = comparison
+        catalog.connection.total_changes = 0
+        catalog.connection.execute.return_value.fetchone.return_value = (1,)
+        collision_plan = {
+            "incoming_id": "community",
+            "incoming_display_name": "Community",
+            "current_display_name": "Local",
+            "mapped_id": "collision",
+            "mapping_conflicts": True,
+        }
+        catalog.plan_contributor_mappings.side_effect = [
+            [collision_plan],
+            [{**collision_plan, "mapped_id": "community-import",
+              "mapping_conflicts": False}],
+        ]
+        mapping = {"community": "community-import"}
+        workflow = SimpleNamespace(
+            root=self.root, _scan_active=False,
+            _confirm_detail_draft=Mock(return_value=True),
+            _active_sqlite_catalog=Mock(return_value=catalog),
+            _staged_sqlite_catalog=Mock(return_value=nullcontext("incoming")),
+            _show_database_comparison=Mock(return_value=preview),
+            _resolve_sqlite_contributor_conflicts=Mock(return_value=mapping),
+            _resolve_sqlite_merge_conflicts=Mock(return_value={}),
+            _resolve_sqlite_entity_conflicts=Mock(return_value={}),
+            _merge_sqlite_import=Mock(return_value=(
+                {"added": 0, "updated": 0, "skipped": 0, "unresolved": 0}, "backup"
+            )),
+            table=Mock(), clear_details=Mock(), folder_picker=Mock(), refresh=Mock(),
+        )
+        workflow.table.selection.return_value = ()
+        with (
+            patch("app.filedialog.askopenfilename", return_value="incoming"),
+            patch("app.messagebox.askyesno", return_value=True),
+            patch("app.messagebox.showinfo"),
+            patch.object(self.root, "wait_window"),
+        ):
+            TextureDatabaseApp._merge_sqlite_database(workflow)
+
+        workflow._resolve_sqlite_contributor_conflicts.assert_called_once()
+        workflow._merge_sqlite_import.assert_called_once_with(
+            "incoming", {}, {}, mapping,
+        )
+
+    def test_canceled_contributor_mapping_starts_no_merge_or_backup(self):
+        preview = Mock()
+        preview.winfo_exists.return_value = False
+        comparison = {
+            "new_count": 0, "shared_count": 0, "different_count": 0,
+            "encyclopedia": {"source_contributor_count": 1},
+        }
+        catalog = Mock()
+        catalog.compare.return_value = comparison
+        catalog.connection.total_changes = 0
+        catalog.connection.execute.return_value.fetchone.return_value = (1,)
+        catalog.plan_contributor_mappings.return_value = [{
+            "incoming_id": "community", "mapping_conflicts": True,
+        }]
+        workflow = SimpleNamespace(
+            root=self.root, _confirm_detail_draft=Mock(return_value=True),
+            _active_sqlite_catalog=Mock(return_value=catalog),
+            _staged_sqlite_catalog=Mock(return_value=nullcontext("incoming")),
+            _show_database_comparison=Mock(return_value=preview),
+            _resolve_sqlite_contributor_conflicts=Mock(return_value=None),
+            _merge_sqlite_import=Mock(),
+        )
+        with (
+            patch("app.filedialog.askopenfilename", return_value="incoming"),
+            patch("app.messagebox.askyesno") as confirm,
+            patch.object(self.root, "wait_window"),
+        ):
+            TextureDatabaseApp._merge_sqlite_database(workflow)
+
+        workflow._merge_sqlite_import.assert_not_called()
+        confirm.assert_not_called()
 
     def test_merge_rechecks_catalog_and_scan_after_final_confirmation(self):
         for change in ("scan", "catalog", "local write", "external write"):

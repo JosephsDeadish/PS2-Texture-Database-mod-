@@ -24069,6 +24069,7 @@ class TextureDatabaseApp:
     def _merge_sqlite_import(
         self, imported: SQLiteCatalog, choices: dict[str, dict[str, Any]] | None = None,
         entity_choices: dict[str, dict[str, Any]] | None = None,
+        contributor_mappings: dict[str, str] | None = None,
     ) -> tuple[dict[str, int], Path]:
         current = self._active_sqlite_catalog()
         if current is None:
@@ -24109,12 +24110,190 @@ class TextureDatabaseApp:
         self._last_merge_backup = backup
         token = current.create_catalog_undo_capture()
         try:
-            counts = current.merge_from(imported, choices, entity_choices=entity_choices)
+            counts = current.merge_from(
+                imported, choices, entity_choices=entity_choices,
+                contributor_mappings=contributor_mappings,
+            )
             self._push_sqlite_catalog_capture("Import and merge community catalog", token)
         except Exception:
             current.discard_catalog_undo_capture(token)
             raise
         return counts, backup
+
+    def _resolve_sqlite_contributor_conflicts(
+        self,
+        current: SQLiteCatalog,
+        imported: SQLiteCatalog,
+        plans: list[dict[str, Any]],
+    ) -> dict[str, str] | None:
+        """Collect explicit, collision-free incoming contributor IDs."""
+        conflicts = [plan for plan in plans if plan.get("mapping_conflicts")]
+        if not conflicts:
+            return {}
+        from database import _portable
+
+        window = tk.Toplevel(self.root)
+        window.title("Resolve contributor identity collisions")
+        window.transient(self.root)
+        window.geometry("760x500")
+        window.minsize(520, 360)
+        window.columnconfigure(0, weight=1)
+        window.rowconfigure(1, weight=1)
+        frame = ttk.Frame(window, padding=10)
+        frame.grid(row=0, column=0, sticky="nsew")
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(1, weight=1)
+        ttk.Label(
+            frame,
+            text=(
+                "Choose a distinct ID for each incoming contributor whose identity "
+                "collides. This changes only imported attribution; existing contributor "
+                "records are never overwritten. IDs that collide with this catalog or "
+                "another incoming contributor are rejected."
+            ),
+            wraplength=720, justify="left",
+        ).grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        table_frame = ttk.Frame(frame)
+        table_frame.grid(row=1, column=0, sticky="nsew")
+        table_frame.columnconfigure(0, weight=1)
+        table_frame.rowconfigure(0, weight=1)
+        columns = ("incoming", "incoming_id", "existing", "target")
+        table = ttk.Treeview(
+            table_frame, columns=columns, show="headings", selectmode="browse",
+        )
+        for column, title, width in (
+            ("incoming", "Incoming contributor", 190),
+            ("incoming_id", "Incoming ID (path-redacted)", 210),
+            ("existing", "Conflicting local name", 170),
+            ("target", "Import as ID", 180),
+        ):
+            table.heading(column, text=title)
+            table.column(column, width=width, minwidth=80, stretch=True)
+        scroll = ttk.Scrollbar(table_frame, orient="vertical", command=table.yview)
+        table.configure(yscrollcommand=scroll.set)
+        table.grid(row=0, column=0, sticky="nsew")
+        scroll.grid(row=0, column=1, sticky="ns")
+        self._bind_copy_menu(table)
+        by_item: dict[str, dict[str, Any]] = {}
+        reserved = {
+            str(plan["mapped_id"]) for plan in plans if not plan.get("mapping_conflicts")
+        }
+        reserved.update(
+            row["id"] for row in current.connection.execute("SELECT id FROM contributors")
+        )
+        targets: dict[str, str] = {}
+        for index, plan in enumerate(conflicts):
+            seed = f"{plan['incoming_id']}\0{plan['incoming_display_name']}".encode("utf-8")
+            base = "import-" + hashlib.sha256(seed).hexdigest()[:16]
+            target_id = base
+            suffix = 1
+            while target_id in reserved:
+                suffix += 1
+                target_id = f"{base}-{suffix}"
+            reserved.add(target_id)
+            item = str(index)
+            by_item[item] = plan
+            targets[plan["incoming_id"]] = target_id
+            table.insert(
+                "", "end", iid=item,
+                values=(
+                    _portable(plan["incoming_display_name"]),
+                    _portable(plan["incoming_id"]),
+                    _portable(plan.get("current_display_name")),
+                    target_id,
+                ),
+            )
+        selected_id = tk.StringVar(master=window, value="")
+        edit_row = ttk.Frame(frame)
+        edit_row.grid(row=2, column=0, sticky="ew", pady=(8, 0))
+        edit_row.columnconfigure(1, weight=1)
+        ttk.Label(edit_row, text="Selected incoming contributor ID").grid(
+            row=0, column=0, sticky="w",
+        )
+        target_entry = ttk.Entry(edit_row, textvariable=selected_id)
+        target_entry.grid(row=0, column=1, sticky="ew", padx=(8, 0))
+        self._bind_copy_menu(target_entry, editable=True)
+        self._attach_tooltip(
+            target_entry,
+            "Use a unique, non-empty ID of at most 512 characters. Local or incoming IDs "
+            "owned by a different contributor cannot be reused.",
+        )
+        status = tk.StringVar(
+            master=window,
+            value=f"{len(conflicts)} contributor collision(s) need a distinct import ID.",
+        )
+        ttk.Label(
+            frame, textvariable=status, wraplength=720, justify="left",
+        ).grid(row=3, column=0, sticky="ew", pady=(6, 0))
+        buttons = ttk.Frame(frame)
+        buttons.grid(row=4, column=0, sticky="ew", pady=(8, 0))
+        buttons.columnconfigure(0, weight=1)
+        result: dict[str, dict[str, str] | None] = {"value": None}
+
+        def select_row(_event: Any = None) -> None:
+            selection = table.selection()
+            if selection:
+                plan = by_item[selection[0]]
+                selected_id.set(targets[plan["incoming_id"]])
+
+        def apply_target() -> bool:
+            selection = table.selection()
+            if not selection:
+                status.set("Select an incoming contributor before editing its ID.")
+                return False
+            plan = by_item[selection[0]]
+            target_id = selected_id.get().strip()
+            if not target_id or len(target_id) > 512 or "\x00" in target_id:
+                status.set("Enter a non-empty contributor ID of at most 512 characters.")
+                return False
+            targets[plan["incoming_id"]] = target_id
+            values = list(table.item(selection[0], "values"))
+            values[3] = target_id
+            table.item(selection[0], values=values)
+            return True
+
+        def accept() -> None:
+            if table.selection() and not apply_target():
+                return
+            try:
+                final_plans = current.plan_contributor_mappings(imported, targets)
+            except (TypeError, ValueError) as error:
+                status.set(str(error))
+                return
+            unresolved = sum(plan.get("mapping_conflicts", False) for plan in final_plans)
+            if unresolved:
+                status.set(
+                    f"{unresolved} mapping(s) still collide with an existing or incoming "
+                    "contributor. Choose another ID."
+                )
+                return
+            result["value"] = dict(targets)
+            window.destroy()
+
+        def cancel() -> None:
+            result["value"] = None
+            window.destroy()
+
+        table.bind("<<TreeviewSelect>>", select_row)
+        if conflicts:
+            table.selection_set("0")
+            table.focus("0")
+            select_row()
+        ttk.Button(
+            buttons, text="Apply ID", command=apply_target,
+        ).pack(side="left")
+        ttk.Button(
+            buttons, text="Cancel", command=cancel,
+        ).pack(side="right")
+        ttk.Button(
+            buttons, text="Use mappings", command=accept,
+        ).pack(side="right", padx=(0, 6))
+        window.protocol("WM_DELETE_WINDOW", cancel)
+        window.bind("<Escape>", lambda _event: cancel())
+        window.grab_set()
+        target_entry.focus_set()
+        self.root.wait_window(window)
+        return result["value"]
 
     @staticmethod
     @contextmanager
@@ -24880,21 +25059,50 @@ class TextureDatabaseApp:
                     if preview.winfo_exists():
                         preview.destroy()
                 encyclopedia = comparison.get("encyclopedia") or {}
-                contributor_conflicts = encyclopedia.get("contributor_conflicts", ())
-                if (
-                    encyclopedia.get("contributor_conflicts_truncated")
-                    or any(entry.get("mapping_conflicts") for entry in contributor_conflicts)
-                ):
-                    messagebox.showerror(
-                        "Cannot safely merge contributors",
-                        "The contributor mapping contains a collision or its details "
-                        "were truncated, so the complete mapping cannot be verified. "
-                        "Review the comparison and correct contributor identities in the "
-                        "source or current catalog before trying again. No merge or backup "
-                        "was started.",
-                        parent=self.root,
+                contributor_mappings: dict[str, str] = {}
+                if "source_contributor_count" in encyclopedia:
+                    contributor_plans = current.plan_contributor_mappings(imported)
+                    if any(plan["mapping_conflicts"] for plan in contributor_plans):
+                        contributor_mappings = self._resolve_sqlite_contributor_conflicts(
+                            current, imported, contributor_plans,
+                        )
+                        if contributor_mappings is None:
+                            return
+                        try:
+                            mapped_plans = current.plan_contributor_mappings(
+                                imported, contributor_mappings,
+                            )
+                            if any(
+                                plan["mapping_conflicts"] for plan in mapped_plans
+                            ):
+                                raise ValueError(
+                                    "One or more chosen contributor IDs still collide."
+                                )
+                        except (TypeError, ValueError) as error:
+                            messagebox.showerror(
+                                "Cannot safely merge contributors", str(error),
+                                parent=self.root,
+                            )
+                            return
+                else:
+                    contributor_conflicts = encyclopedia.get(
+                        "contributor_conflicts", (),
                     )
-                    return
+                    if (
+                        encyclopedia.get("contributor_conflicts_truncated")
+                        or any(
+                            entry.get("mapping_conflicts")
+                            for entry in contributor_conflicts
+                        )
+                    ):
+                        messagebox.showerror(
+                            "Cannot safely merge contributors",
+                            "The contributor mapping contains a collision or its details "
+                            "were truncated, so the complete mapping cannot be verified. "
+                            "No merge or backup was started.",
+                            parent=self.root,
+                        )
+                        return
                 if getattr(self, "_scan_active", False):
                     messagebox.showinfo(
                         "Scan in progress", "Wait for the folder scan before merging.",
@@ -24992,9 +25200,10 @@ class TextureDatabaseApp:
                         parent=self.root,
                     )
                     return
-                merge_counts, backup = self._merge_sqlite_import(
-                    imported, choices, entity_choices
-                )
+                merge_arguments = (imported, choices, entity_choices)
+                if contributor_mappings:
+                    merge_arguments += (contributor_mappings,)
+                merge_counts, backup = self._merge_sqlite_import(*merge_arguments)
         except (OSError, ValueError, sqlite3.Error, json.JSONDecodeError, csv.Error, TypeError) as error:
             backup = getattr(self, "_last_merge_backup", None)
             detail = f"{error}\n\nRecoverable backup retained at:\n{backup}" if backup else str(error)
@@ -25022,6 +25231,7 @@ class TextureDatabaseApp:
             f"Unchanged: {unchanged}\n"
             f"Skipped: {skipped}\n"
             f"Conflicting records detected: {comparison.get('different_count', 0)}\n"
+            f"Contributor identities remapped: {len(contributor_mappings)}\n"
             f"Unresolved: {merge_counts['unresolved']}\n"
             "Rejected: 0\n\n"
             f"Backup: {backup}",

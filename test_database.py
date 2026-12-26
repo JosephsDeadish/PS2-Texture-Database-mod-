@@ -1,4 +1,5 @@
 import csv
+import hashlib
 import json
 import os
 import sqlite3
@@ -1776,6 +1777,86 @@ class SQLiteCatalogTests(unittest.TestCase):
             self.assertEqual(
                 target.connection.execute("SELECT COUNT(*) FROM contributors").fetchone()[0],
                 1,
+            )
+
+    def test_merge_accepts_explicit_safe_contributor_remapping(self):
+        destination = Path(self.temporary.name) / "remapped-destination.sqlite"
+        source = Path(self.temporary.name) / "remapped-source.sqlite"
+        with SQLiteCatalog(destination) as target, SQLiteCatalog(source) as incoming:
+            target.register_contributor("curator", "Local Curator")
+            generated = "curator:" + hashlib.sha256(
+                "Community Curator".encode("utf-8")
+            ).hexdigest()[:12]
+            target.register_contributor(generated, "Existing unrelated contributor")
+            incoming.import_records([self.record(id="incoming-texture")])
+            incoming.register_contributor("curator", "Community Curator")
+            incoming.record_revision(
+                "incoming-texture", {"description": "Incoming attribution"}, "curator",
+            )
+
+            plans = target.plan_contributor_mappings(incoming)
+            self.assertEqual(len(plans), 1)
+            self.assertTrue(plans[0]["mapping_conflicts"])
+            mapping = {"curator": "community-curator-2"}
+            validated = target.plan_contributor_mappings(incoming, mapping)
+            self.assertFalse(validated[0]["mapping_conflicts"])
+
+            counts = target.merge_from(incoming, contributor_mappings=mapping)
+
+            self.assertEqual(counts["added"], 1)
+            self.assertEqual(
+                target.revision_history("incoming-texture")[0]["contributor_id"],
+                "community-curator-2",
+            )
+            self.assertEqual(
+                target.connection.execute(
+                    "SELECT display_name FROM contributors WHERE id=?",
+                    ("curator",),
+                ).fetchone()[0],
+                "Local Curator",
+            )
+            self.assertEqual(
+                target.connection.execute(
+                    "SELECT display_name FROM contributors WHERE id=?",
+                    ("community-curator-2",),
+                ).fetchone()[0],
+                "Community Curator",
+            )
+
+    def test_contributor_mapping_rejects_occupied_duplicate_and_malformed_ids(self):
+        destination = Path(self.temporary.name) / "invalid-map-destination.sqlite"
+        source = Path(self.temporary.name) / "invalid-map-source.sqlite"
+        with SQLiteCatalog(destination) as target, SQLiteCatalog(source) as incoming:
+            target.register_contributor("curator", "Local Curator")
+            target.register_contributor("occupied", "Other Local Curator")
+            generated = "curator:" + hashlib.sha256(
+                "Community Curator".encode("utf-8")
+            ).hexdigest()[:12]
+            target.register_contributor(generated, "Existing unrelated contributor")
+            incoming.register_contributor("curator", "Community Curator")
+            incoming.register_contributor("second", "Second Community Curator")
+
+            for mapping in (
+                {"curator": "occupied"},
+                {"curator": "same", "second": "same"},
+            ):
+                with self.subTest(mapping=mapping):
+                    plans = target.plan_contributor_mappings(incoming, mapping)
+                    self.assertTrue(any(plan["mapping_conflicts"] for plan in plans))
+                    with self.assertRaisesRegex(ValueError, "collision"):
+                        target.merge_from(incoming, contributor_mappings=mapping)
+            for mapping in (
+                {"curator": ""},
+                {"curator": "x" * 513},
+                {"missing": "new-id"},
+            ):
+                with self.subTest(mapping=mapping), self.assertRaises(ValueError):
+                    target.plan_contributor_mappings(incoming, mapping)
+            self.assertEqual(
+                target.connection.execute(
+                    "SELECT COUNT(*) FROM contributors"
+                ).fetchone()[0],
+                3,
             )
 
     def test_merge_updates_hash_and_visual_asset_indexes(self):
