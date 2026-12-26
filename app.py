@@ -3381,7 +3381,12 @@ class TextureDatabaseApp:
                 "dump": "Original / dump",
                 "replacement": "Replacement",
             }.get(source_kind, "Source type unknown")
-            if context == "entity-cards":
+            category_card = bool(row.get("category_card"))
+            if category_card:
+                source_label = (
+                    f"Category collection · {row.get('texture_count', 0):,} direct textures"
+                )
+            elif context == "entity-cards":
                 version_detail = f"{row.get('local_version_count', 0)} local version(s)"
                 version_kinds = []
                 if row.get("original_version_count"):
@@ -3424,6 +3429,17 @@ class TextureDatabaseApp:
                 role_line = " · ".join(filter(None, (summary, usages))) or "No role or usage recorded"
                 association_line = "Direct association" if row.get("direct_association") else "Nested association"
                 info.configure(text=f"{dimension_label} · {alpha_label}\n{association_line}")
+            elif category_card:
+                role_line = (
+                    f"{row.get('category_entity_count', 0):,} entities · "
+                    f"{row.get('child_count', 0):,} nested collections"
+                )
+                info.configure(
+                    text=(
+                        f"{dimension_label} · {alpha_label}\n"
+                        f"Representative local example from {row.get('game') or 'this release'}"
+                    )
+                )
             elif context == "entity-cards":
                 role_line = (
                     f"{row.get('entity_type') or 'Entity'} · "
@@ -3461,7 +3477,13 @@ class TextureDatabaseApp:
                 or metadata.get("display_name")
             )
             has_local_file = Path(str(row.get("path") or "")).is_file()
-            if context == "entity-cards":
+            if category_card:
+                status_text = (
+                    "Local representative preview"
+                    if has_local_file else
+                    "No local preview · metadata remains available"
+                )
+            elif context == "entity-cards":
                 status_text = (
                     f"Documentation: {row.get('confirmation_status', 'unverified')} · "
                     f"{'Local preview' if has_local_file else 'No local preview'}"
@@ -3493,6 +3515,20 @@ class TextureDatabaseApp:
                 frame, image_canvas, name_label, file_label, source, info, role_label, status,
             ):
                 if context == "entity-cards":
+                    if category_card:
+                        widget.bind(
+                            "<Button-1>",
+                            lambda _event, item=dict(row): (
+                                self._encyclopedia_open_category_card(item)
+                            ),
+                        )
+                        widget.bind(
+                            "<Double-Button-1>",
+                            lambda _event, item=dict(row): (
+                                self._encyclopedia_open_category_card(item)
+                            ),
+                        )
+                        continue
                     widget.bind(
                         "<Button-1>",
                         lambda _event, item=texture_id: self._encyclopedia_open_entity(item),
@@ -3895,7 +3931,9 @@ class TextureDatabaseApp:
             self.refresh()
         if self._gallery_entity_view and getattr(self, "_encyclopedia_entity_id", None):
             self._encyclopedia_load_collection(reset=True)
-        if getattr(self, "_encyclopedia_entity_cards_visible", False):
+        if getattr(self, "_encyclopedia_category_cards_active", False):
+            self._encyclopedia_render_category_cards()
+        elif getattr(self, "_encyclopedia_entity_cards_visible", False):
             self._encyclopedia_render_entity_cards()
 
     @staticmethod
@@ -11885,7 +11923,7 @@ class TextureDatabaseApp:
         self._encyclopedia_card_size_scale = ttk.Scale(
             listing_heading, from_=min(THUMBNAIL_SIZE_OPTIONS),
             to=max(THUMBNAIL_SIZE_OPTIONS),
-            command=self._change_encyclopedia_card_size, length=86,
+            command=self._encyclopedia_change_card_size, length=86,
         )
         self._encyclopedia_card_size_scale.set(self.thumbnail_size)
         self._attach_tooltip(
@@ -11931,6 +11969,26 @@ class TextureDatabaseApp:
         ttk.Button(
             entity_paging, text="→", command=lambda: self._encyclopedia_search(page_delta=1)
         ).pack(side="right")
+        self._encyclopedia_category_cards_paging = ttk.Frame(listing)
+        self._encyclopedia_category_cards_previous = ttk.Button(
+            self._encyclopedia_category_cards_paging, text="← Previous",
+            command=lambda: self._encyclopedia_page_category_cards(-1),
+            state="disabled",
+        )
+        self._encyclopedia_category_cards_previous.pack(side="left")
+        self._encyclopedia_category_cards_status = tk.StringVar(
+            value="0 categories",
+        )
+        ttk.Label(
+            self._encyclopedia_category_cards_paging,
+            textvariable=self._encyclopedia_category_cards_status,
+        ).pack(side="left", fill="x", expand=True)
+        self._encyclopedia_category_cards_next = ttk.Button(
+            self._encyclopedia_category_cards_paging, text="Next →",
+            command=lambda: self._encyclopedia_page_category_cards(1),
+            state="disabled",
+        )
+        self._encyclopedia_category_cards_next.pack(side="right")
         entity_cards_frame = ttk.Frame(listing)
         self._encyclopedia_entity_cards_frame = entity_cards_frame
         entity_cards_canvas = tk.Canvas(
@@ -11983,6 +12041,9 @@ class TextureDatabaseApp:
             self._encyclopedia_hierarchy_frame, text="Local example",
         )
         hierarchy_preview_frame.pack(side="bottom", fill="x", pady=(6, 0))
+        self._encyclopedia_category_cards_active = False
+        self._encyclopedia_category_cards_scope = None
+        self._encyclopedia_category_cards_offset = 0
         self._encyclopedia_hierarchy_preview = tk.Canvas(
             hierarchy_preview_frame, width=96, height=80, highlightthickness=0,
         )
@@ -11994,6 +12055,15 @@ class TextureDatabaseApp:
             hierarchy_preview_frame, textvariable=self._encyclopedia_hierarchy_preview_note,
             wraplength=170, style="Hint.TLabel",
         ).pack(side="left", fill="x", expand=True, padx=4)
+        self._encyclopedia_category_cards_button = ttk.Button(
+            hierarchy_preview_frame, text="Category cards…",
+            command=self._encyclopedia_show_category_cards,
+        )
+        self._encyclopedia_category_cards_button.pack(side="right", padx=4)
+        self._attach_tooltip(
+            self._encyclopedia_category_cards_button,
+            "Browse representative cards for categories in the selected release or nested collection.",
+        )
         self._encyclopedia_hierarchy_preview_id = None
         self._encyclopedia_hierarchy_preview_image = None
         self._encyclopedia_hierarchy_preview.bind(
@@ -13086,6 +13156,12 @@ class TextureDatabaseApp:
         self._encyclopedia_card_size_value.set(f"{size}px")
         self.thumbnail_size_picker.set(size)
         self._change_thumbnail_size(size)
+        preview = getattr(self, "_encyclopedia_hierarchy_preview", None)
+        if preview is not None:
+            try:
+                preview.configure(width=size + 24, height=size + 24)
+            except tk.TclError:
+                pass
 
     def _encyclopedia_toggle_entity_cards(self) -> None:
         if self._encyclopedia_browse_mode != "search":
@@ -13135,6 +13211,9 @@ class TextureDatabaseApp:
             else:
                 self._encyclopedia_list.pack_forget()
             self._encyclopedia_hierarchy_frame.pack(fill="both", expand=True)
+            self._encyclopedia_entity_cards_button.pack_forget()
+            self._encyclopedia_card_size_scale.pack(side="right", padx=(0, 3))
+            self._encyclopedia_card_size_label.pack(side="right", padx=(0, 4))
             self._encyclopedia_browse_mode = "hierarchy"
             self._encyclopedia_browse_mode_button.configure(text="Search results")
             self._encyclopedia_listing_heading_label.configure(
@@ -13144,8 +13223,21 @@ class TextureDatabaseApp:
                 getattr(self, "_encyclopedia_entities", []),
             )
         else:
+            if self._encyclopedia_category_cards_active:
+                self._encyclopedia_entity_cards_frame.pack_forget()
+                self._encyclopedia_hierarchy_frame.pack(fill="both", expand=True)
+                self._encyclopedia_category_cards_active = False
+                self._encyclopedia_category_cards_paging.pack_forget()
+                self._encyclopedia_browse_mode_button.configure(text="Search results")
+                self._encyclopedia_listing_heading_label.configure(
+                    text="Browse catalog hierarchy",
+                )
+                return
             self._cancel_thumbnail_requests("hierarchy-detail")
             self._encyclopedia_hierarchy_frame.pack_forget()
+            self._encyclopedia_entity_cards_button.pack(
+                side="right", padx=(0, 4),
+            )
             if self._encyclopedia_entity_cards_visible:
                 self._encyclopedia_entity_cards_frame.pack(fill="both", expand=True)
                 self._encyclopedia_card_size_scale.pack(side="right", padx=(0, 3))
@@ -13166,6 +13258,98 @@ class TextureDatabaseApp:
             self._encyclopedia_listing_heading_label.configure(
                 text="Entity search results",
             )
+            if not self._encyclopedia_entity_cards_visible:
+                self._encyclopedia_card_size_scale.pack_forget()
+                self._encyclopedia_card_size_label.pack_forget()
+
+    def _encyclopedia_show_category_cards(self) -> None:
+        selection = self._encyclopedia_hierarchy_tree.selection()
+        if not selection:
+            messagebox.showinfo(
+                "Choose a release or category",
+                "Select a release to browse its categories, or a category to browse its nested collections.",
+                parent=self.root,
+            )
+            return
+        node = self._encyclopedia_hierarchy_nodes.get(selection[0], {})
+        if node.get("kind") == "release":
+            release_id = node["release_id"]
+            parent_category_id = None
+        elif node.get("kind") == "category":
+            release_id = node["release_id"]
+            parent_category_id = node["category_id"]
+        else:
+            messagebox.showinfo(
+                "Choose a release or category",
+                "Category cards are available for a selected release or category.",
+                parent=self.root,
+            )
+            return
+        self._encyclopedia_category_cards_scope = (
+            release_id, parent_category_id,
+        )
+        self._encyclopedia_category_cards_offset = 0
+        self._encyclopedia_category_cards_active = True
+        self._encyclopedia_hierarchy_frame.pack_forget()
+        self._encyclopedia_entity_cards_frame.pack(
+            fill="both", expand=True,
+            before=self._encyclopedia_category_cards_paging,
+        )
+        self._encyclopedia_category_cards_paging.pack(
+            fill="x", before=self._encyclopedia_entity_cards_frame, pady=(4, 0),
+        )
+        self._encyclopedia_card_size_scale.pack(side="right", padx=(0, 3))
+        self._encyclopedia_card_size_label.pack(side="right", padx=(0, 4))
+        self._encyclopedia_browse_mode_button.configure(text="Hierarchy")
+        self._encyclopedia_listing_heading_label.configure(
+            text="Category collection cards",
+        )
+        self._encyclopedia_render_category_cards()
+
+    def _encyclopedia_render_category_cards(self) -> None:
+        database = self._active_sqlite_catalog()
+        scope = self._encyclopedia_category_cards_scope
+        if database is None or not scope:
+            return
+        release_id, parent_category_id = scope
+        try:
+            cards, total = database.encyclopedia_category_card_examples(
+                release_id, parent_category_id=parent_category_id,
+                limit=50, offset=self._encyclopedia_category_cards_offset,
+            )
+        except (ValueError, sqlite3.DatabaseError) as error:
+            self.status.set(f"Category cards unavailable: {error}")
+            return
+        self._encyclopedia_category_cards_total = total
+        start = self._encyclopedia_category_cards_offset
+        end = start + len(cards)
+        self._encyclopedia_category_cards_status.set(
+            f"{start + 1 if total else 0}–{end} of {total:,} categories"
+        )
+        self._encyclopedia_category_cards_previous.configure(
+            state="normal" if start else "disabled",
+        )
+        self._encyclopedia_category_cards_next.configure(
+            state="normal" if end < total else "disabled",
+        )
+        self._render_gallery(
+            "entity-cards", self._encyclopedia_entity_cards_contents, cards,
+        )
+
+    def _encyclopedia_page_category_cards(self, delta: int) -> None:
+        total = getattr(self, "_encyclopedia_category_cards_total", 0)
+        offset = self._encyclopedia_category_cards_offset + delta * 50
+        self._encyclopedia_category_cards_offset = max(
+            0, min(offset, max(0, ((total - 1) // 50) * 50)),
+        )
+        self._encyclopedia_render_category_cards()
+
+    def _encyclopedia_open_category_card(self, row: dict[str, Any]) -> None:
+        self._collection_game_id = row["release_id"]
+        self.open_virtual_collection(
+            "category", row["category_id"],
+            f"{row['entity_name']} · {row['release_id']}",
+        )
 
     def _encyclopedia_refresh_hierarchy_roots(
         self, entities: list[dict[str, Any]],

@@ -5187,7 +5187,13 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             "entity-card-texture", entity_id, role="Portrait",
             confirmation_status="confirmed",
         )
+        category_id = database.add_category("Card Test Characters")
+        database.set_texture_category("entity-card-texture", category_id)
         self.window.open_encyclopedia()
+        self.assertTrue(callable(self.window._encyclopedia_change_card_size))
+        self.assertTrue(callable(self.window._encyclopedia_show_category_cards))
+        self.window._encyclopedia_change_card_size(160)
+        self.assertEqual(self.window._encyclopedia_card_size_value.get(), "160px")
         self.window._encyclopedia_search_var.set("Sly Cooper")
         self.window._encyclopedia_search(reset=True)
         self.window._encyclopedia_toggle_entity_cards()
@@ -5213,6 +5219,37 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             "entity-cards", entity_id, SimpleNamespace(state=0),
         )
         self.assertEqual(self.window._encyclopedia_entity_id, entity_id)
+        release_id = database.get_texture("entity-card-texture")["game_id"]
+        tree = self.window._encyclopedia_hierarchy_tree
+        tree.insert("", "end", iid="test-release", text="Test release")
+        self.window._encyclopedia_hierarchy_nodes["test-release"] = {
+            "kind": "release", "release_id": release_id,
+        }
+        tree.selection_set("test-release")
+        self.window._encyclopedia_show_category_cards()
+        self._pump_until(
+            lambda: self.window._gallery_cards.get(
+                ("entity-cards", category_id), {},
+            ).get("image") is not None,
+        )
+        self.assertTrue(self.window._encyclopedia_category_cards_active)
+        category_card = self.window._gallery_entries["entity-cards"][category_id]
+        category_labels = [
+            widget.cget("text")
+            for widget in self.window._gallery_cards[
+                ("entity-cards", category_id)
+            ]["frame"].winfo_children()
+            if isinstance(widget, app.ttk.Label)
+        ]
+        self.assertTrue(any("Card Test Characters" in label for label in category_labels))
+        self.assertTrue(any("Category collection" in label for label in category_labels))
+        with patch.object(self.window, "open_virtual_collection") as open_collection:
+            self.window._encyclopedia_open_category_card(category_card)
+        self.assertEqual(self.window._collection_game_id, category_card["release_id"])
+        open_collection.assert_called_once_with(
+            "category", category_id,
+            f"{category_card['entity_name']} · {category_card['release_id']}",
+        )
 
     def test_encyclopedia_documentation_edits_only_linked_selection(self):
         database = self.window.sqlite_catalog

@@ -8879,6 +8879,63 @@ class SQLiteCatalog:
         )
         return [dict(row) for row in rows], total
 
+    def encyclopedia_category_card_examples(
+        self, release_id: str, *, parent_category_id: str | None = None,
+        limit: int = 50, offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Return one local representative and collection counts for a category page."""
+        categories, total = self.encyclopedia_categories_page(
+            release_id, parent_category_id=parent_category_id,
+            limit=limit, offset=offset,
+        )
+        cards: list[dict[str, Any]] = []
+        for category in categories:
+            example = self.encyclopedia_representative_texture(
+                release_id, category_id=category["id"],
+            )
+            cards.append({
+                "id": category["id"],
+                "category_id": category["id"],
+                "category_card": True,
+                "entity_name": category["name"],
+                "entity_type": "Category",
+                "release_id": release_id,
+                "texture_count": int(category["texture_count"]),
+                "category_entity_count": int(category["entity_count"]),
+                "child_count": int(category["child_count"]),
+                "representative_texture_id": (
+                    example["id"] if example is not None else None
+                ),
+                "path": example["local_path"] if example is not None else "",
+                "file_name": (
+                    example.get("file_name", "") if example is not None else ""
+                ),
+                "game": "",
+                "game_serial": "",
+                "source_kind": "",
+                "local_version_count": 0,
+                "original_version_count": 0,
+                "replacement_version_count": 0,
+                "lod_family_count": 0,
+                "metadata": {},
+                "width": None,
+                "height": None,
+                "alpha": None,
+            })
+            if example is not None:
+                record = self.get_texture(example["id"])
+                if record is not None:
+                    cards[-1].update({
+                        "file_name": record.get("file_name") or "",
+                        "game": record.get("game") or "",
+                        "game_serial": record.get("game_serial") or "",
+                        "source_kind": record.get("source_kind") or "",
+                        "width": record.get("width"),
+                        "height": record.get("height"),
+                        "alpha": record.get("alpha"),
+                    })
+        return cards, total
+
     def encyclopedia_entity_roots_page(
         self, release_id: str, *, category_id: str | None = None,
         limit: int = 50, offset: int = 0,

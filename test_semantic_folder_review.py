@@ -225,6 +225,38 @@ class SemanticFolderReviewTests(unittest.TestCase):
                 [parent], release_id="not-a-release",
             )
 
+    def test_category_cards_page_nested_collections_with_local_examples(self):
+        texture_id = self.scan("Locations/World/Rooms/Kitchen/a.png", "blue")
+        game_id = self.catalog.connection.execute(
+            "SELECT game_id FROM textures WHERE id=?", (texture_id,),
+        ).fetchone()["game_id"]
+        world = self.catalog.add_category("Test World")
+        rooms = self.catalog.add_category("Test Rooms", world)
+        kitchen = self.catalog.add_category("Test Kitchen", rooms)
+        self.catalog.set_texture_category(texture_id, kitchen)
+        entity = self.catalog.create_entity("Test Kitchen", "Room", game_id=game_id)
+        self.catalog.assign_entity_category(entity, kitchen)
+
+        cards, total = self.catalog.encyclopedia_category_card_examples(
+            game_id, parent_category_id=rooms,
+        )
+        self.assertEqual(total, 1)
+        self.assertEqual(cards[0]["category_id"], kitchen)
+        self.assertEqual(cards[0]["entity_name"], "Test Kitchen")
+        self.assertEqual(cards[0]["entity_type"], "Category")
+        self.assertEqual(cards[0]["category_entity_count"], 1)
+        self.assertEqual(cards[0]["texture_count"], 1)
+        self.assertEqual(cards[0]["representative_texture_id"], texture_id)
+        self.assertTrue(Path(cards[0]["path"]).is_file())
+
+        nested, nested_total = self.catalog.encyclopedia_category_card_examples(
+            game_id, parent_category_id=world,
+        )
+        self.assertEqual(nested_total, 1)
+        self.assertEqual(nested[0]["category_id"], rooms)
+        self.assertEqual(nested[0]["child_count"], 1)
+        self.assertEqual(nested[0]["representative_texture_id"], texture_id)
+
     def test_sly_folder_rejection_survives_reopen(self):
         filename = Path(self.directory.name) / "sly.sqlite"
         persistent = SQLiteCatalog(filename)
