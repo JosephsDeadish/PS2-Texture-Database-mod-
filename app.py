@@ -13811,7 +13811,6 @@ class TextureDatabaseApp:
         self._encyclopedia_hierarchy_frame.pack_forget()
         self._encyclopedia_entity_cards_frame.pack(
             fill="both", expand=True,
-            before=self._encyclopedia_category_cards_paging,
         )
         self._encyclopedia_category_cards_paging.pack(
             fill="x", before=self._encyclopedia_entity_cards_frame, pady=(4, 0),
@@ -14373,11 +14372,11 @@ class TextureDatabaseApp:
             self._encyclopedia_select_browse_game(node["identity"])
         elif node.get("kind") == "release":
             self._encyclopedia_select_browse_release(
-                node["release_id"], node["identity"],
+                node["release_id"], node.get("identity"),
             )
         elif node.get("kind") == "category":
             self._encyclopedia_select_browse_release(
-                node["release_id"], node["identity"],
+                node["release_id"], node.get("identity"),
             )
             label = next(
                 (key for key, value in self._encyclopedia_category_filter_ids.items()
@@ -14480,9 +14479,10 @@ class TextureDatabaseApp:
         self._encyclopedia_category_filter.set("All categories")
 
     def _encyclopedia_select_browse_release(
-        self, release_id: str, identity: tuple[str, str],
+        self, release_id: str, identity: tuple[str, str] | None = None,
     ) -> None:
-        self._encyclopedia_select_browse_game(identity)
+        if identity is not None:
+            self._encyclopedia_select_browse_game(identity)
         label = next(
             (name for name, value in self._encyclopedia_release_filter_ids.items()
              if value == release_id),
