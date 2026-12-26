@@ -28630,6 +28630,38 @@ class TextureDatabaseApp:
         except tk.TclError:
             pass
 
+    @staticmethod
+    def _scan_review_documentation_page(
+        database: SQLiteCatalog, texture_id: str, offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        rows = database.connection.execute(
+            """SELECT DISTINCT * FROM (
+                   SELECT 'entity' AS kind, e.id, e.name, et.name AS detail,
+                          a.confirmation_status AS status, '' AS region_id
+                   FROM texture_entity_associations a
+                   JOIN entities e ON e.id=a.entity_id
+                   JOIN entity_types et ON et.id=e.entity_type_id
+                   WHERE a.texture_id=?
+                   UNION ALL
+                   SELECT 'entity', e.id, e.name, et.name || ' · atlas: ' || ar.name,
+                          ae.confirmation_status, ar.id
+                   FROM atlas_regions ar
+                   JOIN atlas_region_entities ae ON ae.region_id=ar.id
+                   JOIN entities e ON e.id=ae.entity_id
+                   JOIN entity_types et ON et.id=e.entity_type_id
+                   WHERE ar.texture_id=?
+                   UNION ALL
+                   SELECT 'category', c.id, c.name, 'Texture category',
+                          tc.confirmation_status, ''
+                   FROM texture_categories tc
+                   JOIN categories c ON c.id=tc.category_id
+                   WHERE tc.texture_id=?
+               ) ORDER BY name COLLATE NOCASE, kind, id, status
+               LIMIT 21 OFFSET ?""",
+            (texture_id, texture_id, texture_id, max(0, offset)),
+        ).fetchall()
+        return [dict(row) for row in rows[:20]], len(rows) > 20
+
     def _show_scan_review_dialog(
         self, filename: str, *, selected_record_number: int | None = None,
     ) -> None:
@@ -28656,8 +28688,21 @@ class TextureDatabaseApp:
             "action", "game_serial", "identifier", "source", "location",
             "filename", "reason",
         )
+        ttk.Label(
+            container,
+            text="Folder states are exact-name evidence only; unspecified or conflicting "
+                 "signals require human review and never change a texture's target identity.",
+            wraplength=600, justify="left",
+        ).pack(fill="x", pady=(0, 5))
+        panes = ttk.Panedwindow(container, orient="vertical")
+        panes.pack(fill="both", expand=True)
+        results_frame = ttk.Frame(panes, width=500, height=170)
+        results_frame.grid_propagate(False)
+        results_frame.columnconfigure(0, weight=1)
+        results_frame.rowconfigure(0, weight=1)
+        panes.add(results_frame, weight=3)
         table = ttk.Treeview(
-            container, columns=columns, show="headings", selectmode="extended", height=12,
+            results_frame, columns=columns, show="headings", selectmode="extended", height=5,
         )
         for column, title, width in (
             ("action", "Decision", 110),
@@ -28670,20 +28715,16 @@ class TextureDatabaseApp:
         ):
             table.heading(column, text=title)
             table.column(column, width=width, minwidth=80, stretch=column == "reason")
-        ttk.Label(
-            container,
-            text="Folder states are exact-name evidence only; unspecified or conflicting "
-                 "signals require human review and never change a texture's target identity.",
-            wraplength=1000, justify="left",
-        ).pack(fill="x", pady=(0, 5))
-        horizontal = ttk.Scrollbar(container, orient="horizontal", command=table.xview)
-        table.configure(xscrollcommand=horizontal.set)
-        horizontal.pack(fill="x")
-        table.pack(fill="both", expand=True)
+        horizontal = ttk.Scrollbar(results_frame, orient="horizontal", command=table.xview)
+        vertical = ttk.Scrollbar(results_frame, orient="vertical", command=table.yview)
+        table.configure(xscrollcommand=horizontal.set, yscrollcommand=vertical.set)
+        table.grid(row=0, column=0, sticky="nsew")
+        vertical.grid(row=0, column=1, sticky="ns")
+        horizontal.grid(row=1, column=0, sticky="ew")
         self._bind_copy_menu(table)
 
-        pager = ttk.Frame(container)
-        pager.pack(fill="x", pady=(6, 8))
+        pager = ttk.Frame(results_frame)
+        pager.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 4))
         page_state = {
             "page": max(0, (selected_record_number - 1) // 50)
             if selected_record_number else 0,
@@ -28696,17 +28737,24 @@ class TextureDatabaseApp:
         page_label.pack(side="left", fill="x", expand=True)
         next_button.pack(side="right")
 
-        decision_details = ttk.LabelFrame(container, text="Record and candidate evidence", padding=8)
-        decision_details.pack(fill="both", expand=True, pady=(0, 8))
-        details = tk.Text(decision_details, height=8, wrap="word", state="disabled")
-        details.pack(fill="both", expand=True)
+        decision_details = ttk.LabelFrame(panes, text="Record and candidate evidence", padding=8)
+        panes.add(decision_details, weight=2)
+        details = tk.Text(decision_details, width=48, height=5, wrap="word", state="disabled")
+        details_scroll = ttk.Scrollbar(decision_details, orient="vertical", command=details.yview)
+        details.configure(yscrollcommand=details_scroll.set)
+        details_scroll.pack(side="right", fill="y")
+        details.pack(side="left", fill="both", expand=True)
         self._bind_copy_menu(details)
+        if self.dark_mode.get():
+            self._theme_comparison_text(details, "#171c24", "#252e3a", "#e8edf5", "#314a66")
+        else:
+            self._theme_comparison_text(details, "#f4f6fa", "#ffffff", "#1c2430", "#dce9fa")
         candidate_row = ttk.Frame(container)
         candidate_row.pack(fill="x")
         ttk.Label(candidate_row, text="Reviewed target:").pack(side="left")
         candidate_var = tk.StringVar()
         candidate_picker = ttk.Combobox(
-            candidate_row, textvariable=candidate_var, state="readonly", width=70,
+            candidate_row, textvariable=candidate_var, state="readonly", width=28,
         )
         candidate_picker.pack(side="left", fill="x", expand=True, padx=8)
         candidate_ids: dict[str, str] = {}
@@ -28721,6 +28769,37 @@ class TextureDatabaseApp:
         open_game.pack(side="left", padx=6)
         open_encyclopedia = ttk.Button(navigation, text="Open game encyclopedia", state="disabled")
         open_encyclopedia.pack(side="left")
+        self._bind_responsive_toolbar(navigation, minimum_cell_width=210)
+        review_actions = ttk.Frame(container)
+        review_actions.pack(fill="x", pady=(6, 0))
+        linked_choice_row = ttk.Frame(review_actions)
+        linked_choice_row.pack(fill="x")
+        ttk.Label(linked_choice_row, text="Linked documentation:").pack(side="left")
+        linked_var = tk.StringVar()
+        linked_picker = ttk.Combobox(
+            linked_choice_row, textvariable=linked_var, state="readonly", width=38,
+        )
+        linked_picker.pack(side="left", fill="x", expand=True, padx=(6, 4))
+        linked_previous = ttk.Button(linked_choice_row, text="←", width=3)
+        linked_previous.pack(side="left")
+        linked_next = ttk.Button(linked_choice_row, text="→", width=3)
+        linked_next.pack(side="left", padx=(4, 0))
+        linked_controls = ttk.Frame(review_actions)
+        linked_controls.pack(fill="x", pady=(4, 0))
+        linked_open = ttk.Button(linked_controls, text="Open link", state="disabled")
+        linked_open.pack(side="left", padx=(6, 0))
+        lod_review = ttk.Button(linked_controls, text="Review LOD…", state="disabled")
+        lod_review.pack(side="left", padx=(6, 0))
+        linked_status = ttk.Label(linked_controls, style="Hint.TLabel")
+        linked_status.pack(side="left", fill="x", expand=True, padx=(8, 0))
+        self._attach_tooltip(
+            linked_picker,
+            "Choose a saved texture category or entity association. Suggested and "
+            "unverified links are labeled; folder guesses are not catalog links.",
+        )
+        self._attach_tooltip(
+            lod_review, "Compare LOD candidates for this committed texture; no relationship is confirmed automatically.",
+        )
         review_catalog = self._active_sqlite_catalog()
         self._attach_tooltip(
             attach,
@@ -28729,6 +28808,7 @@ class TextureDatabaseApp:
         )
 
         current_rows: dict[str, sqlite3.Row] = {}
+        linked_state: dict[str, Any] = {"offset": 0, "rows": [], "texture_id": None}
 
         def display_page() -> None:
             query = search_var.get().strip().casefold()
@@ -28827,6 +28907,96 @@ class TextureDatabaseApp:
         open_game.configure(command=lambda: navigate_committed("game"))
         open_encyclopedia.configure(command=lambda: navigate_committed("encyclopedia"))
 
+        def update_linked_choices(*, reset: bool = False) -> None:
+            target = committed_target()
+            texture_id = target["id"] if target else None
+            if reset or texture_id != linked_state["texture_id"]:
+                linked_state["offset"] = 0
+            linked_state["texture_id"] = texture_id
+            rows, more = (
+                self._scan_review_documentation_page(
+                    review_catalog, texture_id, linked_state["offset"],
+                )
+                if texture_id and review_catalog is not None else ([], False)
+            )
+            linked_state["rows"] = rows
+            labels = [
+                f"{item['detail']} · {item['name']} · {item['status']} · {item['id']}"
+                + (f" · {item['region_id']}" if item["region_id"] else "")
+                for item in rows
+            ]
+            linked_picker.configure(values=labels, state="readonly" if labels else "disabled")
+            linked_var.set("")
+            if labels:
+                linked_picker.current(0)
+            linked_open.configure(state="normal" if labels else "disabled")
+            linked_previous.configure(
+                state="normal" if texture_id and linked_state["offset"] else "disabled",
+            )
+            linked_next.configure(state="normal" if more else "disabled")
+            lod_review.configure(state="normal" if texture_id else "disabled")
+            linked_status.configure(text=(
+                f"Links {linked_state['offset'] + 1}–{linked_state['offset'] + len(rows)}"
+                + (" · more available" if more else "")
+                if rows else
+                "No saved links for this texture." if texture_id else
+                "Select one committed texture."
+            ))
+
+        def change_linked_page(delta: int) -> None:
+            linked_state["offset"] = max(0, linked_state["offset"] + delta * 20)
+            update_linked_choices()
+
+        def open_linked_documentation() -> None:
+            target = committed_target()
+            index = linked_picker.current()
+            if target is None or target["id"] != linked_state["texture_id"] or index < 0:
+                return
+            item = linked_state["rows"][index]
+            if item["region_id"]:
+                exists = review_catalog.connection.execute(
+                    """SELECT 1 FROM atlas_regions ar
+                       JOIN atlas_region_entities ae ON ae.region_id=ar.id
+                       WHERE ar.texture_id=? AND ar.id=? AND ae.entity_id=?""",
+                    (target["id"], item["region_id"], item["id"]),
+                ).fetchone()
+            elif item["kind"] == "entity":
+                exists = review_catalog.connection.execute(
+                    "SELECT 1 FROM texture_entity_associations WHERE texture_id=? AND entity_id=?",
+                    (target["id"], item["id"]),
+                ).fetchone()
+            else:
+                exists = review_catalog.connection.execute(
+                    "SELECT 1 FROM texture_categories WHERE texture_id=? AND category_id=?",
+                    (target["id"], item["id"]),
+                ).fetchone()
+            if not exists:
+                update_linked_choices(reset=True)
+                return
+
+            def open_destination() -> None:
+                if item["kind"] == "entity":
+                    self.open_encyclopedia()
+                    self._encyclopedia_open_entity(
+                        item["id"], confirm_editor_changes=False,
+                    )
+                else:
+                    self._encyclopedia_open_category_card({
+                        "release_id": target["game_id"],
+                        "category_id": item["id"], "entity_name": item["name"],
+                    })
+
+            self._workspace_navigate(
+                open_destination, "Encyclopedia" if item["kind"] == "entity" else "Textures",
+            )
+
+        linked_previous.configure(command=lambda: change_linked_page(-1))
+        linked_next.configure(command=lambda: change_linked_page(1))
+        linked_open.configure(command=open_linked_documentation)
+        lod_review.configure(command=lambda: (
+            self.open_lod_review(target["id"]) if (target := committed_target()) else None
+        ))
+
         def update_candidate_choices(_event: Any = None) -> None:
             rows = selected_rows()
             candidate_ids.clear()
@@ -28848,6 +29018,7 @@ class TextureDatabaseApp:
             open_texture.configure(state="normal" if target else "disabled")
             open_game.configure(state="normal" if target and target.get("game_id") else "disabled")
             open_encyclopedia.configure(state="normal" if target and target.get("game_id") else "disabled")
+            update_linked_choices()
 
         def show_selection(_event: Any = None) -> None:
             rows = selected_rows()
@@ -28904,6 +29075,8 @@ class TextureDatabaseApp:
             details.configure(state="disabled")
 
         def attach_selected() -> None:
+            if review_catalog is None or self._active_sqlite_catalog() is not review_catalog:
+                return
             rows = selected_rows()
             target_id = candidate_ids.get(candidate_var.get())
             if not rows or not target_id:
@@ -28923,18 +29096,18 @@ class TextureDatabaseApp:
                     parent=dialog,
                 )
                 return
-            token = self.sqlite_catalog.create_catalog_undo_capture()
+            token = review_catalog.create_catalog_undo_capture()
             try:
-                linked = self.sqlite_catalog.attach_file_versions(associations)
+                linked = review_catalog.attach_file_versions(associations)
             except (OSError, ValueError, sqlite3.Error) as error:
-                self.sqlite_catalog.discard_catalog_undo_capture(token)
+                review_catalog.discard_catalog_undo_capture(token)
                 messagebox.showerror("Could not link local files", str(error), parent=dialog)
                 return
             if linked:
                 self._push_sqlite_catalog_capture("Link reviewed local files", token)
                 self.refresh()
             else:
-                self.sqlite_catalog.discard_catalog_undo_capture(token)
+                review_catalog.discard_catalog_undo_capture(token)
             for row in rows:
                 if target_id in {
                     item["texture_id"] for item in json.loads(row["evidence_json"])

@@ -299,6 +299,22 @@ class LiveScanGalleryTests(unittest.TestCase):
             "pcsx2_identifier_explicit": True,
         }])
         target = self.window.sqlite_catalog.get_texture("committed")
+        database = self.window.sqlite_catalog
+        location_id = database.create_entity(
+            "Harbor", "Location", game_id=target["game_id"],
+        )
+        database.associate_texture(
+            "committed", location_id, confirmation_status="suggested",
+        )
+        atlas_entity = database.create_entity("Atlas room", "Location")
+        database.create_atlas_region(
+            "committed", name="Door", reference_width=32, reference_height=32,
+            x=0, y=0, width=8, height=8,
+            entity_associations=[{"entity_id": atlas_entity, "role": "Unspecified"}],
+        )
+        database.set_texture_category(
+            "committed", "builtin:characters", confirmation_status="confirmed",
+        )
         filename = str(Path(self.temp.name) / "review.sqlite")
         connection = app.sqlite3.connect(filename)
         connection.execute(
@@ -318,14 +334,33 @@ class LiveScanGalleryTests(unittest.TestCase):
         review = next(child for child in self.root.winfo_children()
                       if isinstance(child, app.tk.Toplevel)
                       and child.title() == "Scan recognition review")
+        self.root.update()
+        review.geometry("760x650")
+        self.root.update()
+        self.assertEqual(review.winfo_width(), 760)
         def walk(widget):
             for child in widget.winfo_children():
                 yield child
                 yield from walk(child)
         widgets = list(walk(review))
         table = next(widget for widget in widgets if isinstance(widget, app.ttk.Treeview))
+        linked_picker = next(
+            widget for widget in widgets if isinstance(widget, app.ttk.Combobox)
+            and widget.cget("width") == 38
+        )
         buttons = {widget.cget("text"): widget for widget in widgets
                    if isinstance(widget, app.ttk.Button)}
+        self.assertLessEqual(
+            linked_picker.winfo_rootx() + linked_picker.winfo_width(),
+            review.winfo_rootx() + review.winfo_width(),
+        )
+        details = next(widget for widget in widgets if isinstance(widget, app.tk.Text))
+        self.window.dark_mode.set(True)
+        self.window._apply_theme()
+        self.assertEqual(details.cget("background"), "#252e3a")
+        self.window.dark_mode.set(False)
+        self.window._apply_theme()
+        self.assertEqual(details.cget("background"), "#ffffff")
         with patch.object(self.window, "open_texture_by_id") as texture, \
              patch.object(self.window, "open_game_overview") as game, \
              patch.object(self.window, "open_game_encyclopedia") as encyclopedia:
@@ -340,7 +375,76 @@ class LiveScanGalleryTests(unittest.TestCase):
             self.assertEqual(str(buttons["Open committed texture"].cget("state")), "disabled")
             buttons["Open committed texture"].invoke()
             texture.assert_called_once()
+        with patch.object(
+            self.window, "_workspace_navigate",
+            side_effect=lambda action, *_args, **_kwargs: action(),
+        ), patch.object(self.window, "open_encyclopedia"), patch.object(
+            self.window, "_encyclopedia_open_entity",
+        ) as entity, patch.object(
+            self.window, "_encyclopedia_open_category_card",
+        ) as category, patch.object(self.window, "open_lod_review") as lod:
+            table.selection_set("1")
+            self.root.update()
+            values = list(linked_picker.cget("values"))
+            location_index = next(i for i, value in enumerate(values) if "Harbor" in value)
+            atlas_index = next(i for i, value in enumerate(values) if "Atlas room" in value)
+            category_index = next(i for i, value in enumerate(values) if "Texture category" in value)
+            self.assertIn("suggested", values[location_index])
+            self.assertIn("atlas: Door", values[atlas_index])
+            linked_picker.current(location_index)
+            buttons["Open link"].invoke()
+            entity.assert_called_once_with(location_id, confirm_editor_changes=False)
+            linked_picker.current(atlas_index)
+            buttons["Open link"].invoke()
+            self.assertEqual(entity.call_args.args[0], atlas_entity)
+            linked_picker.current(category_index)
+            buttons["Open link"].invoke()
+            category.assert_called_once_with({
+                "release_id": target["game_id"],
+                "category_id": "builtin:characters", "entity_name": "Characters",
+            })
+            buttons["Review LOD…"].invoke()
+            lod.assert_called_once_with("committed")
+            with patch.object(self.window, "_active_sqlite_catalog", return_value=None):
+                buttons["Open link"].invoke()
+                buttons["Review LOD…"].invoke()
+            category.assert_called_once()
+            lod.assert_called_once()
+            database.remove_texture_category("committed", "builtin:characters")
+            buttons["Open link"].invoke()
+            category.assert_called_once()
+            table.selection_set("2")
+            self.root.update()
+            self.assertEqual(str(buttons["Open link"].cget("state")), "disabled")
+            self.assertEqual(str(buttons["Review LOD…"].cget("state")), "disabled")
+        table.selection_set("1")
+        self.root.update()
+        values = list(linked_picker.cget("values"))
+        linked_picker.current(next(i for i, value in enumerate(values) if "Harbor" in value))
+        buttons["Open link"].invoke()
+        self.root.update()
+        self.assertEqual(self.window._encyclopedia_entity_id, location_id)
         review.tk.call(review.protocol("WM_DELETE_WINDOW"))
+
+    def test_review_documentation_links_are_paginated_without_guessing(self):
+        database = self.window.sqlite_catalog
+        database.import_records([{
+            "id": "committed-page", "game": "Example", "game_serial": "SLUS-12345",
+            "file_name": "target.png", "pcsx2_identifier": "target",
+            "pcsx2_identifier_explicit": True,
+        }])
+        for index in range(21):
+            entity_id = database.create_entity(f"Location {index:02}", "Location")
+            database.associate_texture("committed-page", entity_id)
+        first, more = self.window._scan_review_documentation_page(database, "committed-page")
+        second, last_more = self.window._scan_review_documentation_page(
+            database, "committed-page", 20,
+        )
+        self.assertEqual(len(first), 20)
+        self.assertTrue(more)
+        self.assertEqual(len(second), 1)
+        self.assertFalse(last_more)
+        self.assertNotEqual(first[-1]["id"], second[0]["id"])
 
 
 if __name__ == "__main__":
