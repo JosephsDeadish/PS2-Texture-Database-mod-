@@ -38,6 +38,7 @@ class WorkspacePreferenceTests(unittest.TestCase):
                 r"X:\PCSX2 portable\inis\PCSX2.ini",
                 r"Y:\PCSX2\inis\PCSX2.ini",
             ],
+            "pcsx2_selected_config": r"Y:\PCSX2\inis\PCSX2.ini",
             "recent_games": [{"id": "game-1", "title": "Game", "serial": "SLUS-00000"}],
             "folder_classification_rules": [
                 {"name": "My Texture Exports", "source_kind": "dump"},
@@ -67,6 +68,7 @@ class WorkspacePreferenceTests(unittest.TestCase):
                 "bad\u0000path",
                 42,
             ],
+            "pcsx2_selected_config": "bad\u0000path",
             "window_geometry": "1x999999999+999999+999999",
             "sidebar_width": 1000,
             "recent_games": [
@@ -146,8 +148,28 @@ class GuidedSetupGuiTests(unittest.TestCase):
         self.assertFalse(valid)
         self.assertIn("file, not a directory", text)
 
+    def test_saved_profile_keeps_its_manual_directory_overrides(self):
+        from pcsx2_covers import Pcsx2Installation
+
+        root = Path(self.temporary.name)
+        config = root / "portable" / "PCSX2.ini"
+        installation = Pcsx2Installation(
+            name="Portable", config_path=config, data_root=config.parent,
+            covers_directory=config.parent / "covers",
+            textures_directory=config.parent / "textures",
+        )
+        wizard = self.wizard_type(
+            self.root, [installation], root / "redirected" / "covers",
+            root / "external" / "textures", selected_config=str(config),
+            on_save=lambda *_values: None, on_start_scan=lambda *_values: None,
+        )
+        self.assertEqual(wizard.profile.get(), wizard._profile_label(installation))
+        self.assertEqual(wizard.covers.get(), str(root / "redirected" / "covers"))
+        self.assertEqual(wizard.textures.get(), str(root / "external" / "textures"))
+
     def test_starting_a_guided_scan_saves_profiles_and_passes_safe_defaults(self):
         scan_folder = Path(self.temporary.name)
+        (scan_folder / "first-texture.png").write_bytes(b"texture")
         saved = []
         scans = []
         wizard = self.wizard_type(

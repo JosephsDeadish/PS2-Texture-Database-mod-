@@ -225,10 +225,20 @@ class TextureInspectorWindow:
         )
         self.documentation_section.pack(fill="x", padx=8, pady=(2, 0))
         self.documentation_panel = self.documentation_section.content
+        documentation_text_frame = ttk.Frame(self.documentation_panel)
+        documentation_text_frame.pack(side="left", fill="both", expand=True)
         self.documentation_text = tk.Text(
-            self.documentation_panel, height=3, wrap="word", state="disabled",
+            documentation_text_frame, height=3, wrap="word", state="disabled",
         )
-        self.documentation_text.pack(side="left", fill="x", expand=True)
+        self.documentation_scrollbar = ttk.Scrollbar(
+            documentation_text_frame, orient="vertical",
+            command=self.documentation_text.yview,
+        )
+        self.documentation_text.configure(
+            yscrollcommand=self.documentation_scrollbar.set,
+        )
+        self.documentation_scrollbar.pack(side="right", fill="y")
+        self.documentation_text.pack(side="left", fill="both", expand=True)
         documentation_actions = ttk.Frame(self.documentation_panel)
         documentation_actions.pack(side="right", padx=(8, 0))
         if self.on_document:
@@ -324,6 +334,36 @@ class TextureInspectorWindow:
             self.compare_button.configure(state="disabled")
         self._load_version()
 
+    def _set_advanced_values(self, version: dict[str, Any]) -> None:
+        values = {
+            "Texture ID": self.texture.get("id") or version.get("texture_id"),
+            "Game / release identity": " · ".join(
+                str(value) for value in (
+                    self.texture.get("game"),
+                    self.texture.get("game_id"),
+                    self.texture.get("game_serial"),
+                    self.texture.get("executable_crc"),
+                    self.texture.get("region"),
+                    self.texture.get("revision"),
+                ) if value
+            ),
+            "Replacement target": (
+                self.texture.get("pcsx2_identifier")
+                or self.texture.get("pcsx2_filename")
+                or version.get("pcsx2_identifier")
+            ),
+            "Local version ID": version.get("id"),
+            "File SHA-256": version.get("file_sha256"),
+            "Decoded RGBA fingerprint": version.get("decoded_pixel_hash"),
+            "RGB hash": version.get("rgb_hash"),
+            "Alpha hash": version.get("alpha_hash"),
+            "Perceptual hash": version.get("perceptual_hash"),
+        }
+        for label, value in values.items():
+            self._advanced_values[label].set(str(value or "unavailable"))
+        self.file_hash.set(str(version.get("file_sha256") or "unavailable"))
+        self.pixel_hash.set(str(version.get("decoded_pixel_hash") or "unavailable"))
+
     def _annotate(self) -> None:
         if self.versions and self.on_annotate:
             self.on_annotate(self.versions[self.version_picker.current()])
@@ -350,6 +390,7 @@ class TextureInspectorWindow:
         if selected < 0:
             return
         version = self.versions[selected]
+        self._set_advanced_values(version)
         self._load_generation += 1
         generation = self._load_generation
         if self.image is not None:
@@ -428,32 +469,6 @@ class TextureInspectorWindow:
             f"{self.metadata['width']} × {self.metadata['height']} · "
             f"{self.metadata['format']}{transparency}"
         )
-        self.file_hash.set(version.get("file_sha256") or "unavailable")
-        self.pixel_hash.set(version.get("decoded_pixel_hash") or "unavailable")
-        values = {
-            "Texture ID": self.texture.get("id") or version.get("texture_id"),
-            "Game / release identity": " · ".join(
-                str(value) for value in (
-                    self.texture.get("game_serial"),
-                    self.texture.get("executable_crc"),
-                    self.texture.get("region"),
-                    self.texture.get("revision"),
-                ) if value
-            ),
-            "Replacement target": (
-                self.texture.get("pcsx2_identifier")
-                or self.texture.get("pcsx2_filename")
-                or version.get("pcsx2_identifier")
-            ),
-            "Local version ID": version.get("id"),
-            "File SHA-256": version.get("file_sha256"),
-            "Decoded RGBA fingerprint": version.get("decoded_pixel_hash"),
-            "RGB hash": version.get("rgb_hash"),
-            "Alpha hash": version.get("alpha_hash"),
-            "Perceptual hash": version.get("perceptual_hash"),
-        }
-        for label, value in values.items():
-            self._advanced_values[label].set(str(value or "unavailable"))
         self.status.set(
             f"Source: {version.get('source_kind') or 'unknown'} · "
             "Wheel: zoom · middle-drag: pan · click: read RGBA pixel."

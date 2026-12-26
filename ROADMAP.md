@@ -33,16 +33,23 @@ encyclopedia, performance and real-catalog requirements remain open.
   comparisons and inspector details cohesive and responsive.
 - [ ] Improve Review Center layout, contextual actions, keyboard access,
   onboarding, settings and empty/error guidance.
+- [x] Add a guided setup workflow with PCSX2 profiles, custom configuration
+  discovery, editable effective-directory overrides, path diagnostics, and a
+  recommended first-scan flow.
+- [x] Reorganize image inspection around readable version/image details,
+  expandable documentation and advanced identifiers, and connect documentation
+  editing and LOD review to the selected texture.
 - [x] Group Settings actions into appearance/layout, PCSX2, scanning,
   recognition, fingerprinting, gallery, performance, storage, backups and
   community-sharing categories; persist PCSX2 paths and page size.
 - [x] Explain reverse-search scopes with no indexed candidates and offer
   cancellable scoped fingerprint generation followed by an automatic search
   refresh.
-- [ ] Complete setup diagnostics, guided first scans, and native validation of
-  multiple PCSX2 installations and manual overrides.
-- [ ] Keep scanning, recognition, fingerprinting and other background
-  operations visible and cancellable across workspaces.
+- [x] Keep scan/fingerprint work visible across workspaces and include
+  cancellable monitoring recognition and texture-organization progress in the
+  shared activity strip.
+- [ ] Unify remaining background jobs and complete native validation of
+  multiple PCSX2 installations, manual overrides, and guided first scans.
 - [ ] Investigate Tk thread lifecycle warnings and the full-suite monitoring
   teardown stall; retain all existing test assertions.
 - [ ] Inspect populated layouts and capture screenshots in both themes at
@@ -55,8 +62,9 @@ a scrollable selection inspector, and collapsible secondary review tools.
 Its status and paging controls remain visible in the reviewed layouts. Accent
 buttons use higher-contrast backgrounds and readable disabled styling in both
 themes. A persistent activity strip exposes scan/recognition progress and
-cooperative cancellation while navigating between workspaces; other
-background jobs still need unified progress.
+cooperative cancellation while navigating between workspaces. The strip now
+also covers monitored-file recognition and texture organization; remaining
+background operations still need unified progress.
 
 Synthetic Linux/Xvfb Review Center screenshots:
 [1280×720 light](https://github.com/user-attachments/assets/b9d96a87-5227-49e5-9e8e-26ca5b51c100),
@@ -83,11 +91,26 @@ documented. The game library table gains an explicit open action and keyboard
 opening, and overview navigation identifies the selected release. The image
 inspector supports choosing any two local versions to compare and refits images
 when resized. The activity strip also shows fingerprint generation and
-monitor-triggered fingerprinting with cooperative cancellation. Other
-background jobs, complete hierarchy/navigation redesign and real-world
+monitor-triggered fingerprinting with cooperative cancellation. Organization
+and monitoring recognition now share the activity strip. Other background
+jobs, complete hierarchy/navigation redesign and real-world
 acceptance remain open. The Linux/Xvfb full suite passed 797 tests; a
 separate focused run stalled during Tk teardown, so lifecycle stability
 still requires investigation.
+
+The guided setup workflow now combines effective installation profiles and
+custom `PCSX2.ini` discovery with editable cover/texture directory overrides,
+including redirected and external paths. It reports missing, unreadable,
+empty, and non-writable paths distinctly, preserves multiple configuration
+profiles in local workspace preferences, and starts the existing cancellable
+scan only after explicit user confirmation. The texture inspector now keeps
+version/source, dimensions and transparency prominent, places documentation
+and classification in a collapsible readable panel with edit/refresh and LOD
+actions, and keeps release/target/version IDs and copyable hashes behind a
+collapsed advanced-details section. The shared activity strip also reports
+monitor-file recognition and organization progress with operation-specific
+cancellation. Focused source regressions were added; native Windows/DPI and
+rendered GUI acceptance remain pending.
 
 The encyclopedia entity workspace now exposes a paginated, searchable-context
 parent picker using only explicitly hierarchical relationships. This enables

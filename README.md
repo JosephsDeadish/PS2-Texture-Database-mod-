@@ -287,6 +287,23 @@ reads at most 8 MiB and 4 million pixels per image. Comparison uses the linked
 original dump and replacement versions, keeps zoom and pan synchronized, and
 offers an overlay without changing either source file.
 
+The inspector keeps source/version, dimensions, format, and transparency in
+the main view. Expand **Documentation and classification** to review names,
+descriptions, tags, categories, and entity associations; its edit action uses
+the existing single- or batch-documentation workflow, and LOD review remains
+release-scoped. Expand **Advanced identifiers and image fingerprints** only
+when needed to view and copy the exact release, replacement target, local
+version ID, and available hashes.
+
+Use **Guided setup and first scan…** from the overview or Settings → Scanning
+to select among discovered PCSX2 profiles, add a local configuration, or enter
+manual cover/replacement paths. The wizard accepts portable, redirected, and
+external-drive directories, reports unavailable paths without silently
+rewriting them, and requires a readable local scan folder before starting.
+Installation profiles and chosen directories are saved only in local
+workspace preferences. The first scan is explicit, cancellable, and does not
+modify source images.
+
 For any selected texture, open **Local file versions…** and choose **Review
 versions…** to select two linked versions, including two replacements. The
 review shows the game/release and target, documentation, recorded hashes,

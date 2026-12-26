@@ -20,13 +20,17 @@ class GuidedSetupWizard:
         cover_directory: Path | None,
         texture_directory: Path | None,
         *,
-        on_save: Callable[[list[Pcsx2Installation], str, str], None],
+        selected_config: str | None = None,
+        on_save: Callable[[list[Pcsx2Installation], str, str, str], None],
         on_start_scan: Callable[[str, str, dict[str, bool]], None],
     ) -> None:
         self.parent = parent
         self.installations = list(installations)
         self.on_save = on_save
         self.on_start_scan = on_start_scan
+        self.selected_config = selected_config or (
+            str(self.installations[0].config_path) if self.installations else ""
+        )
         self.window = tk.Toplevel(parent)
         self.window.title("Guided PCSX2 setup")
         self.window.geometry("900x690")
@@ -165,6 +169,12 @@ class GuidedSetupWizard:
         ).pack(side="left", padx=(6, 0))
 
     def _browse_directory(self, variable: tk.StringVar, kind: str) -> None:
+        initial_directory = variable.get().strip()
+        try:
+            if not initial_directory or not Path(initial_directory).expanduser().is_dir():
+                initial_directory = str(Path.home())
+        except (OSError, RuntimeError, ValueError):
+            initial_directory = str(Path.home())
         selected = filedialog.askdirectory(
             parent=self.window,
             title={
@@ -172,7 +182,7 @@ class GuidedSetupWizard:
                 "textures": "Select PCSX2 texture replacements directory",
                 "scan": "Select a local texture folder to scan",
             }[kind],
-            initialdir=variable.get() or str(Path.home()),
+            initialdir=initial_directory,
             mustexist=(kind == "scan"),
         )
         if selected:
@@ -191,10 +201,22 @@ class GuidedSetupWizard:
             return
         self.profile_picker.configure(state="readonly")
         if self.profile.get() not in labels:
-            self.profile.set(labels[0])
-            self._select_profile()
+            selected = next(
+                (item for item in self.installations
+                 if str(item.config_path) == self.selected_config),
+                None,
+            )
+            self.profile.set(
+                self._profile_label(selected) if selected is not None else labels[0]
+            )
+            self._select_profile(
+                update_directories=False, record_selection=selected is not None,
+            )
 
-    def _select_profile(self, _event: Any = None) -> None:
+    def _select_profile(
+        self, _event: Any = None, *, update_directories: bool = True,
+        record_selection: bool = True,
+    ) -> None:
         selected = next(
             (item for item in self.installations
              if self._profile_label(item) == self.profile.get()),
@@ -202,14 +224,23 @@ class GuidedSetupWizard:
         )
         if selected is None:
             return
-        self.covers.set(str(selected.covers_directory))
-        self.textures.set(str(selected.textures_directory or ""))
+        if record_selection:
+            self.selected_config = str(selected.config_path)
+        if update_directories:
+            self.covers.set(str(selected.covers_directory))
+            self.textures.set(str(selected.textures_directory or ""))
+            directory_note = "effective directories were read from the local configuration."
+        else:
+            directory_note = (
+                "saved directory choices are retained; selecting this profile applies "
+                "its effective directories."
+            )
         self.profile_diagnostic.set(
             f"Configuration: {selected.config_path} · data root: {selected.data_root}"
             + (
                 f" · diagnostic: {selected.config_error}"
                 if selected.config_error else
-                " · effective directories were read from the local configuration."
+                f" · {directory_note}"
             )
         )
 
@@ -340,7 +371,8 @@ class GuidedSetupWizard:
         if not self._validate():
             return
         self.on_save(
-            self.installations, self.covers.get().strip(), self.textures.get().strip(),
+            self.installations, self.covers.get().strip(),
+            self.textures.get().strip(), self.selected_config,
         )
         self.window.destroy()
 
@@ -348,6 +380,15 @@ class GuidedSetupWizard:
         if not self._validate(require_scan=True):
             return
         messages, _errors = self._diagnose(require_scan=True)
+        if any(
+            "First-scan folder: directory is empty" in message
+            for message in messages
+        ) and not messagebox.askyesno(
+            "Empty first-scan folder",
+            "The selected folder is empty. Start the scan anyway?",
+            parent=self.window,
+        ):
+            return
         if any("not currently available" in message for message in messages):
             if not messagebox.askyesno(
                 "Save unavailable PCSX2 directories?",
@@ -357,7 +398,8 @@ class GuidedSetupWizard:
             ):
                 return
         self.on_save(
-            self.installations, self.covers.get().strip(), self.textures.get().strip(),
+            self.installations, self.covers.get().strip(),
+            self.textures.get().strip(), self.selected_config,
         )
         options = {
             "include_replacements": self.include_replacements.get(),

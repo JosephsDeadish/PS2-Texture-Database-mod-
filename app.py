@@ -621,6 +621,12 @@ def _read_workspace_preferences() -> dict[str, Any]:
             value for value in installation_configs
             if isinstance(value, str) and 0 < len(value) <= 4096 and "\x00" not in value
         ))[:50]
+    selected_config = payload.get("pcsx2_selected_config")
+    if (
+        isinstance(selected_config, str) and len(selected_config) <= 4096
+        and "\x00" not in selected_config
+    ):
+        preferences["pcsx2_selected_config"] = selected_config
     inspector_tab = payload.get("inspector_tab")
     if inspector_tab in {"Details", "Edit", "Versions", "Advanced"}:
         preferences["inspector_tab"] = inspector_tab
@@ -1818,6 +1824,15 @@ class TextureDatabaseApp:
         self._favorite_games = set(saved_favorites if isinstance(saved_favorites, list) else [])
         self._pcsx2_installations = discover_installations(
             self._workspace_preferences.get("pcsx2_installation_configs", ())
+        )
+        saved_pcsx2_config = self._workspace_preferences.get(
+            "pcsx2_selected_config", "",
+        )
+        self._pcsx2_selected_config = (
+            saved_pcsx2_config
+            if saved_pcsx2_config else
+            str(self._pcsx2_installations[0].config_path)
+            if self._pcsx2_installations else ""
         )
         configured_cover_dir = self._workspace_preferences.get("pcsx2_cover_directory")
         configured_texture_dir = self._workspace_preferences.get("pcsx2_texture_directory")
@@ -6329,6 +6344,9 @@ class TextureDatabaseApp:
                     str(item.config_path)
                     for item in getattr(self, "_pcsx2_installations", ())
                 ],
+                "pcsx2_selected_config": getattr(
+                    self, "_pcsx2_selected_config", "",
+                ),
                 "game_cover_size": getattr(self, "_cover_size", 144),
                 "game_library_table_mode": getattr(
                     self, "_game_library_table_mode", False,
@@ -9914,8 +9932,10 @@ class TextureDatabaseApp:
     def open_guided_setup(self) -> None:
         def save_setup(
             installations: list[Any], covers: str, textures: str,
+            selected_config: str,
         ) -> None:
             self._pcsx2_installations = list(installations)
+            self._pcsx2_selected_config = selected_config
             self._pcsx2_cover_directory = (
                 Path(covers).expanduser() if covers else None
             )
@@ -9938,6 +9958,7 @@ class TextureDatabaseApp:
             self._pcsx2_installations,
             self._pcsx2_cover_directory,
             self._pcsx2_texture_directory,
+            selected_config=self._pcsx2_selected_config,
             on_save=save_setup,
             on_start_scan=start_scan,
         )
@@ -10179,6 +10200,13 @@ class TextureDatabaseApp:
                 Path(chosen_textures).expanduser() if chosen_textures else None
             )
             self._pcsx2_installations = installations.copy()
+            self._pcsx2_selected_config = next(
+                (
+                    str(item.config_path) for item in installations
+                    if installation_label(item) == selected_installation.get()
+                ),
+                "",
+            )
             self._game_library_dir_signature = None
             self._save_workspace_preferences()
             dialog.destroy()
