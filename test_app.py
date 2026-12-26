@@ -1696,6 +1696,25 @@ class BackgroundScanTests(unittest.TestCase):
             )
             thread_type.return_value.start.assert_called_once_with()
 
+    def test_scan_folder_falls_back_to_recent_directory_and_remembers_selection(self):
+        self.window._scan_active = False
+        with tempfile.TemporaryDirectory() as temporary:
+            self.window._pcsx2_texture_directory = None
+            self.window._recent_local_locations = [temporary]
+            dialogs = SimpleNamespace(askdirectory=Mock(return_value="/textures"))
+            prompts = SimpleNamespace(askstring=Mock(return_value="Example Game"))
+            with (
+                patch.object(app, "filedialog", dialogs),
+                patch.object(app, "simpledialog", prompts),
+                patch("app.threading.Thread") as thread_type,
+            ):
+                self.window.scan_folder()
+            self.assertEqual(
+                dialogs.askdirectory.call_args.kwargs["initialdir"], temporary,
+            )
+            self.assertEqual(self.window._recent_local_locations[0], "/textures")
+            thread_type.return_value.start.assert_called_once_with()
+
     def test_guided_first_scan_uses_validated_folder_without_prompts(self):
         self.window._scan_active = False
         with tempfile.TemporaryDirectory() as temporary:
@@ -4110,13 +4129,17 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
     def test_add_file_writes_sqlite_and_undo_removes_the_record(self):
         texture_path = Path(self.temporary.name) / "new.png"
         texture_path.write_bytes(b"texture data")
+        file_dialog = Mock(return_value=str(texture_path))
         with (
-            patch.object(app.filedialog, "askopenfilename", return_value=str(texture_path)),
+            patch.object(app.filedialog, "askopenfilename", file_dialog),
             patch.object(app.simpledialog, "askstring", return_value="GUI Test Game"),
             patch.object(app, "_file_sha256", return_value="a" * 64),
             patch.object(app, "image_metadata", return_value={}),
         ):
             self.window.add_file()
+        self.assertEqual(file_dialog.call_args.kwargs["initialdir"], self.temporary.name)
+        self.assertIn(".dds", file_dialog.call_args.kwargs["filetypes"][0][1])
+        self.assertEqual(self.window._recent_local_locations[0], self.temporary.name)
         self.assertEqual(self.window.sqlite_catalog.table_count("textures"), 1)
         self.assertEqual(self.window.catalog.textures, [])
         self.window.undo_catalog_change()
