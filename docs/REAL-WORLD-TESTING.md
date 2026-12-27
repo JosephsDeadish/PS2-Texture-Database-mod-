@@ -23,6 +23,10 @@ Folder recognition adds exact aliases and explains descendant roles;
 conflicting role evidence stays unresolved rather than selecting the first
 match.
 
+The final combined CodeQL review could not start because its tool budget was
+exhausted. An earlier recognition review reported no alerts, but that is not
+evidence of a completed scan of the final combined changes.
+
 Two additional synthetic manifest-v1 tests passed for matching-hash records
 across different releases/targets, classification associations, unknown
 optional fields, path/byte exclusion, and transactional rollback on malformed
