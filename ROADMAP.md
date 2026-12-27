@@ -23,6 +23,32 @@ separately.
 
 ## Current checkpoint follow-up
 
+- Existing same-release visual category suggestions now compare color
+  distributions alongside perceptual, alpha and local RGB evidence, with
+  measured distances in review evidence. Imported confirmed examples can use
+  the existing portable histogram and perceptual hash without sharing a pixel
+  grid; old descriptors without histograms cannot use that comparison.
+  Manifest v1 is unchanged. Sixty-three focused synthetic image, scan-evidence
+  and recognition-queue tests passed, including portable import and reopen.
+  Grid-free matching needs histogram, perceptual hash, dimensions and alpha
+  counts; similarity is review evidence, not proof of identity. Broader
+  rotation/mirror, tiling, atlas-region and variant evidence, and material,
+  entity, role and LOD suggestions remain future work.
+- Review Center count cards now open the existing corresponding queues, clear
+  their prior search, and use the same documentation-gap criteria for the count
+  and queue. A populated Linux/Xvfb check exercised both themes. A focused
+  39-test workspace run passed at 900×650 and 1280×900 in both themes; a
+  broader 235-test `test_app` run reported two
+  errors involving test doubles lacking `scan_recognition_review_page`.
+  Native Windows and real-catalog acceptance remain outstanding.
+- Scoped recognition now displays separate counts for already-decided,
+  changed-record, changed-evidence and missing-record save outcomes instead of
+  treating every skipped result alike, with retry guidance for stale results.
+  Eleven focused queue and Tk checks passed. A regression verifies that a newer
+  suggestion is preserved when a concurrent recognition result becomes stale.
+  Scan redo remains unimplemented: scan undo discards its capture, so safe redo
+  requires retained reversible state and divergence checks, not just another
+  history action.
 - Scoped scan recognition now processes a snapshot of the selected release and
   observed folder in bounded keyset batches, with progress, cancellation and
   staged evidence retained across page changes. Exact documented targets can

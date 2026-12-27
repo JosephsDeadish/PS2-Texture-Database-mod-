@@ -1862,7 +1862,7 @@ class ReviewCenterCountTests(unittest.TestCase):
         self.assertEqual(
             [call.kwargs["review_missing"] for call in catalog.query_page.call_args_list],
             [
-                ("name", "description", "category", "entity", "role", "local_image", "confirmation"),
+                ("name", "description", "category", "entity", "role"),
                 ("confirmation",),
             ],
         )
@@ -2954,7 +2954,6 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             unittest.mock.call(
                 review_missing=(
                     "name", "description", "category", "entity", "role",
-                    "local_image", "confirmation",
                 ),
                 limit=1,
             ),

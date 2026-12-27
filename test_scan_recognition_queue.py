@@ -45,7 +45,16 @@ class ScanRecognitionQueueTests(unittest.TestCase):
                 self.writer.append_batch(self.records(1000, 3), folder_root=self.root)
             return [{
                 "sequence": row["sequence"], "status": "new_target",
-                "image_content_suggestions": [{"category_id": "builtin:characters"}],
+                "image_content_suggestions": [{
+                    "category_id": "builtin:characters",
+                    "status": "suggested",
+                    "visual_matches": [{
+                        "texture_id": "confirmed-example",
+                        "perceptual_distance": 8,
+                        "normalized_rgb_difference": 0.257,
+                        "color_histogram_distance": 0.0,
+                    }],
+                }],
             } for row in rows]
 
         progress = []
@@ -61,6 +70,15 @@ class ScanRecognitionQueueTests(unittest.TestCase):
         self.assertEqual(sum(counts), 130)
         self.assertEqual(progress[-1], (130, 130))
         first = ScanStagingStore.read_suggestions_keyset(self.filename, limit=1)[0]
+        self.assertEqual(
+            first["suggestion"]["image_content_suggestions"][0]["visual_matches"][0],
+            {
+                "texture_id": "confirmed-example",
+                "perceptual_distance": 8,
+                "normalized_rgb_difference": 0.257,
+                "color_histogram_distance": 0.0,
+            },
+        )
         self.assertTrue(self.writer.decide_suggestion(
             first["sequence"], record_signature=first["record_signature"],
             evidence_signature=first["evidence_signature"], action="reject",

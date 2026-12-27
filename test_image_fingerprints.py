@@ -179,6 +179,112 @@ class ImageFingerprintTests(unittest.TestCase):
         self.assertEqual(suggest_image_content(flat, confirmed_examples=[flat_example],
                                                release_id="release-1"), [])
 
+    def test_color_histogram_recovers_spatial_color_variants_as_review_only_evidence(self):
+        original = Image.new("RGB", (96, 96))
+        draw = ImageDraw.Draw(original)
+        colors = [(255, 0, 0), (0, 145, 0), (0, 0, 255), (255, 255, 0)]
+        for y in range(2):
+            for x in range(2):
+                color = colors[y * 2 + x]
+                draw.rectangle((x * 48, y * 48, x * 48 + 47, y * 48 + 47), fill=color)
+        recolored = original.copy()
+        draw = ImageDraw.Draw(recolored)
+        draw.rectangle((0, 0, 47, 47), fill=colors[1])
+        draw.rectangle((48, 0, 95, 47), fill=colors[0])
+        original_fingerprint = fingerprint_bytes(image_bytes(original))
+        recolored_fingerprint = fingerprint_bytes(image_bytes(recolored))
+        example = {
+            "release_id": "release-1", "classification_status": "confirmed",
+            "category_id": "characters", "fingerprint": original_fingerprint,
+            "texture_id": "confirmed-texture", "pcsx2_identifier": "known-slot",
+            "file_name": "known.png",
+        }
+
+        suggestions = suggest_image_content(
+            recolored_fingerprint, confirmed_examples=[example], release_id="release-1",
+        )
+
+        self.assertEqual(len(suggestions), 1)
+        suggestion = suggestions[0]
+        match = suggestion["visual_matches"][0]
+        self.assertEqual(suggestion["category_id"], "characters")
+        self.assertEqual(suggestion["status"], "suggested")
+        self.assertLess(suggestion["confidence"], 0.72)
+        self.assertEqual(match["color_histogram_distance"], 0.0)
+        self.assertGreater(match["normalized_rgb_difference"], 0.16)
+        self.assertLessEqual(match["perceptual_distance"], 12)
+        self.assertIn("color histogram distance", match["evidence"])
+        self.assertNotIn("path", repr(suggestion).casefold())
+
+        portable_reference = dict(original_fingerprint)
+        portable_reference["characteristics"] = dict(
+            original_fingerprint["characteristics"],
+        )
+        portable_reference["characteristics"].pop("normalized_rgb_16")
+        portable_example = dict(example, fingerprint=portable_reference)
+        portable_suggestions = suggest_image_content(
+            recolored_fingerprint, confirmed_examples=[portable_example],
+            release_id="release-1",
+        )
+        self.assertEqual(portable_suggestions[0]["category_id"], "characters")
+        portable_evidence = portable_suggestions[0]["visual_matches"][0]["evidence"]
+        self.assertIn("portable descriptor", portable_evidence)
+        self.assertLess(portable_suggestions[0]["confidence"], suggestion["confidence"])
+
+        # A legacy fingerprint without histogram evidence stays on the stricter RGB gate.
+        legacy_fingerprint = dict(original_fingerprint)
+        legacy_fingerprint["characteristics"] = dict(
+            original_fingerprint["characteristics"],
+        )
+        legacy_fingerprint["characteristics"].pop("color_histogram_16")
+        legacy_example = dict(example, fingerprint=legacy_fingerprint)
+        self.assertEqual(
+            suggest_image_content(
+                recolored_fingerprint, confirmed_examples=[legacy_example],
+                release_id="release-1",
+            ),
+            [],
+        )
+
+    def test_color_histogram_cannot_override_structural_disagreement_or_bad_data(self):
+        original = Image.new("RGB", (96, 96))
+        draw = ImageDraw.Draw(original)
+        colors = [(255, 0, 0), (0, 145, 0), (0, 0, 255), (255, 255, 0)]
+        for y in range(2):
+            for x in range(2):
+                color = colors[y * 2 + x]
+                draw.rectangle((x * 48, y * 48, x * 48 + 47, y * 48 + 47), fill=color)
+        unrelated = original.rotate(180)
+        reference = fingerprint_bytes(image_bytes(original))
+        candidate = fingerprint_bytes(image_bytes(unrelated))
+        example = {
+            "release_id": "release-1", "classification_status": "confirmed",
+            "category_id": "characters", "fingerprint": reference,
+        }
+
+        self.assertEqual(
+            reference["characteristics"]["color_histogram_16"],
+            candidate["characteristics"]["color_histogram_16"],
+        )
+        self.assertEqual(
+            suggest_image_content(
+                candidate, confirmed_examples=[example], release_id="release-1",
+            ),
+            [],
+        )
+
+        malformed = dict(reference)
+        malformed["characteristics"] = dict(reference["characteristics"])
+        malformed["characteristics"]["color_histogram_16"] = [10 ** 1000] * 48
+        malformed_example = dict(example, fingerprint=malformed)
+        self.assertEqual(
+            suggest_image_content(
+                candidate, confirmed_examples=[malformed_example],
+                release_id="release-1",
+            ),
+            [],
+        )
+
     def test_content_details_come_only_from_folder_labels(self):
         image = Image.new("RGB", (48, 48), "black")
         draw = ImageDraw.Draw(image)
@@ -1161,8 +1267,16 @@ class SQLiteImageFingerprintTests(unittest.TestCase):
 
     def test_portable_round_trip_keeps_fingerprints_but_omits_local_paths(self):
         path = self.root / "portable.png"
-        Image.new("RGBA", (12, 12), (35, 60, 90, 200)).save(path)
+        image = Image.new("RGBA", (12, 12), (35, 60, 90, 200))
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((2, 2, 5, 9), fill=(220, 40, 70, 200))
+        draw.rectangle((6, 2, 9, 9), fill=(40, 190, 80, 200))
+        image.save(path)
         self.add_texture("portable", path)
+        category_id = self.catalog.add_category("Example")
+        self.catalog.set_texture_category(
+            "portable", category_id, confirmation_status="confirmed",
+        )
         self.catalog.generate_missing_fingerprints()
         manifest_path = self.root / "portable.ps2tdb.json"
         self.catalog.export_manifest(manifest_path)
@@ -1174,6 +1288,17 @@ class SQLiteImageFingerprintTests(unittest.TestCase):
             record = recipient.get_texture("portable")
             self.assertEqual(len(record["fingerprints"]), 6)
             self.assertEqual(record["path"], "")
+            release_id = record["game_id"]
+            examples = recipient.get_confirmed_image_content_examples(release_id)
+            self.assertEqual(len(examples), 1)
+            self.assertNotIn(
+                "normalized_rgb_16", examples[0]["fingerprint"]["characteristics"],
+            )
+            suggestions = suggest_image_content(
+                fingerprint_file(path), confirmed_examples=examples,
+                release_id=release_id,
+            )
+            self.assertEqual(suggestions[0]["category_id"], category_id)
             self.assertEqual(
                 recipient.search_similar_textures(
                     fingerprint_file(path),
@@ -1187,8 +1312,30 @@ class SQLiteImageFingerprintTests(unittest.TestCase):
             self.assertEqual(match["image_info"]["width"], 12)
             self.assertEqual(match["image_info"]["height"], 12)
             self.assertEqual(match["image_info"]["characteristics"]["alpha_min"], 200)
+            self.assertEqual(
+                match["image_info"]["characteristics"]["color_histogram_16"],
+                fingerprint_file(path)["characteristics"]["color_histogram_16"],
+            )
+            self.assertNotIn(
+                "normalized_rgb_16", match["image_info"]["characteristics"],
+            )
         exported = manifest_path.read_text(encoding="utf-8")
         self.assertNotIn(str(path), exported)
+        with SQLiteCatalog(recipient_path) as reopened:
+            reopened_record = reopened.get_texture("portable")
+            self.assertEqual(reopened_record["path"], "")
+            reopened_match = reopened.search_similar_textures(
+                fingerprint_file(path),
+            )["results"][0]
+            self.assertEqual(
+                reopened_match["image_info"]["characteristics"]["color_histogram_16"],
+                fingerprint_file(path)["characteristics"]["color_histogram_16"],
+            )
+            self.assertNotIn(
+                "normalized_rgb_16",
+                reopened_match["image_info"]["characteristics"],
+            )
+            self.assertEqual(len(reopened_record["fingerprints"]), 6)
 
     def test_similarity_does_not_use_uniform_opaque_alpha_as_evidence(self):
         reference = Image.new("RGBA", (32, 32), (0, 0, 0, 255))

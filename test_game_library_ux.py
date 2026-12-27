@@ -144,6 +144,86 @@ class GameLibraryUXTests(unittest.TestCase):
                     )
             self.window._game_library_table_toggle.invoke()
 
+    def test_review_summary_opens_matching_global_queues_in_both_themes(self):
+        catalog = self.window.sqlite_catalog
+        catalog.import_records([{
+            "id": "review-summary-extra",
+            "game": "Another Release",
+            "game_serial": "SLES-54321",
+            "path": "extra.png",
+            "file_name": "extra.png",
+            "related": [],
+        }])
+        category = catalog.add_category("Review summary category")
+        with catalog.transaction() as connection:
+            connection.execute(
+                """INSERT INTO texture_image_content_suggestions(
+                       texture_id,category_id,confidence,evidence_json,status,details_json
+                   ) VALUES(?,?,?,'[]','suggested','{}')""",
+                ("review-summary-extra", category, 0.75),
+            )
+        queues = (
+            ("documentation", "Documentation gaps"),
+            ("unconfirmed", "Unconfirmed classifications"),
+            ("corrections", "Catalog corrections"),
+            ("image_content", "Image-content suggestions"),
+        )
+        self.window._workspace_nav_buttons["Review Center"].invoke()
+        self.window._review_center_count_button.invoke()
+        self._pump_until(
+            lambda: self.window._review_center_count_vars["documentation"].get()
+            not in ("Not calculated", "Counting…", "—"),
+        )
+        for key, label in queues:
+            source = self.window._review_center_source_key(label)
+            _rows, total = self.window._review_center_page(
+                catalog, source, "", 50, 0,
+            )
+            self.assertEqual(self.window._review_center_count_vars[key].get(), f"{total:,}")
+
+        before = catalog.connection.total_changes
+        for width, height in ((900, 650), (1280, 900)):
+            self.root.geometry(f"{width}x{height}+0+0")
+            for dark in (False, True):
+                self.window.dark_mode.set(dark)
+                self.window._apply_theme()
+                self.root.update()
+                for key, label in queues:
+                    with self.subTest(width=width, dark=dark, queue=key):
+                        button = self.window._review_center_count_queue_buttons[key]
+                        self.assertTrue(button.winfo_ismapped())
+                        self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth())
+                        self.assertLessEqual(
+                            button.winfo_rootx() + button.winfo_width(),
+                            self.root.winfo_rootx() + width,
+                        )
+                        self.assertLessEqual(
+                            button.winfo_rooty() + button.winfo_height(),
+                            self.root.winfo_rooty() + height,
+                        )
+                        self.window._review_center_filter.set("Scanned recognition")
+                        self.window._review_center_search.set("no matching search")
+                        self.window._review_center_offset = 50
+                        button.invoke()
+                        self.assertEqual(self.window._review_center_filter.get(), label)
+                        self.assertEqual(self.window._review_center_search.get(), "")
+                        self.assertEqual(self.window._review_center_offset, 0)
+                        source = self.window._review_center_source_key(label)
+                        self._pump_until(
+                            lambda: (
+                                self.window._review_center_query_task is None
+                                and all(
+                                    row["review_source"] == source
+                                    for row in self.window._review_center_rows.values()
+                                )
+                            ),
+                        )
+                        self.assertEqual(
+                            self.window._review_center_total,
+                            int(self.window._review_center_count_vars[key].get().replace(",", "")),
+                        )
+        self.assertEqual(catalog.connection.total_changes, before)
+
     def test_narrow_filters_are_visible_and_keep_release_scoping(self):
         self.window.sqlite_catalog.import_records([
             {

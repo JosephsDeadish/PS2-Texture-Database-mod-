@@ -12,6 +12,34 @@ from PIL import Image
 from scan_staging import ScanStagingStore
 
 
+class ScanScopeCompletionTests(unittest.TestCase):
+    def test_skip_outcomes_are_explained_and_changed_items_can_be_retried(self):
+        message = app._scan_scope_completion_summary({
+            "processed": 10, "total": 12, "stored": 3, "skipped": 7,
+            "cancelled": True,
+            "skip_reasons": {
+                "decided": 2, "stale_record": 1, "stale_evidence": 2,
+                "missing_record": 1, "future_outcome": 1,
+            },
+        })
+        self.assertIn("Cancelled: 10 of 12 checked; 3 evidence saved; 7 skipped", message)
+        self.assertIn("2 already decided, 3 changed, 1 missing, 1 unspecified", message)
+        self.assertIn("Refresh and retry changed items", message)
+
+    def test_old_result_without_breakdown_and_empty_result(self):
+        result = {
+            "processed": 2, "total": 2, "stored": 0, "skipped": 2,
+            "cancelled": False,
+        }
+        message = app._scan_scope_completion_summary(result)
+        self.assertIn("2 skipped (2 unspecified)", message)
+        self.assertNotIn("retry", message)
+        result.update(processed=0, total=0, skipped=0, skip_reasons={})
+        message = app._scan_scope_completion_summary(result)
+        self.assertIn("0 skipped. Review required.", message)
+        self.assertNotIn("retry", message)
+
+
 @unittest.skipIf(app.tk is None, "Tkinter is unavailable")
 class LiveScanGalleryTests(unittest.TestCase):
     def setUp(self):
@@ -378,6 +406,59 @@ class LiveScanGalleryTests(unittest.TestCase):
                           and bool(state["gallery_cards"]))
             next(iter(state["gallery_cards"].values()))["button"].invoke()
             self.assertIn("builtin:characters", self.dialog._scan_image_content_details.get("1.0", "end"))
+
+    def test_scoped_completion_displays_breakdown_and_older_results(self):
+        self.window._close_scan_discoveries_dialog()
+        self.window._scan_cache_filename = "catalog-for-mocked-scope.sqlite"
+        results = iter((
+            {
+                "processed": 5, "total": 5, "stored": 1, "skipped": 4,
+                "cancelled": False,
+                "skip_reasons": {
+                    "decided": 1, "stale_record": 1, "stale_evidence": 1,
+                    "missing_record": 1,
+                },
+            },
+            {
+                "processed": 3, "total": 3, "stored": 1, "skipped": 2,
+                "cancelled": False,
+            },
+        ))
+        with patch.object(app, "recognize_staged_scope", side_effect=lambda *a, **k: next(results)), \
+             patch.object(app, "inspect_catalog_evidence", return_value=[]):
+            self.window.open_scan_discoveries()
+            self.dialog = self.window._scan_staging_window
+            self.wait_for(lambda: len(self.dialog._scan_discovery_state["rows"]) == 50)
+            button = self.dialog._scan_scope_recognition_button
+            button.invoke()
+            status = self.dialog._scan_scope_recognition_status
+            self.wait_for(lambda: "2 changed" in status.get())
+            self.assertIn("1 already decided, 2 changed, 1 missing", status.get())
+            self.assertIn("Refresh and retry changed items", status.get())
+            self.assertTrue(button.instate(("!disabled",)))
+            label = next(
+                widget for widget in self.widgets()
+                if isinstance(widget, app.ttk.Label)
+                and str(widget.cget("textvariable")) == str(status)
+            )
+            for size in ("900x650", "1280x900"):
+                self.dialog.geometry(size)
+                for dark in (False, True):
+                    with self.subTest(size=size, dark=dark):
+                        self.window.dark_mode.set(dark)
+                        self.window._apply_theme()
+                        self.root.update()
+                        self.assertTrue(label.winfo_viewable())
+                        self.assertLessEqual(
+                            label.winfo_width(), label.master.winfo_width(),
+                        )
+                        self.assertGreaterEqual(
+                            label.winfo_height(), label.winfo_reqheight(),
+                        )
+            button.invoke()
+            self.wait_for(lambda: "2 skipped (2 unspecified)" in status.get())
+            self.assertNotIn("retry", status.get())
+            self.assertTrue(button.instate(("!disabled",)))
 
     def test_page_scoped_visual_suggestions_report_progress_and_cancel_when_scope_changes(self):
         self.window._close_scan_discoveries_dialog()

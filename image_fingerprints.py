@@ -324,14 +324,14 @@ def _content_features(fingerprint: dict[str, Any]) -> dict[str, Any] | None:
     if not isinstance(characteristics, dict):
         return None
     samples = characteristics.get("normalized_rgb_16")
-    if not isinstance(samples, str) or len(samples) != 1536:
-        return None
-    try:
-        pixels = bytes.fromhex(samples)
-    except ValueError:
-        return None
-    if len(pixels) != 768:
-        return None
+    pixels = None
+    if isinstance(samples, str) and len(samples) == 1536:
+        try:
+            decoded_samples = bytes.fromhex(samples)
+        except ValueError:
+            decoded_samples = b""
+        if len(decoded_samples) == 768:
+            pixels = decoded_samples
     alpha_counts = [characteristics.get(key) for key in
                     ("transparent_pixels", "partial_alpha_pixels", "opaque_pixels")]
     if any(not isinstance(value, int) or isinstance(value, bool) or value < 0
@@ -340,20 +340,24 @@ def _content_features(fingerprint: dict[str, Any]) -> dict[str, Any] | None:
     visible = 1 - alpha_counts[0] / (width * height)
     if visible < 0.02:
         return None
-    colors = {
-        tuple(pixels[index + channel] // 32 for channel in range(3))
-        for index in range(0, len(pixels), 3)
-    }
-    edges = 0
-    for y in range(16):
-        for x in range(16):
-            index = (y * 16 + x) * 3
-            for other in ((index + 3,) if x < 15 else ()) + (
-                (index + 48,) if y < 15 else ()
-            ):
-                if sum(abs(pixels[index + c] - pixels[other + c])
-                       for c in range(3)) >= 120:
-                    edges += 1
+    colors = None
+    edge_fraction = None
+    if pixels is not None:
+        colors = {
+            tuple(pixels[index + channel] // 32 for channel in range(3))
+            for index in range(0, len(pixels), 3)
+        }
+        edges = 0
+        for y in range(16):
+            for x in range(16):
+                index = (y * 16 + x) * 3
+                for other in ((index + 3,) if x < 15 else ()) + (
+                    (index + 48,) if y < 15 else ()
+                ):
+                    if sum(abs(pixels[index + c] - pixels[other + c])
+                           for c in range(3)) >= 120:
+                        edges += 1
+        edge_fraction = edges / 480
     fingerprints = {}
     items = fingerprint.get("fingerprints")
     if not isinstance(items, (list, tuple)):
@@ -369,12 +373,40 @@ def _content_features(fingerprint: dict[str, Any]) -> dict[str, Any] | None:
         if expected and isinstance(digest, str) and len(digest) == expected:
             if all(char in "0123456789abcdefABCDEF" for char in digest):
                 fingerprints[algorithm] = digest.lower()
+    color_histogram = characteristics.get("color_histogram_16")
+    normalized_histogram = None
+    if isinstance(color_histogram, (list, tuple)) and len(color_histogram) == 48:
+        try:
+            values = tuple(
+                float(value)
+                for value in color_histogram
+                if isinstance(value, (int, float)) and not isinstance(value, bool)
+            )
+        except (OverflowError, TypeError, ValueError):
+            values = ()
+        if (
+            len(values) == 48
+            and all(math.isfinite(value) and 0 <= value <= 1 for value in values)
+        ):
+            channels = tuple(
+                values[index:index + 16]
+                for index in range(0, 48, 16)
+            )
+            if all(0.99 <= sum(channel) <= 1.01 for channel in channels):
+                normalized_histogram = tuple(value for channel in channels for value in channel)
+    histogram_bins = (
+        sum(value > 0 for value in normalized_histogram)
+        if normalized_histogram is not None else 0
+    )
     return {
         "width": width, "height": height, "pixels": pixels,
         "transparent": alpha_counts[0] / (width * height),
         "partial": alpha_counts[1] / (width * height),
-        "colors": len(colors), "edge_fraction": edges / 480,
+        "colors": len(colors) if colors is not None else None,
+        "edge_fraction": edge_fraction,
         "fingerprints": fingerprints,
+        "color_histogram": normalized_histogram,
+        "histogram_bins": histogram_bins,
     }
 
 
@@ -420,7 +452,7 @@ def suggest_image_content(
         if details:
             folder_details[category] = {**details, "detail_source": "folder"}
 
-    if features:
+    if features and features["pixels"] is not None:
         transparent = features["transparent"]
         partial = features["partial"]
         edges = features["edge_fraction"]
@@ -447,31 +479,74 @@ def suggest_image_content(
                 other = _content_features(example.get("fingerprint"))
                 if not other:
                     continue
-                if (features["colors"] < 3 or other["colors"] < 3
-                        or features["edge_fraction"] < 0.02
-                        or other["edge_fraction"] < 0.02):
+                if features["pixels"] is not None and (
+                    features["colors"] < 3 or features["edge_fraction"] < 0.02
+                ):
+                    continue
+                if other["pixels"] is not None and (
+                    other["colors"] < 3 or other["edge_fraction"] < 0.02
+                ):
+                    continue
+                descriptor_only = (
+                    features["pixels"] is None or other["pixels"] is None
+                )
+                if descriptor_only and (
+                    features["histogram_bins"] < 6 or other["histogram_bins"] < 6
+                ):
                     continue
                 if abs(math.log((features["width"] / features["height"]) /
                                 (other["width"] / other["height"]))) > 0.3:
                     continue
                 left, right = features["fingerprints"], other["fingerprints"]
+                distance = color_difference = histogram_distance = None
                 if left.get("rgba_sha256") and left["rgba_sha256"] == right.get("rgba_sha256"):
                     score, reason = 0.72, "Exact decoded pixels match a confirmed example in this release."
                 elif left.get("phash64") and right.get("phash64"):
                     distance = hamming_distance(left["phash64"], right["phash64"])
-                    color_difference = sum(abs(a - b) for a, b in zip(
-                        features["pixels"], other["pixels"])) / (768 * 255)
+                    if features["pixels"] is not None and other["pixels"] is not None:
+                        color_difference = sum(abs(a - b) for a, b in zip(
+                            features["pixels"], other["pixels"])) / (768 * 255)
                     alpha_difference = (abs(transparent - other["transparent"])
                                         + abs(partial - other["partial"]))
-                    if distance > 12 or color_difference > 0.16 or alpha_difference > 0.2:
+                    histogram_distance = None
+                    if features["color_histogram"] and other["color_histogram"]:
+                        histogram_distance = sum(abs(a - b) for a, b in zip(
+                            features["color_histogram"], other["color_histogram"],
+                        )) / 6
+                    if distance > (8 if descriptor_only else 12) or alpha_difference > 0.2:
                         continue
-                    score = 0.55 - distance * 0.01 - color_difference * 0.3
-                    reason = ("Similar structure, color and alpha to a confirmed example "
-                              f"in this release (perceptual distance {distance}/64).")
+                    if color_difference is not None and color_difference <= 0.16:
+                        score = 0.55 - distance * 0.01 - color_difference * 0.3
+                        reason = (
+                            "Similar structure, color and alpha to a confirmed example "
+                            f"in this release (perceptual distance {distance}/64; "
+                            f"normalized RGB difference {color_difference:.3f}/1.000)."
+                        )
+                    elif (
+                        histogram_distance is not None
+                        and histogram_distance <= (0.06 if descriptor_only else 0.08)
+                    ):
+                        score = (
+                            0.45 if descriptor_only else 0.50
+                        ) - distance * 0.01 - histogram_distance * 0.25
+                        rgb_measure = (
+                            "unavailable (portable descriptor)"
+                            if color_difference is None
+                            else f"{color_difference:.3f}/1.000"
+                        )
+                        reason = (
+                            "Similar structure and color distribution to a confirmed "
+                            "example in this release "
+                            f"(perceptual distance {distance}/64; color histogram "
+                            f"distance {histogram_distance:.3f}/1.000; normalized "
+                            f"RGB difference {rgb_measure})."
+                        )
+                    else:
+                        continue
                 else:
                     continue
                 if category not in best or score > best[category][0]:
-                    best[category] = (score, reason, {
+                    match = {
                         "texture_id": example.get("texture_id"),
                         "pcsx2_identifier": example.get("pcsx2_identifier"),
                         "file_name": example.get("file_name"),
@@ -482,7 +557,18 @@ def suggest_image_content(
                         ),
                         "match_score": round(score, 3),
                         "evidence": reason,
-                    })
+                    }
+                    if distance is not None:
+                        match["perceptual_distance"] = distance
+                        if color_difference is not None:
+                            match["normalized_rgb_difference"] = round(
+                                color_difference, 3,
+                            )
+                        if histogram_distance is not None:
+                            match["color_histogram_distance"] = round(
+                                histogram_distance, 3,
+                            )
+                    best[category] = (score, reason, match)
             for category, (score, reason, match) in best.items():
                 add(category, score, reason)
     result = []

@@ -7,6 +7,36 @@ scope, not release readiness.
 
 ## Current checkpoint follow-up
 
+Same-release visual category evidence now compares color histograms along with
+existing image evidence and reports measured distances. Imported confirmed
+examples can use the existing portable histogram and perceptual hash without
+a pixel grid; older descriptors lacking histograms cannot use that comparison.
+No manifest format change was needed. A 63-test focused synthetic run covered
+image fingerprints, scan evidence and the recognition queue, including
+portable import and catalog reopen. These comparisons remain uncertain and
+require review; global histograms lose spatial detail and real-catalog
+recognition accuracy has not been established. Grid-free comparisons require
+histogram, perceptual hash, dimensions and alpha counts. Expanded rotation,
+mirror, tiling, atlas and variant evidence and material/entity/role/LOD
+recognition remain open.
+
+Review Center count cards link directly to the existing global queues, clearing
+the current search. The documentation count and queue now use the same fields.
+A focused Linux/Xvfb workspace run passed 39 tests; a populated summary-routing
+test exercised light and dark themes at 900×650 and 1280×900. A broader `test_app` run had 235 tests
+and two errors involving test doubles without `scan_recognition_review_page`;
+no finalizer warnings were reported in that run. It is not a full-suite or
+native-Windows acceptance result.
+
+Scoped recognition now shows why save attempts were skipped, including
+previously reviewed decisions and evidence changed concurrently, and suggests
+retrying stale results. Eleven focused queue and rendered Tk checks passed. The focused
+`test_scan_recognition_queue` run passed six tests using Pillow 13.0.0 on Linux,
+including preservation of a concurrently updated suggestion. This synthetic
+test does not establish real-catalog recognition accuracy. Scan undo currently
+discards its capture; safe redo requires reversible post-undo state and
+divergence checks and has not been implemented.
+
 Scoped recognition can now process a snapshot of the selected release and
 observed folder in bounded batches without navigating every page. Progress,
 cancellation and saved evidence are available in the staged browser; changing

@@ -239,6 +239,9 @@ class ScanCatalogEvidenceTests(unittest.TestCase):
                 "texture_id": "confirmed-example",
                 "pcsx2_identifier": "known-slot",
                 "image_role": "original",
+                "perceptual_distance": 8,
+                "normalized_rgb_difference": 0.257,
+                "color_histogram_distance": 0.0,
             }],
             "path": str(self.root / "must-not-leak.png"),
         }
@@ -273,6 +276,9 @@ class ScanCatalogEvidenceTests(unittest.TestCase):
                 "texture_id": "confirmed-example",
                 "pcsx2_identifier": "known-slot",
                 "image_role": "original",
+                "perceptual_distance": 8,
+                "normalized_rgb_difference": 0.257,
+                "color_histogram_distance": 0.0,
             }],
         }])
         self.assertNotIn("path", str(result["image_content_suggestions"]))

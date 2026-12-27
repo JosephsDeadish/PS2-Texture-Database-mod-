@@ -148,6 +148,7 @@ SUPPORTED_EXTENSIONS = {
 UNFILED_LABEL = "(Unfiled)"
 AUTO_DETECT_GAME = "Auto-detect from folders"
 PAGE_SIZE_OPTIONS = (25, 50, 100, 250, 500)
+REVIEW_DOCUMENTATION_FIELDS = ("name", "description", "category", "entity", "role")
 MAX_MANUAL_BULK_SELECTION = 5000
 DIMENSION_FILTERS = ("All dimensions", "Square", "Landscape", "Portrait", "Unknown")
 MAX_GALLERY_ITEMS = 24
@@ -1067,6 +1068,31 @@ def _scan_skip_summary(
     if integration_skipped:
         summary.append(f"catalog integration skips: {integration_skipped:,}")
     return "; ".join(summary) if summary else "none"
+
+
+def _scan_scope_completion_summary(result: dict[str, Any]) -> str:
+    prefix = "Cancelled" if result["cancelled"] else "Completed"
+    text = (
+        f"{prefix}: {result['processed']:,} of {result['total']:,} checked; "
+        f"{result['stored']:,} evidence saved; {result['skipped']:,} skipped"
+    )
+    reasons = result.get("skip_reasons") or {}
+    decided = reasons.get("decided", 0)
+    stale = reasons.get("stale_record", 0) + reasons.get("stale_evidence", 0)
+    missing = reasons.get("missing_record", 0)
+    other = max(0, result["skipped"] - decided - stale - missing)
+    details = [
+        f"{count:,} {label}" for count, label in (
+            (decided, "already decided"), (stale, "changed"),
+            (missing, "missing"), (other, "unspecified"),
+        ) if count
+    ]
+    if details:
+        text += f" ({', '.join(details)})"
+    text += ". Review required."
+    if stale:
+        text += " Refresh and retry changed items."
+    return text
 
 
 class TextureCatalog:
@@ -6052,7 +6078,8 @@ class TextureDatabaseApp:
         count_actions = ttk.Frame(review_counts)
         count_actions.pack(fill="x", pady=(0, 6))
         ttk.Label(
-            count_actions, text="Counts are optional and may take time on large catalogs.",
+            count_actions,
+            text="Catalog-wide counts are optional; opening a queue clears its search.",
             style="Hint.TLabel",
         ).pack(side="left")
         self._review_center_count_button = ttk.Button(
@@ -6065,15 +6092,16 @@ class TextureDatabaseApp:
         count_cards.pack(fill="x")
         for column in range(4):
             count_cards.columnconfigure(column, weight=1, uniform="review-counts")
-        for index, (key, title, description) in enumerate((
+        self._review_center_count_queue_buttons = {}
+        for index, (key, title, description, queue) in enumerate((
             ("documentation", "Documentation",
-             "Missing one or more default review fields"),
+             "Missing a name, description, category, entity, or role", "Documentation gaps"),
             ("unconfirmed", "Unconfirmed",
-             "Recognition or classification still needs confirmation"),
+             "Recognition or classification still needs confirmation", "Unconfirmed classifications"),
             ("corrections", "Corrections",
-             "Generated descriptions and source-folder suggestions"),
+             "Generated descriptions and source-folder suggestions", "Catalog corrections"),
             ("image_content", "Image suggestions",
-             "Offline visual evidence; review before accepting"),
+             "Offline visual evidence; review before accepting", "Image-content suggestions"),
         )):
             card = ttk.Frame(count_cards, style="Card.TFrame", padding=(7, 3))
             card.grid(row=0, column=index, sticky="ew", padx=(0, 5))
@@ -6089,6 +6117,13 @@ class TextureDatabaseApp:
             )
             title_label.pack(anchor="w", pady=(2, 0))
             self._attach_tooltip(title_label, description)
+            button = ttk.Button(
+                card, text="Open queue",
+                command=lambda selected=queue: self._review_center_open_count_queue(selected),
+            )
+            button.pack(anchor="w", pady=(2, 0))
+            self._attach_tooltip(button, f"Open {queue}; clear the current search.")
+            self._review_center_count_queue_buttons[key] = button
 
         review_queue = ttk.Frame(
             self._review_center_frame, style="Card.TFrame", padding=12,
@@ -8532,12 +8567,8 @@ class TextureDatabaseApp:
         )
 
     def _review_center_fetch_counts(self, reader: SQLiteCatalog) -> dict[str, int]:
-        fields = (
-            "name", "description", "category", "entity", "role",
-            "local_image", "confirmation",
-        )
         _records, documentation_count = reader.query_page(
-            review_missing=fields, limit=1,
+            review_missing=REVIEW_DOCUMENTATION_FIELDS, limit=1,
         )
         _records, unconfirmed_count = reader.query_page(
             review_missing=("confirmation",), limit=1,
@@ -8983,7 +9014,7 @@ class TextureDatabaseApp:
                 sort_column="game", limit=limit, offset=offset,
             )
         missing = (
-            ("name", "description", "category", "entity", "role")
+            REVIEW_DOCUMENTATION_FIELDS
             if source == "documentation" else ("confirmation",)
         )
         return database.query_page(
@@ -9073,6 +9104,11 @@ class TextureDatabaseApp:
             state="normal" if source == "semantic" else "disabled",
         )
         self._review_center_reset_page()
+
+    def _review_center_open_count_queue(self, label: str) -> None:
+        self._review_center_search.set("")
+        self._review_center_filter.set(label)
+        self._review_center_filter_changed()
 
     def _review_center_choose_semantic_root(self) -> None:
         root = filedialog.askdirectory(title="Choose a scanned folder to review")
@@ -29620,9 +29656,17 @@ class TextureDatabaseApp:
         )
         scope_button.pack(side="left", padx=(6, 0))
         scope_status = tk.StringVar(value="Scope recognition is review-only.")
-        ttk.Label(
+        scope_status_label = ttk.Label(
             filter_row, textvariable=scope_status, style="Hint.TLabel",
-        ).grid(row=3, column=0, sticky="w")
+        )
+        scope_status_label.grid(row=3, column=0, sticky="ew")
+        filter_row.bind(
+            "<Configure>",
+            lambda event: scope_status_label.configure(
+                wraplength=max(1, event.width - 12),
+            ),
+            add="+",
+        )
         dialog._scan_scope_recognition_button = scope_button
         dialog._scan_scope_recognition_status = scope_status
         panes = ttk.Panedwindow(filter_row, orient="horizontal")
@@ -30796,12 +30840,7 @@ class TextureDatabaseApp:
                         if kind == "error":
                             scope_status.set(f"Scoped recognition could not complete: {payload}")
                         else:
-                            prefix = "Cancelled" if payload["cancelled"] else "Completed"
-                            scope_status.set(
-                                f"{prefix}: {payload['processed']:,} of {payload['total']:,} "
-                                f"checked; {payload['stored']:,} evidence item(s) saved, "
-                                f"{payload['skipped']:,} retained or stale. Review required."
-                            )
+                            scope_status.set(_scan_scope_completion_summary(payload))
                         refresh_page()
             except queue.Empty:
                 pass
