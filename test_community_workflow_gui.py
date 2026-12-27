@@ -166,6 +166,7 @@ class CommunityWorkflowGuiTests(unittest.TestCase):
                     _staged_sqlite_catalog=Mock(return_value=nullcontext(object())),
                     _show_database_comparison=Mock(return_value=preview),
                     _resolve_sqlite_merge_conflicts=Mock(),
+                    _resolve_sqlite_lod_family_conflicts=Mock(return_value={}),
                     _merge_sqlite_import=Mock(),
                 )
                 with (
@@ -370,6 +371,7 @@ class CommunityWorkflowGuiTests(unittest.TestCase):
             _staged_sqlite_catalog=Mock(return_value=nullcontext("incoming")),
             _show_database_comparison=Mock(return_value=preview),
             _resolve_sqlite_merge_conflicts=Mock(return_value=texture_choices),
+            _resolve_sqlite_lod_family_conflicts=Mock(return_value={}),
             _resolve_sqlite_entity_conflicts=Mock(return_value=entity_choices),
             _merge_sqlite_import=Mock(return_value=(
                 {"added": 0, "updated": 1, "skipped": 0, "unresolved": 0}, "backup"
@@ -393,7 +395,7 @@ class CommunityWorkflowGuiTests(unittest.TestCase):
         )
         self.assertIn("Unlisted fields keep their existing values.", completed.call_args.args[1])
         workflow._merge_sqlite_import.assert_called_once_with(
-            "incoming", texture_choices, entity_choices
+            "incoming", texture_choices, entity_choices, lod_family_choices={},
         )
 
     def test_merge_passes_interactively_resolved_contributor_mapping(self):
@@ -433,6 +435,7 @@ class CommunityWorkflowGuiTests(unittest.TestCase):
             _show_database_comparison=Mock(return_value=preview),
             _resolve_sqlite_contributor_conflicts=Mock(return_value=mapping),
             _resolve_sqlite_merge_conflicts=Mock(return_value={}),
+            _resolve_sqlite_lod_family_conflicts=Mock(return_value={}),
             _resolve_sqlite_entity_conflicts=Mock(return_value={}),
             _merge_sqlite_import=Mock(return_value=(
                 {"added": 0, "updated": 0, "skipped": 0, "unresolved": 0}, "backup"
@@ -450,7 +453,7 @@ class CommunityWorkflowGuiTests(unittest.TestCase):
 
         workflow._resolve_sqlite_contributor_conflicts.assert_called_once()
         workflow._merge_sqlite_import.assert_called_once_with(
-            "incoming", {}, {}, mapping,
+            "incoming", {}, {}, mapping, lod_family_choices={},
         )
 
     def test_canceled_contributor_mapping_starts_no_merge_or_backup(self):
@@ -521,6 +524,7 @@ class CommunityWorkflowGuiTests(unittest.TestCase):
                     _staged_sqlite_catalog=Mock(return_value=nullcontext("incoming")),
                     _show_database_comparison=Mock(return_value=preview),
                     _resolve_sqlite_merge_conflicts=Mock(return_value={}),
+                    _resolve_sqlite_lod_family_conflicts=Mock(return_value={}),
                     _resolve_sqlite_entity_conflicts=Mock(return_value={}),
                     _merge_sqlite_import=Mock(),
                 )

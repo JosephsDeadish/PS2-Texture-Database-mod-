@@ -469,13 +469,15 @@ class ConflictReviewStore:
         ).fetchone() is not None
         where, parameters = ConflictReviewStore._filters(
             search=search, evidence="All evidence", review_state="Needs review",
-            game_id=release_id or "",
         )
+        scope = "AND g.id=?" if release_id else ""
+        scope_parameters = [release_id] if release_id else []
         ctes = ConflictReviewStore._group_ctes(
-            include_decisions=has_decisions,
+            scope=scope, include_decisions=has_decisions,
         )
         total = int(connection.execute(
-            ctes + " SELECT COUNT(*) FROM reviewed" + where, parameters,
+            ctes + " SELECT COUNT(*) FROM reviewed" + where,
+            [*scope_parameters, *parameters],
         ).fetchone()[0])
         rows = [
             dict(row) for row in connection.execute(
@@ -483,7 +485,7 @@ class ConflictReviewStore:
                 ORDER BY game COLLATE NOCASE,game_serial COLLATE NOCASE,game_id,
                          target COLLATE NOCASE,filename_key
                 LIMIT ? OFFSET ?""",
-                [*parameters, limit, offset],
+                [*scope_parameters, *parameters, limit, offset],
             )
         ]
         for row in rows:
@@ -2045,7 +2047,7 @@ class ConflictReviewWindow:
         )
         self.filtered_button.pack(side="left", padx=5)
         self.cancel_bulk_button = ttk.Button(
-            decision_controls, text="Cancel bulk decision",
+            decision_controls, text="Cancel bulk",
             command=self._cancel_filtered_decision, state="disabled",
         )
         self.cancel_bulk_button.pack(side="left", padx=5)

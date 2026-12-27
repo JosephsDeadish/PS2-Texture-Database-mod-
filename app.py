@@ -6676,6 +6676,8 @@ class TextureDatabaseApp:
         self._review_center_query_task: dict[str, Any] | None = None
         self._review_center_count_task: dict[str, Any] | None = None
         self._review_center_query_generation = 0
+        self._game_overview_count_task: dict[str, Any] | None = None
+        self._game_overview_query_generation = 0
         self._review_center_semantic_cursor_stack: list[tuple[str, str] | None] = [None]
         self._review_center_semantic_next_cursor: tuple[str, str] | None = None
         self._review_center_semantic_category_names: dict[str, str] = {}
@@ -9034,12 +9036,16 @@ class TextureDatabaseApp:
         operation: Callable[[SQLiteCatalog], Any],
         finished: Callable[[Any, Exception | None], None],
         *, cancel_event: threading.Event | None = None,
+        task_attribute: str | None = None, check_review_scope: bool = True,
     ) -> None:
-        attribute = (
+        attribute = task_attribute or (
             "_review_center_count_task"
             if kind == "review_center_counts" else "_review_center_query_task"
         )
-        release_id = getattr(self, "_review_center_release_id", None)
+        release_id = (
+            getattr(self, "_review_center_release_id", None)
+            if check_review_scope else None
+        )
         self._review_center_cancel_task(attribute)
         try:
             marker = self._review_center_catalog_marker(database)
@@ -9115,7 +9121,10 @@ class TextureDatabaseApp:
                 _schedule_owned_callback(self.root, 40, poll)
                 return
             setattr(self, attribute, None)
-            if getattr(self, "_review_center_release_id", None) != release_id:
+            if (
+                check_review_scope
+                and getattr(self, "_review_center_release_id", None) != release_id
+            ):
                 return
             if self._active_sqlite_catalog() is not database:
                 finished(None, ValueError(
@@ -13158,6 +13167,130 @@ class TextureDatabaseApp:
         self._universal_release_filter.set("All releases")
         self.run_universal_search(game_library=True)
 
+    @staticmethod
+    def _game_overview_aggregate_counts(
+        database: SQLiteCatalog, release_id: str,
+    ) -> dict[str, int]:
+        connection = database.connection
+        counts = connection.execute(
+            """SELECT COUNT(*) AS known,
+                      SUM(CASE WHEN TRIM(description)='' THEN 1 ELSE 0 END)
+                          AS missing_descriptions,
+                      SUM(CASE WHEN (TRIM(description)!=''
+                                 AND COALESCE(json_extract(
+                                     metadata_json,'$.description_origin'),'')
+                                     !='folder_filename_suggestion')
+                                 OR COALESCE(json_extract(metadata_json,'$.display_name'),'')!=''
+                                 OR json_array_length(tags_json)>0
+                                 OR EXISTS(SELECT 1 FROM texture_categories tc
+                                           WHERE tc.texture_id=textures.id)
+                                 OR EXISTS(SELECT 1 FROM texture_entity_associations a
+                                           WHERE a.texture_id=textures.id)
+                               THEN 1 ELSE 0 END) AS documented,
+                      SUM(CASE WHEN source_kind='dump'
+                                AND catalog_file_available(local_path) THEN 1 ELSE 0 END)
+                          AS local_originals,
+                      SUM(CASE WHEN source_kind='replacement'
+                                AND catalog_file_available(local_path) THEN 1 ELSE 0 END)
+                          AS local_replacements,
+                      SUM(CASE WHEN source_kind='replacement' THEN 1 ELSE 0 END)
+                          AS known_replacements,
+                      SUM(CASE WHEN NOT catalog_file_available(local_path)
+                               THEN 1 ELSE 0 END) AS missing_images
+               FROM textures WHERE game_id=?""",
+            (release_id,),
+        ).fetchone()
+        entity_count = connection.execute(
+            """SELECT COUNT(DISTINCT e.id)
+               FROM entities e JOIN entity_games eg ON eg.entity_id=e.id
+               WHERE eg.game_id=?""",
+            (release_id,),
+        ).fetchone()[0]
+        lod_family_count = connection.execute(
+            """SELECT COUNT(*) FROM entities e
+               JOIN entity_types et ON et.id=e.entity_type_id
+               WHERE et.name='LOD family' COLLATE NOCASE
+                 AND json_extract(e.metadata_json,'$.lod_release_game_id')=?""",
+            (release_id,),
+        ).fetchone()[0]
+        version_count = connection.execute(
+            """SELECT COUNT(*) FROM texture_file_versions v
+               JOIN textures t ON t.id=v.texture_id WHERE t.game_id=?""",
+            (release_id,),
+        ).fetchone()[0]
+        pending_images = connection.execute(
+            """SELECT COUNT(*) FROM texture_image_content_suggestions s
+               JOIN textures t ON t.id=s.texture_id
+               WHERE t.game_id=? AND s.status='suggested'""",
+            (release_id,),
+        ).fetchone()[0]
+        return {
+            **{
+                key: int(counts[key] or 0)
+                for key in (
+                    "known", "missing_descriptions", "documented",
+                    "local_originals", "local_replacements",
+                    "known_replacements", "missing_images",
+                )
+            },
+            "entities": int(entity_count),
+            "lod_families": int(lod_family_count),
+            "versions": int(version_count),
+            "pending_images": int(pending_images),
+        }
+
+    def _load_game_overview_aggregates(
+        self, database: SQLiteCatalog, release_id: str, *, generation: int,
+    ) -> None:
+        def finished(
+            result: Any, error: Exception | None,
+        ) -> None:
+            if (
+                generation != self._game_overview_query_generation
+                or self._game_overview_release_id != release_id
+                or self._active_sqlite_catalog() is not database
+                or not self._game_overview_frame.winfo_ismapped()
+            ):
+                return
+            if error is not None:
+                self._game_overview_summary.set(
+                    "Release totals are unavailable. Reopen this game to retry."
+                )
+                self._game_overview_missing_descriptions.set(
+                    "Release review counts are unavailable."
+                )
+                self.status.set(f"Game overview · counts unavailable: {error}")
+                return
+            known = result["known"]
+            documented = result["documented"]
+            self._game_overview_missing_descriptions.set(
+                f"Missing descriptions: {result['missing_descriptions']:,}\n"
+                f"Missing preferred images: {result['missing_images']:,} · "
+                f"Pending image evidence: {result['pending_images']:,}\n"
+                "Review this release for scoped queues and optional counts. "
+                "Unresolved scan history remains catalog-wide."
+            )
+            self._game_overview_summary.set(
+                f"{known:,} known catalog textures · {documented:,} documented · "
+                f"{known - documented:,} undocumented\n"
+                f"Local originals: {result['local_originals']:,} · "
+                f"Local replacements: {result['local_replacements']:,} · "
+                f"Known replacement records: {result['known_replacements']:,}\n"
+                f"Encyclopedia entries: {result['entities']:,} · "
+                f"LOD families: {result['lod_families']:,} · "
+                f"Local file versions: {result['versions']:,}"
+            )
+
+        self._review_center_run_reader(
+            "game_overview_counts", database,
+            lambda reader: self._game_overview_aggregate_counts(
+                reader, release_id,
+            ),
+            finished,
+            task_attribute="_game_overview_count_task",
+            check_review_scope=False,
+        )
+
     def open_game_overview(
         self, release_id: str, *, _record_navigation: bool = True,
     ) -> None:
@@ -13187,6 +13320,9 @@ class TextureDatabaseApp:
         ).fetchone()
         if release is None:
             return
+        self._review_center_cancel_task("_game_overview_count_task")
+        self._game_overview_query_generation += 1
+        generation = self._game_overview_query_generation
         self._game_overview_release_id = release_id
         self._game_overview_title.set(release["title"])
         self._game_overview_release.set(" · ".join(
@@ -13196,75 +13332,10 @@ class TextureDatabaseApp:
                 f"CRC {release['executable_crc']}" if release["executable_crc"] else "",
             ) if value
         ) or "Release details unavailable")
-        counts = database.connection.execute(
-            """SELECT COUNT(*) AS known,
-                      SUM(CASE WHEN TRIM(description)='' THEN 1 ELSE 0 END)
-                          AS missing_descriptions,
-                      SUM(CASE WHEN (TRIM(description)!=''
-                                 AND COALESCE(json_extract(
-                                     metadata_json,'$.description_origin'),'')
-                                     !='folder_filename_suggestion')
-                                 OR COALESCE(json_extract(metadata_json,'$.display_name'),'')!=''
-                                 OR json_array_length(tags_json)>0
-                                 OR EXISTS(SELECT 1 FROM texture_categories tc
-                                           WHERE tc.texture_id=textures.id)
-                                 OR EXISTS(SELECT 1 FROM texture_entity_associations a
-                                           WHERE a.texture_id=textures.id)
-                               THEN 1 ELSE 0 END) AS documented,
-                      SUM(CASE WHEN source_kind='dump'
-                                AND catalog_file_available(local_path) THEN 1 ELSE 0 END)
-                          AS local_originals,
-                      SUM(CASE WHEN source_kind='replacement'
-                                AND catalog_file_available(local_path) THEN 1 ELSE 0 END)
-                          AS local_replacements,
-                      SUM(CASE WHEN source_kind='replacement' THEN 1 ELSE 0 END)
-                          AS known_replacements,
-                      SUM(CASE WHEN NOT catalog_file_available(local_path)
-                               THEN 1 ELSE 0 END) AS missing_images
-               FROM textures WHERE game_id=?""",
-            (release_id,),
-        ).fetchone()
-        entity_count = database.connection.execute(
-            """SELECT COUNT(DISTINCT e.id)
-               FROM entities e JOIN entity_games eg ON eg.entity_id=e.id
-               WHERE eg.game_id=?""",
-            (release_id,),
-        ).fetchone()[0]
-        lod_family_count = database.connection.execute(
-            """SELECT COUNT(*) FROM entities e
-               JOIN entity_types et ON et.id=e.entity_type_id
-               WHERE et.name='LOD family' COLLATE NOCASE
-                 AND json_extract(e.metadata_json,'$.lod_release_game_id')=?""",
-            (release_id,),
-        ).fetchone()[0]
-        version_count = database.connection.execute(
-            """SELECT COUNT(*) FROM texture_file_versions v
-               JOIN textures t ON t.id=v.texture_id WHERE t.game_id=?""",
-            (release_id,),
-        ).fetchone()[0]
-        known = counts["known"] or 0
-        documented = counts["documented"] or 0
-        pending_images = database.connection.execute(
-            """SELECT COUNT(*) FROM texture_image_content_suggestions s
-               JOIN textures t ON t.id=s.texture_id
-               WHERE t.game_id=? AND s.status='suggested'""", (release_id,),
-        ).fetchone()[0]
         self._game_overview_missing_descriptions.set(
-            f"Missing descriptions: {counts['missing_descriptions'] or 0:,}\n"
-            f"Missing preferred images: {counts['missing_images'] or 0:,} · "
-            f"Pending image evidence: {pending_images:,}\n"
-            "Review this release for scoped queues and optional counts. "
-            "Unresolved scan history remains catalog-wide."
+            "Loading release review counts…"
         )
-        self._game_overview_summary.set(
-            f"{known:,} known catalog textures · {documented:,} documented · "
-            f"{known - documented:,} undocumented\n"
-            f"Local originals: {counts['local_originals'] or 0:,} · "
-            f"Local replacements: {counts['local_replacements'] or 0:,} · "
-            f"Known replacement records: {counts['known_replacements'] or 0:,}\n"
-            f"Encyclopedia entries: {entity_count:,} · "
-            f"LOD families: {lod_family_count:,} · Local file versions: {version_count:,}"
-        )
+        self._game_overview_summary.set("Loading release catalog totals…")
         self._recent_games = [
             item for item in self._recent_games if item.get("id") != release_id
         ]
@@ -13289,6 +13360,9 @@ class TextureDatabaseApp:
         )
         self._queue_game_cover_preview(dict(release), self._cover_thumbnail_generation)
         self._schedule_game_library_artwork_refresh()
+        self._load_game_overview_aggregates(
+            database, release_id, generation=generation,
+        )
 
     def _show_game_overview_workspace(self) -> None:
         self._workspace_overview.pack_forget()
