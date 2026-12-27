@@ -3212,6 +3212,29 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.assertEqual(changes, ["open"])
         self.assertEqual(variable.trace_info(), [])
 
+    def test_destroyed_child_releases_timer_capture_on_ui_thread(self):
+        finalized_on = []
+
+        class Capture:
+            def __del__(self):
+                finalized_on.append(threading.current_thread())
+
+        dialog = app.tk.Toplevel(self.root)
+        capture = Capture()
+        reference = weakref.ref(capture)
+        callbacks = []
+        app._schedule_owned_callback(
+            dialog, 10000, lambda value=capture: callbacks.append(value),
+        )
+        del capture
+        dialog.destroy()
+        del dialog
+        gc.collect()
+        self.assertIsNone(reference())
+        self.assertEqual(finalized_on, [threading.current_thread()])
+        self.root.update()
+        self.assertEqual(callbacks, [])
+
     def test_new_catalog_uses_sqlite_working_database(self):
         self.assertIsInstance(self.window.sqlite_catalog, app.SQLiteCatalog)
         self.assertEqual(self.window.sqlite_catalog.table_count("textures"), 0)
@@ -4207,6 +4230,127 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         while Path(working_directory.name).exists() and time.monotonic() < deadline:
             time.sleep(0.01)
         self.assertFalse(Path(working_directory.name).exists())
+
+    def test_root_destroy_defers_integrity_directory_and_finalizes_ui_on_main_thread(self):
+        started = threading.Event()
+        release = threading.Event()
+        original = app.SQLiteCatalog.integrity_report
+        finalized_on = []
+        unraisable = []
+        original_del = app.tk.Variable.__del__
+
+        def blocked_report(catalog):
+            started.set()
+            if not release.wait(10):
+                raise TimeoutError("test did not release integrity worker")
+            return original(catalog)
+
+        def record_finalizer(variable):
+            finalized_on.append(threading.current_thread())
+            original_del(variable)
+
+        application = weakref.ref(self.window)
+        root = weakref.ref(self.root)
+        directory = Path(self.window._sqlite_working_directory.name)
+        self.addCleanup(release.set)
+        with patch.object(app.SQLiteCatalog, "integrity_report", blocked_report), \
+                patch.object(app.tk.Variable, "__del__", record_finalizer), \
+                patch.object(sys, "unraisablehook", unraisable.append):
+            self.window.check_database_integrity()
+            self.assertTrue(started.wait(3))
+            worker = self.window._integrity_task["thread"]
+            self.root.destroy()
+            self.assertTrue(worker.is_alive())
+            self.assertTrue(directory.exists())
+            del self.window, self.root
+            gc.collect()
+            self.assertIsNone(application())
+            self.assertIsNone(root())
+            self.assertTrue(finalized_on)
+            self.assertTrue(all(thread is threading.main_thread() for thread in finalized_on))
+            release.set()
+            worker.join(5)
+            self.assertFalse(worker.is_alive())
+            collector = threading.Thread(target=gc.collect)
+            collector.start()
+            collector.join(5)
+            self.assertFalse(collector.is_alive())
+            self.assertTrue(all(thread is threading.main_thread() for thread in finalized_on))
+            self.assertEqual(unraisable, [])
+        deadline = time.monotonic() + 3
+        while directory.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertFalse(directory.exists())
+
+    def test_shutdown_defers_scan_staging_until_integration_worker_exits(self):
+        staging = Path(self.temporary.name) / "staging.sqlite"
+        staging.write_bytes(b"staging")
+        self.window._scan_staging_filename = str(staging)
+        release = threading.Event()
+        self.addCleanup(release.set)
+        worker = threading.Thread(target=release.wait, daemon=True)
+        worker.start()
+        self.window._scan_integration_thread = worker
+        self.window._cleanup_working_database()
+        self.assertTrue(worker.is_alive())
+        self.assertTrue(staging.exists())
+        release.set()
+        worker.join(3)
+        self.assertFalse(worker.is_alive())
+        deadline = time.monotonic() + 3
+        while staging.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertFalse(staging.exists())
+
+    def test_root_destroy_cancels_blocked_monitor_without_retaining_ui(self):
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+        cancellation = []
+        unraisable = []
+
+        def blocked_fingerprint(catalog, **options):
+            cancellation.append(options["cancel_check"])
+            started.set()
+            if not release.wait(10):
+                raise TimeoutError("test did not release monitor worker")
+            try:
+                catalog.connection.execute("SELECT 1").fetchone()
+                return {"cancelled": True}
+            finally:
+                finished.set()
+
+        self.addCleanup(release.set)
+        application = weakref.ref(self.window)
+        root = weakref.ref(self.root)
+        directory = Path(self.window._sqlite_working_directory.name)
+        with patch.object(
+            app.SQLiteCatalog, "generate_missing_fingerprints", blocked_fingerprint,
+        ), patch.object(sys, "unraisablehook", unraisable.append):
+            self.window._start_monitor_fingerprint(self.window.sqlite_catalog.filename, ["id"])
+            self.assertTrue(started.wait(3))
+            worker = self.window._monitor_fingerprint_thread
+            self.root.destroy()
+            self.assertTrue(cancellation[0].is_set())
+            self.assertTrue(worker.is_alive())
+            self.assertTrue(directory.exists())
+            del self.window, self.root
+            gc.collect()
+            self.assertIsNone(application())
+            self.assertIsNone(root())
+            release.set()
+            worker.join(5)
+            self.assertFalse(worker.is_alive())
+            self.assertTrue(finished.is_set())
+            collector = threading.Thread(target=gc.collect)
+            collector.start()
+            collector.join(5)
+            self.assertFalse(collector.is_alive())
+            self.assertEqual(unraisable, [])
+        deadline = time.monotonic() + 3
+        while directory.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertFalse(directory.exists())
 
     def test_shutdown_cancels_and_tracks_image_suggestion_generation(self):
         generation_started = threading.Event()

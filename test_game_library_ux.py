@@ -120,6 +120,84 @@ class GameLibraryUXTests(unittest.TestCase):
         self.root.update()
         self.assertTrue(self.window._game_overview_frame.winfo_ismapped())
 
+    def test_overview_description_review_is_release_scoped_and_restores_state(self):
+        catalog = self.window.sqlite_catalog
+        catalog.import_records([
+            {
+                "id": "missing-description",
+                "game": "Navigation Test Game",
+                "game_serial": "SLUS-12345",
+                "file_name": "missing.png",
+                "description": "  ",
+                "related": [],
+            },
+            {
+                "id": "other-revision",
+                "game": "Navigation Test Game",
+                "game_serial": "SLUS-12345",
+                "revision": "2.00",
+                "file_name": "other.png",
+                "related": [],
+            },
+        ])
+        release_id = catalog.get_texture("missing-description")["game_id"]
+        self.window.open_game_overview(release_id)
+        button = self.window._game_overview_review_descriptions_button
+        self.assertEqual(
+            self.window._game_overview_missing_descriptions.get(),
+            "Missing descriptions: 1",
+        )
+        for dark in (False, True):
+            self.root.geometry("900x650+0+0")
+            self.window.dark_mode.set(dark)
+            self.window._apply_theme()
+            self.root.update()
+            with self.subTest(dark=dark):
+                self.assertTrue(button.winfo_ismapped())
+                self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth())
+                self.assertLessEqual(
+                    button.winfo_rootx() + button.winfo_width(),
+                    self.root.winfo_rootx() + self.root.winfo_width(),
+                )
+                self.assertLessEqual(
+                    button.winfo_rooty() + button.winfo_height(),
+                    self.root.winfo_rooty() + self.root.winfo_height(),
+                )
+
+        button.invoke()
+        self._pump_until(
+            lambda: (
+                self.window._sqlite_query_task is None
+                and set(self.window.table.get_children()) == {"missing-description"}
+            ),
+        )
+        self.assertEqual(
+            self.window._sqlite_release_filters[self.window.release_filter.get()],
+            release_id,
+        )
+        self.assertEqual(self.window._review_missing_filters, ("description",))
+        self.window.search_var.set("missing")
+        self.window.refresh()
+        self._pump_until(lambda: self.window._sqlite_query_task is None)
+        self.window._set_current_main_selection(("missing-description",))
+        self.window._workspace_back()
+        self.root.update()
+        self.assertTrue(self.window._game_overview_frame.winfo_ismapped())
+        self.window._workspace_forward()
+        self._pump_until(
+            lambda: (
+                self.window._sqlite_query_task is None
+                and self.window.search_var.get() == "missing"
+                and "missing-description" in self.window.table.selection()
+            ),
+        )
+        self.assertEqual(self.window._review_missing_filters, ("description",))
+        self.assertEqual(
+            self.window._sqlite_release_filters[self.window.release_filter.get()],
+            release_id,
+        )
+        self.assertEqual(set(self.window.table.get_children()), {"missing-description"})
+
     def test_library_actions_remain_visible_and_operable_at_900_by_650(self):
         self.root.geometry("900x650+0+0")
         self.root.update()

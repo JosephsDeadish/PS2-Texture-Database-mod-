@@ -101,7 +101,10 @@ def _trace_owned_variable(owner: Any, variable: Any, mode: str,
 
     def remove_trace(event: Any) -> None:
         if event.widget is owner:
-            variable.trace_remove(mode, trace_id)
+            try:
+                variable.trace_remove(mode, trace_id)
+            except tk.TclError:
+                pass
 
     owner.bind("<Destroy>", remove_trace, add="+")
 
@@ -2167,6 +2170,8 @@ class TextureDatabaseApp:
         self._monitor_fingerprint_active = False
         self._monitor_fingerprint_status = ""
         self._monitor_fingerprint_cancel = threading.Event()
+        self._monitor_fingerprint_thread: threading.Thread | None = None
+        self._monitor_fingerprint_filename: str | Path | None = None
         self._monitor_fingerprint_progress: queue.Queue[tuple[int, int, int]] = queue.Queue(
             maxsize=1
         )
@@ -2295,9 +2300,19 @@ class TextureDatabaseApp:
             and _same_report_path(Path(save_filename).parent, directory_path)
         ):
             background_threads.append(save_thread)
+        integrity_task = getattr(self, "_integrity_task", None)
+        if integrity_task is not None:
+            worker = integrity_task.get("thread")
+            filename = integrity_task.get("filename")
+            if (
+                isinstance(worker, threading.Thread) and worker.is_alive()
+                and filename and _same_report_path(Path(filename).parent, directory_path)
+            ):
+                background_threads.append(worker)
         for thread_attribute, filename_attribute in (
             ("_scan_folder_thread", "_scan_cache_filename"),
             ("_scan_integration_thread", None),
+            ("_monitor_fingerprint_thread", "_monitor_fingerprint_filename"),
         ):
             worker = getattr(self, thread_attribute, None)
             filename = (
@@ -2650,6 +2665,7 @@ class TextureDatabaseApp:
         self._working_database_shutdown = True
         self._application_shutdown_event.set()
         self._scan_cancel_event.set()
+        self._monitor_fingerprint_cancel.set()
         for worker in (
             getattr(self, "_scan_folder_thread", None),
             getattr(self, "_scan_integration_thread", None),
@@ -5937,6 +5953,20 @@ class TextureDatabaseApp:
         ).pack(side="left", padx=5)
         self._game_overview_sections = ttk.Frame(self._game_overview_frame)
         self._game_overview_sections.pack(fill="both", expand=True)
+        self._game_overview_missing_descriptions = tk.StringVar()
+        ttk.Label(
+            self._game_overview_sections,
+            textvariable=self._game_overview_missing_descriptions,
+        ).pack(side="left", anchor="n", padx=(0, 12))
+        self._game_overview_review_descriptions_button = ttk.Button(
+            self._game_overview_sections, text="Review missing descriptions",
+            command=self._overview_review_missing_descriptions,
+        )
+        self._game_overview_review_descriptions_button.pack(side="left", anchor="n")
+        self._attach_tooltip(
+            self._game_overview_review_descriptions_button,
+            "Review catalog records with an empty description for this release.",
+        )
         self._universal_results.bind(
             "<Double-1>", lambda _event: self.open_universal_result()
         )
@@ -6699,6 +6729,10 @@ class TextureDatabaseApp:
             "texture_page": self.current_page,
             "selected_texture_ids": list(self._current_main_selection()),
             "gallery_selection": list(self._gallery_selection),
+            "missing_serial_only": self.missing_serial_only.get(),
+            "unclassified_only": self._unclassified_only,
+            "review_missing": tuple(self._review_missing_filters),
+            "virtual_collection": self._virtual_collection_filter,
             "universal_query": self.universal_search_var.get(),
             "universal_page": self._universal_page,
             "universal_result_type": self._universal_result_type.get(),
@@ -6749,9 +6783,13 @@ class TextureDatabaseApp:
             ("dimension_filter", self.dimension_filter),
         ):
             value = state.get(key)
-            if value and value in widget["values"]:
+            if value:
                 widget.set(value)
         self.current_page = max(1, int(state.get("texture_page", 1)))
+        self.missing_serial_only.set(state.get("missing_serial_only", False))
+        self._unclassified_only = state.get("unclassified_only", False)
+        self._review_missing_filters = tuple(state.get("review_missing", ()))
+        self._virtual_collection_filter = state.get("virtual_collection")
         self._selected_texture_ids = set(state.get("selected_texture_ids", ()))
         self._gallery_selection = set(state.get("gallery_selection", ()))
         self.universal_search_var.set(state.get("universal_query", ""))
@@ -12792,6 +12830,8 @@ class TextureDatabaseApp:
         ) or "Release details unavailable")
         counts = database.connection.execute(
             """SELECT COUNT(*) AS known,
+                      SUM(CASE WHEN TRIM(description)='' THEN 1 ELSE 0 END)
+                          AS missing_descriptions,
                       SUM(CASE WHEN (TRIM(description)!=''
                                  AND COALESCE(json_extract(
                                      metadata_json,'$.description_origin'),'')
@@ -12816,6 +12856,9 @@ class TextureDatabaseApp:
         ).fetchone()
         known = counts["known"] or 0
         documented = counts["documented"] or 0
+        self._game_overview_missing_descriptions.set(
+            f"Missing descriptions: {counts['missing_descriptions'] or 0:,}"
+        )
         self._game_overview_summary.set(
             f"{known:,} known catalog textures · {documented:,} documented · "
             f"{known - documented:,} undocumented\n"
@@ -12875,6 +12918,19 @@ class TextureDatabaseApp:
     def _overview_open_encyclopedia(self) -> None:
         if self._game_overview_release_id:
             self.open_game_encyclopedia(self._game_overview_release_id)
+
+    def _overview_review_missing_descriptions(self) -> None:
+        release_id = self._game_overview_release_id
+        if not release_id:
+            return
+
+        def open_review() -> None:
+            self.open_game_texture_collection(release_id, _record_navigation=False)
+            self._review_missing_filters = ("description",)
+            self.current_page = 1
+            self.refresh()
+
+        self._workspace_navigate(open_review, "Textures")
 
     def _overview_scan_game(self) -> None:
         if self._game_overview_release_id:
@@ -13008,13 +13064,16 @@ class TextureDatabaseApp:
             self._virtual_collection_filter = None
         finally:
             self._suppress_search_refresh = False
-        self.current_page = 1
-        self.refresh()
+        self._sqlite_release_filters = {
+            item["label"]: item["id"]
+            for item in database.game_release_choices(identity)
+        }
         release_label = next(
             (label for label, value in self._sqlite_release_filters.items()
              if value == release_id),
             "All releases",
         )
+        self.release_filter["values"] = ("All releases", *self._sqlite_release_filters)
         self.release_filter.set(release_label)
         self.current_page = 1
         self.refresh()
@@ -25741,6 +25800,14 @@ class TextureDatabaseApp:
         ttk.Button(buttons, text="Close", command=dialog.destroy).pack(side="left")
 
     def _recovery_journal_diagnostics(self, database_filename: str | Path) -> dict[str, Any]:
+        return TextureDatabaseApp._recovery_journal_diagnostics_for_roots(
+            database_filename, self._recovery_roots,
+        )
+
+    @staticmethod
+    def _recovery_journal_diagnostics_for_roots(
+        database_filename: str | Path, roots: Iterable[dict[str, str]],
+    ) -> dict[str, Any]:
         current = str(Path(database_filename).resolve())
         pending: list[dict[str, str]] = []
         malformed: list[dict[str, str]] = []
@@ -25748,7 +25815,7 @@ class TextureDatabaseApp:
             "preparing", "updating_associations", "associations_updated",
             "recovery_required", "complete", "rolled_back",
         }
-        for entry in self._recovery_roots:
+        for entry in roots:
             recorded_database = entry.get("database", "")
             if recorded_database and not _same_report_path(recorded_database, current):
                 continue
@@ -25799,21 +25866,29 @@ class TextureDatabaseApp:
             return
         result_queue: queue.Queue[tuple[Any, Exception | None]] = queue.Queue(maxsize=1)
         filename = database.filename
-        task = {"results": result_queue}
+        task = {"results": result_queue, "filename": filename}
         self._integrity_task = task
         self.status.set("Checking database integrity in the background…")
+        recovery_roots = [dict(entry) for entry in self._recovery_roots]
 
         def worker() -> None:
             try:
                 with SQLiteCatalog(filename) as catalog:
                     report = catalog.integrity_report()
-                report["recovery_journals"] = self._recovery_journal_diagnostics(filename)
+                report["recovery_journals"] = (
+                    TextureDatabaseApp._recovery_journal_diagnostics_for_roots(
+                        filename, recovery_roots,
+                    )
+                )
                 result_queue.put((report, None))
             except Exception as error:
                 result_queue.put((None, error))
 
         def poll() -> None:
             task["poll_after"] = None
+            if task["thread"].is_alive():
+                task["poll_after"] = _schedule_owned_callback(self.root, 100, poll)
+                return
             try:
                 report, error = result_queue.get_nowait()
             except queue.Empty:
@@ -25855,7 +25930,10 @@ class TextureDatabaseApp:
             )
             self.status.set(heading)
 
-        threading.Thread(target=worker, name="catalog-integrity", daemon=True).start()
+        task["thread"] = threading.Thread(
+            target=worker, name="catalog-integrity", daemon=True,
+        )
+        task["thread"].start()
         task["poll_after"] = _schedule_owned_callback(self.root, 100, poll)
 
     def restore_backup(self) -> None:
@@ -25916,7 +25994,7 @@ class TextureDatabaseApp:
             return
         result_queue: queue.Queue[Exception | None] = queue.Queue(maxsize=1)
         filename = database.filename
-        task: dict[str, Any] = {"results": result_queue}
+        task: dict[str, Any] = {"results": result_queue, "filename": filename}
         self._integrity_task = task
         self.status.set("Creating safety backup and restoring in the background…")
 
@@ -25946,6 +26024,9 @@ class TextureDatabaseApp:
 
         def poll() -> None:
             task["poll_after"] = None
+            if task["thread"].is_alive():
+                task["poll_after"] = _schedule_owned_callback(self.root, 100, poll)
+                return
             try:
                 error = result_queue.get_nowait()
             except queue.Empty:
@@ -25964,7 +26045,10 @@ class TextureDatabaseApp:
                 parent=self.root,
             )
 
-        threading.Thread(target=worker, name="catalog-restore", daemon=True).start()
+        task["thread"] = threading.Thread(
+            target=worker, name="catalog-restore", daemon=True,
+        )
+        task["thread"].start()
         task["poll_after"] = _schedule_owned_callback(self.root, 100, poll)
 
     def _merge_sqlite_import(
@@ -29480,9 +29564,10 @@ class TextureDatabaseApp:
                 (path, worker) for path, worker in getattr(self, "_scan_staging_query_workers", [])
                 if path != filename and worker.is_alive()
             ]
-            scan_worker = getattr(self, "_scan_folder_thread", None)
-            if isinstance(scan_worker, threading.Thread) and scan_worker.is_alive():
-                workers.append(scan_worker)
+            for name in ("_scan_folder_thread", "_scan_integration_thread"):
+                scan_worker = getattr(self, name, None)
+                if isinstance(scan_worker, threading.Thread) and scan_worker.is_alive():
+                    workers.append(scan_worker)
             if workers:
                 def remove_after_reads() -> None:
                     for worker in workers:
@@ -32001,6 +32086,10 @@ class TextureDatabaseApp:
         self._monitor_fingerprint_active = True
         self._monitor_fingerprint_cancel.clear()
         self._monitor_fingerprint_status = "starting…"
+        self._monitor_fingerprint_filename = database_filename
+        cancellation = self._monitor_fingerprint_cancel
+        progress_queue = self._monitor_fingerprint_progress
+        result_queue = self._monitor_fingerprint_result
         self._set_fingerprint_activity(
             "monitor", "Monitor fingerprinting: starting…",
             self._cancel_monitor_fingerprint,
@@ -32009,14 +32098,14 @@ class TextureDatabaseApp:
         def progress(processed: int, fingerprinted: int, skipped: int) -> None:
             values = (processed, fingerprinted, skipped)
             try:
-                self._monitor_fingerprint_progress.put_nowait(values)
+                progress_queue.put_nowait(values)
             except queue.Full:
                 try:
-                    self._monitor_fingerprint_progress.get_nowait()
+                    progress_queue.get_nowait()
                 except queue.Empty:
                     pass
                 try:
-                    self._monitor_fingerprint_progress.put_nowait(values)
+                    progress_queue.put_nowait(values)
                 except queue.Full:
                     pass
 
@@ -32025,17 +32114,18 @@ class TextureDatabaseApp:
                 with SQLiteCatalog(database_filename) as worker_catalog:
                     result = worker_catalog.generate_missing_fingerprints(
                         texture_ids=texture_ids, batch_size=10,
-                        cancel_check=self._monitor_fingerprint_cancel,
+                        cancel_check=cancellation,
                         progress=progress,
                     )
-                self._monitor_fingerprint_result.put((result, None))
+                result_queue.put((result, None))
             except Exception as error:
-                self._monitor_fingerprint_result.put((None, error))
+                result_queue.put((None, error))
 
         try:
-            threading.Thread(
+            self._monitor_fingerprint_thread = threading.Thread(
                 target=worker, name="pcsx2-monitor-fingerprints", daemon=True,
-            ).start()
+            )
+            self._monitor_fingerprint_thread.start()
         except RuntimeError as error:
             self._monitor_fingerprint_active = False
             self._monitor_fingerprint_status = f"error: {error}"

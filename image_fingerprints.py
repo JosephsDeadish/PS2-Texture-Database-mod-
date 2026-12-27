@@ -455,6 +455,71 @@ def _orientation_match(
     return best
 
 
+def _repeated_region_match(
+    left: dict[str, Any], right: dict[str, Any],
+) -> tuple[float, int, str] | None:
+    """Compare fixed quadrants only when one image contains a repeated pattern."""
+    if any(
+        item["pixels"] is None or item["transparent"] >= 0.1 or item["partial"] >= 0.05
+        for item in (left, right)
+    ):
+        return None
+
+    def quadrants(pixels: bytes) -> list[bytes]:
+        return [
+            b"".join(
+                pixels[(y * 16 + x) * 3:(y * 16 + x + 8) * 3]
+                for y in range(top, top + 8)
+            )
+            for top in (0, 8) for x in (0, 8)
+        ]
+
+    def informative(pixels: bytes) -> bool:
+        colors = {tuple(pixels[i + c] // 32 for c in range(3))
+                  for i in range(0, len(pixels), 3)}
+        edges = sum(
+            sum(abs(pixels[i + c] - pixels[j + c]) for c in range(3)) >= 120
+            for y in range(8) for x in range(8)
+            for i in ((y * 8 + x) * 3,)
+            for j in ((i + 3,) if x < 7 else ()) + ((i + 24,) if y < 7 else ())
+        )
+        return len(colors) >= 4 and edges >= 6
+
+    def difference(a: bytes, b: bytes) -> float:
+        return sum(abs(x - y) for x, y in zip(a, b)) / (len(a) * 255)
+
+    regions = [quadrants(left["pixels"]), quadrants(right["pixels"])]
+    valid = [[informative(region) for region in image] for image in regions]
+    best = None
+    for repeated_side in (0, 1):
+        repeated = regions[repeated_side]
+        other = regions[1 - repeated_side]
+        for i in range(4):
+            if not valid[repeated_side][i]:
+                continue
+            for j in range(i + 1, 4):
+                if not valid[repeated_side][j] or difference(repeated[i], repeated[j]) > 0.045:
+                    continue
+                for k in range(4):
+                    if not valid[1 - repeated_side][k]:
+                        continue
+                    delta = max(difference(repeated[i], other[k]),
+                                difference(repeated[j], other[k]))
+                    if delta > 0.045 or (best is not None and delta >= best[0]):
+                        continue
+                    hashes = []
+                    for pixels in (repeated[i], other[k]):
+                        image = Image.frombytes("RGB", (8, 8), pixels)
+                        gray = image.convert("L")
+                        hashes.append(_dct_hash(gray))
+                        gray.close()
+                        image.close()
+                    distance = hamming_distance(*hashes)
+                    if distance <= 8:
+                        best = (delta, distance, "candidate" if repeated_side == 0 else "example")
+    return best
+
+
 def suggest_image_content(
     fingerprint: dict[str, Any], *, folder_components=(), confirmed_examples=(),
     release_id: str = "",
@@ -606,27 +671,38 @@ def suggest_image_content(
                             f"RGB difference {rgb_measure})."
                         )
                     else:
-                        if (
-                            features["pixels"] is None or other["pixels"] is None
-                            or alpha_difference > 0.1
-                        ):
-                            continue
-                        aligned = _orientation_match(
-                            features["pixels"], other["pixels"],
+                        aligned = (
+                            _orientation_match(features["pixels"], other["pixels"])
+                            if features["pixels"] is not None and other["pixels"] is not None
+                            and alpha_difference <= 0.1 else None
                         )
-                        if aligned is None:
-                            continue
-                        orientation_difference, orientation_phash_distance, orientation = aligned
-                        score = (
-                            0.49 - orientation_difference * 0.3
-                            - orientation_phash_distance * 0.003
-                        )
-                        reason = (
-                            "Strong visual similarity under "
-                            f"{orientation}; review only (normalized RGB difference "
-                            f"{orientation_difference:.3f}/1.000; perceptual distance "
-                            f"{orientation_phash_distance}/64)."
-                        )
+                        if aligned is not None:
+                            orientation_difference, orientation_phash_distance, orientation = aligned
+                            score = (
+                                0.49 - orientation_difference * 0.3
+                                - orientation_phash_distance * 0.003
+                            )
+                            reason = (
+                                "Strong visual similarity under "
+                                f"{orientation}; review only (normalized RGB difference "
+                                f"{orientation_difference:.3f}/1.000; perceptual distance "
+                                f"{orientation_phash_distance}/64)."
+                            )
+                        else:
+                            region_match = (
+                                _repeated_region_match(features, other)
+                                if ratio_matches else None
+                            )
+                            if region_match is None:
+                                continue
+                            region_delta, region_distance, repeated_side = region_match
+                            score = 0.4 - region_delta * 0.3 - region_distance * 0.003
+                            reason = (
+                                f"Possible shared atlas or tiling content: the {repeated_side} "
+                                "has repeated quadrants similar to a quadrant in the other "
+                                "image; review only (normalized RGB difference "
+                                f"{region_delta:.3f}, perceptual distance {region_distance}/64)."
+                            )
                 else:
                     continue
                 if category not in best or score > best[category][0]:

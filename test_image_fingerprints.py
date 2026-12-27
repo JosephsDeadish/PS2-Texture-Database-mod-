@@ -23,6 +23,27 @@ def image_bytes(image, image_format="PNG"):
     return output.getvalue()
 
 
+def repeated_and_atlas_images():
+    tile = Image.new("RGB", (64, 64), (35, 75, 120))
+    draw = ImageDraw.Draw(tile)
+    draw.rectangle((4, 5, 28, 29), fill=(240, 40, 35))
+    draw.ellipse((30, 8, 58, 38), fill=(30, 220, 100))
+    draw.polygon(((8, 40), (48, 34), (45, 59)), fill=(235, 210, 30))
+    tiled = Image.new("RGB", (128, 128))
+    for y in (0, 64):
+        for x in (0, 64):
+            tiled.paste(tile, (x, y))
+    atlas = Image.new("RGB", (128, 128))
+    for index, (x, y) in enumerate(((0, 0), (64, 0), (0, 64), (64, 64))):
+        if index == 2:
+            atlas.paste(tile, (x, y))
+        else:
+            draw = ImageDraw.Draw(atlas)
+            draw.rectangle((x, y, x + 63, y + 63), fill=(40 + index * 45, 30, 180))
+            draw.rectangle((x + 8, y + 10, x + 50, y + 45), fill=(20, 120 + index * 30, 70))
+    return tiled, atlas
+
+
 class ImageFingerprintTests(unittest.TestCase):
     def test_lossless_formats_share_decoded_hashes_but_not_file_hashes(self):
         image = Image.new("RGB", (24, 16), (40, 100, 170))
@@ -255,6 +276,96 @@ class ImageFingerprintTests(unittest.TestCase):
         self.assertNotIn(
             "characters", [item["category_id"] for item in unrelated_suggestions],
         )
+
+    def test_repeated_regions_suggest_possible_shared_atlas_content(self):
+        tiled, atlas = repeated_and_atlas_images()
+        tile_fp = fingerprint_bytes(image_bytes(tiled))
+        atlas_fp = fingerprint_bytes(image_bytes(atlas))
+        example = {
+            "release_id": "release-1", "classification_status": "confirmed",
+            "category_id": "characters", "fingerprint": tile_fp,
+            "texture_id": "reference", "pcsx2_identifier": "ref-slot",
+            "file_name": "ref-slot.png",
+        }
+        for candidate, reference in ((atlas_fp, tile_fp), (tile_fp, atlas_fp)):
+            with self.subTest(repeated_candidate=candidate is tile_fp):
+                result = suggest_image_content(
+                    candidate, confirmed_examples=[dict(example, fingerprint=reference)],
+                    release_id="release-1",
+                )
+                suggestion = next(item for item in result if item["category_id"] == "characters")
+                self.assertEqual(suggestion["status"], "suggested")
+                self.assertLess(suggestion["confidence"], 0.4)
+                self.assertIn("repeated quadrants", suggestion["visual_matches"][0]["evidence"])
+                self.assertIn("review only", suggestion["evidence"][0])
+
+        for altered in (
+            dict(example, release_id="release-2"),
+            dict(example, classification_status="suggested"),
+        ):
+            result = suggest_image_content(atlas_fp, confirmed_examples=[altered],
+                                           release_id="release-1")
+            self.assertNotIn("characters", [item["category_id"] for item in result])
+
+        other_atlas = atlas.copy()
+        draw = ImageDraw.Draw(other_atlas)
+        for x, y, color in (
+            (0, 0, (200, 30, 110)), (64, 0, (20, 200, 180)),
+            (64, 64, (150, 100, 30)),
+        ):
+            draw.rectangle((x, y, x + 63, y + 63), fill=color)
+            draw.ellipse((x + 5, y + 9, x + 45, y + 50), fill=(40, 50, 90))
+        shared_without_repetition = suggest_image_content(
+            fingerprint_bytes(image_bytes(other_atlas)),
+            confirmed_examples=[dict(example, fingerprint=atlas_fp)],
+            release_id="release-1",
+        )
+        self.assertNotIn("repeated quadrants", repr(shared_without_repetition))
+
+        flat_tile = Image.new("RGB", (128, 128), (60, 110, 150))
+        flat_atlas = atlas.copy()
+        ImageDraw.Draw(flat_atlas).rectangle((0, 0, 63, 63), fill=(60, 110, 150))
+        self.assertNotIn("repeated quadrants", repr(suggest_image_content(
+            fingerprint_bytes(image_bytes(flat_atlas)),
+            confirmed_examples=[dict(example, fingerprint=fingerprint_bytes(image_bytes(flat_tile)))],
+            release_id="release-1",
+        )))
+
+        unrelated = Image.new("RGB", (128, 128), (60, 110, 150))
+        draw = ImageDraw.Draw(unrelated)
+        draw.rectangle((12, 12, 50, 50), fill=(230, 120, 40))
+        draw.ellipse((70, 70, 120, 120), fill=(10, 200, 140))
+        solid = Image.new("RGB", (128, 128), "red")
+        for candidate, reference in ((unrelated, tiled), (solid, solid), (atlas, atlas)):
+            # Whole-image matches may legitimately suggest a category; only the
+            # repeated-region evidence must be absent for these cases.
+            result = suggest_image_content(
+                fingerprint_bytes(image_bytes(candidate)),
+                confirmed_examples=[dict(example, fingerprint=fingerprint_bytes(image_bytes(reference)))],
+                release_id="release-1",
+            )
+            self.assertNotIn("repeated quadrants", repr(result))
+
+        transparent = tiled.convert("RGBA")
+        transparent.putalpha(0)
+        self.assertNotIn("characters", [
+            item["category_id"] for item in suggest_image_content(
+                fingerprint_bytes(image_bytes(transparent)),
+                confirmed_examples=[example], release_id="release-1",
+            )
+        ])
+        legacy = dict(tile_fp, characteristics=dict(tile_fp["characteristics"]))
+        legacy["characteristics"].pop("normalized_rgb_16")
+        self.assertNotIn("repeated quadrants", repr(suggest_image_content(
+            atlas_fp, confirmed_examples=[dict(example, fingerprint=legacy)],
+            release_id="release-1",
+        )))
+        self.assertNotIn("characters", [
+            item["category_id"] for item in suggest_image_content(
+                atlas_fp, confirmed_examples=[dict(example, release_id="other")] * 200 + [example],
+                release_id="release-1",
+            )
+        ])
 
     def test_color_histogram_recovers_spatial_color_variants_as_review_only_evidence(self):
         original = Image.new("RGB", (96, 96))
@@ -608,6 +719,41 @@ class SQLiteImageFingerprintTests(unittest.TestCase):
         self.assertTrue(self.catalog.image_content_suggestion_evidence_is_current(
             "unclassified-candidate", category_id,
         ))
+
+    def test_repeated_region_evidence_survives_durable_review(self):
+        tiled, atlas = repeated_and_atlas_images()
+        reference_path = self.root / "tiled.png"
+        candidate_path = self.root / "atlas.png"
+        tiled.save(reference_path)
+        atlas.save(candidate_path)
+        self.add_texture("reference", reference_path, target="ref-slot")
+        self.add_texture("candidate", candidate_path, target="candidate-slot")
+        category_id = self.catalog.add_category("Characters")
+        self.catalog.set_texture_category("reference", category_id)
+        self.catalog.generate_missing_fingerprints()
+
+        result = self.catalog.suggest_texture_image_content("candidate")
+        suggestion = next(item for item in result if item["category_id"] == category_id)
+        self.assertEqual(suggestion["status"], "suggested")
+        self.assertIn("repeated quadrants", suggestion["visual_matches"][0]["evidence"])
+        self.assertNotIn(str(self.root), repr(suggestion))
+        self.catalog.close()
+        self.catalog = SQLiteCatalog(self.database_path)
+        self.addCleanup(self.catalog.close)
+        suggestion = next(
+            item for item in self.catalog.image_content_suggestions("candidate")
+            if item["category_id"] == category_id
+        )
+        self.assertIn("repeated quadrants", suggestion["visual_matches"][0]["evidence"])
+        self.assertTrue(self.catalog.image_content_suggestion_evidence_is_current(
+            "candidate", category_id,
+        ))
+        self.catalog.review_image_content_suggestion("candidate", category_id, status="rejected")
+        self.assertEqual(
+            next(item for item in self.catalog.image_content_suggestions("candidate")
+                 if item["category_id"] == category_id)["status"],
+            "rejected",
+        )
 
     def test_confirm_rejects_visual_suggestion_after_example_loses_confirmation(self):
         category_id = self._add_visual_example_pair()
