@@ -48,6 +48,11 @@ from automatic_backups import (
 )
 from image_fingerprints import fingerprint_file
 from image_decoding import decode_image_bytes
+from documentation_status import (
+    DOCUMENTATION_STATUSES,
+    documentation_status,
+    documentation_status_sql,
+)
 from scan_staging import ScanStagingStore
 from scan_evidence import ScanEvidenceCancelled, inspect_catalog_evidence
 from scan_recognition_queue import recognize_staged_scope
@@ -2003,7 +2008,7 @@ class TextureDatabaseApp:
         )
         if self._game_documentation_filter not in {
             "All games", "Needs documentation", "No documentation",
-            "Fully documented",
+            "Fully documented", *DOCUMENTATION_STATUSES,
         }:
             self._game_documentation_filter = "All games"
         try:
@@ -3830,18 +3835,14 @@ class TextureDatabaseApp:
                         frame, text=description, anchor="center", justify="center",
                         wraplength=size + 32, style="GalleryHint.TLabel",
                     ).pack(fill="x", pady=(2, 0))
-            metadata = row.get("metadata") or {}
-            has_description = bool(str(row.get("description") or "").strip())
-            has_authored_description = bool(
-                has_description
-                and metadata.get("description_origin")
-                != "folder_filename_suggestion"
-            )
-            has_documentation = bool(
-                has_authored_description or row.get("gallery_confirmed_association")
-                or row.get("gallery_confirmed_category")
-            )
             has_local_file = Path(str(row.get("path") or "")).is_file()
+            doc_status = row.get("documentation_status") or documentation_status(
+                row,
+                confirmed_association=row.get("gallery_confirmed_association", False),
+                suggested_association=row.get("gallery_suggested_association", False),
+                confirmed_category=row.get("gallery_confirmed_category", False),
+                suggested_category=row.get("gallery_suggested_category", False),
+            )
             if category_card:
                 status_text = (
                     "Local representative preview"
@@ -3854,25 +3855,7 @@ class TextureDatabaseApp:
                     f"{'Local preview' if has_local_file else 'No local preview'}"
                 )
             else:
-                has_name = bool(row.get("display_name") or metadata.get("display_name"))
-                has_tags = bool(row.get("tags"))
-                has_suggestion = bool(
-                    (
-                        has_description
-                        and metadata.get("description_origin")
-                        == "folder_filename_suggestion"
-                    )
-                    or row.get("gallery_suggested_association")
-                    or row.get("gallery_suggested_category")
-                )
-                status_text = (
-                    "Documentation: Confirmed" if has_documentation
-                    else "Documentation: Suggested · Needs documentation review"
-                    if has_suggestion
-                    else "Documentation: Partially documented"
-                    if has_name or has_tags
-                    else "Documentation: Undocumented"
-                )
+                status_text = f"Documentation: {doc_status}"
                 status_text += "  ·  Local" if has_local_file else "  ·  Missing"
             status = ttk.Label(
                 frame, text=status_text, anchor="center", justify="center",
@@ -5907,6 +5890,7 @@ class TextureDatabaseApp:
             values=(
                 "All games", "Needs documentation",
                 "No documentation", "Fully documented",
+                *DOCUMENTATION_STATUSES,
             ),
             state="readonly", width=20,
         )
@@ -5916,7 +5900,7 @@ class TextureDatabaseApp:
         )
         self._attach_tooltip(
             self._game_documentation_picker,
-            "Filter releases by documented catalog textures; this is not total game coverage.",
+            "Filter releases by the shared four-state documentation model; this is not total game coverage.",
         )
         documentation_filter.pack(side="left")
         self._bind_responsive_toolbar(
@@ -5997,7 +5981,7 @@ class TextureDatabaseApp:
         for column, heading, width in (
             ("title", "Game", 360), ("serial", "Serial", 140),
             ("region", "Region", 120), ("textures", "Known textures", 130),
-            ("documented", "Documented", 120),
+            ("documented", "Confirmed / suggested / partial / undocumented", 290),
         ):
             self._game_library_table.heading(
                 column, text=heading,
@@ -6217,8 +6201,8 @@ class TextureDatabaseApp:
         for key, title, caption in (
             ("games", "Games", "Distinct game releases"),
             ("textures", "Textures", "Cataloged records"),
-            ("documented", "Documented", "With descriptive metadata"),
-            ("review", "For review", "Unclassified records"),
+            ("documented", "Confirmed", "Confirmed documentation"),
+            ("review", "Needs documentation", "Suggested, partial, or undocumented"),
         ):
             card = ttk.Frame(stats, style="Card.TFrame", padding=(16, 13))
             card.pack(side="left", fill="x", expand=True, padx=(0, 10))
@@ -6235,6 +6219,13 @@ class TextureDatabaseApp:
                 anchor="w", pady=(3, 0),
             )
             ttk.Label(card, text=caption, style="CardHint.TLabel").pack(anchor="w")
+
+        self._overview_documentation_status = tk.StringVar(value="")
+        ttk.Label(
+            self._workspace_overview,
+            textvariable=self._overview_documentation_status,
+            style="Hint.TLabel", wraplength=900, justify="left",
+        ).pack(anchor="w", pady=(0, 12))
 
         overview_body = ttk.Frame(self._workspace_overview)
         overview_body.pack(fill="both", expand=True)
@@ -6435,7 +6426,7 @@ class TextureDatabaseApp:
         queue_tree_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
         queue_tree_frame.columnconfigure(0, weight=1)
         queue_tree_frame.rowconfigure(0, weight=1)
-        queue_columns = ("kind", "game", "file", "folder", "reason")
+        queue_columns = ("kind", "game", "file", "folder", "reason", "documentation")
         self._review_center_table = ttk.Treeview(
             queue_tree_frame, columns=queue_columns, show="headings",
             selectmode="extended", height=8,
@@ -6444,6 +6435,7 @@ class TextureDatabaseApp:
             ("kind", "Review type", 145), ("game", "Game / serial", 190),
             ("file", "Texture", 180), ("folder", "Folder", 130),
             ("reason", "Review hint", 180),
+            ("documentation", "Documentation status", 145),
         ):
             self._review_center_table.heading(column, text=title)
             self._review_center_table.column(
@@ -8886,29 +8878,31 @@ class TextureDatabaseApp:
         if database is None or not hasattr(self, "_overview_stats"):
             return
         connection = database.connection
+        status_sql = documentation_status_sql("t")
         stats = connection.execute(
-            """SELECT
+            f"""SELECT
                  (SELECT COUNT(*) FROM games) AS games,
                  (SELECT COUNT(*) FROM textures) AS textures,
+                 (SELECT COUNT(*) FROM textures t WHERE ({status_sql})='Confirmed')
+                     AS confirmed,
+                 (SELECT COUNT(*) FROM textures t WHERE ({status_sql})='Suggested')
+                     AS suggested,
                  (SELECT COUNT(*) FROM textures t
-                  WHERE (TRIM(t.description)!=''
-                         AND COALESCE(json_extract(
-                             t.metadata_json,'$.description_origin'),'')
-                             !='folder_filename_suggestion')
-                      OR json_array_length(t.tags_json)>0
-                     OR COALESCE(json_extract(t.metadata_json,'$.display_name'),'')!=''
-                     OR EXISTS(SELECT 1 FROM texture_categories tc
-                               WHERE tc.texture_id=t.id)
-                     OR EXISTS(SELECT 1 FROM texture_entity_associations a
-                               WHERE a.texture_id=t.id)) AS documented,
+                  WHERE ({status_sql})='Partially documented') AS partial,
+                 (SELECT COUNT(*) FROM textures t WHERE ({status_sql})='Undocumented')
+                     AS undocumented,
                  (SELECT COUNT(*) FROM textures t
-                  WHERE NOT EXISTS(SELECT 1 FROM texture_categories tc
-                                   WHERE tc.texture_id=t.id)
-                    AND NOT EXISTS(SELECT 1 FROM texture_entity_associations a
-                                   WHERE a.texture_id=t.id)) AS review"""
+                  WHERE ({status_sql})!='Confirmed') AS review"""
         ).fetchone()
         for key in ("games", "textures", "documented", "review"):
-            self._overview_stats[key].set(f"{stats[key]:,}")
+            display_key = "confirmed" if key == "documented" else key
+            self._overview_stats[key].set(f"{stats[display_key]:,}")
+        self._overview_documentation_status.set(
+            "Documentation status · "
+            f"Confirmed {stats['confirmed']:,} · Suggested {stats['suggested']:,} · "
+            f"Partially documented {stats['partial']:,} · "
+            f"Undocumented {stats['undocumented']:,}"
+        )
         if stats["textures"]:
             self._overview_onboarding.pack_forget()
         else:
@@ -9911,6 +9905,10 @@ class TextureDatabaseApp:
                     row["review_kind"], game_label,
                     row.get("file_name") or row.get("pcsx2_filename") or "",
                     row.get("folder") or "(root)", hint,
+                    (
+                        "Suggested" if row.get("review_source") == "semantic"
+                        else row.get("documentation_status") or "—"
+                    ),
                 ),
             )
         start = self._review_center_offset + 1 if total else 0
@@ -9980,6 +9978,7 @@ class TextureDatabaseApp:
                     row["review_kind"], row.get("disc_serial") or "Release suggestion",
                     row.get("file_name") or "", row.get("relative_folder") or ".",
                     f"{row['category_label']} · {row.get('confidence', 'hint')}",
+                    "Suggested",
                 ),
             )
         page_number = len(self._review_center_semantic_cursor_stack)
@@ -12388,6 +12387,7 @@ class TextureDatabaseApp:
         ):
             counts: dict[str, Any] = {}
             game_ids = [str(game["id"]) for game in games]
+            status_sql = documentation_status_sql("t")
             for start in range(0, len(game_ids), 500):
                 batch = game_ids[start:start + 500]
                 placeholders = ",".join("?" for _ in batch)
@@ -12396,17 +12396,14 @@ class TextureDatabaseApp:
                            COUNT(*) AS known_texture_count,
                            SUM(CASE WHEN catalog_file_available(t.local_path)
                                     THEN 1 ELSE 0 END) AS local_texture_count,
-                               SUM(CASE WHEN (TRIM(t.description)!=''
-                                         AND COALESCE(json_extract(
-                                             t.metadata_json,'$.description_origin'),'')
-                                             !='folder_filename_suggestion')
-                                     OR COALESCE(json_extract(t.metadata_json,'$.display_name'),'')!=''
-                                         OR json_array_length(t.tags_json)>0
-                                     OR EXISTS(SELECT 1 FROM texture_categories tc
-                                               WHERE tc.texture_id=t.id)
-                                     OR EXISTS(SELECT 1 FROM texture_entity_associations a
-                                               WHERE a.texture_id=t.id)
-                                        THEN 1 ELSE 0 END) AS documented_count
+                               SUM(CASE WHEN ({status_sql})='Confirmed'
+                                        THEN 1 ELSE 0 END) AS confirmed_count,
+                               SUM(CASE WHEN ({status_sql})='Suggested'
+                                        THEN 1 ELSE 0 END) AS suggested_count,
+                               SUM(CASE WHEN ({status_sql})='Partially documented'
+                                        THEN 1 ELSE 0 END) AS partial_count,
+                               SUM(CASE WHEN ({status_sql})='Undocumented'
+                                        THEN 1 ELSE 0 END) AS undocumented_count
                         FROM textures t WHERE t.game_id IN ({placeholders})
                         GROUP BY t.game_id""",
                     batch,
@@ -12415,11 +12412,16 @@ class TextureDatabaseApp:
             for game in games:
                 aggregate = counts.get(game["id"])
                 game["documented_count"] = (
-                    aggregate["documented_count"] if aggregate else 0
+                    aggregate["confirmed_count"] if aggregate else 0
                 )
                 game["local_texture_count"] = (
                     aggregate["local_texture_count"] if aggregate else 0
                 )
+                for key in (
+                    "confirmed_count", "suggested_count",
+                    "partial_count", "undocumented_count",
+                ):
+                    game[key] = aggregate[key] if aggregate else 0
         visible_ids = {str(game["id"]) for game in games}
         for game_id in tuple(self._cover_card_signatures):
             if game_id not in visible_ids:
@@ -12436,7 +12438,15 @@ class TextureDatabaseApp:
                     values=(
                         game["title"], game.get("disc_serial") or "",
                         game.get("region") or "", f"{game['texture_count']:,}",
-                        f"{game.get('documented_count', 0):,}",
+                        " · ".join(
+                            f"{label} {int(game.get(key, 0) or 0):,}"
+                            for key, label in (
+                                ("confirmed_count", "C"),
+                                ("suggested_count", "S"),
+                                ("partial_count", "P"),
+                                ("undocumented_count", "U"),
+                            )
+                        ),
                     ),
                 )
             return
@@ -12485,12 +12495,21 @@ class TextureDatabaseApp:
             )
             art.pack(anchor="center", pady=(0, 6))
             self._cover_card_labels[str(game["id"])] = art
-            documented = int(game.get("documented_count", 0) or 0)
+            documented = int(game.get("confirmed_count", game.get("documented_count", 0)) or 0)
             known = int(game["texture_count"] or 0)
             coverage_percent = 100 * documented // known if known else 0
+            status_summary = " · ".join(
+                f"{label} {int(game.get(key, 0) or 0):,}"
+                for key, label in (
+                    ("confirmed_count", "Confirmed"),
+                    ("suggested_count", "Suggested"),
+                    ("partial_count", "Partial"),
+                    ("undocumented_count", "Undocumented"),
+                )
+            )
             details_label = ttk.Label(
                 card,
-                text=f"Documented {documented:,} / {known:,} · {game.get('local_texture_count', 0):,} local",
+                text=f"{status_summary}\n{game.get('local_texture_count', 0):,} local",
                 font=("TkDefaultFont", 9), style="CardHint.TLabel",
                 wraplength=card_width - 20, justify="left",
             )
@@ -12501,7 +12520,7 @@ class TextureDatabaseApp:
             coverage.pack(fill="x", pady=(0, 2))
             self._attach_tooltip(
                 coverage,
-                f"{documented:,} of {known:,} known textures have documentation "
+                f"{documented:,} of {known:,} known textures have confirmed documentation "
                 f"({coverage_percent}%). This is catalog coverage, not total game coverage.",
             )
             ttk.Button(
@@ -12796,7 +12815,7 @@ class TextureDatabaseApp:
         selected = self._game_documentation_var.get()
         if selected not in {
             "All games", "Needs documentation", "No documentation",
-            "Fully documented",
+            "Fully documented", *DOCUMENTATION_STATUSES,
         }:
             return
         self._game_documentation_filter = selected
@@ -13574,24 +13593,25 @@ class TextureDatabaseApp:
         database: SQLiteCatalog, release_id: str,
     ) -> dict[str, int]:
         connection = database.connection
+        status_sql = documentation_status_sql("textures")
         counts = connection.execute(
-            """SELECT COUNT(*) AS known,
+            f"""SELECT COUNT(*) AS known,
                       SUM(CASE WHEN TRIM(description)=''
                                 OR COALESCE(json_extract(
                                     metadata_json,'$.description_origin'),'')
                                     ='folder_filename_suggestion'
                                THEN 1 ELSE 0 END)
                           AS missing_descriptions,
-                      SUM(CASE WHEN (TRIM(description)!=''
-                                 AND COALESCE(json_extract(
-                                     metadata_json,'$.description_origin'),'')
-                                     !='folder_filename_suggestion')
-                                 OR COALESCE(json_extract(metadata_json,'$.display_name'),'')!=''
-                                 OR json_array_length(tags_json)>0
-                                 OR EXISTS(SELECT 1 FROM texture_categories tc
-                                           WHERE tc.texture_id=textures.id)
-                                 OR EXISTS(SELECT 1 FROM texture_entity_associations a
-                                           WHERE a.texture_id=textures.id)
+                      SUM(CASE WHEN ({status_sql})='Confirmed'
+                               THEN 1 ELSE 0 END) AS confirmed,
+                      SUM(CASE WHEN ({status_sql})='Suggested'
+                               THEN 1 ELSE 0 END) AS suggested,
+                      SUM(CASE WHEN ({status_sql})='Partially documented'
+                               THEN 1 ELSE 0 END) AS partial,
+                      SUM(CASE WHEN ({status_sql})='Undocumented'
+                               THEN 1 ELSE 0 END) AS undocumented,
+                      SUM(CASE WHEN ({status_sql}) IN
+                                 ('Confirmed','Partially documented')
                                THEN 1 ELSE 0 END) AS documented,
                       SUM(CASE WHEN source_kind='dump'
                                 AND catalog_file_available(local_path) THEN 1 ELSE 0 END)
@@ -13635,6 +13655,7 @@ class TextureDatabaseApp:
                 key: int(counts[key] or 0)
                 for key in (
                     "known", "missing_descriptions", "documented",
+                    "confirmed", "suggested", "partial", "undocumented",
                     "local_originals", "local_replacements",
                     "known_replacements", "missing_images",
                 )
@@ -13668,7 +13689,6 @@ class TextureDatabaseApp:
                 self.status.set(f"Game overview · counts unavailable: {error}")
                 return
             known = result["known"]
-            documented = result["documented"]
             self._game_overview_missing_descriptions.set(
                 f"Missing descriptions: {result['missing_descriptions']:,} "
                 "(includes suggestions)\n"
@@ -13678,8 +13698,10 @@ class TextureDatabaseApp:
                 "Unresolved scan history remains catalog-wide."
             )
             self._game_overview_summary.set(
-                f"{known:,} known catalog textures · {documented:,} documented · "
-                f"{known - documented:,} undocumented\n"
+                f"{known:,} known catalog textures · Confirmed {result['confirmed']:,} · "
+                f"Suggested {result['suggested']:,} · "
+                f"Partially documented {result['partial']:,} · "
+                f"Undocumented {result['undocumented']:,}\n"
                 f"Local originals: {result['local_originals']:,} · "
                 f"Local replacements: {result['local_replacements']:,} · "
                 f"Known replacement records: {result['known_replacements']:,}\n"
@@ -15411,12 +15433,14 @@ class TextureDatabaseApp:
         collection_pane.add(collection_table_frame, weight=2)
         self._encyclopedia_collection_table_frame = collection_table_frame
         self._encyclopedia_collection = ttk.Treeview(
-            collection_table_frame, columns=("game", "texture", "role", "source"), show="headings",
+            collection_table_frame,
+            columns=("game", "texture", "role", "documentation", "source"),
+            show="headings",
             height=8,
         )
         for column, title, width in (
             ("game", "Game", 150), ("texture", "Texture", 190), ("role", "Role / context", 160),
-            ("source", "Linked to", 90),
+            ("documentation", "Documentation status", 145), ("source", "Linked to", 90),
         ):
             self._encyclopedia_collection.heading(column, text=title)
             self._encyclopedia_collection.column(column, width=width, minwidth=60)
@@ -22762,6 +22786,7 @@ class TextureDatabaseApp:
                     row["game"],
                     _texture_display_title(row),
                     " · ".join(filter(None, (row["texture_roles"], row["usage_contexts"]))),
+                    row["documentation_status"],
                     "Direct" if row["direct_association"] else "Nested",
                 ),
             )
@@ -32481,9 +32506,13 @@ class TextureDatabaseApp:
                 )
                 for suggestion in folder_suggestions
             ) or "No category, entity, role, or usage-context suggestions from current folder rules."
+            staged_documentation_status = (
+                "Suggested" if folder_suggestions else documentation_status(record)
+            )
             text = (
                 "STAGED DISCOVERY — NOT A CATALOG RECORD\n"
                 "All classifications and identity matches remain unconfirmed.\n\n"
+                f"Documentation status: {staged_documentation_status}\n"
                 f"Game: {record.get('game') or 'Unassigned'}\n"
                 f"Release: {record.get('game_serial') or 'Unknown'} · "
                 f"CRC {record.get('executable_crc') or 'unknown'} · "

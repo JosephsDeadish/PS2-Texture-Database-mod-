@@ -17,6 +17,7 @@ from tkinter import colorchooser, filedialog, messagebox, simpledialog, ttk
 from image_decoding import (
     MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, decode_local_image, inspection_mode_image,
 )
+from documentation_status import documentation_status
 from game_identity import classify_folder_location, local_file_name, local_file_parent
 
 INSPECTION_MODES = ("RGBA", "RGB", "Alpha", "Red", "Green", "Blue")
@@ -78,7 +79,9 @@ def _texture_documentation(texture: dict[str, Any] | None) -> str:
         ) if value)
         for item in associations if isinstance(item, dict) and item.get("name")
     )
+    status = texture.get("documentation_status") or documentation_status(texture)
     fields = (
+        ("Documentation status", status),
         ("Name", texture.get("display_name") or metadata.get("display_name") or texture.get("name")),
         ("PCSX2 filename", texture.get("file_name")),
         (

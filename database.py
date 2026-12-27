@@ -27,6 +27,7 @@ from game_identity import (
     classify_folder, classify_folder_location, local_file_parent,
     normalize_folder_component, suggest_semantic_folder_categories,
 )
+from documentation_status import DOCUMENTATION_STATUSES, documentation_status_sql
 
 
 def _cancellable_fingerprint_search(function: Any) -> Any:
@@ -10384,7 +10385,8 @@ class SQLiteCatalog:
         page_parameters.extend((limit, offset))
         rows = self.connection.execute(
             f"""SELECT t.*,g.id AS game_id,g.title AS game,g.disc_serial AS game_serial,
-                       g.executable_crc,g.region,g.revision
+                       g.executable_crc,g.region,g.revision,
+                       ({documentation_status_sql("t")}) AS documentation_status
                 FROM textures t JOIN games g ON g.id=t.game_id{where}
                 ORDER BY {priority}g.title COLLATE NOCASE,t.pcsx2_filename COLLATE NOCASE,t.id
                 LIMIT ? OFFSET ?""",
@@ -10525,7 +10527,7 @@ class SQLiteCatalog:
             raise ValueError("limit must be positive and offset must be non-negative.")
         if documentation_filter not in {
             "All games", "Needs documentation", "No documentation",
-            "Fully documented",
+            "Fully documented", *DOCUMENTATION_STATUSES,
         }:
             raise ValueError("Unknown game documentation filter.")
         clauses, parameters, _exact = self._game_search_clauses(
@@ -10534,24 +10536,32 @@ class SQLiteCatalog:
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         having = {
             "All games": "",
-            "Needs documentation": " HAVING documented_count<texture_count",
+            "Needs documentation": " HAVING confirmed_count<texture_count",
             "No documentation": " HAVING documented_count=0",
-            "Fully documented": " HAVING documented_count=texture_count",
+            "Fully documented": " HAVING confirmed_count=texture_count",
+            "Confirmed": " HAVING confirmed_count>0",
+            "Suggested": " HAVING suggested_count>0",
+            "Partially documented": " HAVING partial_count>0",
+            "Undocumented": " HAVING undocumented_count>0",
         }[documentation_filter]
+        status_sql = documentation_status_sql("t")
         selected_games = f"""SELECT g.id,g.title,g.disc_serial,g.executable_crc,
                                     g.region,g.revision,COUNT(t.id) AS texture_count,
-                                    COALESCE(SUM(CASE
-                                      WHEN (TRIM(t.description)!=''
-                                            AND COALESCE(json_extract(
-                                                t.metadata_json,'$.description_origin'),'')
-                                                !='folder_filename_suggestion')
-                                        OR COALESCE(json_extract(
-                                             t.metadata_json,'$.display_name'),'')!=''
-                                        OR json_array_length(t.tags_json)>0
-                                        OR EXISTS(SELECT 1 FROM texture_categories tc
-                                                  WHERE tc.texture_id=t.id)
-                                        OR EXISTS(SELECT 1 FROM texture_entity_associations a
-                                                  WHERE a.texture_id=t.id)
+                                    COALESCE(SUM(CASE WHEN t.id IS NOT NULL
+                                      AND ({status_sql})='Confirmed'
+                                      THEN 1 ELSE 0 END),0) AS confirmed_count,
+                                    COALESCE(SUM(CASE WHEN t.id IS NOT NULL
+                                      AND ({status_sql})='Suggested'
+                                      THEN 1 ELSE 0 END),0) AS suggested_count,
+                                    COALESCE(SUM(CASE WHEN t.id IS NOT NULL
+                                      AND ({status_sql})='Partially documented'
+                                      THEN 1 ELSE 0 END),0) AS partial_count,
+                                    COALESCE(SUM(CASE WHEN t.id IS NOT NULL
+                                      AND ({status_sql})='Undocumented'
+                                      THEN 1 ELSE 0 END),0) AS undocumented_count,
+                                    COALESCE(SUM(CASE WHEN t.id IS NOT NULL
+                                      AND ({status_sql}) IN
+                                          ('Confirmed','Partially documented')
                                       THEN 1 ELSE 0 END),0) AS documented_count,
                                     COALESCE(SUM(CASE
                                       WHEN catalog_file_available(t.local_path)
@@ -13164,9 +13174,10 @@ class SQLiteCatalog:
             links + " SELECT COUNT(*) FROM matching_textures", filters,
         ).fetchone()[0]
         rows = self.connection.execute(
-            links + """
+            links + f"""
                 SELECT t.*,g.title AS game,g.disc_serial AS game_serial,
                        g.executable_crc,g.region,g.revision,
+                       ({documentation_status_sql("t")}) AS documentation_status,
                        GROUP_CONCAT(DISTINCT links.role_name) AS texture_roles,
                        GROUP_CONCAT(DISTINCT NULLIF(links.usage_context,'')) AS usage_contexts,
                        MAX(CASE WHEN links.entity_id=? THEN 1 ELSE 0 END) AS direct_association
@@ -14912,7 +14923,8 @@ class SQLiteCatalog:
                     )
                     SELECT total.result_count AS query_result_count, t.*,
                            g.title AS game, g.disc_serial AS game_serial,
-                           g.executable_crc, g.region, g.revision
+                           g.executable_crc, g.region, g.revision,
+                           ({documentation_status_sql("t")}) AS documentation_status
                     FROM total LEFT JOIN page ON 1
                     LEFT JOIN textures t ON t.id=page.id
                     LEFT JOIN games g ON g.id=t.game_id
@@ -14932,7 +14944,8 @@ class SQLiteCatalog:
         ).fetchone()[0]
         rows = self.connection.execute(
             f"""SELECT t.*, g.title AS game, g.disc_serial AS game_serial,
-                       g.executable_crc, g.region, g.revision
+                       g.executable_crc, g.region, g.revision,
+                       ({documentation_status_sql("t")}) AS documentation_status
                 FROM (
                     SELECT t.id {from_sql}{where}
                     ORDER BY {null_order}, {sort_order}, t.id ASC
@@ -16545,8 +16558,9 @@ class SQLiteCatalog:
 
     def _record_by_id(self, texture_id: str) -> dict[str, Any] | None:
         row = self.connection.execute(
-            """SELECT t.*,g.id AS game_id,g.title AS game,g.disc_serial AS game_serial,
-                      g.executable_crc, g.region, g.revision
+            f"""SELECT t.*,g.id AS game_id,g.title AS game,g.disc_serial AS game_serial,
+                      g.executable_crc, g.region, g.revision,
+                      ({documentation_status_sql("t")}) AS documentation_status
                FROM textures t JOIN games g ON g.id=t.game_id
                WHERE t.id=?""",
             (texture_id,),

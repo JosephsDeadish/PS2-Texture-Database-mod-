@@ -156,6 +156,11 @@ class GameLibraryUXTests(unittest.TestCase):
                 "Loading"
             ),
         )
+        self.assertIn("Confirmed 1", self.window._game_overview_summary.get())
+        self.assertIn("Suggested 1", self.window._game_overview_summary.get())
+        self.assertIn(
+            "Undocumented 1", self.window._game_overview_summary.get(),
+        )
         button = self.window._game_overview_review_descriptions_button
         self.assertIn(
             "Missing descriptions: 2 (includes suggestions)",
@@ -191,6 +196,65 @@ class GameLibraryUXTests(unittest.TestCase):
             self.window._sqlite_release_filters[self.window.release_filter.get()],
             release_id,
         )
+
+    def test_library_shows_shared_documentation_state_counts_and_filters(self):
+        self.window.sqlite_catalog.import_records([
+            {
+                "id": "suggested-status",
+                "game": "Navigation Test Game",
+                "game_serial": "SLUS-12345",
+                "file_name": "suggested-status.png",
+                "description": "Folder / suggested",
+                "metadata": {"description_origin": "folder_filename_suggestion"},
+                "related": [],
+            },
+            {
+                "id": "partial-status",
+                "game": "Navigation Test Game",
+                "game_serial": "SLUS-12345",
+                "file_name": "partial-status.png",
+                "metadata": {"display_name": "A partial entry"},
+                "related": [],
+            },
+            {
+                "id": "undocumented-status",
+                "game": "Navigation Test Game",
+                "game_serial": "SLUS-12345",
+                "file_name": "undocumented-status.png",
+                "related": [],
+            },
+        ])
+        self.window.run_universal_search(reset=True, game_library=True)
+        self._pump_until(
+            lambda: len(self.window._game_library_table.get_children()) == 1,
+        )
+        game = self.window._game_library_rows[0]
+        self.assertEqual(
+            (
+                game["confirmed_count"], game["suggested_count"],
+                game["partial_count"], game["undocumented_count"],
+            ),
+            (1, 1, 1, 1),
+        )
+        table_row = self.window._game_library_table.item(
+            self.window._game_library_table.get_children()[0], "values",
+        )
+        self.assertEqual(table_row[-1], "C 1 · S 1 · P 1 · U 1")
+
+        self.window._game_documentation_var.set("Suggested")
+        self.window._change_game_documentation_filter()
+        self._pump_until(
+            lambda: len(self.window._game_library_table.get_children()) == 1,
+        )
+        self.window._game_documentation_var.set("Fully documented")
+        self.window._change_game_documentation_filter()
+        self._pump_until(
+            lambda: (
+                self.window._sqlite_query_task is None
+                and self.window._sqlite_query_pending is None
+            ),
+        )
+        self.assertEqual(self.window._game_library_table.get_children(), ())
         self.assertEqual(self.window._review_missing_filters, ("description",))
         self.window.search_var.set("missing")
         self.window.refresh()
