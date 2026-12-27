@@ -505,6 +505,195 @@ class FileVersionReviewTests(unittest.TestCase):
             records.append(("target", record))
         self.catalog.attach_file_versions(records)
         self.review.refresh()
+        self._check_large_suggestion_decisions()
+
+    def _large_filtered_selection(self):
+        with self.catalog.transaction() as connection:
+            connection.execute(
+                "UPDATE texture_file_versions SET classification_status='confirmed', "
+                "workflow_status='confirmed',notes='Confirmed original' "
+                "WHERE classification='original'"
+            )
+            connection.executemany(
+                """INSERT INTO texture_file_versions(
+                       id,texture_id,local_path,local_path_key,source_kind,file_sha256,
+                       available,classification,classification_status,workflow_status,notes)
+                   VALUES(?,'target',?,?,'dump',?,0,'original','suggested','suggested',?)""",
+                ((f"large-{index:05}", f"missing/{index}.png", f"missing/{index}.png",
+                  "c" * 64, f"Individual note {index}") for index in range(10001)),
+            )
+        owner = object.__new__(TextureDatabaseApp)
+        owner.root = self.root
+        owner._active_sqlite_catalog = lambda: self.catalog
+        owner._review_center_refresh_history_buttons = lambda: None
+        owner.refresh = lambda: None
+        owner._sqlite_undo_history = []
+        owner._sqlite_redo_history = []
+        self.review.bulk_review_async_callback = (
+            lambda target, items, decision, **options:
+                owner._start_local_version_suggestion_decision(
+                    self.catalog, target, items, decision, **options,
+                )
+        )
+        self.review.role_filter.set("original")
+        self.review.status_filter.set("suggested")
+        self.review._filter_changed()
+        self.review.select_all_versions()
+        self.wait_for(lambda: not self.review._classification_pending)
+        self.assertIsNotNone(self.review._all_selection, self.review.status.get())
+        self.assertGreater(self.review._all_selection.count, 10000)
+        self.assertEqual(self.review._selected_version_ids, [])
+        self.assertEqual(self.review._selected_versions, {})
+        self.assertLessEqual(len(self.review.versions), self.review.page_size)
+        return owner
+
+    def test_filtered_select_all_over_10000_is_bounded_and_undoable(self):
+        owner = self._large_filtered_selection()
+        snapshot = self.review._all_selection
+        with patch.object(self.catalog, "file_versions",
+                      side_effect=AssertionError("Unbounded read")):
+            self.review._navigate_page(1)
+            self.assertIs(self.review._all_selection, snapshot)
+            self.review.decide_suggestions("reject")
+            self.wait_for(lambda: not self.review._classification_pending)
+        self.assertIn("Completed reject", self.review.status.get())
+        self.assertFalse(snapshot.filename.exists())
+        self.assertEqual(self.catalog.connection.execute(
+        "SELECT COUNT(*) FROM local_version_rejections WHERE version_id LIKE 'large-%'"
+        ).fetchone()[0], 10001)
+        self.assertEqual(self.catalog.connection.execute(
+        "SELECT notes FROM texture_file_versions WHERE id='large-10000'"
+        ).fetchone()[0], "Individual note 10000")
+        token = owner._sqlite_undo_history[-1][2]["token"]
+        self.catalog.apply_catalog_undo_capture(token, undo=True)
+        self.assertEqual(self.catalog.connection.execute(
+        "SELECT COUNT(*) FROM local_version_rejections"
+        ).fetchone()[0], 0)
+        self.catalog.apply_catalog_undo_capture(token, undo=False)
+        self.assertGreater(self.catalog.connection.execute(
+        "SELECT COUNT(*) FROM local_version_rejections"
+        ).fetchone()[0], 10000)
+
+    def test_large_frozen_selection_rejects_stale_metadata_atomically(self):
+        owner = self._large_filtered_selection()
+        snapshot = self.review._all_selection
+        with self.catalog.transaction() as connection:
+            connection.execute(
+                "UPDATE texture_file_versions SET notes='Changed after selection' "
+                "WHERE id='large-10000'"
+            )
+        self.review.decide_suggestions("reject")
+        self.wait_for(lambda: not self.review._classification_pending)
+        self.assertIn("changed", self.review.status.get())
+        self.assertEqual(owner._sqlite_undo_history, [])
+        self.assertEqual(self.catalog.connection.execute(
+        "SELECT COUNT(*) FROM local_version_rejections"
+        ).fetchone()[0], 0)
+        self.assertFalse(snapshot.filename.exists())
+
+    def test_large_confirmation_cancellation_rolls_back_and_cleans_spools(self):
+        owner = self._large_filtered_selection()
+        snapshot = self.review._all_selection
+        validate = SQLiteCatalog._validate_file_version_snapshot
+        calls = []
+
+        def cancel_during_write(catalog, *args):
+            validate(catalog, *args)
+            calls.append(1)
+            if len(calls) == 20:
+                self.review._classification_cancel_event.set()
+
+        self.review.review_role.set("replacement")
+        with patch.object(SQLiteCatalog, "_validate_file_version_snapshot", cancel_during_write):
+            self.review.confirm_classification()
+            self.wait_for(lambda: not self.review._classification_pending)
+        self.assertIn("cancelled", self.review.status.get())
+        self.assertEqual(owner._sqlite_undo_history, [])
+        self.assertEqual(self.catalog.connection.execute(
+        "SELECT COUNT(*) FROM texture_file_versions "
+        "WHERE id LIKE 'large-%' AND classification_status='confirmed'"
+        ).fetchone()[0], 0)
+        self.assertFalse(snapshot.filename.exists())
+        self.assertEqual(list(Path(self.directory.name).glob(".local-version-review-*")), [])
+
+    def test_large_confirmation_freezes_membership_and_preserves_documentation(self):
+        owner = self._large_filtered_selection()
+        with self.catalog.transaction() as connection:
+            connection.execute(
+                """INSERT INTO texture_file_versions(
+                       id,texture_id,local_path,local_path_key,source_kind,file_sha256,
+                       available,classification,classification_status,workflow_status,notes)
+                   VALUES('late','target','missing/late','missing/late','dump',?,
+                          0,'original','suggested','suggested','Late note')""", ("d" * 64,),
+            )
+        self.review.review_role.set("replacement")
+        self.review.confirm_classification()
+        self.wait_for(lambda: not self.review._classification_pending)
+        self.assertIn("Completed confirm", self.review.status.get())
+        self.assertEqual(self.catalog.connection.execute(
+            "SELECT COUNT(*) FROM texture_file_versions WHERE id LIKE 'large-%' "
+            "AND classification='replacement' AND classification_status='confirmed'"
+        ).fetchone()[0], 10001)
+        self.assertEqual(self.catalog.connection.execute(
+            "SELECT classification FROM texture_file_versions WHERE id='late'"
+        ).fetchone()[0], "original")
+        self.assertEqual(self.catalog.connection.execute(
+            "SELECT COUNT(*) FROM texture_file_versions WHERE notes='Confirmed original' "
+            "AND classification='original' AND classification_status='confirmed'"
+        ).fetchone()[0], 1)
+        self.assertEqual(self.catalog.connection.execute(
+            "SELECT notes FROM texture_file_versions WHERE id='large-10000'"
+        ).fetchone()[0], "Individual note 10000")
+        token = owner._sqlite_undo_history[-1][2]["token"]
+        self.catalog.apply_catalog_undo_capture(token, undo=True)
+        self.assertEqual(self.catalog.connection.execute(
+            "SELECT classification FROM texture_file_versions WHERE id='large-10000'"
+        ).fetchone()[0], "original")
+        self.catalog.apply_catalog_undo_capture(token, undo=False)
+        self.assertEqual(self.catalog.connection.execute(
+            "SELECT classification FROM texture_file_versions WHERE id='large-10000'"
+        ).fetchone()[0], "replacement")
+
+    def test_selection_spool_creation_failure_and_dialog_close_are_clean(self):
+        with patch("database.os.open", side_effect=PermissionError("Read-only directory")):
+            self.review.role_filter.set("original")
+            self.review._filter_changed()
+            self.review.select_all_versions()
+            self.wait_for(lambda: not self.review._classification_pending)
+        self.assertIn("Read-only directory", self.review.status.get())
+        self.assertEqual(list(Path(self.directory.name).glob(".local-version-review-*")), [])
+        self.review.select_all_versions()
+        self.wait_for(lambda: not self.review._classification_pending)
+        selection = self.review._all_selection
+        self.assertIsNotNone(selection)
+        self.review.close()
+        self.assertFalse(selection.filename.exists())
+
+    def test_closing_during_filtered_capture_removes_private_spool(self):
+        capture = SQLiteCatalog.capture_file_version_selection
+        started = threading.Event()
+        release = threading.Event()
+        selections = []
+
+        def delayed(catalog, *args, **options):
+            selection = capture(catalog, *args, **options)
+            selections.append(selection)
+            started.set()
+            release.wait(5)
+            return selection
+
+        self.review.role_filter.set("original")
+        self.review._filter_changed()
+        with patch.object(SQLiteCatalog, "capture_file_version_selection", delayed):
+            self.review.select_all_versions()
+            self.wait_for(started.is_set)
+            self.review.close()
+            release.set()
+            self.review._selection_capture_thread.join(5)
+            self.wait_for(lambda: not selections[0].filename.exists())
+        self.assertEqual(list(Path(self.directory.name).glob(".local-version-review-*")), [])
+
+    def _check_large_suggestion_decisions(self):
         owner = object.__new__(TextureDatabaseApp)
         owner.root = self.root
         owner._active_sqlite_catalog = lambda: self.catalog

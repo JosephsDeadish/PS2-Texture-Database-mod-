@@ -7,6 +7,36 @@ scope, not release readiness.
 
 ## Current checkpoint follow-up
 
+Filtered local-version Select All now exceeds 10,000 using disk-backed frozen
+evidence and asynchronous transactional decisions with cancellation and
+undo/redo. Eighty-seven version-review, classification and inspector tests
+passed, including stale evidence and rollback. Large filtered selection requires
+a file-backed catalog and writable catalog directory. A crash can leave
+`.local-version-review-*.sqlite` files containing private paths; cancellation
+waits for the current hash and undo replay remains synchronous.
+
+Review Center missing-image and alternate-version details now count local
+availability in bounded SQLite batches on a cancellable background reader.
+Seventy-two focused GUI regressions passed. Exact counts still check every
+stored-available path; a stalled filesystem can delay cancellation. Coverage,
+LOD and reverse-image views still have unbounded version reads.
+
+Game encyclopedia headers wrap release details and reflow their actions;
+entity paging handles result boundaries and shrinking result sets. Overview
+shortcuts preserve navigation and canceled drafts. Ten focused rendered checks
+passed at two sizes in both themes; native Windows/DPI and populated real
+catalogs still need acceptance testing. A broader library run had 15 failing
+subtests in one overview-queue test after the first action collapsed the
+overview; the baseline was not independently rerun.
+
+Automatic and pre-merge backup failures retain the latest bounded chained
+traceback locally in `backup-failure.log` beside backup settings. This file may
+contain private paths; review it before sharing. Logging failure does not mask
+the original exception, and strict validation remains unchanged. Schema-version
+errors now report actual and expected versions. Twenty backup/integrity tests
+and three focused rendered Linux/Xvfb failure tests passed. The previous
+intermittent schema-validation error was not reproduced or explained.
+
 Automatic backup settings now wrap long history/status text in a resizable,
 scrollable area while keeping actions accessible. Seven focused backup and
 settings tests passed, including rendered light/dark checks at 520×320, 900×600,
@@ -41,13 +71,13 @@ Review Center cards now distinguish documentation/classification from
 evidence/file health, and counts, search controls, and details reflow. The
 overview collapses and evidence moves beside the queue at 860×700; three
 populated test rows remain visible. Thirty-eight focused tests passed, including
-light/dark rendering at widths 520, 860, 1120, and 1600 px. Selection details for missing-image queues still
-materialize local versions and need bounded queries; Windows and real catalogs
+light/dark rendering at widths 520, 860, 1120, and 1600 px. Missing-image
+details were subsequently bounded as described above; Windows and real catalogs
 remain unverified.
 
 Local-version review, inspector, and preview selection now use bounded SQLite
-pages. Review selections persist across pages; Select all is capped at 10,000,
-with larger selections requiring manual page selection. The inspector retains
+pages. Review selections persist across pages; the former 10,000 Select All
+limit was subsequently removed as described above. The inspector retains
 preferred selection, shows missing files and permits one pinned cross-page
 comparison. A final 269-test focused GUI/backend regression passed, including
 stale pages and 1,005 selected versions. An earlier broader run had two

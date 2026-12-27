@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -182,6 +183,77 @@ class BackgroundShutdownTests(unittest.TestCase):
             self.assertTrue(persisted.last_success_at)
             self.assertTrue(Path(persisted.last_backup_path).is_file())
             self.assertIn("Backup verified", self.window._backup_status)
+
+    def test_backup_failure_saves_chained_traceback_and_reports_private_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.window._backup_settings_path = root / "automatic-backups.json"
+            self.window._backup_settings = BackupSettings(
+                enabled=False, directory=str(root / "backups"),
+            )
+
+            def failing_backup(*_args, **_kwargs):
+                try:
+                    raise ValueError("missing required index")
+                except ValueError as error:
+                    raise RuntimeError("Backup failed schema validation") from error
+
+            with (
+                patch.object(app, "create_automatic_backup", side_effect=failing_backup),
+                patch.object(app.messagebox, "showerror") as dialog,
+            ):
+                self.assertTrue(self.window._start_automatic_backup(manual=True))
+                deadline = time.monotonic() + 10
+                while self.window._backup_task is not None and time.monotonic() < deadline:
+                    self.root.update()
+                    time.sleep(0.01)
+                self.assertIsNone(self.window._backup_task)
+            diagnostic = root / "backup-failure.log"
+            contents = diagnostic.read_text(encoding="utf-8")
+            self.assertIn("Traceback", contents)
+            self.assertIn("missing required index", contents)
+            self.assertIn("Backup failed schema validation", contents)
+            self.assertIn(str(diagnostic), self.window._backup_status)
+            self.assertIn("private local paths", dialog.call_args.args[1])
+            self.assertEqual(
+                load_backup_settings(self.window._backup_settings_path).last_error,
+                "Backup failed schema validation",
+            )
+
+    def test_pre_merge_backup_failure_records_traceback_without_merging(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.window._backup_settings_path = root / "automatic-backups.json"
+            self.window._backup_settings = BackupSettings()
+            current = self.window.sqlite_catalog
+            with app.SQLiteCatalog(root / "incoming.sqlite") as incoming:
+                with patch.object(
+                    current, "backup_to",
+                    side_effect=sqlite3.DatabaseError("schema validation failed"),
+                ), patch.object(current, "merge_from") as merge:
+                    with self.assertRaisesRegex(sqlite3.DatabaseError, "schema validation"):
+                        self.window._merge_sqlite_import(incoming)
+                    merge.assert_not_called()
+            contents = (root / "backup-failure.log").read_text(encoding="utf-8")
+            self.assertIn("Traceback", contents)
+            self.assertIn("schema validation failed", contents)
+
+    def test_pre_merge_diagnostic_failure_preserves_backup_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.window._backup_settings_path = root / "automatic-backups.json"
+            self.window._backup_settings = BackupSettings()
+            current = self.window.sqlite_catalog
+            with app.SQLiteCatalog(root / "incoming.sqlite") as incoming:
+                with patch.object(
+                    current, "backup_to",
+                    side_effect=sqlite3.DatabaseError("original backup failure"),
+                ), patch.object(
+                    app, "save_backup_failure_diagnostics",
+                    side_effect=OSError("cannot write log"),
+                ):
+                    with self.assertRaisesRegex(sqlite3.DatabaseError, "original backup failure"):
+                        self.window._merge_sqlite_import(incoming)
 
     def test_automatic_backup_appears_in_shared_activity_until_worker_finishes(self):
         with tempfile.TemporaryDirectory() as directory:

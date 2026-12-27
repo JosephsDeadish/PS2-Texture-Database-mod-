@@ -67,6 +67,18 @@ class SQLiteCatalogIntegrityTests(unittest.TestCase):
         self.assertEqual(destination.read_bytes(), b"keep this destination")
         self.assertEqual(list(self.root.glob(".*.backup")), [])
 
+    def test_backup_validation_reports_actual_and_expected_schema_versions(self):
+        destination = self.root / "backup.sqlite"
+        with SQLiteCatalog(self.database_path) as catalog:
+            catalog.backup_to(destination)
+        with sqlite3.connect(destination) as connection:
+            connection.execute(f"PRAGMA user_version={SCHEMA_VERSION - 1}")
+        with self.assertRaisesRegex(
+            sqlite3.DatabaseError,
+            rf"schema version {SCHEMA_VERSION - 1}, expected {SCHEMA_VERSION}",
+        ):
+            SQLiteCatalog._validate_backup_file(destination)
+
     def test_backup_publication_failure_preserves_existing_destination(self):
         destination = self.root / "backup.sqlite"
         destination.write_bytes(b"keep this destination")

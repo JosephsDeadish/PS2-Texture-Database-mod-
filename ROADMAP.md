@@ -23,6 +23,32 @@ separately.
 
 ## Current checkpoint follow-up
 
+- Local-version review supports filtered Select All beyond 10,000 using
+  disk-backed frozen evidence and asynchronous transactional decisions with
+  cancellation and undo/redo. Eighty-seven version-review, classification and
+  inspector tests passed, including stale evidence and rollback. Large filtered
+  selections require a file-backed catalog and writable catalog directory;
+  crashes can leave private-path `.local-version-review-*.sqlite` files.
+  Cancellation waits for current file hashing, and undo remains synchronous.
+- Review Center missing-image and alternate-version details now count local
+  availability in bounded SQLite batches on a cancellable background reader.
+  Seventy-two focused GUI regressions passed. Exact counts still check each
+  stored-available path, and a stalled filesystem can delay cancellation;
+  coverage, LOD and reverse-image views still have unbounded version reads.
+- Game encyclopedia headers wrap long release details and reflow actions.
+  Entity page controls disable at the ends and recover after results shrink;
+  overview shortcuts preserve navigation and canceled drafts. Ten focused
+  rendered checks passed at two sizes in both themes. Wider workspace, native
+  Windows/DPI and real-catalog acceptance remain open. A broader library run
+  had 15 failing subtests in one overview-queue test after its first action
+  collapsed the overview; the baseline was not independently rerun.
+- Automatic and pre-merge backup failures now retain the latest bounded chained
+  traceback in a local `backup-failure.log` beside backup settings. It may
+  contain private paths and should be reviewed before sharing. The original
+  error and strict backup validation remain intact even if logging fails;
+  schema-version errors now include actual and expected versions. Twenty
+  backup/integrity tests and three focused rendered failure tests passed.
+  The earlier intermittent schema-validation failure remains unexplained.
 - Automatic backup settings now use a resizable, vertically scrollable layout
   with wrapping history/status text and a responsive, always-accessible action
   row. Rendered Linux/Xvfb checks cover both themes, long paths, scrolling,
@@ -48,11 +74,11 @@ separately.
   broader native Windows and real-catalog acceptance remain open.
 - The inspector, local-version review and preview picker now browse bounded
   SQLite pages. Cross-page review selections are retained, and the inspector
-  can pin a version for comparison across pages. Select all is limited to 10,000
-  versions; larger selections require choosing pages manually. A final
+  can pin a version for comparison across pages. At that checkpoint Select all
+  was limited to 10,000 versions; the follow-up above removes that limit. A final
   269-test focused GUI/backend regression passed. Some specialized
-  paths, including missing-image Review Center details, still materialize
-  versions and require separate scalability work.
+  paths still materialized versions at that checkpoint; the Review Center
+  follow-up above addresses its missing-image details.
 - The reported concurrent backup/schema-validation error has no preserved
   traceback, so its original cause remains unknown. Two backups racing to
   upgrade a v24 catalog now have a deterministic regression: both complete,

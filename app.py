@@ -44,6 +44,7 @@ from automatic_backups import (
     BackupSettings,
     create_automatic_backup,
     load_backup_settings,
+    save_backup_failure_diagnostics,
     save_backup_settings,
 )
 from image_fingerprints import fingerprint_file
@@ -4243,6 +4244,10 @@ class TextureDatabaseApp:
                 self._start_local_version_suggestion_decision(
                     database, target_id, items, decision, **options,
                 ),
+            bulk_review_async_callback=lambda target_id, items, decision, **options:
+                self._start_local_version_suggestion_decision(
+                    database, target_id, items, decision, **options,
+                ),
         )
 
     @staticmethod
@@ -4255,13 +4260,20 @@ class TextureDatabaseApp:
         error = None
         writer = None
         committed = False
+        prepared = None
         try:
             writer = SQLiteCatalog(filename)
+            prepared = writer.prepare_file_version_reviews(items, cancel_event=cancel_event)
             token = writer.create_catalog_undo_capture()
             with writer.transaction() as connection:
-                writer.decide_file_version_suggestions(
-                    texture_id, items, decision, cancel_event=cancel_event,
-                )
+                if decision == "confirm":
+                    writer.set_file_version_classifications(
+                        texture_id, prepared, cancel_event=cancel_event,
+                    )
+                else:
+                    writer.decide_file_version_suggestions(
+                        texture_id, prepared, decision, cancel_event=cancel_event,
+                    )
                 cursor = connection.execute(
                     """SELECT table_name,key_json,before_json,after_json
                        FROM temp.gui_catalog_undo_rows
@@ -4295,6 +4307,8 @@ class TextureDatabaseApp:
         except Exception as caught:
             error = caught
         finally:
+            if prepared is not None:
+                prepared.close()
             if writer is not None:
                 try:
                     writer.close()
@@ -4361,6 +4375,9 @@ class TextureDatabaseApp:
 
             def forget_after_exit() -> None:
                 worker.join()
+                from database import FileVersionSelection
+                if isinstance(items, FileVersionSelection):
+                    items.close()
                 try:
                     background_tasks.remove(task)
                 except ValueError:
@@ -4434,7 +4451,8 @@ class TextureDatabaseApp:
                     self._register_sqlite_catalog_capture(
                         database,
                         "Reject local version suggestions" if decision == "reject"
-                        else "Reconsider local version suggestions",
+                        else "Reconsider local version suggestions" if decision == "reconsider"
+                        else "Confirm local versions",
                         token,
                     )
                     self._review_center_refresh_history_buttons()
@@ -7274,6 +7292,7 @@ class TextureDatabaseApp:
             return False
         self._review_center_cancel_task("_review_center_query_task")
         self._review_center_cancel_task("_review_center_count_task")
+        self._review_center_cancel_task("_review_center_detail_task")
         self._review_center_cancel_task("_workspace_overview_count_task")
         current = getattr(self, "_workspace_current", None)
         if record and current is not None and current[1] is not action:
@@ -10500,6 +10519,7 @@ class TextureDatabaseApp:
         ]
 
     def _review_center_selection_changed(self, _event: Any = None) -> None:
+        self._review_center_cancel_task("_review_center_detail_task")
         selected_rows = self._review_center_selected_rows()
         row = self._review_center_selected_row()
         example_button = getattr(self, "_review_center_example_button", None)
@@ -10649,34 +10669,12 @@ class TextureDatabaseApp:
                 "assignment workflow after checking the exact release."
             )
         elif row["review_source"] == "missing_image":
-            try:
-                versions = database.file_versions(row["id"])
-                available_versions = [item for item in versions if item["available"]]
-            except (sqlite3.DatabaseError, ValueError):
-                versions, available_versions = [], []
-            version_note = (
-                f"\nNo available local versions are linked ({len(versions)} saved)."
-                if not available_versions else
-                f"\n{len(available_versions)} alternate local version(s) are available."
-            )
             detail += (
                 "\nThe preferred local image is unavailable. Review local versions "
                 "or locate a file; documentation is retained."
-                + version_note
             )
         elif row["review_source"] in ("no_local_versions", "alternate_versions"):
-            versions = database.file_versions(row["id"])
-            available_versions = [item for item in versions if item["available"]]
-            detail += (
-                "\nPreferred local image is unavailable. "
-                + (
-                    f"No available local versions ({len(versions)} saved). Locate a file "
-                    "or review missing-file evidence."
-                    if not available_versions else
-                    f"{len(available_versions)} alternative version(s) are available. "
-                    "Review versions and choose a preferred copy."
-                )
-            )
+            detail += "\nPreferred local image is unavailable."
         elif row["review_source"] == "lod_review":
             detail += (
                 "\nThis release-scoped texture has an indexed perceptual fingerprint "
@@ -10733,7 +10731,50 @@ class TextureDatabaseApp:
                     ) else "disabled"
                 ),
             )
-        self._review_center_detail.set(detail)
+        if row["review_source"] in (
+            "missing_image", "no_local_versions", "alternate_versions",
+        ):
+            self._review_center_detail.set(detail + "\nChecking local versions…")
+            cancellation = threading.Event()
+            texture_id = row["id"]
+            source = row["review_source"]
+
+            def finish_availability(result: Any, error: Exception | None) -> None:
+                current = self._review_center_selected_row()
+                if current is not row:
+                    return
+                if error is not None:
+                    self._review_center_detail.set(
+                        detail + "\nLocal-version availability could not be checked."
+                    )
+                    return
+                total, available = result
+                if source == "missing_image":
+                    note = (
+                        f"\n{available} alternate local version(s) are available."
+                        if available else
+                        f"\nNo available local versions are linked ({total} saved)."
+                    )
+                else:
+                    note = (
+                        f"\n{available} alternative version(s) are available. "
+                        "Review versions and choose a preferred copy."
+                        if available else
+                        f"\nNo available local versions ({total} saved). Locate a file "
+                        "or review missing-file evidence."
+                    )
+                self._review_center_detail.set(detail + note)
+
+            self._review_center_run_reader(
+                "review_center_detail", database,
+                lambda reader: reader.file_version_availability_counts(
+                    texture_id, cancel_event=cancellation,
+                ),
+                finish_availability, cancel_event=cancellation,
+                task_attribute="_review_center_detail_task",
+            )
+        else:
+            self._review_center_detail.set(detail)
         record = row
         if row["review_source"] in ("corrections", "duplicate_targets"):
             try:
@@ -11972,6 +12013,7 @@ class TextureDatabaseApp:
     def _review_center_set_scope(self, release_id: str | None) -> None:
         self._review_center_cancel_task("_review_center_query_task")
         self._review_center_cancel_task("_review_center_count_task")
+        self._review_center_cancel_task("_review_center_detail_task")
         self._review_center_release_id = release_id
         self._review_center_aux_counts.set("")
         self._review_center_aux_counts_label.pack_forget()
@@ -14436,37 +14478,27 @@ class TextureDatabaseApp:
             self.open_game_encyclopedia(self._game_overview_release_id)
 
     def _overview_open_lod_families(self) -> None:
-        if not self._game_overview_release_id:
-            return
-        self.open_game_encyclopedia(self._game_overview_release_id)
-        type_filter = getattr(self, "_encyclopedia_type_filter", None)
-        if type_filter is None:
-            return
-        family_type = next(
-            (value for value in type_filter["values"]
-             if str(value).casefold() == "lod family"),
-            None,
-        )
-        if family_type is not None:
-            self._encyclopedia_type_var.set(family_type)
-            self._encyclopedia_search(reset=True)
+        self._overview_open_entity_type("LOD family")
 
     def _overview_open_entity_type(self, entity_type: str) -> None:
         release_id = self._game_overview_release_id
         if not release_id:
             return
-        self.open_game_encyclopedia(release_id)
-        type_filter = getattr(self, "_encyclopedia_type_filter", None)
-        if type_filter is None:
-            return
-        matching_type = next(
-            (value for value in type_filter["values"]
-             if str(value).casefold() == entity_type.casefold()),
-            None,
-        )
-        if matching_type is not None:
-            self._encyclopedia_type_var.set(matching_type)
-            self._encyclopedia_search(reset=True)
+        def open_filtered_encyclopedia() -> None:
+            self.open_game_encyclopedia(release_id, _record_navigation=False)
+            type_filter = getattr(self, "_encyclopedia_type_filter", None)
+            if type_filter is None:
+                return
+            matching_type = next(
+                (value for value in type_filter["values"]
+                 if str(value).casefold() == entity_type.casefold()),
+                None,
+            )
+            if matching_type is not None:
+                self._encyclopedia_type_var.set(matching_type)
+                self._encyclopedia_search(reset=True)
+
+        self._workspace_navigate(open_filtered_encyclopedia, "Games")
 
     def _overview_review_missing_descriptions(self) -> None:
         release_id = self._game_overview_release_id
@@ -15363,24 +15395,37 @@ class TextureDatabaseApp:
         ]
 
         self._game_browse_header = ttk.Frame(window, padding=(8, 8, 8, 0))
+        game_heading = ttk.Frame(self._game_browse_header)
+        game_heading.pack(fill="x")
         self._game_browse_cover = ttk.Label(
-            self._game_browse_header, text=COVER_PLACEHOLDER_TEXT,
+            game_heading, text=COVER_PLACEHOLDER_TEXT,
             style="Hint.TLabel", anchor="center",
         )
         self._game_browse_cover.pack(side="left", padx=(0, 10))
-        game_details = ttk.Frame(self._game_browse_header)
+        game_details = ttk.Frame(game_heading)
         game_details.pack(side="left", fill="x", expand=True)
         self._game_browse_title = tk.StringVar()
         self._game_browse_release = tk.StringVar()
-        ttk.Label(
+        game_title_label = ttk.Label(
             game_details, textvariable=self._game_browse_title,
             font=("TkDefaultFont", 15, "bold"),
-        ).pack(anchor="w")
-        ttk.Label(
+        )
+        game_title_label.pack(anchor="w", fill="x")
+        game_release_label = ttk.Label(
             game_details, textvariable=self._game_browse_release,
             style="Hint.TLabel",
-        ).pack(anchor="w")
-        game_actions = ttk.Frame(game_details)
+        )
+        game_release_label.pack(anchor="w", fill="x")
+        game_details.bind(
+            "<Configure>",
+            lambda event: (
+                game_title_label.configure(wraplength=max(1, event.width)),
+                game_release_label.configure(wraplength=max(1, event.width)),
+            ),
+            add="+",
+        )
+        game_actions = ttk.Frame(self._game_browse_header)
+        self._game_browse_actions = game_actions
         game_actions.pack(fill="x", pady=(4, 0))
         ttk.Button(
             game_actions, text="All textures",
@@ -15397,6 +15442,7 @@ class TextureDatabaseApp:
         ttk.Button(
             game_actions, text="Import & share…", command=self.open_community_databases,
         ).pack(side="left", padx=(4, 0))
+        self._bind_responsive_toolbar(game_actions, minimum_cell_width=140)
 
         searchbar = ttk.Frame(window, padding=8)
         self._encyclopedia_searchbar = searchbar
@@ -15575,16 +15621,22 @@ class TextureDatabaseApp:
         entity_paging = ttk.Frame(listing)
         self._encyclopedia_entity_paging = entity_paging
         entity_paging.pack(fill="x", before=self._encyclopedia_list, pady=(4, 0))
-        ttk.Button(
-            entity_paging, text="←", command=lambda: self._encyclopedia_search(page_delta=-1)
-        ).pack(side="left")
+        self._encyclopedia_entity_previous = ttk.Button(
+            entity_paging, text="←", width=3,
+            command=lambda: self._encyclopedia_search(page_delta=-1),
+        )
+        self._encyclopedia_entity_previous.pack(side="left")
+        self._encyclopedia_entity_next = ttk.Button(
+            entity_paging, text="→", width=3,
+            command=lambda: self._encyclopedia_search(page_delta=1),
+        )
+        self._encyclopedia_entity_next.pack(side="right")
+        self._attach_tooltip(self._encyclopedia_entity_previous, "Previous entity results page.")
+        self._attach_tooltip(self._encyclopedia_entity_next, "Next entity results page.")
         self._encyclopedia_entity_status = tk.StringVar(value="0 entities")
         ttk.Label(entity_paging, textvariable=self._encyclopedia_entity_status).pack(
             side="left", fill="x", expand=True
         )
-        ttk.Button(
-            entity_paging, text="→", command=lambda: self._encyclopedia_search(page_delta=1)
-        ).pack(side="right")
         self._encyclopedia_category_cards_paging = ttk.Frame(listing)
         self._encyclopedia_category_cards_previous = ttk.Button(
             self._encyclopedia_category_cards_paging, text="← Previous",
@@ -16902,21 +16954,27 @@ class TextureDatabaseApp:
                 0, self._encyclopedia_entity_offset + page_delta * 100
             )
         selected_type = self._encyclopedia_type_var.get()
-        rows, total = database.search_entities(
-            self._encyclopedia_search_var.get(),
-            game_identity=self._encyclopedia_game_filter_ids.get(
-                self._encyclopedia_game_filter.get()
-            ),
-            release_id=self._encyclopedia_release_filter_ids.get(
-                self._encyclopedia_release_filter.get()
-            ),
-            entity_type=None if selected_type == "All types" else selected_type,
-            category_id=self._encyclopedia_category_filter_ids.get(
-                self._encyclopedia_category_filter.get()
-            ),
-            limit=100,
-            offset=self._encyclopedia_entity_offset,
-        )
+        def search_page() -> tuple[list[dict[str, Any]], int]:
+            return database.search_entities(
+                self._encyclopedia_search_var.get(),
+                game_identity=self._encyclopedia_game_filter_ids.get(
+                    self._encyclopedia_game_filter.get()
+                ),
+                release_id=self._encyclopedia_release_filter_ids.get(
+                    self._encyclopedia_release_filter.get()
+                ),
+                entity_type=None if selected_type == "All types" else selected_type,
+                category_id=self._encyclopedia_category_filter_ids.get(
+                    self._encyclopedia_category_filter.get()
+                ),
+                limit=100,
+                offset=self._encyclopedia_entity_offset,
+            )
+
+        rows, total = search_page()
+        if self._encyclopedia_entity_offset and self._encyclopedia_entity_offset >= total:
+            self._encyclopedia_entity_offset = (max(0, total - 1) // 100) * 100
+            rows, total = search_page()
         self._encyclopedia_entities = rows
         self._encyclopedia_results_count.set(
             f"{total:,} match{'es' if total != 1 else ''}"
@@ -16931,6 +16989,13 @@ class TextureDatabaseApp:
         self._encyclopedia_entity_status.set(
             f"{self._encyclopedia_entity_offset + 1 if total else 0}–"
             f"{min(self._encyclopedia_entity_offset + len(rows), total)} of {total:,}"
+        )
+        self._encyclopedia_entity_previous.configure(
+            state="normal" if self._encyclopedia_entity_offset else "disabled",
+        )
+        self._encyclopedia_entity_next.configure(
+            state="normal"
+            if self._encyclopedia_entity_offset + len(rows) < total else "disabled",
         )
         if self._encyclopedia_entity_cards_visible:
             self._encyclopedia_render_entity_cards(rows)
@@ -27576,7 +27641,7 @@ class TextureDatabaseApp:
                 messagebox.showerror("SQLite catalog required", self._backup_status,
                                      parent=self.root)
             return False
-        result_queue: queue.Queue[tuple[Any, Exception | None]] = queue.Queue(maxsize=1)
+        result_queue: queue.Queue[tuple[Any, Exception | None, str]] = queue.Queue(maxsize=1)
         task: dict[str, Any] = {
             "results": result_queue, "manual": manual, "poll_after": None,
         }
@@ -27590,19 +27655,25 @@ class TextureDatabaseApp:
         )
         database_filename = database.filename
         settings = self._backup_settings
+        diagnostics_path = self._backup_settings_path.with_name("backup-failure.log")
 
         def worker() -> None:
             try:
-                result_queue.put((create_automatic_backup(database_filename, settings), None))
+                result_queue.put((create_automatic_backup(database_filename, settings), None, ""))
             except Exception as error:
-                result_queue.put((None, error))
+                try:
+                    save_backup_failure_diagnostics(diagnostics_path, error)
+                    diagnostic_message = f"Local diagnostic traceback: {diagnostics_path}"
+                except Exception as log_error:
+                    diagnostic_message = f"Could not save local diagnostics: {log_error}"
+                result_queue.put((None, error, diagnostic_message))
 
         def poll() -> None:
             task["poll_after"] = None
             if self._backup_task is not task:
                 return
             try:
-                result, error = result_queue.get_nowait()
+                result, error, diagnostic_message = result_queue.get_nowait()
             except queue.Empty:
                 task["poll_after"] = _schedule_owned_callback(self.root, 100, poll)
                 return
@@ -27630,10 +27701,13 @@ class TextureDatabaseApp:
                         parent=self.root,
                     )
             else:
-                self._backup_status = f"Backup failed: {error}"
+                self._backup_status = f"Backup failed: {error}. {diagnostic_message}"
                 if manual:
                     messagebox.showerror(
-                        "Automatic backup failed", str(error), parent=self.root,
+                        "Automatic backup failed",
+                        f"{error}\n\n{diagnostic_message}\n"
+                        "The diagnostic file may contain private local paths.",
+                        parent=self.root,
                     )
             try:
                 self._backup_settings = BackupSettings(**changes).validated()
@@ -28075,30 +28149,41 @@ class TextureDatabaseApp:
                 f"{self.database_path.name}.pre-merge-{uuid.uuid4().hex[:12]}.bak"
             )
         backup_settings = getattr(self, "_backup_settings", BackupSettings())
-        if (
-            backup_settings.enabled
-            and backup_settings.before_major_operations
-            and backup_settings.directory
-        ):
-            backup, _removed = create_automatic_backup(
-                current.filename, backup_settings,
-            )
-            backup_settings = BackupSettings(
-                **{
-                    **backup_settings.__dict__,
-                    "last_success_at": datetime.now().astimezone().isoformat(
-                        timespec="seconds"
-                    ),
-                    "last_backup_path": str(backup),
-                    "last_error": "",
-                }
-            ).validated()
-            self._backup_settings = backup_settings
+        try:
+            if (
+                backup_settings.enabled
+                and backup_settings.before_major_operations
+                and backup_settings.directory
+            ):
+                backup, _removed = create_automatic_backup(
+                    current.filename, backup_settings,
+                )
+                backup_settings = BackupSettings(
+                    **{
+                        **backup_settings.__dict__,
+                        "last_success_at": datetime.now().astimezone().isoformat(
+                            timespec="seconds"
+                        ),
+                        "last_backup_path": str(backup),
+                        "last_error": "",
+                    }
+                ).validated()
+                self._backup_settings = backup_settings
+                settings_path = getattr(self, "_backup_settings_path", None)
+                if settings_path is not None:
+                    save_backup_settings(settings_path, backup_settings)
+            else:
+                current.backup_to(backup)
+        except Exception as error:
             settings_path = getattr(self, "_backup_settings_path", None)
             if settings_path is not None:
-                save_backup_settings(settings_path, backup_settings)
-        else:
-            current.backup_to(backup)
+                try:
+                    save_backup_failure_diagnostics(
+                        Path(settings_path).with_name("backup-failure.log"), error,
+                    )
+                except Exception:
+                    pass
+            raise
         self._last_merge_backup = backup
         token = current.create_catalog_undo_capture()
         try:

@@ -167,6 +167,114 @@ class ReviewCenterCorrectionTests(unittest.TestCase):
         window._review_center_selection_changed()
         window._review_center_open_button.configure.assert_called_with(state="disabled")
 
+    def test_version_availability_counts_use_bounded_target_scoped_queries(self):
+        self.catalog.connection.executemany(
+            """INSERT INTO texture_file_versions(
+                   id,texture_id,local_path,local_path_key,available
+               ) VALUES(?,?,?,?,?)""",
+            [
+                (f"version-{i:04}", "alpha", f"path-{i}", f"path-{i}", i % 3 != 0)
+                for i in range(800)
+            ] + [("other", "beta", "other-path", "other-path", 1)],
+        )
+        statements = []
+        self.catalog.connection.set_trace_callback(statements.append)
+        try:
+            with patch.object(
+                self.catalog, "_file_available",
+                side_effect=lambda path: int(path.split("-")[-1]) % 5 != 0,
+            ) as check:
+                total, available = self.catalog.file_version_availability_counts("alpha")
+        finally:
+            self.catalog.connection.set_trace_callback(None)
+        self.assertEqual(total, 800)
+        self.assertEqual(available, sum(i % 3 != 0 and i % 5 != 0 for i in range(800)))
+        self.assertEqual(check.call_count, sum(i % 3 != 0 for i in range(800)))
+        self.assertEqual(self.catalog.file_version_availability_counts("unknown"), (0, 0))
+        queries = [sql for sql in statements if "SELECT id,local_path" in sql]
+        self.assertGreater(len(queries), 1)
+        for query in queries:
+            self.assertIn("LIMIT 256", query)
+            plan = self.catalog.connection.execute("EXPLAIN QUERY PLAN " + query)
+            details = [row[3] for row in plan]
+            self.assertTrue(any("texture_file_versions_texture_idx" in d for d in details))
+            self.assertFalse(any("TEMP B-TREE" in d for d in details))
+
+    def test_missing_image_detail_uses_live_counts_without_loading_versions(self):
+        window = self.window
+        window._review_center_table = Mock()
+        window._review_center_table.selection.return_value = ("selected",)
+        for name in (
+            "_review_center_confirm_button", "_review_center_reject_button",
+            "_review_center_mark_suggestion_button", "_review_center_use_folder_source_button",
+            "_review_center_reject_correction_button", "_review_center_open_button",
+            "_review_center_example_button", "_review_center_versions_button",
+            "_review_center_document_selected_button", "_review_center_item_lod_button",
+            "_review_center_assign_serial_button", "_review_center_relink_button",
+            "_review_center_duplicate_button", "_review_center_conflict_button",
+            "_review_center_reconsider_button", "_review_center_detail",
+            "_review_center_preview", "_set_preview_canvas_text",
+            "_cancel_thumbnail_requests",
+        ):
+            setattr(window, name, Mock())
+        with patch.object(self.catalog, "file_versions", side_effect=AssertionError), \
+             patch.object(self.catalog, "file_version_availability_counts") as counts, \
+             patch.object(window, "_review_center_run_reader") as run_reader:
+            for source, result, text in (
+                ("missing_image", (800, 0), "800 saved"),
+                ("missing_image", (800, 7), "7 alternate local version"),
+                ("no_local_versions", (800, 0), "800 saved"),
+                ("alternate_versions", (800, 7), "7 alternative version"),
+            ):
+                with self.subTest(source=source, result=result):
+                    window._review_center_rows = {"selected": {
+                        "id": "alpha", "review_source": source, "review_kind": source,
+                    }}
+                    counts.return_value = result
+                    window._review_center_selection_changed()
+                    self.assertIn("Checking local versions",
+                                  window._review_center_detail.set.call_args.args[0])
+                    counts.assert_not_called()
+                    operation, finished = run_reader.call_args.args[2:4]
+                    finished(operation(self.catalog), None)
+                    counts.assert_called_with(
+                        "alpha", cancel_event=run_reader.call_args.kwargs["cancel_event"],
+                    )
+                    self.assertIn(text, window._review_center_detail.set.call_args.args[0])
+                    counts.reset_mock()
+            old_finished = run_reader.call_args.args[3]
+            window._review_center_rows["selected"] = {
+                "id": "beta", "review_source": "documentation",
+            }
+            window._review_center_detail.set.reset_mock()
+            old_finished((800, 7), None)
+            window._review_center_detail.set.assert_not_called()
+
+    def test_version_availability_counts_respect_stored_and_live_file_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "available.png"
+            path.write_bytes(b"image")
+            missing = Path(directory) / "missing.png"
+            self.catalog.connection.executemany(
+                """INSERT INTO texture_file_versions(
+                       id,texture_id,local_path,local_path_key,available
+                   ) VALUES(?,?,?,?,?)""",
+                [
+                    ("live", "alpha", str(path), "live", 1),
+                    ("stale", "alpha", str(missing), "stale", 1),
+                    ("disabled", "alpha", str(path), "disabled", 0),
+                ],
+            )
+            self.assertEqual(self.catalog.file_version_availability_counts("alpha"), (3, 1))
+            path.unlink()
+            self.assertEqual(self.catalog.file_version_availability_counts("alpha"), (3, 0))
+            cancellation = threading.Event()
+            cancellation.set()
+            with self.assertRaises(InterruptedError):
+                self.catalog.file_version_availability_counts(
+                    "alpha", cancel_event=cancellation,
+                )
+
     def test_review_center_explains_visual_example_and_opens_exact_release_record(self):
         category_id = self.catalog.add_category("Characters")
         self.catalog.set_texture_category("beta", category_id)
@@ -434,6 +542,74 @@ class ReviewCenterCorrectionTests(unittest.TestCase):
 
 
 class ReviewCenterCorrectionGuiTests(unittest.TestCase):
+    def test_missing_image_count_runs_off_ui_thread_and_ignores_stale_selection(self):
+        with patch("app._read_workspace_preferences", return_value={}), \
+             patch("app._write_workspace_preferences"):
+            try:
+                root = app.tk.Tk()
+            except app.tk.TclError as error:
+                self.skipTest(f"Tk display unavailable: {error}")
+            window = None
+            release = threading.Event()
+            started = threading.Event()
+            thread_ids = []
+            try:
+                root.withdraw()
+                window = TextureDatabaseApp(root)
+                catalog = window.sqlite_catalog
+                catalog.import_records([{
+                    "id": "alpha", "game": "Example", "game_serial": "SLUS-12345",
+                    "file_name": "alpha.png",
+                }])
+                row = {"id": "alpha", "review_source": "missing_image",
+                       "review_kind": "Missing image"}
+                selected = [row]
+                window._review_center_selected_row = lambda: selected[0] if selected else None
+                window._review_center_selected_rows = lambda: list(selected)
+
+                def slow_count(_reader, _texture_id, *, cancel_event):
+                    thread_ids.append(threading.get_ident())
+                    started.set()
+                    release.wait(5)
+                    return (800, 7)
+
+                with patch.object(SQLiteCatalog, "file_version_availability_counts", slow_count):
+                    window._review_center_selection_changed()
+                    self.assertTrue(started.wait(5))
+                    self.assertNotEqual(thread_ids[0], threading.get_ident())
+                    heartbeat = []
+                    root.after(0, lambda: heartbeat.append(True))
+                    root.update()
+                    self.assertEqual(heartbeat, [True])
+                    self.assertIn("Checking local versions", window._review_center_detail.get())
+                    release.set()
+                    deadline = time.monotonic() + 5
+                    while ("7 alternate" not in window._review_center_detail.get()
+                           and time.monotonic() < deadline):
+                        root.update()
+                        time.sleep(0.01)
+                    self.assertIn("7 alternate", window._review_center_detail.get())
+                    release.clear()
+                    started.clear()
+                    window._review_center_selection_changed()
+                    self.assertTrue(started.wait(5))
+                    selected.clear()
+                    task = window._review_center_detail_task
+                    window._review_center_selection_changed()
+                    self.assertTrue(task["cancel_event"].is_set())
+                    release.set()
+                    deadline = time.monotonic() + 5
+                    while task["thread"].is_alive() and time.monotonic() < deadline:
+                        root.update()
+                        time.sleep(0.01)
+                    root.update()
+                    self.assertNotIn("7 alternate", window._review_center_detail.get())
+            finally:
+                release.set()
+                if window is not None:
+                    window._cleanup_working_database()
+                root.destroy()
+
     def test_background_rejection_is_persistent_and_undoable(self):
         with patch("app._read_workspace_preferences", return_value={}), \
              patch("app._write_workspace_preferences"):

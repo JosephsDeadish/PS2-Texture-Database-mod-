@@ -6,6 +6,7 @@ import json
 import os
 import sqlite3
 import tempfile
+import traceback
 import uuid
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
@@ -87,6 +88,28 @@ def save_backup_settings(filename: str | Path, settings: BackupSettings) -> None
                 {"version": 1, "settings": asdict(settings)},
                 stream, ensure_ascii=False, indent=2,
             )
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary_name, path)
+    finally:
+        try:
+            os.unlink(temporary_name)
+        except FileNotFoundError:
+            pass
+
+
+def save_backup_failure_diagnostics(filename: str | Path, error: BaseException) -> None:
+    """Keep the latest backup traceback locally, without serializing frame locals."""
+    path = Path(filename)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent,
+    )
+    try:
+        detail = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write(f"Backup failure: {datetime.now(timezone.utc).isoformat()}\n")
+            stream.write(detail[-131072:])
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary_name, path)

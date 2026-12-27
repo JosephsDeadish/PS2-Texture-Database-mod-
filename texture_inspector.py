@@ -1434,6 +1434,7 @@ class FileVersionReviewWindow:
         bulk_classification_callback: Callable[..., int] | None = None,
         suggestion_decision_callback: Callable[..., int] | None = None,
         suggestion_decision_async_callback: Callable[..., None] | None = None,
+        bulk_review_async_callback: Callable[..., None] | None = None,
         page_size: int = 100,
     ) -> None:
         self.database = database
@@ -1442,6 +1443,8 @@ class FileVersionReviewWindow:
         self.bulk_classification_callback = bulk_classification_callback
         self.suggestion_decision_callback = suggestion_decision_callback
         self.suggestion_decision_async_callback = suggestion_decision_async_callback
+        self.bulk_review_async_callback = bulk_review_async_callback
+        self._all_selection: Any | None = None
         self.page_size = max(1, int(page_size))
         self._page_offset = 0
         self._page_total = 0
@@ -1477,8 +1480,11 @@ class FileVersionReviewWindow:
                  "Reject clears the selected role/workflow suggestions together, not "
                  "confirmed metadata. Reconsider restores unchanged suggestions. "
                  "Selections are retained across pages; bulk decisions affect only "
-                 "explicitly selected versions. Select all is available up to 10,000 "
-                 "records.",
+                 "selected versions. Large filtered selections freeze evidence on disk; "
+                 "changing filters or explicit selection clears Select all. "
+                 "Private-path review files require a writable catalog directory and "
+                 "are removed on completion/cancel/close. After a crash, leftover "
+                 ".local-version-review-*.sqlite files may be deleted when no review is running.",
             wraplength=1050,
         ).pack(fill="x")
         self.documentation_frame.pack(fill="x")
@@ -1498,6 +1504,20 @@ class FileVersionReviewWindow:
             page_controls, text="Select all versions", command=self.select_all_versions,
         )
         self.select_all_button.pack(side="right")
+        self.role_filter = tk.StringVar()
+        self.status_filter = tk.StringVar()
+        for label, variable, choices in (
+            ("Role filter", self.role_filter, ("", "unknown", "original", "replacement")),
+            ("Review filter", self.status_filter, ("", "unverified", "suggested", "confirmed")),
+        ):
+            ttk.Label(page_controls, text=label).pack(side="left", padx=4)
+            picker = ttk.Combobox(page_controls, textvariable=variable, values=choices,
+                                  state="readonly", width=12)
+            picker.pack(side="left")
+            picker.bind("<<ComboboxSelected>>", self._filter_changed)
+        ttk.Button(page_controls, text="Clear selection", command=self.clear_selection).pack(
+            side="right", padx=4,
+        )
         table_frame = ttk.Frame(container)
         table_frame.pack(fill="both", expand=True, pady=6)
         self.table = ttk.Treeview(
@@ -1657,7 +1677,11 @@ class FileVersionReviewWindow:
                 "Preferred" if item.get("is_preferred") else "",
                 item.get("local_path") or "",
             ))
-        retained = [item_id for item_id in selected if item_id in self.versions]
+        retained = (
+            self._all_selection.visible_ids(self.versions)
+            if self._all_selection is not None else
+            [item_id for item_id in selected if item_id in self.versions]
+        )
         if retained:
             self.table.selection_set(*retained)
         self._updating_page = False
@@ -1672,7 +1696,10 @@ class FileVersionReviewWindow:
     def _page(self, offset: int, limit: int) -> tuple[list[dict[str, Any]], int]:
         page_loader = getattr(self.database, "file_versions_page", None)
         if page_loader is not None:
-            return page_loader(self.texture_id, limit=limit, offset=offset)
+            return page_loader(
+                self.texture_id, limit=limit, offset=offset,
+                classification=self.role_filter.get(), review_status=self.status_filter.get(),
+            )
         versions = self.database.file_versions(self.texture_id)
         return versions[offset:offset + limit], len(versions)
 
@@ -1690,7 +1717,7 @@ class FileVersionReviewWindow:
         )
         self.select_all_button.configure(
             text=f"Select all {self._page_total:,} versions",
-            state="normal" if self._page_total <= 10_000 else "disabled",
+            state="disabled" if self._classification_pending else "normal",
         )
 
     def _navigate_page(self, direction: int) -> None:
@@ -1703,10 +1730,11 @@ class FileVersionReviewWindow:
         self.refresh()
 
     def select_all_versions(self) -> None:
-        if self._page_total > 10_000:
-            self.status.set(
-                "Select all is limited to 10,000 records; select explicit page subsets instead."
-            )
+        if self._classification_pending:
+            self.status.set("Wait for the current local-version review.")
+            return
+        if self._page_total > 10_000 or self.role_filter.get() or self.status_filter.get():
+            self._capture_all_selection()
             return
         try:
             for offset in range(0, self._page_total, self.page_size):
@@ -1731,7 +1759,97 @@ class FileVersionReviewWindow:
             f"All {len(self._selected_version_ids):,} local version(s) selected explicitly."
         )
 
+    def _filter_changed(self, _event: Any = None) -> None:
+        if self._classification_pending:
+            self.cancel_classification()
+            return
+        self.clear_selection()
+        self._page_offset = 0
+        self.refresh()
+
+    def clear_selection(self) -> None:
+        if self._classification_pending:
+            self.status.set("Cancel the current review before clearing its selection.")
+            return
+        if self._all_selection is not None:
+            self._all_selection.close()
+            self._all_selection = None
+        self._selected_version_ids.clear()
+        self._selected_versions.clear()
+        self.table.selection_remove(*self.table.selection())
+        self._selection_changed()
+
+    def _capture_all_selection(self) -> None:
+        from database import SQLiteCatalog
+        if self.database.filename == ":memory:":
+            self.status.set("Large Select all requires a file-backed catalog.")
+            return
+        self.clear_selection()
+        cancel = threading.Event()
+        results: queue.Queue = queue.Queue(maxsize=1)
+        filename, texture_id = self.database.filename, self.texture_id
+        filters = dict(classification=self.role_filter.get(), review_status=self.status_filter.get())
+        self._classification_pending = True
+        self._classification_cancel_event = cancel
+        self.cancel_classification_button.configure(state="normal")
+        self.status.set(f"Freezing evidence for {self._page_total:,} filtered versions…")
+        self._update_page_controls()
+
+        def capture() -> None:
+            selection = None
+            try:
+                with SQLiteCatalog(filename) as reader:
+                    selection = reader.capture_file_version_selection(
+                        texture_id, cancel_event=cancel, **filters,
+                    )
+                if cancel.is_set():
+                    selection.close()
+                    selection = None
+                    raise ValueError("Local-version selection was cancelled.")
+                results.put((selection, None))
+            except Exception as error:
+                if selection is not None:
+                    selection.close()
+                results.put((None, str(error)))
+
+        def finish() -> None:
+            self._classification_after_id = None
+            try:
+                selection, error = results.get_nowait()
+            except queue.Empty:
+                if not self._closed:
+                    self._classification_after_id = self.window.after(35, finish)
+                return
+            self._classification_pending = False
+            self._classification_cancel_event = None
+            if self._closed or cancel.is_set():
+                if selection is not None:
+                    selection.close()
+                if not self._closed:
+                    self.cancel_classification_button.configure(state="disabled")
+                    self._update_page_controls()
+                    self.status.set("Local-version selection was cancelled.")
+                return
+            self.cancel_classification_button.configure(state="disabled")
+            self._update_page_controls()
+            if error:
+                self.status.set(f"Could not select local versions: {error}")
+                return
+            self._all_selection = selection
+            self._updating_page = True
+            self.table.selection_set(*self.table.get_children())
+            self._updating_page = False
+            self._selection_changed()
+
+        worker = threading.Thread(target=capture, name="local-version-selection", daemon=True)
+        self._selection_capture_results = results
+        self._selection_capture_thread = worker
+        worker.start()
+        self._classification_after_id = self.window.after(35, finish)
+
     def _selected_ids(self) -> list[str]:
+        if self._all_selection is not None:
+            return []
         if not self._updating_page:
             visible = set(self.table.get_children())
             selected = set(self.table.selection())
@@ -1755,6 +1873,20 @@ class FileVersionReviewWindow:
             self.review_location.set("unknown")
 
     def _selection_changed(self, _event: Any = None) -> None:
+        if self._all_selection is not None:
+            if _event is not None and not self._updating_page and set(self.table.selection()) != set(
+                self._all_selection.visible_ids(self.table.get_children())
+            ):
+                if self._classification_pending:
+                    return
+                self._all_selection.close()
+                self._all_selection = None
+            else:
+                self.status.set(
+                    f"All {self._all_selection.count:,} filtered versions selected (frozen evidence). "
+                    "Bulk review retains individual notes; clear selection to compare."
+                )
+                return
         selected = self._selected_ids()
         preserve_status = (
             tuple(selected) == self._classification_result_selection
@@ -1845,6 +1977,13 @@ class FileVersionReviewWindow:
         if self._classification_pending:
             self.status.set("A classification review is already in progress.")
             return
+        if self._all_selection is not None:
+            self._apply_all_selection("confirm", {
+                "classification": self.review_role.get(),
+                "dump_organization": self.review_organization.get(),
+                "replacement_location": self.review_location.get(),
+            })
+            return
         selected = self._selected_ids()
         if not selected:
             self.status.set("Select one or more versions to confirm their classification.")
@@ -1893,6 +2032,9 @@ class FileVersionReviewWindow:
         if self._classification_pending:
             self.status.set("A classification review is already in progress.")
             return
+        if self._all_selection is not None:
+            self._apply_all_selection(decision, {})
+            return
         selected = self._selected_ids()
         if not selected:
             self.status.set("Select one or more local versions.")
@@ -1905,6 +2047,41 @@ class FileVersionReviewWindow:
             for version_id in selected
         ]
         self._verify_and_apply_classification(selected, items, {}, decision)
+
+    def _apply_all_selection(self, decision: str, values: dict[str, Any]) -> None:
+        if self.bulk_review_async_callback is None:
+            self.status.set("Large filtered review requires the application's transactional worker.")
+            return
+        selection = self._all_selection
+        selection.values = values
+        cancel = threading.Event()
+        self._classification_pending = True
+        self._classification_cancel_event = cancel
+        self.cancel_classification_button.configure(state="normal")
+        self.status.set(f"Verifying and applying {decision} to {selection.count:,} versions…")
+
+        def complete(error: Exception | None = None) -> None:
+            self._classification_pending = False
+            self._classification_cancel_event = None
+            selection.close()
+            self._all_selection = None
+            if self._closed:
+                return
+            self.cancel_classification_button.configure(state="disabled")
+            self.refresh()
+            self._classification_result_selection = tuple(self._selected_ids())
+            self._classification_result_message = (
+                f"Could not {decision}: {error}" if error else
+                f"Completed {decision} for {selection.count:,} local versions."
+            )
+            self._selection_changed()
+
+        try:
+            self.bulk_review_async_callback(
+                self.texture_id, selection, decision, cancel_event=cancel, on_done=complete,
+            )
+        except (sqlite3.Error, OSError, ValueError, RuntimeError) as error:
+            complete(error)
 
     def _verify_and_apply_classification(
         self, selected: list[str], items: list[dict[str, Any]],
@@ -2044,6 +2221,7 @@ class FileVersionReviewWindow:
         if event.widget is not self.window:
             return
         self._closed = True
+        self._release_all_selection()
         if self._classification_cancel_event is not None:
             self._classification_cancel_event.set()
         if self._classification_after_id is not None:
@@ -2066,6 +2244,23 @@ class FileVersionReviewWindow:
                 comparison.close()
         self.comparisons.clear()
         self.window.destroy()
+
+    def _release_all_selection(self) -> None:
+        if self._all_selection is not None and not self._classification_pending:
+            self._all_selection.close()
+            self._all_selection = None
+        worker = getattr(self, "_selection_capture_thread", None)
+        results = getattr(self, "_selection_capture_results", None)
+        if worker is not None and results is not None:
+            def cleanup() -> None:
+                worker.join()
+                try:
+                    selection, _error = results.get_nowait()
+                except queue.Empty:
+                    return
+                if selection is not None:
+                    selection.close()
+            threading.Thread(target=cleanup, name="local-version-selection-cleanup", daemon=True).start()
 
 
 class AtlasAnnotationWindow:

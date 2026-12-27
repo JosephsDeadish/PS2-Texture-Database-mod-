@@ -12,6 +12,7 @@ from automatic_backups import (
     apply_backup_retention,
     create_automatic_backup,
     load_backup_settings,
+    save_backup_failure_diagnostics,
     save_backup_settings,
 )
 from database import SQLiteCatalog
@@ -52,6 +53,16 @@ class AutomaticBackupTests(unittest.TestCase):
             BackupSettings(enabled=True).validated()
         with self.assertRaisesRegex(ValueError, "interval"):
             BackupSettings(interval_minutes=0).validated()
+
+    def test_failure_diagnostics_replace_previous_log_and_bound_detail(self):
+        filename = self.root / "backup-failure.log"
+        save_backup_failure_diagnostics(filename, ValueError("old failure"))
+        save_backup_failure_diagnostics(filename, ValueError("x" * 140000 + " new failure"))
+        contents = filename.read_text(encoding="utf-8")
+        self.assertNotIn("old failure", contents)
+        self.assertIn("new failure", contents)
+        self.assertLess(len(contents), 131200)
+        self.assertEqual(list(self.root.glob(".backup-failure.log.*.tmp")), [])
 
     def test_backup_uses_sqlite_snapshot_and_keeps_metadata_only(self):
         catalog = self.make_catalog()

@@ -30,6 +30,58 @@ from game_identity import (
 from documentation_status import DOCUMENTATION_STATUSES, documentation_status_sql
 
 
+class FileVersionSelection:
+    """Disposable disk-backed, immutable review evidence; connections are thread-local."""
+
+    def __init__(self, directory: Path) -> None:
+        self.filename = directory / f".local-version-review-{uuid.uuid4().hex}.sqlite"
+        self.count = 0
+        self.verified = False
+        self.values: dict[str, Any] = {}
+        descriptor = os.open(self.filename, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.close(descriptor)
+        try:
+            with self.connect() as connection:
+                connection.execute("CREATE TABLE entries(id TEXT PRIMARY KEY, item TEXT NOT NULL)")
+        except BaseException:
+            self.close()
+            raise
+
+    @contextmanager
+    def connect(self) -> Iterator[sqlite3.Connection]:
+        connection = sqlite3.connect(str(self.filename))
+        try:
+            with connection:
+                yield connection
+        finally:
+            connection.close()
+
+    def __iter__(self) -> Iterator[dict[str, Any]]:
+        with self.connect() as connection:
+            for row in connection.execute("SELECT item FROM entries ORDER BY id"):
+                item = json.loads(row[0])
+                if item.get("verified_signature") is not None:
+                    item["verified_signature"] = tuple(item["verified_signature"])
+                yield {**item, **self.values}
+
+    def close(self) -> None:
+        self.filename.unlink(missing_ok=True)
+
+    def visible_ids(self, identifiers: Iterable[str]) -> list[str]:
+        identifiers = list(identifiers)
+        if not identifiers:
+            return []
+        with self.connect() as connection:
+            selected = []
+            for start in range(0, len(identifiers), 400):
+                batch = identifiers[start:start + 400]
+                selected.extend(row[0] for row in connection.execute(
+                    "SELECT id FROM entries WHERE id IN (" + ",".join("?" for _ in batch) + ")",
+                    batch,
+                ))
+            return selected
+
+
 def _cancellable_fingerprint_search(function: Any) -> Any:
     @wraps(function)
     def search(self: Any, *args: Any, **kwargs: Any) -> Any:
@@ -1010,7 +1062,8 @@ class SQLiteCatalog:
                 )
             if version != SCHEMA_VERSION:
                 raise sqlite3.DatabaseError(
-                    "Backup failed catalog schema validation."
+                    "Backup failed catalog schema validation "
+                    f"(schema version {version}, expected {SCHEMA_VERSION})."
                 )
             validator = object.__new__(SQLiteCatalog)
             validator.connection = connection
@@ -5237,6 +5290,47 @@ class SQLiteCatalog:
             versions.append(version)
         return versions
 
+    def file_version_availability_counts(
+        self, texture_id: str, *, cancel_event: Any = None,
+    ) -> tuple[int, int]:
+        """Return saved and currently available version counts for one target.
+
+        Filesystem state can change independently of the stored availability flag,
+        so exact live counts require checking each stored-available path. Read only
+        those paths in bounded, indexed batches rather than loading version details.
+        """
+        total = self.connection.execute(
+            "SELECT COUNT(*) FROM texture_file_versions WHERE texture_id=?",
+            (texture_id,),
+        ).fetchone()[0]
+        available = 0
+        last_id = None
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Local-version availability check canceled.")
+            if last_id is None:
+                rows = self.connection.execute(
+                    """SELECT id,local_path FROM texture_file_versions
+                       WHERE texture_id=? AND available=1
+                       ORDER BY id LIMIT 256""",
+                    (texture_id,),
+                ).fetchall()
+            else:
+                rows = self.connection.execute(
+                    """SELECT id,local_path FROM texture_file_versions
+                       WHERE texture_id=? AND available=1 AND id>?
+                       ORDER BY id LIMIT 256""",
+                    (texture_id, last_id),
+                ).fetchall()
+            for row in rows:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("Local-version availability check canceled.")
+                available += bool(self._file_available(row["local_path"]))
+            if len(rows) < 256:
+                break
+            last_id = rows[-1]["id"]
+        return total, available
+
     def file_versions_page(
         self,
         texture_id: str,
@@ -5244,6 +5338,10 @@ class SQLiteCatalog:
         limit: int = 100,
         offset: int = 0,
         available_only: bool = False,
+        classification: str = "",
+        review_status: str = "",
+        after_id: str | None = None,
+        count_total: bool = True,
     ) -> tuple[list[dict[str, Any]], int]:
         """Return an ID-ordered page and total.
 
@@ -5262,22 +5360,38 @@ class SQLiteCatalog:
         ).fetchone()
         if texture is None:
             return [], 0
+        if classification not in ("", "unknown", "original", "replacement"):
+            raise ValueError("Invalid local-version role filter.")
+        if review_status not in ("", "unverified", "suggested", "confirmed"):
+            raise ValueError("Invalid local-version review filter.")
         available_clause = " AND available=1" if available_only else ""
+        parameters: list[Any] = [texture_id]
+        if classification:
+            available_clause += " AND classification=?"
+            parameters.append(classification)
+        if review_status:
+            available_clause += " AND classification_status=?"
+            parameters.append(review_status)
         count = self.connection.execute(
             f"""SELECT COUNT(*) FROM texture_file_versions
                 WHERE texture_id=?{available_clause}""",
-            (texture_id,),
-        ).fetchone()[0]
+            parameters,
+        ).fetchone()[0] if count_total else 0
+        page_clause = available_clause
+        page_parameters = list(parameters)
+        if after_id is not None:
+            page_clause += " AND id>?"
+            page_parameters.append(after_id)
         rows = self.connection.execute(
             f"""SELECT v.*,
                        (SELECT json_group_array(json(r.suggestion_json))
                         FROM local_version_rejections r WHERE r.version_id=v.id)
                         AS rejections_json
                 FROM texture_file_versions v
-                WHERE texture_id=?{available_clause}
+                WHERE texture_id=?{page_clause}
                 ORDER BY id
                 LIMIT ? OFFSET ?""",
-            (texture_id, limit, offset),
+            (*page_parameters, limit, offset),
         )
         versions = []
         for row in rows:
@@ -5294,6 +5408,41 @@ class SQLiteCatalog:
             )
             versions.append(version)
         return versions, count
+
+    def capture_file_version_selection(
+        self, texture_id: str, *, cancel_event: Any | None = None,
+        classification: str = "", review_status: str = "",
+    ) -> "FileVersionSelection":
+        """Freeze filtered review evidence on disk, without retaining the collection."""
+        selection = FileVersionSelection(Path(self.filename).absolute().parent)
+        try:
+            self.connection.execute("SAVEPOINT file_version_selection")
+            with selection.connect() as spool:
+                after_id = ""
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise ValueError("Local-version selection was cancelled.")
+                    page, _ = self.file_versions_page(
+                        texture_id, limit=400, after_id=after_id,
+                        classification=classification, review_status=review_status,
+                        count_total=False,
+                    )
+                    if not page:
+                        break
+                    spool.executemany(
+                        "INSERT INTO entries(id,item) VALUES(?,?)",
+                        ((str(item["id"]), json.dumps({
+                            "version_id": str(item["id"]), "expected": item,
+                        })) for item in page),
+                    )
+                    selection.count += len(page)
+                    after_id = str(page[-1]["id"])
+            return selection
+        except BaseException:
+            selection.close()
+            raise
+        finally:
+            self.connection.execute("RELEASE file_version_selection")
 
     def file_versions_by_ids(
         self, texture_id: str, version_ids: Iterable[str],
@@ -5516,6 +5665,27 @@ class SQLiteCatalog:
         cancel_event: Any | None = None,
     ) -> int:
         """Confirm version states atomically, applying large sequences in batches."""
+        if isinstance(classifications, FileVersionSelection):
+            owns_prepared = not (
+                isinstance(classifications, FileVersionSelection) and classifications.verified
+            )
+            prepared = (
+                self.prepare_file_version_reviews(classifications, cancel_event=cancel_event)
+                if owns_prepared else classifications
+            )
+            try:
+                with self.transaction():
+                    for item in prepared:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise ValueError("Local-version review was cancelled.")
+                        self.set_file_version_classification(
+                            texture_id, str(item["version_id"]),
+                            **{key: value for key, value in item.items() if key != "version_id"},
+                        )
+                return prepared.count
+            finally:
+                if owns_prepared:
+                    prepared.close()
         if isinstance(classifications, Sequence):
             entries = classifications
         else:
@@ -5568,6 +5738,38 @@ class SQLiteCatalog:
                     )
         return len(entries)
 
+    def prepare_file_version_reviews(
+        self, entries: Iterable[dict[str, Any]], *, cancel_event: Any | None = None,
+    ) -> FileVersionSelection:
+        """Verify streamed evidence before a write transaction, retaining it only on disk."""
+        prepared = FileVersionSelection(Path(self.filename).absolute().parent)
+        try:
+            with prepared.connect() as spool:
+                for item in entries:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise ValueError("Local-version review was cancelled.")
+                    if not isinstance(item, dict) or not item.get("version_id"):
+                        raise ValueError("Each local-version review must have a unique ID.")
+                    expected = item.get("expected")
+                    if not isinstance(expected, dict):
+                        raise ValueError("A complete version snapshot is required; refresh review.")
+                    item = dict(item)
+                    if expected.get("available") and item.get("verified_signature") is None:
+                        item["verified_signature"] = self.verify_file_version_for_classification(expected)
+                    try:
+                        spool.execute("INSERT INTO entries VALUES(?,?)",
+                                      (str(item["version_id"]), json.dumps(item)))
+                    except sqlite3.IntegrityError as error:
+                        raise ValueError("Each selected local version must be unique.") from error
+                    prepared.count += 1
+            if not prepared.count:
+                raise ValueError("Select one or more local versions.")
+            prepared.verified = True
+            return prepared
+        except BaseException:
+            prepared.close()
+            raise
+
     @staticmethod
     def _version_suggestion(version: dict[str, Any]) -> dict[str, Any]:
         return {key: version[key] for key in (
@@ -5593,6 +5795,10 @@ class SQLiteCatalog:
         """Reject or reconsider selected exact version suggestions atomically."""
         if decision not in ("reject", "reconsider"):
             raise ValueError("Invalid local-version suggestion decision.")
+        if isinstance(entries, FileVersionSelection) and entries.verified:
+            return self._apply_file_version_suggestion_decisions(
+                texture_id, entries, decision, entries.count, cancel_event,
+            )
         if not isinstance(entries, Sequence):
             # A disk-backed spool preserves bounded memory while hashing before the
             # write transaction and still detecting duplicates across the stream.

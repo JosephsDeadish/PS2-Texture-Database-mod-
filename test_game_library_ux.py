@@ -756,6 +756,68 @@ class GameLibraryUXTests(unittest.TestCase):
         self.assertEqual(self.window._encyclopedia_search_var.get(), "Navigation Alpha")
         self.assertEqual(self.window._encyclopedia_forward_navigation[-1], gamma)
 
+    def test_encyclopedia_paging_stays_within_populated_results(self):
+        catalog = self.window.sqlite_catalog
+        for index in range(101):
+            catalog.create_entity(f"Paging example {index:03}", "Location")
+        self.window.open_encyclopedia()
+        self.window._encyclopedia_search_var.set("Paging example")
+        self.window._encyclopedia_search(reset=True)
+        previous = self.window._encyclopedia_entity_previous
+        following = self.window._encyclopedia_entity_next
+        self.assertEqual(str(previous.cget("state")), "disabled")
+        self.assertEqual(str(following.cget("state")), "normal")
+        following.invoke()
+        self.assertEqual(self.window._encyclopedia_entity_status.get(), "101–101 of 101")
+        self.assertEqual(str(previous.cget("state")), "normal")
+        self.assertEqual(str(following.cget("state")), "disabled")
+        self.window._encyclopedia_search(page_delta=1)
+        self.assertEqual(self.window._encyclopedia_entity_offset, 100)
+        previous.invoke()
+        self.assertEqual(self.window._encyclopedia_entity_status.get(), "1–100 of 101")
+        self.window._encyclopedia_search_var.set("No such paging example")
+        self.window._encyclopedia_search(reset=True)
+        self.assertEqual(self.window._encyclopedia_entity_status.get(), "0–0 of 0")
+        self.assertEqual(str(previous.cget("state")), "disabled")
+        self.assertEqual(str(following.cget("state")), "disabled")
+
+    def test_canceled_overview_navigation_does_not_change_encyclopedia_filter(self):
+        release_id = self.window.sqlite_catalog.get_texture("library-ux-texture")["game_id"]
+        self.window.open_game_encyclopedia(release_id)
+        self.window._encyclopedia_type_var.set("Character")
+        self.window.open_game_overview(release_id)
+        with patch.object(self.window, "_workspace_navigate", return_value=False):
+            self.window._overview_open_lod_families()
+        self.assertEqual(self.window._encyclopedia_type_var.get(), "Character")
+
+    def test_game_encyclopedia_actions_reflow_in_both_themes(self):
+        release_id = self.window.sqlite_catalog.get_texture("library-ux-texture")["game_id"]
+        self.window.open_game_encyclopedia(release_id)
+        actions = self.window._game_browse_actions
+        for width, height in ((900, 650), (1280, 900)):
+            self.root.geometry(f"{width}x{height}+0+0")
+            for dark in (False, True):
+                with self.subTest(width=width, dark=dark):
+                    self.window.dark_mode.set(dark)
+                    self.window._apply_theme()
+                    self.root.update()
+                    for button in (
+                        self.window._encyclopedia_entity_previous,
+                        self.window._encyclopedia_entity_next,
+                    ):
+                        self.assertTrue(button.winfo_ismapped())
+                    for button in actions.winfo_children():
+                        self.assertTrue(button.winfo_ismapped())
+                        self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth())
+                        self.assertLessEqual(
+                            button.winfo_rootx() + button.winfo_width(),
+                            self.root.winfo_rootx() + width,
+                        )
+                        self.assertLessEqual(
+                            button.winfo_rooty() + button.winfo_height(),
+                            self.root.winfo_rooty() + height,
+                        )
+
     def test_canceled_draft_keeps_encyclopedia_history_selection_and_filters(self):
         database = self.window.sqlite_catalog
         alpha = database.create_entity("Draft Alpha", "Location")
