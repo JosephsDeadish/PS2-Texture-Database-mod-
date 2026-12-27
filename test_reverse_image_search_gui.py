@@ -147,6 +147,20 @@ class ReverseImageSearchGuiTests(unittest.TestCase):
                         )
             window.dark_mode.set(False)
             window._apply_theme()
+            dialog.geometry("850x640")
+            root.update()
+            self.assertGreaterEqual(table.winfo_height(), 60)
+            self.assertGreaterEqual(min(item.winfo_height() for item in previews), 100)
+            self.assertLessEqual(
+                table.winfo_rooty() + table.winfo_height(),
+                dialog.winfo_rooty() + dialog.winfo_height(),
+            )
+            save_button.focus_force()
+            root.update()
+            self.assertLessEqual(
+                save_button.winfo_rooty() + save_button.winfo_height(),
+                family_canvas.winfo_rooty() + family_canvas.winfo_height(),
+            )
             dialog.geometry("1120x850")
             root.update()
             self.assertGreaterEqual(min(item.winfo_height() for item in previews), 100)

@@ -19644,6 +19644,21 @@ class TextureDatabaseApp:
                     max(0, (widget_bottom - height) / content_height),
                 )
 
+        def reveal_focused_on_resize(_event: Any) -> None:
+            focused = dialog.focus_get()
+            ancestor = focused
+            while ancestor is not None and ancestor is not family_panel:
+                ancestor = getattr(ancestor, "master", None)
+            if ancestor is family_panel:
+                _schedule_owned_callback(
+                    family_canvas, 0,
+                    lambda: reveal_family_focus(SimpleNamespace(widget=focused)),
+                    idle=True,
+                )
+
+        family_canvas.bind("<Configure>", reveal_focused_on_resize, add="+")
+        family_panel.bind("<Configure>", reveal_focused_on_resize, add="+")
+
         def scroll_family(event: Any) -> str:
             units = -1 if event.num == 4 or (
                 event.num != 5 and event.delta > 0

@@ -14,8 +14,8 @@ The notes do not change the association's classification fields; existing
 nonstandard roles and contexts remain distinct. The LOD comparison layout now
 reserves room for image previews and separates its actions. A populated light
 theme Linux/Xvfb screenshot with two local images was inspected at 1120×992;
-the candidate area can still clip at 720px height. This is not dark-theme or
-native Windows acceptance. After the final layout change, the focused
+subsequent 720px layout and dark-theme checks are described below. This is not
+native Windows acceptance. After the preceding layout change, the focused
 `test_image_fingerprints`, `test_reverse_image_search_gui`, and
 `test_community_encyclopedia` run passed 50 tests under Xvfb; the rendered
 preview regression also passed independently.
@@ -33,13 +33,36 @@ optional fields, path/byte exclusion, and transactional rollback on malformed
 metadata. They exercise this application's importer and exporter, not the
 separate Mod Manager. Actual cross-application acceptance remains open.
 
-The recognition-focused run of `test_game_identity`,
-`test_semantic_folder_review`, `test_scan_staging`, and
-`test_scan_recognition` ran 108 tests: 104 passed and four Tk-dependent tests
-were skipped. A broader run including `test_catalog_identity` reported
-14 errors in GUI fixtures missing application initialization attributes; no
-clean-checkout baseline was established. Native Windows and real folder-tree
-acceptance remain open.
+The previously reported 14 recognition errors were reproduced in
+`test_catalog_identity`. Fixtures now initialize local-directory and scan UI
+state and use the worker's current snapshot/options and result shape, without
+removing identity or snapshot assertions. With Tk enabled under Xvfb,
+`python -m unittest test_catalog_identity test_game_identity
+test_semantic_folder_review test_scan_staging test_scan_recognition` passed
+**148 tests**. Native Windows and real folder-tree acceptance remain open.
+
+The LOD review now reserves space for the candidate table and comparison
+previews at 720px height. Its family editor scrolls independently, follows
+keyboard focus on resize and toolbar reflow, and supports multiline shared
+notes; member and texture annotations stay separate. Candidate evidence can
+scroll horizontally, member and category lists scroll vertically, and
+spinboxes follow light/dark theme colors. A populated 1120×720 view with two
+local previews was visually inspected in both themes under Linux/Xvfb; the
+850×640 minimum and keyboard focus visibility were also exercised.
+`test_reverse_image_search_gui`, `test_image_fingerprints`, and
+`test_community_encyclopedia` passed **50 tests**; `test_appearance_persistence`
+and `test_monitor_gui` passed **29 tests**. These are focused results, not
+native Windows or real-catalog acceptance; intermittent Tk finalizer issues
+remain under investigation.
+
+Interactive resolution of conflicting LOD orders during community merges is
+still outstanding. Conflicts continue to fail without overwriting metadata.
+Reviewing the flow showed that a safe resolver must share the transaction's
+exact texture and entity identity mapping semantics, including saved mappings,
+skips, and ambiguous releases; a filename/hash-based shortcut is unsafe.
+Representative exchange with the separate Mod Manager remains unverified
+because only this application's portable-manifest producer and consumer were
+available.
 
 File-backed SQLite Review Center corrections now run on a background writer
 for source classification, generated-description provenance, and rejection

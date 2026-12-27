@@ -34,7 +34,20 @@ separately.
   Interactive resolution of conflicting family orders during community merges
   remains open; conflicting metadata is not silently overwritten. A populated
   1120×992 light-theme LOD view was inspected under Linux/Xvfb with both local
-  previews; at 720px height the candidate area can still clip.
+  previews. The subsequent responsive layout work is described below.
+- The LOD candidate table and comparison previews remain visible at 720px
+  height, while shared documentation is independently scrollable and follows
+  keyboard focus during resizing and toolbar reflow. Shared notes are now
+  multiline; member notes and individual texture documentation remain separate.
+  Long candidate evidence has horizontal scrolling, family/member lists have
+  vertical scrollbars, and spinboxes follow the active light/dark theme.
+  Populated 1120×720 LOD views were inspected in both themes under Linux/Xvfb;
+  the 850×640 minimum layout and focus visibility were also exercised.
+  Interactive resolution of divergent LOD orders during community merges
+  remains unfinished: existing conflicts are still rejected, never silently
+  overwritten. A safe resolver needs to use the merge transaction's reviewed
+  texture/entity identity mappings rather than infer identity from filenames or
+  visual hashes.
 - Hierarchical folder suggestions recognize additional exact aliases and
   explain their descendant role evidence. Conflicting descendant roles no
   longer produce an arbitrary single-role suggestion. These remain unconfirmed
@@ -49,6 +62,12 @@ separately.
   Linux/Xvfb before the final LOD layout adjustment, without Tk finalizer
   warnings in that run. Other lifecycle warnings and broader suite/native-platform
   acceptance remain open.
+- The 14 reported catalog-identity recognition fixture errors were reproduced
+  and corrected by initializing local-directory and scan controls in partial
+  application fixtures and using the current immutable scan-worker options and
+  result shape. The original identity and worker-snapshot assertions remain.
+  A combined Tk-enabled recognition run passed 148 tests. Native Windows and
+  real folder-tree acceptance remain open.
 - Selected Review Center catalog corrections for folder source, generated
   description provenance, and evidence rejection now run on a background
   SQLite writer for file-backed catalogs. The reviewed rows and folder rules
