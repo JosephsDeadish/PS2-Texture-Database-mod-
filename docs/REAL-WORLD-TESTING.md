@@ -7,6 +7,24 @@ scope, not release readiness.
 
 ## Current checkpoint follow-up
 
+The separate Mod Manager was inspected read-only at commit
+`64be86df70728f4212b516ffe82d61cdeab74957`. Its `TextureHashDB` indexes
+registered pack entries by filename and content hash, and its
+`LoadOrderManager` stores priorities by serial; these do not by themselves
+establish release-aware manifest matching. `README.md` now describes the
+exported v1 fields, LOD association metadata, consumer safety requirements,
+and acceptance cases. The production exporter does not export a list of
+local PNG/DDS versions; file availability and installed-pack data remain local
+to the manager. Four existing manifest fixture, matching-hash, rollback, and
+LOD round-trip tests passed in this repository. No manager consumer was run,
+and cross-application compatibility remains unverified.
+
+Interactive LOD-order conflict review remains open. Safe resolution must
+compare and revalidate the entire family using the merge transaction's actual
+texture/entity mappings; choosing per-association values can produce duplicate
+ranks or overwrite different documentation. Existing divergent metadata
+continues to be rejected rather than silently replaced.
+
 LOD-family editing now allows annotations for each selected member's role and
 usage context in that family. These are stored on its family association,
 separately from shared family documentation and individual texture fields.

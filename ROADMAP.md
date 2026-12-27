@@ -23,6 +23,21 @@ separately.
 
 ## Current checkpoint follow-up
 
+- The manifest-v1 consumer mapping and acceptance checklist now document
+  release/target ambiguity, association confidence, LOD membership and order,
+  metadata-only limitations, offline updates, and manager-owned state. A
+  read-only inspection of the separate Mod Manager at commit `64be86df`
+  found filename/content-hash indexing in `texture_hash_db.py` and
+  serial-scoped priorities in `load_order_manager.py`; neither establishes
+  release-aware manifest matching. No Mod Manager code was changed or consumer
+  acceptance run. The current portable exporter does not export a list of
+  local file versions; consumers must use locally available files, and
+  PNG/DDS version-list interoperability remains an open contract limitation.
+  Four existing manifest import/export and rollback tests passed.
+- Interactive LOD-order conflict review was investigated but not implemented:
+  resolving a complete family requires the merge transaction's actual
+  texture/entity mappings and stale-evidence checks. Divergent association
+  metadata continues to fail rather than silently overwrite documentation.
 - LOD family review now supports editable per-member role and usage-context
   annotations, distinct from shared family notes and individual texture
   documentation. Existing member associations and their metadata are retained,

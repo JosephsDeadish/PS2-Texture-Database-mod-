@@ -218,10 +218,11 @@ representative synthetic fixture, including these cases:
    texture, and no private paths or image/thumbnail bytes enter shared data.
 
 These are acceptance requirements, not a claim that the separate manager has
-implemented or passed them. Its `TextureHashDB` currently indexes registered
-pack entries by filename and content hash; its filename-only conflict groups
-are not a release-aware manifest metadata provider. Integration must retain
-release context before joining those entries to documentation.
+implemented or passed them. At manager commit `64be86df70728f4212b516ffe82d61cdeab74957`,
+`src/core/texture_hash_db.py` indexes registered pack entries by filename and
+content hash, while `src/core/load_order_manager.py` tracks pack priorities by
+serial. Those structures are not a release-aware manifest metadata provider;
+integration must retain release context before joining entries to documentation.
 
 ### Temporary space for large imports and exports
 
