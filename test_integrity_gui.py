@@ -183,6 +183,139 @@ class BackgroundShutdownTests(unittest.TestCase):
             self.assertTrue(Path(persisted.last_backup_path).is_file())
             self.assertIn("Backup verified", self.window._backup_status)
 
+    def test_automatic_backup_appears_in_shared_activity_until_worker_finishes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.window._backup_settings_path = root / "automatic-backups.json"
+            self.window._backup_settings = BackupSettings(
+                enabled=False, directory=str(root / "backups"),
+            )
+            started = threading.Event()
+            release = threading.Event()
+            self.addCleanup(release.set)
+            original_backup_to = app.SQLiteCatalog.backup_to
+
+            def blocked_backup(catalog, filename, **kwargs):
+                started.set()
+                if not release.wait(5):
+                    raise TimeoutError("test did not release backup worker")
+                return original_backup_to(catalog, filename, **kwargs)
+
+            with (
+                patch.object(app.SQLiteCatalog, "backup_to", blocked_backup),
+                patch.object(app.messagebox, "showinfo"),
+            ):
+                self.assertTrue(self.window._start_automatic_backup(manual=True))
+                self.assertTrue(started.wait(3))
+                task = self.window._backup_task
+                activity = self.window._fingerprint_activities[task["activity_key"]]
+                self.assertIn("backup", activity["text"].casefold())
+                self.assertIsNone(activity["cancel"])
+                self.assertEqual(activity["cancel_label"], "Backup runs to completion")
+                self.root.update()
+                self.assertEqual(str(self.window._scan_activity_cancel.cget("state")), "disabled")
+
+                release.set()
+                deadline = time.monotonic() + 10
+                while self.window._backup_task is not None and time.monotonic() < deadline:
+                    self.root.update()
+                    time.sleep(0.01)
+
+            self.assertIsNone(self.window._backup_task)
+            self.assertNotIn(task["activity_key"], self.window._fingerprint_activities)
+            self.assertIn("Backup verified", self.window._backup_status)
+
+    def test_backup_worker_start_failure_clears_shared_activity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.window._backup_settings = BackupSettings(
+                enabled=False, directory=str(Path(directory) / "backups"),
+            )
+            with patch.object(threading.Thread, "start", side_effect=RuntimeError("closed")):
+                self.assertFalse(self.window._start_automatic_backup())
+            self.assertIsNone(self.window._backup_task)
+            self.assertFalse(any(
+                isinstance(key, tuple) and key[0] == "automatic-backup"
+                for key in self.window._fingerprint_activities
+            ))
+            self.assertIn("Could not start automatic backup", self.window._backup_status)
+
+    def test_ambiguous_organization_row_can_use_a_generated_candidate(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        source_root = Path(temporary.name)
+        source = source_root / "source" / "texture.png"
+        source.parent.mkdir()
+        source.write_bytes(b"texture")
+        item = {
+            "id": "organization-target",
+            "game_id": "release-organization",
+            "game": "Organization Game",
+            "game_serial": "SLUS-12345",
+            "region": "NTSC-U",
+            "revision": "1.00",
+            "categories": [],
+            "entities": [["World", "Forest"], ["World", "Cave"]],
+            "roles": [],
+            "usage_contexts": [],
+            "tags": [],
+            "versions": [{
+                "id": "organization-version",
+                "local_path": str(source),
+                "available": True,
+                "classification": "replacement",
+            }],
+        }
+        organization_page = patch.object(
+            self.window.sqlite_catalog, "organization_page",
+            return_value=([item], 1),
+        )
+        organization_page.start()
+        self.addCleanup(organization_page.stop)
+        self.window.open_organization_workspace()
+        dialog = next(
+            child for child in self.root.winfo_children()
+            if isinstance(child, app.tk.Toplevel)
+            and child.title() == "Texture organization"
+        )
+        self.root.deiconify()
+        dialog.geometry("900x520+0+0")
+        self.root.update()
+        preview = dialog._organization_preview
+        for widget in (
+            dialog._organization_candidate_picker,
+            dialog._organization_use_candidate_button,
+            dialog._organization_run_button,
+        ):
+            self.assertLessEqual(
+                widget.winfo_rooty() + widget.winfo_height(),
+                dialog.winfo_rooty() + dialog.winfo_height(),
+            )
+        row = preview.get_children()[0]
+        self.assertEqual(preview.set(row, "status"), "Ambiguous")
+        self.assertEqual(str(dialog._organization_run_button.cget("state")), "disabled")
+
+        preview.selection_set(row)
+        preview.event_generate("<<TreeviewSelect>>")
+        self.root.update()
+        candidate_picker = dialog._organization_candidate_picker
+        self.assertEqual(len(candidate_picker.cget("values")), 2)
+        self.assertEqual(
+            str(dialog._organization_use_candidate_button.cget("state")), "normal",
+        )
+        candidate_picker.current(1)
+        dialog._organization_use_candidate_button.invoke()
+        self.root.update()
+
+        resolved_row = dialog._organization_preview.get_children()[0]
+        self.assertEqual(
+            dialog._organization_preview.set(resolved_row, "status"), "Ready",
+        )
+        self.assertEqual(
+            Path(dialog._organization_preview.set(resolved_row, "destination")).name,
+            "texture.png",
+        )
+        self.assertEqual(str(dialog._organization_run_button.cget("state")), "normal")
+
     def test_automatic_backup_settings_workspace_opens(self):
         self.window.open_automatic_backup_settings()
         self.root.update()

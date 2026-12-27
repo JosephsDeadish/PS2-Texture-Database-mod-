@@ -19150,6 +19150,7 @@ class TextureDatabaseApp:
                                     parent_iid, "end", text=part, open=True,
                                 )
                 state["page_items"] = rows
+                update_candidate_choices()
                 page_label.set(
                     f"Page {page_state['number'] + 1} of "
                     f"{max(1, (total + 99) // 100)} · {total} records"
@@ -19162,6 +19163,7 @@ class TextureDatabaseApp:
                     f"{plan.conflicts} conflicts · "
                     f"{plan.additional_bytes:,} additional bytes"
                 )
+                update_execute_state()
             except (OrganizationError, OSError, ValueError, sqlite3.Error) as error:
                 state["plan"] = None
                 state["items"] = []
@@ -19170,6 +19172,9 @@ class TextureDatabaseApp:
                 folder_tree.delete(*folder_tree.get_children())
                 page_label.set("No preview")
                 summary.set(f"Preview unavailable: {error}")
+                execute_button = getattr(dialog, "_organization_run_button", None)
+                if execute_button is not None:
+                    execute_button.configure(state="disabled")
 
         header = ttk.Frame(dialog, padding=10)
         header.grid(row=0, column=0, sticky="ew")
@@ -19299,6 +19304,57 @@ class TextureDatabaseApp:
         self._bind_copy_menu(folder_tree)
         folder_scroll.grid(row=0, column=3, sticky="ns")
 
+        resolution = ttk.Frame(table_frame)
+        resolution.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(6, 0))
+        resolution.columnconfigure(1, weight=1)
+        ttk.Label(resolution, text="Resolve ambiguous destination").grid(
+            row=0, column=0, sticky="w",
+        )
+        candidate_choice = tk.StringVar(master=dialog, value="")
+        candidate_picker = ttk.Combobox(
+            resolution, textvariable=candidate_choice, state="disabled",
+        )
+        candidate_picker.grid(row=0, column=1, sticky="ew", padx=6)
+        candidate_paths: list[str] = []
+
+        def update_candidate_choices(_event: Any = None) -> None:
+            selection = preview.selection()
+            entry = state["rows"].get(selection[0], (None, None))[0] if selection else None
+            candidate_paths.clear()
+            if entry is not None and entry.status == "ambiguous" and entry.candidates:
+                root_path = Path(state["plan"].destination_root)
+                candidate_paths.extend(
+                    str(Path(path).relative_to(root_path))
+                    for path in entry.candidates
+                )
+                candidate_picker.configure(
+                    values=candidate_paths, state="readonly",
+                )
+                candidate_picker.current(0)
+                use_candidate_button.configure(state="normal")
+            else:
+                candidate_choice.set("")
+                candidate_picker.configure(values=(), state="disabled")
+                use_candidate_button.configure(state="disabled")
+
+        def use_selected_candidate() -> None:
+            selection = preview.selection()
+            if not selection or not candidate_paths:
+                return
+            entry, _item = state["rows"][selection[0]]
+            chosen = candidate_choice.get()
+            if chosen not in candidate_paths:
+                return
+            state["overrides"][entry.version_id or entry.source] = chosen
+            load_page()
+
+        use_candidate_button = ttk.Button(
+            resolution, text="Use candidate", command=use_selected_candidate,
+            state="disabled",
+        )
+        use_candidate_button.grid(row=0, column=2, sticky="e")
+        preview.bind("<<TreeviewSelect>>", update_candidate_choices, add="+")
+
         def edit_destination(_event: Any) -> None:
             selection = preview.selection()
             if not selection:
@@ -19367,13 +19423,31 @@ class TextureDatabaseApp:
         progress = ttk.Progressbar(footer, mode="determinate", length=160, maximum=100)
         progress.grid(row=1, column=1, sticky="e")
         run_button = ttk.Button(footer, text="Execute operation", command=lambda: None)
+        run_button.configure(state="disabled")
         run_button.grid(row=1, column=2, sticky="e", padx=(8, 0))
+        dialog._organization_run_button = run_button
+        dialog._organization_candidate_picker = candidate_picker
+        dialog._organization_use_candidate_button = use_candidate_button
+        dialog._organization_preview = preview
         cancel_button = ttk.Button(
             footer, text="Cancel", command=state["cancel"].set, state="disabled",
         )
         cancel_button.grid(row=1, column=3, sticky="e", padx=(8, 0))
         close_button = ttk.Button(footer, text="Close", command=dialog.destroy)
         close_button.grid(row=1, column=4, sticky="e", padx=(8, 0))
+
+        def update_execute_state() -> None:
+            actionable = [
+                entry for entry in state["plan"].files
+                if entry.version_id not in state["excluded"]
+            ] if state.get("plan") is not None else []
+            unresolved = any(
+                entry.status in ("missing", "unsafe", "unclassified", "ambiguous")
+                for entry in actionable
+            )
+            run_button.configure(
+                state="normal" if actionable and not unresolved else "disabled",
+            )
 
         def recover_last_operation() -> None:
             journal_dir = (
@@ -19606,6 +19680,7 @@ class TextureDatabaseApp:
                 cancel_button.configure(state="disabled")
                 if update[0] == "error":
                     summary.set(f"Operation failed: {update[1]}")
+                    update_execute_state()
                     messagebox.showerror("Organization failed", str(update[1]), parent=dialog)
                     return
                 result = update[1]
@@ -26194,7 +26269,13 @@ class TextureDatabaseApp:
             "results": result_queue, "manual": manual, "poll_after": None,
         }
         self._backup_task = task
+        activity_key = ("automatic-backup", id(task))
+        task["activity_key"] = activity_key
         self._backup_status = "Creating and verifying a local SQLite backup…"
+        self._set_fingerprint_activity(
+            activity_key, "Creating and verifying local SQLite backup…", None,
+            cancel_label="Backup runs to completion",
+        )
         database_filename = database.filename
         settings = self._backup_settings
 
@@ -26214,6 +26295,7 @@ class TextureDatabaseApp:
                 task["poll_after"] = _schedule_owned_callback(self.root, 100, poll)
                 return
             self._backup_task = None
+            self._set_fingerprint_activity(activity_key, "", None)
             now = datetime.now().astimezone().isoformat(timespec="seconds")
             changes = {
                 **self._backup_settings.__dict__,
@@ -26248,9 +26330,23 @@ class TextureDatabaseApp:
                 self._backup_status += f" (settings update failed: {settings_error})"
             self.status.set(self._backup_status)
 
-        threading.Thread(
+        backup_worker = threading.Thread(
             target=worker, name="automatic-catalog-backup", daemon=True,
-        ).start()
+        )
+        task["thread"] = backup_worker
+        try:
+            backup_worker.start()
+        except RuntimeError as error:
+            self._backup_task = None
+            self._set_fingerprint_activity(activity_key, "", None)
+            self._backup_status = f"Could not start automatic backup: {error}"
+            self.status.set(self._backup_status)
+            if manual:
+                messagebox.showerror(
+                    "Automatic backup failed", self._backup_status,
+                    parent=self.root,
+                )
+            return False
         task["poll_after"] = _schedule_owned_callback(self.root, 100, poll)
         return True
 

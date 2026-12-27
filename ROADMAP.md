@@ -591,10 +591,16 @@ real-catalog and application-wide acceptance remain open.
   shared activity strip.
 - [x] Preserve per-job progress in the shared activity strip and let users
   select the exact concurrent operation targeted by cancellation.
+- [x] Include automatic local SQLite backups in the shared activity strip,
+  clearly mark that they run to completion, and remove their activity on success
+  or worker-start failure.
 - [x] Filter monitoring history by event, status, and path/details; retain event
   selection across refreshes and review the selected queued file.
 - [x] Apply organization search within selected-texture and local-directory
   scopes in SQLite before pagination, with accurate filtered counts.
+- [x] Resolve ambiguous organization previews by selecting a generated
+  destination candidate; keep execution disabled while included files still
+  need review.
 - [ ] Unify remaining background jobs and complete native validation of
   multiple PCSX2 installations, manual overrides, and guided first scans.
 - [ ] Investigate Tk thread lifecycle warnings and the full-suite monitoring
