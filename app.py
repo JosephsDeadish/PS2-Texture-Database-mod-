@@ -6625,7 +6625,7 @@ class TextureDatabaseApp:
             "<KP_Enter>", self._open_selected_game_library_key,
         )
         self._bind_copy_menu(self._game_library_table)
-        self._game_overview_frame = ttk.Frame(self.root, padding=24)
+        self._game_overview_frame = ttk.Frame(self.root, padding=(16, 12))
         self._game_overview_release_id: str | None = None
         overview_banner = ttk.Frame(
             self._game_overview_frame, style="Card.TFrame", padding=18,
@@ -14693,11 +14693,11 @@ class TextureDatabaseApp:
                 return
             known = result["known"]
             self._game_overview_missing_descriptions.set(
-                f"Description reviews: {result['missing_descriptions']:,} "
-                "(includes suggestions)\n"
-                f"Images missing: {result['missing_images']:,} · "
-                f"Evidence pending: {result['pending_images']:,}\n"
-                "Unresolved scan history is catalog-wide."
+                f"Descriptions incl. suggestions: "
+                f"{result['missing_descriptions']:,} · "
+                f"Images missing: {result['missing_images']:,}\n"
+                f"Evidence pending: {result['pending_images']:,} · "
+                "Unresolved scans: catalog-wide"
             )
             self._game_overview_summary.set(
                 f"{known:,} known catalog textures · Confirmed {result['confirmed']:,} · "

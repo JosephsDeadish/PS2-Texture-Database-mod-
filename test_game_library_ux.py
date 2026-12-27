@@ -158,7 +158,7 @@ class GameLibraryUXTests(unittest.TestCase):
         )
         button = self.window._game_overview_review_descriptions_button
         self.assertIn(
-            "Description reviews: 2 (includes suggestions)",
+            "Descriptions incl. suggestions: 2",
             self.window._game_overview_missing_descriptions.get(),
         )
         summary_label = self.window._game_overview_review_summary_label
