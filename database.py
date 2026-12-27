@@ -6341,7 +6341,7 @@ class SQLiteCatalog:
     def semantic_folder_suggestions_page(
         self, root: str | Path, *, cursor: tuple[str, str] | None = None,
         limit: int = 100, rules: Iterable[dict[str, str]] = (), query: str = "",
-        release_id: str | None = None,
+        release_id: str | None = None, rejected: bool = False,
     ) -> tuple[list[dict[str, str]], tuple[str, str] | None]:
         """Review at most one page of local versions under a root.
 
@@ -6353,6 +6353,8 @@ class SQLiteCatalog:
             raise ValueError("Folder review pages must contain 1–200 versions.")
         if not isinstance(query, str) or len(query) > 256:
             raise ValueError("Folder suggestion search must be at most 256 characters.")
+        if type(rejected) is not bool:
+            raise ValueError("Folder rejection filter must be a boolean.")
         needle = query.strip().casefold()
         root_path = posixpath.normpath(
             str(Path(root).expanduser().resolve()).replace("\\", "/")
@@ -6365,7 +6367,7 @@ class SQLiteCatalog:
             parameters.append(release_id)
         parameters.append(limit + 1)
         rows = list(self.connection.execute(
-            """SELECT v.id,v.texture_id,v.local_path,v.local_path_key,
+            """SELECT v.id,v.texture_id,v.local_path,v.local_path_key,v.classification_revision,
                       t.game_id,g.disc_serial
                FROM texture_file_versions v
                JOIN textures t ON t.id=v.texture_id
@@ -6398,6 +6400,7 @@ class SQLiteCatalog:
                     "relative_folder": "/".join(parts[len(root_parts):-1]) or ".",
                     "local_path": row["local_path"],
                     "game_id": row["game_id"],
+                    "version_revision": row["classification_revision"],
                     **({
                         key: suggestion[key]
                         for key in ("entity_name", "entity_type", "usage_context", "role")
@@ -6438,10 +6441,10 @@ class SQLiteCatalog:
                             (*texture_chunk, *category_chunk),
                         )
                     )
-            rejected = set()
+            rejected_keys = set()
             for version_chunk in chunks(version_ids):
                 placeholders = ",".join("?" for _ in version_chunk)
-                rejected.update(
+                rejected_keys.update(
                     (
                         row["texture_id"], row["version_id"], row["category_id"],
                         row["folder_component"], row["path_key"],
@@ -6457,19 +6460,23 @@ class SQLiteCatalog:
                 item for item in candidates
                 if (
                     item["category_id"] in valid_categories
-                    and (item["texture_id"], item["category_id"]) not in existing_links
-                    and (
+                    and (rejected or (item["texture_id"], item["category_id"]) not in existing_links)
+                    and ((
                         item["texture_id"], item["version_id"], item["category_id"],
                         item["folder_component"], item["path_key"],
-                    ) not in rejected
+                    ) in rejected_keys) == rejected
                 )
             ]
         if needle and suggestions:
-            category_names = {
-                row["id"]: row["name"] for row in self.connection.execute(
-                    "SELECT id,name FROM categories"
+            category_names = {}
+            for category_chunk in chunks({item["category_id"] for item in suggestions}):
+                placeholders = ",".join("?" for _ in category_chunk)
+                category_names.update(
+                    (row["id"], row["name"]) for row in self.connection.execute(
+                        f"SELECT id,name FROM categories WHERE id IN ({placeholders})",
+                        category_chunk,
+                    )
                 )
-            }
             suggestions = [
                 suggestion for suggestion in suggestions
                 if any(
@@ -6513,7 +6520,7 @@ class SQLiteCatalog:
         if not components:
             return []
         versions = self.connection.execute(
-            """SELECT id,local_path_key,local_path FROM texture_file_versions
+            """SELECT id,local_path_key,local_path,classification_revision FROM texture_file_versions
                WHERE texture_id=? AND available=1
                ORDER BY local_path_key,id LIMIT 100""",
             (texture_id,),
@@ -6539,6 +6546,7 @@ class SQLiteCatalog:
                     "file_name": Path(version["local_path"]).name,
                     "relative_folder": folder,
                     "game_id": texture["game_id"],
+                    "version_revision": version["classification_revision"],
                 })
                 if len(candidates) >= limit * 2:
                     break
@@ -6584,7 +6592,7 @@ class SQLiteCatalog:
     def semantic_folder_suggestion_count(
         self, root: str | Path, *, rules: Iterable[dict[str, str]] = (),
         query: str = "", cancel_event: Any | None = None,
-        release_id: str | None = None,
+        release_id: str | None = None, rejected: bool = False,
     ) -> int:
         """Count semantic suggestions with bounded memory by walking keyset pages."""
         rules = tuple(rules)
@@ -6595,7 +6603,7 @@ class SQLiteCatalog:
                 raise InterruptedError("Folder suggestion counting was cancelled.")
             page, cursor = self.semantic_folder_suggestions_page(
                 root, cursor=cursor, limit=200, rules=rules, query=query,
-                release_id=release_id,
+                release_id=release_id, rejected=rejected,
             )
             count += len(page)
             if cursor is None:
@@ -6835,27 +6843,63 @@ class SQLiteCatalog:
         cancel_event: Any | None = None, progress_callback: Any = None,
     ) -> int:
         """Persist rejection for only the selected evidence on its current version."""
-        selected = list(suggestions)
-        if len(selected) > 5000:
-            raise ValueError("Select at most 5,000 folder suggestions at a time.")
-        rejected = 0
+        return self._review_semantic_folder_rejections(
+            suggestions, reconsider=False, cancel_event=cancel_event,
+            progress_callback=progress_callback,
+        )
+
+    def reconsider_semantic_folder_suggestions(
+        self, suggestions: Iterable[dict[str, str]], *,
+        cancel_event: Any | None = None, progress_callback: Any = None,
+    ) -> int:
+        """Reopen selected rejected evidence without changing confirmed documentation."""
+        return self._review_semantic_folder_rejections(
+            suggestions, reconsider=True, cancel_event=cancel_event,
+            progress_callback=progress_callback,
+        )
+
+    def _review_semantic_folder_rejections(
+        self, suggestions: Iterable[dict[str, str]], *, reconsider: bool,
+        cancel_event: Any | None, progress_callback: Any,
+    ) -> int:
+        changed = 0
+        seen_table = "semantic_review_" + uuid.uuid4().hex
         with self.transaction() as connection:
-            for index, item in enumerate(selected, start=1):
+            connection.execute(
+                f"CREATE TEMP TABLE {seen_table}(version_id TEXT PRIMARY KEY, revision INTEGER NOT NULL)"
+            )
+            for index, item in enumerate(suggestions, start=1):
                 if cancel_event is not None and cancel_event.is_set():
                     raise InterruptedError("Folder suggestion review was cancelled.")
-                texture_id = str(item["texture_id"])
-                version_id = str(item["version_id"])
-                category_id = str(item["category_id"])
-                component = str(item["folder_component"])
-                path_key = str(item["path_key"])
+                if not isinstance(item, dict):
+                    raise ValueError("A selected folder suggestion is malformed.")
+                keys = ("texture_id", "version_id", "category_id", "folder_component", "path_key")
+                if any(not isinstance(item.get(key), str) or not item[key] for key in keys):
+                    raise ValueError("A selected folder suggestion is malformed.")
+                texture_id, version_id, category_id, component, path_key = (
+                    item[key] for key in keys
+                )
                 version = connection.execute(
-                    """SELECT v.local_path_key,v.local_path,t.folder,t.game_id
+                    """SELECT v.local_path_key,v.local_path,v.classification_revision,t.folder,t.game_id
                        FROM texture_file_versions v
                        JOIN textures t ON t.id=v.texture_id
                        WHERE v.id=? AND v.texture_id=?""",
                     (version_id, texture_id),
                 ).fetchone()
                 if version is None or version["local_path_key"] != path_key:
+                    raise ValueError("A selected local version changed; refresh the review.")
+                revision = item.get("version_revision")
+                if type(revision) is not int:
+                    raise ValueError("A complete version snapshot is required; refresh the review.")
+                seen = connection.execute(
+                    f"SELECT revision FROM {seen_table} WHERE version_id=?", (version_id,)
+                ).fetchone()
+                if (seen is None and version["classification_revision"] != revision) or (
+                    seen is not None and (
+                        seen["revision"] != revision
+                        or version["classification_revision"] != revision + 1
+                    )
+                ):
                     raise ValueError("A selected local version changed; refresh the review.")
                 if item.get("game_id") != version["game_id"]:
                     raise ValueError("The texture release changed; refresh the review.")
@@ -6875,17 +6919,82 @@ class SQLiteCatalog:
                 ][:-1]
                 if item.get("folder_label") is None and component not in directories:
                     raise ValueError("A selected folder label changed; refresh the review.")
-                rejected += connection.execute(
-                    """INSERT OR IGNORE INTO semantic_folder_rejections(
+                identity = (texture_id, version_id, category_id, component, path_key)
+                exists = connection.execute(
+                    """SELECT 1 FROM semantic_folder_rejections
+                       WHERE texture_id=? AND version_id=? AND category_id=?
+                         AND folder_component=? AND path_key=?""", identity,
+                ).fetchone()
+                if bool(exists) != reconsider:
+                    raise ValueError("The folder suggestion changed; refresh the review.")
+                if not reconsider and connection.execute(
+                    """SELECT 1 FROM texture_categories
+                       WHERE texture_id=? AND category_id=? AND confirmation_status='confirmed'""",
+                    (texture_id, category_id),
+                ).fetchone():
+                    raise ValueError("The folder suggestion was confirmed; refresh the review.")
+                if reconsider:
+                    connection.execute(
+                        """DELETE FROM semantic_folder_rejections
+                           WHERE texture_id=? AND version_id=? AND category_id=?
+                             AND folder_component=? AND path_key=?""", identity,
+                    )
+                else:
+                    connection.execute(
+                    """INSERT INTO semantic_folder_rejections(
                            texture_id,version_id,category_id,folder_component,path_key
                        ) VALUES(?,?,?,?,?)""",
-                    (texture_id, version_id, category_id, component, path_key),
-                ).rowcount
+                        identity,
+                    )
+                if seen is None:
+                    connection.execute(
+                        f"INSERT INTO {seen_table}(version_id,revision) VALUES(?,?)",
+                        (version_id, revision),
+                    )
+                    connection.execute(
+                        """UPDATE texture_file_versions
+                           SET classification_revision=classification_revision+1 WHERE id=?""",
+                        (version_id,),
+                    )
+                changed += 1
                 if callable(progress_callback):
                     progress_callback(index)
             if cancel_event is not None and cancel_event.is_set():
                 raise InterruptedError("Folder suggestion review was cancelled.")
-        return rejected
+            connection.execute(f"DROP TABLE {seen_table}")
+        return changed
+
+    def review_filtered_semantic_folder_suggestions(
+        self, root: str | Path, *, reconsider: bool = False,
+        rules: Iterable[dict[str, str]] = (), query: str = "",
+        release_id: str | None = None, cancel_event: Any | None = None,
+        progress_callback: Any = None,
+    ) -> int:
+        """Review the current filtered set atomically using keyset pages."""
+        if type(reconsider) is not bool:
+            raise ValueError("Reconsider must be a boolean.")
+        rules = tuple(rules)
+        total = 0
+        cursor = None
+        with self.transaction():
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("Folder suggestion review was cancelled.")
+                page, cursor = self.semantic_folder_suggestions_page(
+                    root, cursor=cursor, limit=200, rules=rules, query=query,
+                    release_id=release_id, rejected=reconsider,
+                )
+                operation = (
+                    self.reconsider_semantic_folder_suggestions if reconsider
+                    else self.reject_semantic_folder_suggestions
+                )
+                def progress(index: int) -> None:
+                    if callable(progress_callback):
+                        progress_callback(total + index)
+                total += operation(page, cancel_event=cancel_event, progress_callback=progress)
+                if cursor is None:
+                    break
+        return total
 
     def apply_organization_associations(self, files: Iterable[Any], mode: str) -> int:
         """Register copies or move only the local version associations being organized."""
