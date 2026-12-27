@@ -498,14 +498,14 @@ def _repeated_region_match(
             if not valid[repeated_side][i]:
                 continue
             for j in range(i + 1, 4):
-                if not valid[repeated_side][j] or difference(repeated[i], repeated[j]) > 0.045:
+                if not valid[repeated_side][j] or difference(repeated[i], repeated[j]) > 0.02:
                     continue
                 for k in range(4):
                     if not valid[1 - repeated_side][k]:
                         continue
                     delta = max(difference(repeated[i], other[k]),
                                 difference(repeated[j], other[k]))
-                    if delta > 0.045 or (best is not None and delta >= best[0]):
+                    if delta > 0.02 or (best is not None and delta >= best[0]):
                         continue
                     hashes = []
                     for pixels in (repeated[i], other[k]):
@@ -515,7 +515,7 @@ def _repeated_region_match(
                         gray.close()
                         image.close()
                     distance = hamming_distance(*hashes)
-                    if distance <= 8:
+                    if distance <= 4:
                         best = (delta, distance, "candidate" if repeated_side == 0 else "example")
     return best
 

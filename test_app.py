@@ -4302,6 +4302,28 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             time.sleep(0.01)
         self.assertFalse(staging.exists())
 
+    def test_shutdown_defers_scan_review_database_until_integration_worker_exits(self):
+        review = Path(self.temporary.name) / "review.sqlite"
+        review.write_bytes(b"review")
+        release = threading.Event()
+        self.addCleanup(release.set)
+        worker = threading.Thread(target=release.wait, daemon=True)
+        worker.start()
+        self.window._scan_review_filename = str(review)
+        self.window._scan_integration_thread = worker
+
+        self.window._cleanup_working_database()
+
+        self.assertTrue(worker.is_alive())
+        self.assertTrue(review.exists())
+        release.set()
+        worker.join(3)
+        self.assertFalse(worker.is_alive())
+        deadline = time.monotonic() + 3
+        while review.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertFalse(review.exists())
+
     def test_root_destroy_cancels_blocked_monitor_without_retaining_ui(self):
         started = threading.Event()
         release = threading.Event()

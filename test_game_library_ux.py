@@ -198,6 +198,29 @@ class GameLibraryUXTests(unittest.TestCase):
         )
         self.assertEqual(set(self.window.table.get_children()), {"missing-description"})
 
+    def test_workspace_restore_discards_filter_values_missing_from_current_choices(self):
+        filters = (
+            (self.window.game_filter, "All games", "removed game"),
+            (self.window.release_filter, "All releases", "removed release"),
+            (self.window.folder_filter, "All folders", "removed folder"),
+            (self.window.dimension_filter, "All dimensions", "removed dimensions"),
+        )
+        for widget, default, _stale in filters:
+            widget["values"] = (default,)
+
+        self.window._restore_workspace_state(
+            {
+                "game_filter": "removed game",
+                "release_filter": "removed release",
+                "folder_filter": "removed folder",
+                "dimension_filter": "removed dimensions",
+            },
+            "Review",
+        )
+
+        for widget, default, _stale in filters:
+            self.assertEqual(widget.get(), default)
+
     def test_library_actions_remain_visible_and_operable_at_900_by_650(self):
         self.root.geometry("900x650+0+0")
         self.root.update()

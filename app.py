@@ -2790,7 +2790,19 @@ class TextureDatabaseApp:
             database.close()
         review_filename = getattr(self, "_scan_review_filename", None)
         if review_filename:
-            self._remove_scan_review_database(review_filename)
+            integration_worker = getattr(self, "_scan_integration_thread", None)
+            if (
+                isinstance(integration_worker, threading.Thread)
+                and integration_worker.is_alive()
+            ):
+                threading.Thread(
+                    target=TextureDatabaseApp._remove_scan_review_database_after_worker,
+                    args=(review_filename, integration_worker),
+                    name="scan-review-cleanup",
+                    daemon=True,
+                ).start()
+            else:
+                self._remove_scan_review_database(review_filename)
         pending_review = getattr(self, "_monitor_pending_review", None)
         pending_reviews = set(getattr(self, "_monitor_pending_reviews", ()))
         if pending_review:
@@ -6783,8 +6795,8 @@ class TextureDatabaseApp:
             ("dimension_filter", self.dimension_filter),
         ):
             value = state.get(key)
-            if value:
-                widget.set(value)
+            choices = tuple(widget["values"])
+            widget.set(value if value in choices else (choices[0] if choices else ""))
         self.current_page = max(1, int(state.get("texture_page", 1)))
         self.missing_serial_only.set(state.get("missing_serial_only", False))
         self._unclassified_only = state.get("unclassified_only", False)
@@ -31521,6 +31533,13 @@ class TextureDatabaseApp:
                 pass
             except OSError:
                 pass
+
+    @staticmethod
+    def _remove_scan_review_database_after_worker(
+        filename: str, worker: threading.Thread,
+    ) -> None:
+        worker.join()
+        TextureDatabaseApp._remove_scan_review_database(filename)
 
     def _scan_integration_worker(
         self, spool: Any, skipped: int, database_filename: str,
