@@ -5952,14 +5952,26 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
 
     def test_large_catalog_capture_replay_is_cancellable_and_supports_undo_redo(self):
         database = self.window.sqlite_catalog
-        database.import_records([self.record(id="history-replay-texture", related=[])])
+        texture_ids = ["history-replay-texture"] + [
+            f"history-replay-{index}" for index in range(519)
+        ]
+        database.import_records([
+            self.record(
+                id=texture_id,
+                file_name=f"{index:016X}.png",
+                pcsx2_identifier=f"{index:016X}",
+                related=[],
+            )
+            for index, texture_id in enumerate(texture_ids)
+        ])
         token = database.create_catalog_undo_capture()
-        database.update_texture_fields(
-            "history-replay-texture", {"description": "Captured description"},
-        )
-        self.assertGreater(database.finalize_catalog_undo_capture(token), 0)
+        with database.transaction() as connection:
+            connection.executemany(
+                "UPDATE textures SET description='Captured description' WHERE id=?",
+                ((texture_id,) for texture_id in texture_ids),
+            )
+        self.assertGreaterEqual(database.finalize_catalog_undo_capture(token), 500)
         self.window._register_sqlite_catalog_capture(database, "History replay test", token)
-        self.window._catalog_history_async_threshold = 0
         self.assertNotEqual(database.filename, ":memory:")
         self.assertIs(self.window._active_sqlite_catalog(), database)
         self.assertGreater(database.catalog_undo_capture_count(token), 0)
@@ -6024,9 +6036,11 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.assertEqual(database.catalog_undo_capture_count(token), 0)
 
         stale_token = database.create_catalog_undo_capture()
-        database.update_texture_fields(
-            "history-replay-texture", {"description": "Stale captured value"},
-        )
+        with database.transaction() as connection:
+            connection.executemany(
+                "UPDATE textures SET description='Stale captured value' WHERE id=?",
+                ((texture_id,) for texture_id in texture_ids),
+            )
         database.finalize_catalog_undo_capture(stale_token)
         self.window._register_sqlite_catalog_capture(
             database, "Stale history test", stale_token,

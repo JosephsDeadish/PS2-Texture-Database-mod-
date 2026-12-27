@@ -37,9 +37,14 @@ separately.
 - Encyclopedia navigation, game actions and collection filters can collapse;
   texture evidence and entity details have separate scrollable tabs to leave
   more room for the gallery. Six focused rendered Tk tests passed, including a
-  populated 900×650 gallery; a separate check exercised both review routes.
-  The existing `test_encyclopedia_collection_review_buttons_route_selected_texture`
-  still fails because its mock expectation omits five existing callbacks.
+  populated 900×650 gallery; review-route tests now assert the complete
+  five-callback local-version-review wiring and invoke each injected callback.
+  Populated game-overview controls and encyclopedia navigation/actions are
+  checked at 900×650 and larger sizes in both themes, with results and the
+  shared inspector expanded/collapsed through their existing controls. The
+  corrected rendered callback and layout regressions passed in the 144-test
+  game-library/SQLite GUI run; the capture-transfer database group passed five
+  tests.
 - Local-version review supports filtered Select All beyond 10,000 using
   disk-backed frozen evidence and asynchronous transactional decisions with
   cancellation and undo/redo. Eighty-seven version-review, classification and
@@ -48,11 +53,17 @@ separately.
   Catalog open now removes old, app-owned review databases only when a valid
   lease is unlocked, the database identity is verified, and no SQLite sidecars
   are present. Older unleased files and databases with sidecars remain for
-  manual cleanup. Cancellation waits for current file hashing, and undo remains
-  synchronous because its capture is connection-local. Investigation did not
-  establish safe cancellation, shutdown and concurrent-history handling for
-  worker replay; no asynchronous undo was added. Four focused undo/redo tests
-  passed.
+  manual cleanup. Large catalog captures (500 or more changed rows) now use a
+  worker-owned SQLite connection; undo deltas and inverse redo captures move in
+  bounded batches, replay validates every saved row image inside one
+  transaction, and the UI moves history stacks only after the writer commits.
+  The modeless progress dialog supports cancellation until commit, and catalog
+  switching/shutdown cancels polling, rolls back pending work and joins worker
+  cleanup without a blocking UI wait. Small captures and in-memory catalogs
+  retain synchronous replay. A rendered test exercises more than 500 changed
+  rows, cancellation, task shutdown, undo/redo and stale-history rejection.
+  The combined 63-test file-version/inspector/reverse-search/database run also
+  passed under Linux/Xvfb.
 - Review Center missing-image and alternate-version details now count local
   availability in bounded SQLite batches on a cancellable background reader.
   Seventy-two focused GUI regressions passed. Exact counts still check each
@@ -757,8 +768,9 @@ real-catalog and application-wide acceptance remain open.
 - [ ] Verify portable database interoperability with the separate PS2 Texture
   and Mod Manager using representative real contributions.
 - [x] Complete the identified eligible bulk Review Center operations without
-  blocking Tk; continue investigating intermittent Tk lifecycle/finalizer
-  failures.
+  blocking Tk; review-dialog destruction and cancellable asynchronous history
+  replay have focused worker-cleanup coverage. Intermittent cross-thread Tk
+  finalizer warnings remain unconfirmed on native Windows.
 - [x] Add a guided setup workflow with PCSX2 profiles, custom configuration
   discovery, editable effective-directory overrides, path diagnostics, and a
   recommended first-scan flow.

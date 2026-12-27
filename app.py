@@ -4393,7 +4393,7 @@ class TextureDatabaseApp:
         ).pack(fill="x")
 
         def cancel() -> None:
-            if cancel_event.is_set():
+            if cancel_event.is_set() or commit_ready.is_set():
                 return
             cancel_event.set()
             cancel_button.configure(state="disabled")
@@ -4524,7 +4524,7 @@ class TextureDatabaseApp:
                         if getattr(self, "_encyclopedia_image_suggestion_picker", None):
                             self._encyclopedia_load_recognition_evidence()
                     else:
-                        pass
+                        return
                 else:
                     if output_token:
                         database.discard_catalog_undo_capture(output_token)
@@ -4571,7 +4571,9 @@ class TextureDatabaseApp:
             elif kind == "prepared":
                 output_token, expected_count = message[1], int(message[2])
                 task["output_token"] = output_token
-                if (
+                if cancel_event.is_set():
+                    pass
+                elif (
                     import_error is not None
                     or task["output_count"] != expected_count
                     or self._active_sqlite_catalog() is not database
@@ -4579,7 +4581,8 @@ class TextureDatabaseApp:
                 ):
                     if import_error is None:
                         import_error = ValueError(
-                            "The catalog or history changed before replay could commit."
+                            "Catalog undo/redo was cancelled or its history became stale "
+                            "before commit."
                         )
                     cancel_event.set()
                 else:

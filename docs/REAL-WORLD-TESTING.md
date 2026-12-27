@@ -28,9 +28,14 @@ unverified.
 Encyclopedia game actions, relationship navigation and collection filters now
 collapse, with separate scrollable texture-evidence and entity-details tabs.
 Six focused rendered Tk tests passed, including a populated 900×650 gallery.
-A separate rendered check exercised both review routes. The existing
-`test_encyclopedia_collection_review_buttons_route_selected_texture` still
-fails because its mock expectation omits five existing callback arguments.
+The encyclopedia review-route regression now asserts the five injected
+local-version callbacks and invokes each one against the selected texture.
+Populated game-overview controls and encyclopedia navigation/actions are also
+checked at 900×650 and larger sizes in both themes, using the existing controls
+to show results and free space by collapsing the shared inspector.
+The corrected callback and populated responsive-UI regressions passed in a
+144-test SQLite/game-library GUI run; the catalog capture database tests passed
+five tests.
 
 Filtered local-version Select All now exceeds 10,000 using disk-backed frozen
 evidence and asynchronous transactional decisions with cancellation and
@@ -40,10 +45,17 @@ a file-backed catalog and writable catalog directory. Catalog open now
 conservatively removes old app-owned review databases only when a valid lease
 is unlocked, the SQLite application identity is verified, and no sidecars are
 present. Older unleased files and files with sidecars remain for manual cleanup.
-Cancellation waits for the current hash and undo replay remains synchronous
-because captures are connection-local. Investigation did not establish safe
-worker transfer, cancellation, shutdown and concurrent-history handling, so
-no asynchronous replay was added. Four focused undo/redo tests passed.
+Cancellation waits for the current hash. Catalog undo captures of 500 or more
+changed rows now replay on a worker-owned SQLite connection. Original capture
+rows and the inverse redo capture are transferred in bounded batches; row-image
+validation and replay remain in one transaction, and GUI history moves only
+after the writer commits. A progress window allows cancellation until the
+commit handshake; app-task stop/catalog switch cancels pending work, removes
+its polling callback and asynchronously joins cleanup. Small captures and
+in-memory catalogs remain synchronous. A rendered regression exercises a
+520-record capture through cancellation, shutdown, undo/redo and stale-history
+rejection; this is synthetic Linux evidence, not native Windows performance or
+large real-catalog acceptance.
 
 Review Center missing-image and alternate-version details now count local
 availability in bounded SQLite batches on a cancellable background reader.
@@ -843,10 +855,12 @@ stale-edit rejection under Linux. This does not yet make specialized Review
 Center decisions asynchronous or expand their bulk scope.
 
 The local-version verification worker no longer retains its Tk review window;
-dialog destruction cancels its polling callback and variable trace. Focused
-real-Tk lifecycle checks passed, but a combined file-version/inspector/reverse
-search run still aborted with cross-thread Tcl finalization. Its cause and
-native Windows behavior remain unresolved.
+dialog destruction cancels its polling callback and variable trace. The
+close-during-verification regression and a combined 63-test
+file-version/inspector/reverse-search/database run passed under Linux/Xvfb.
+The previously reported cross-thread Tcl finalization abort did not reproduce
+in that run; its intermittent cause and native Windows behavior remain
+unresolved.
 
 On committed checkpoint `67d9174`, 24 monitoring, encyclopedia-card and
 Tk-cycle cleanup tests passed under Linux/Xvfb with Pillow 13. This includes
