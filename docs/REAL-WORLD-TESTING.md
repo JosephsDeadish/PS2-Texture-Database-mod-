@@ -9,8 +9,8 @@ scope, not release readiness.
 
 Same-release visual category evidence now compares color histograms along with
 existing image evidence and reports measured distances. Imported confirmed
-examples can use the existing portable histogram and perceptual hash without
-a pixel grid; older descriptors lacking histograms cannot use that comparison.
+examples and candidates can use the existing portable histogram and perceptual
+hash without a pixel grid; older descriptors lacking histograms cannot use that comparison.
 No manifest format change was needed. A 63-test focused synthetic run covered
 image fingerprints, scan evidence and the recognition queue, including
 portable import and catalog reopen. These comparisons remain uncertain and
@@ -26,7 +26,7 @@ A focused Linux/Xvfb workspace run passed 39 tests; a populated summary-routing
 test exercised light and dark themes at 900×650 and 1280×900. A broader `test_app` run had 235 tests
 and two errors involving test doubles without `scan_recognition_review_page`;
 no finalizer warnings were reported in that run. It is not a full-suite or
-native-Windows acceptance result.
+native-Windows acceptance result. The CodeQL checker timed out without a result.
 
 Scoped recognition now shows why save attempts were skipped, including
 previously reviewed decisions and evidence changed concurrently, and suggests

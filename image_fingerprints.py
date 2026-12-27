@@ -452,18 +452,19 @@ def suggest_image_content(
         if details:
             folder_details[category] = {**details, "detail_source": "folder"}
 
-    if features and features["pixels"] is not None:
+    if features:
         transparent = features["transparent"]
         partial = features["partial"]
-        edges = features["edge_fraction"]
-        colors = features["colors"]
-        if transparent >= 0.1 and colors >= 3 and edges >= 0.02:
-            add("builtin:interface", 0.22, "Transparent, structured image may be a UI sprite.")
-            if partial >= 0.05:
-                add("builtin:effects", 0.24, "Partial transparency and image structure may indicate an effect.")
-        if (transparent < 0.02 and partial < 0.02 and colors >= 8
-                and edges >= 0.08 and min(features["width"], features["height"]) >= 64):
-            add("builtin:environment", 0.18, "Opaque, varied surface-like image may be environmental.")
+        if features["pixels"] is not None:
+            edges = features["edge_fraction"]
+            colors = features["colors"]
+            if transparent >= 0.1 and colors >= 3 and edges >= 0.02:
+                add("builtin:interface", 0.22, "Transparent, structured image may be a UI sprite.")
+                if partial >= 0.05:
+                    add("builtin:effects", 0.24, "Partial transparency and image structure may indicate an effect.")
+            if (transparent < 0.02 and partial < 0.02 and colors >= 8
+                    and edges >= 0.08 and min(features["width"], features["height"]) >= 64):
+                add("builtin:environment", 0.18, "Opaque, varied surface-like image may be environmental.")
 
         best: dict[str, tuple[float, str, dict[str, Any]]] = {}
         if isinstance(release_id, str) and release_id:

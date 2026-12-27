@@ -231,6 +231,89 @@ class ImageFingerprintTests(unittest.TestCase):
         self.assertIn("portable descriptor", portable_evidence)
         self.assertLess(portable_suggestions[0]["confidence"], suggestion["confidence"])
 
+        def without_pixel_samples(fingerprint):
+            descriptor = dict(fingerprint)
+            descriptor["characteristics"] = dict(fingerprint["characteristics"])
+            descriptor["characteristics"].pop("normalized_rgb_16")
+            return descriptor
+
+        gridless_candidate = without_pixel_samples(recolored_fingerprint)
+        gridless_example = dict(
+            example,
+            fingerprint=without_pixel_samples(original_fingerprint),
+        )
+        gridless_suggestions = suggest_image_content(
+            gridless_candidate, confirmed_examples=[gridless_example],
+            release_id="release-1",
+        )
+        self.assertEqual(gridless_suggestions[0]["category_id"], "characters")
+        gridless_match = gridless_suggestions[0]["visual_matches"][0]
+        self.assertIn("portable descriptor", gridless_match["evidence"])
+        self.assertNotIn("normalized_rgb_difference", gridless_match)
+
+        weak_candidate = without_pixel_samples(recolored_fingerprint)
+        weak_candidate["characteristics"]["color_histogram_16"] = [
+            1.0 if index in (0, 16, 32) else 0.0 for index in range(48)
+        ]
+        self.assertEqual(
+            suggest_image_content(
+                weak_candidate, confirmed_examples=[gridless_example],
+                release_id="release-1",
+            ),
+            [],
+        )
+        malformed_candidate = without_pixel_samples(recolored_fingerprint)
+        malformed_candidate["characteristics"]["color_histogram_16"] = [
+            10 ** 1000
+        ] * 48
+        self.assertEqual(
+            suggest_image_content(
+                malformed_candidate, confirmed_examples=[gridless_example],
+                release_id="release-1",
+            ),
+            [],
+        )
+        weak_example = dict(gridless_example)
+        weak_example["fingerprint"] = without_pixel_samples(original_fingerprint)
+        weak_example["fingerprint"]["characteristics"]["color_histogram_16"] = [
+            1.0 if index in (0, 16, 32) else 0.0 for index in range(48)
+        ]
+        self.assertEqual(
+            suggest_image_content(
+                gridless_candidate, confirmed_examples=[weak_example],
+                release_id="release-1",
+            ),
+            [],
+        )
+        malformed_example_histogram = dict(gridless_example)
+        malformed_example_histogram["fingerprint"] = without_pixel_samples(
+            original_fingerprint,
+        )
+        malformed_example_histogram["fingerprint"]["characteristics"][
+            "color_histogram_16"
+        ] = [10 ** 1000] * 48
+        self.assertEqual(
+            suggest_image_content(
+                gridless_candidate, confirmed_examples=[malformed_example_histogram],
+                release_id="release-1",
+            ),
+            [],
+        )
+        malformed_hash_example = dict(
+            gridless_example,
+            fingerprint=without_pixel_samples(original_fingerprint),
+        )
+        malformed_hash_example["fingerprint"]["fingerprints"] = [{
+            "algorithm": "phash64", "version": 1, "digest": "invalid",
+        }]
+        self.assertEqual(
+            suggest_image_content(
+                gridless_candidate, confirmed_examples=[malformed_hash_example],
+                release_id="release-1",
+            ),
+            [],
+        )
+
         # A legacy fingerprint without histogram evidence stays on the stricter RGB gate.
         legacy_fingerprint = dict(original_fingerprint)
         legacy_fingerprint["characteristics"] = dict(

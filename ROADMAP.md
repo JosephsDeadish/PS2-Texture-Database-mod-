@@ -27,7 +27,7 @@ separately.
   distributions alongside perceptual, alpha and local RGB evidence, with
   measured distances in review evidence. Imported confirmed examples can use
   the existing portable histogram and perceptual hash without sharing a pixel
-  grid; old descriptors without histograms cannot use that comparison.
+  grid on either side; old descriptors without histograms cannot use that comparison.
   Manifest v1 is unchanged. Sixty-three focused synthetic image, scan-evidence
   and recognition-queue tests passed, including portable import and reopen.
   Grid-free matching needs histogram, perceptual hash, dimensions and alpha
@@ -40,7 +40,8 @@ separately.
   39-test workspace run passed at 900×650 and 1280×900 in both themes; a
   broader 235-test `test_app` run reported two
   errors involving test doubles lacking `scan_recognition_review_page`.
-  Native Windows and real-catalog acceptance remain outstanding.
+  The CodeQL checker timed out without a result. Native Windows and
+  real-catalog acceptance remain outstanding.
 - Scoped recognition now displays separate counts for already-decided,
   changed-record, changed-evidence and missing-record save outcomes instead of
   treating every skipped result alike, with retry guidance for stale results.
