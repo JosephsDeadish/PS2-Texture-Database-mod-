@@ -31598,6 +31598,7 @@ class TextureDatabaseApp:
                         Path(review_filename).resolve().as_uri() + "?mode=ro",
                         uri=True, timeout=2.0,
                     )
+                    review_connection.row_factory = sqlite3.Row
                 except sqlite3.Error:
                     review_connection = None
             with SQLiteCatalog(database_filename) as catalog:

@@ -792,6 +792,14 @@ class LiveScanGalleryTests(unittest.TestCase):
                         "entity_type": "Character",
                         "role": "Body",
                     }],
+                    "folder_suggestions": [{
+                        "category_id": "builtin:characters",
+                        "confidence": "medium",
+                        "entity_name": "Sly",
+                        "entity_type": "Character",
+                        "role": "Body",
+                        "evidence": "Exact folder label: Characters.",
+                    }],
                 },
             }
             for row in rows
@@ -813,6 +821,10 @@ class LiveScanGalleryTests(unittest.TestCase):
 
         with patch.object(app.messagebox, "askyesno", return_value=True):
             select(1)
+            self.assertIn(
+                "Folder hierarchy",
+                self.dialog._scan_image_content_details.get("1.0", "end"),
+            )
             self.dialog._scan_recognition_confirm_button.invoke()
             self.wait_for(lambda: self._staged_status(1) == "confirmed")
 
@@ -856,6 +868,116 @@ class LiveScanGalleryTests(unittest.TestCase):
         self.assertTrue(all(
             row["review_source"] == "scan_recognition" for row in review_rows
         ))
+
+    def test_actual_folder_scan_decisions_survive_integration_and_reopen(self):
+        self.window._cleanup_scan_staging()
+        self.wait_for(lambda: not Path(self.filename).exists())
+        self.window._scan_active = False
+        scan_root = Path(self.temp.name) / "actual-folder-scan"
+        texture_folder = scan_root / "Characters" / "Sly" / "Body"
+        texture_folder.mkdir(parents=True)
+        for index in range(4):
+            Image.new(
+                "RGBA", (16, 16), (40 + index * 30, 80, 120, 255),
+            ).save(texture_folder / f"texture-{index}.png")
+
+        integration_ready = threading.Event()
+        integration_request = {}
+        start_integration = app.TextureDatabaseApp._start_scan_integration
+
+        def hold_integration(spool, skipped):
+            integration_request.update(spool=spool, skipped=skipped)
+            integration_ready.set()
+
+        with patch.object(self.window, "_confirm_detail_draft", return_value=True), \
+             patch.object(self.window, "_start_scan_integration", side_effect=hold_integration):
+            self.window.scan_folder(str(scan_root), game="Game")
+            self.wait_for(integration_ready.is_set)
+
+        self.filename = self.window._scan_staging_filename
+        self.assertTrue(self.filename)
+        self.window.open_scan_discoveries()
+        self.dialog = self.window._scan_staging_window
+        state = self.dialog._scan_discovery_state
+        self.wait_for(lambda: len(state["rows"]) == 4)
+        self.button("Recognize selected scope").invoke()
+        self.wait_for(lambda: "Completed:" in self.dialog._scan_scope_recognition_status.get())
+        self.wait_for(lambda: len(state["saved_recognition"]) == 4)
+
+        table = next(
+            widget for widget in self.widgets()
+            if isinstance(widget, app.ttk.Treeview)
+        )
+
+        def select(sequence):
+            table.selection_set(str(sequence))
+            table.event_generate("<<TreeviewSelect>>")
+            self.root.update()
+
+        with patch.object(app.messagebox, "askyesno", return_value=True):
+            select(1)
+            self.assertIn(
+                "Folder hierarchy",
+                self.dialog._scan_image_content_details.get("1.0", "end"),
+            )
+            self.dialog._scan_recognition_confirm_button.invoke()
+            self.wait_for(lambda: self._staged_status(1) == "confirmed")
+
+            select(2)
+            with patch.object(
+                app.simpledialog, "askstring",
+                return_value=json.dumps({
+                    "category_ids": ["builtin:characters"],
+                    "associations": [],
+                    "relationships": [],
+                }),
+            ):
+                self.dialog._scan_recognition_correct_button.invoke()
+            self.wait_for(lambda: self._staged_status(2) == "corrected")
+
+            select(3)
+            self.dialog._scan_recognition_reject_button.invoke()
+            self.wait_for(lambda: self._staged_status(3) == "rejected")
+
+        archive_errors = []
+        with patch.object(app.messagebox, "showinfo"), \
+             patch.object(
+                 app.messagebox, "showerror",
+                 side_effect=lambda title, message, **_kwargs:
+                     archive_errors.append((title, message)),
+             ), \
+             patch.object(self.window, "_show_scan_review_dialog"), \
+             patch.object(self.window, "_review_folder_classification_suggestions"):
+            start_integration(
+                self.window, integration_request["spool"], integration_request["skipped"],
+            )
+            try:
+                self.wait_for(lambda: not self.window._scan_active)
+            except AssertionError:
+                worker = getattr(self.window, "_scan_integration_thread", None)
+                print(
+                    "scan integration stalled",
+                    getattr(self.window, "_scan_phase", None),
+                    worker.is_alive() if worker else None,
+                    self.window.status.get(),
+                    self.window._scan_integration_results.qsize(),
+                )
+                raise
+            self.wait_for(
+                lambda: getattr(self.window, "_scan_staging_archive_thread", "pending") is None
+            )
+        self.wait_for(lambda: not Path(self.filename).exists())
+        database_filename = self.window.sqlite_catalog.filename
+        self.window.sqlite_catalog.close()
+        self.window.sqlite_catalog = app.SQLiteCatalog(database_filename)
+        self.assertFalse(archive_errors, archive_errors)
+        archived, total = self.window.sqlite_catalog.scan_recognition_review_page(limit=10)
+        self.assertEqual(total, 4)
+        self.assertEqual(
+            {row["sequence"]: row["status"] for row in archived},
+            {1: "confirmed", 2: "corrected", 3: "rejected", 4: "suggested"},
+        )
+
     def _staged_status(self, sequence):
         rows = ScanStagingStore.read_suggestions_keyset(
             self.filename, after_sequence=sequence - 1, limit=1,
