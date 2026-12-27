@@ -29298,6 +29298,7 @@ class TextureDatabaseApp:
                             staged_count += staging_writer.append_batch(
                                 staged_batch, semantic_rules=semantic_folder_rules,
                                 catalog_filename=cache_filename,
+                                folder_root=folder,
                             )
                             staged_batch.clear()
                             last_staging_flush = time.monotonic()
@@ -29306,6 +29307,7 @@ class TextureDatabaseApp:
                     staged_count += staging_writer.append_batch(
                         staged_batch, semantic_rules=semantic_folder_rules,
                         catalog_filename=cache_filename,
+                        folder_root=folder,
                     )
                     staged_batch.clear()
                 if staging_writer is not None:
@@ -29478,6 +29480,8 @@ class TextureDatabaseApp:
             "rows": {}, "displayed_ids": (), "selected": "",
             "gallery_after": None, "gallery_cards": {}, "columns": 1,
             "release_page": 0, "release_page_size": 6, "game_identity": "",
+            "folder_page": 0, "folder_page_size": 50, "folder_path": "",
+            "folder_choices": {},
             "release_signature": None, "image_content_for": None,
         }
         dialog._scan_discovery_state = state
@@ -29502,7 +29506,7 @@ class TextureDatabaseApp:
         filter_row = ttk.Frame(body)
         filter_row.grid(row=2, column=0, sticky="nsew")
         filter_row.columnconfigure(0, weight=1)
-        filter_row.rowconfigure(1, weight=1)
+        filter_row.rowconfigure(2, weight=1)
         search_row = ttk.Frame(filter_row)
         search_row.grid(row=0, column=0, sticky="ew", pady=(0, 6))
         ttk.Label(search_row, text="Search staged discoveries").pack(side="left")
@@ -29531,8 +29535,29 @@ class TextureDatabaseApp:
             source_picker,
             "Source type comes from the selected folder rules and remains unconfirmed until reviewed.",
         )
+        folder_row = ttk.Frame(filter_row)
+        folder_row.grid(row=1, column=0, sticky="ew", pady=(0, 6))
+        ttk.Label(folder_row, text="Observed folder / subfolder").pack(side="left")
+        folder_var = tk.StringVar(value="All observed folders")
+        folder_picker = ttk.Combobox(
+            folder_row, textvariable=folder_var,
+            values=("All observed folders",), state="readonly", width=38,
+        )
+        folder_picker.pack(side="left", fill="x", expand=True, padx=(6, 4))
+        self._attach_tooltip(
+            folder_picker,
+            "Browse root-relative folders actually observed during this scan. "
+            "This is local path context, separate from catalog folder labels and "
+            "unconfirmed semantic suggestions.",
+        )
+        folder_previous = ttk.Button(folder_row, text="←", width=3)
+        folder_previous.pack(side="left")
+        folder_page_label = ttk.Label(folder_row, text="Folders 0–0 of 0", width=20, anchor="center")
+        folder_page_label.pack(side="left", padx=4)
+        folder_next = ttk.Button(folder_row, text="→", width=3)
+        folder_next.pack(side="left")
         panes = ttk.Panedwindow(filter_row, orient="horizontal")
-        panes.grid(row=1, column=0, sticky="nsew")
+        panes.grid(row=2, column=0, sticky="nsew")
         releases_frame = ttk.Frame(panes, padding=(0, 0, 8, 0))
         releases_frame.columnconfigure(0, weight=1)
         ttk.Label(releases_frame, text="Staged game / release hints", style="Card.TLabel").grid(
@@ -29583,7 +29608,7 @@ class TextureDatabaseApp:
         gallery_frame.grid(row=1, column=0, sticky="nsew")
         columns = (
             "state", "game", "serial", "release", "source", "filename", "image",
-            "alpha", "folder",
+            "alpha", "folder", "observed_folder",
         )
         table = ttk.Treeview(
             table_frame, columns=columns, show="headings",
@@ -29594,7 +29619,8 @@ class TextureDatabaseApp:
             ("serial", "Serial", 100), ("release", "CRC · region · revision", 180),
             ("source", "Source · folder hints", 175), ("filename", "Texture", 170),
             ("image", "Dimensions · format", 150), ("alpha", "Transparency", 100),
-            ("folder", "Folder context", 180),
+            ("folder", "Catalog folder label", 180),
+            ("observed_folder", "Observed path under scan root", 220),
         ):
             table.heading(column, text=title)
             table.column(column, width=width, minwidth=70, stretch=column in {
@@ -30200,7 +30226,10 @@ class TextureDatabaseApp:
                     ticket, key = requests.get(timeout=0.1)
                 except queue.Empty:
                     continue
-                query, source_filter, identity, page, release_page = key
+                (
+                    query, source_filter, identity, page, release_page,
+                    folder_path, folder_page,
+                ) = key
                 try:
                     statistics = ScanStagingStore.statistics(filename)
                     release_rows, release_total = ScanStagingStore.read_release_page(
@@ -30211,18 +30240,24 @@ class TextureDatabaseApp:
                         release_rows, release_total = ScanStagingStore.read_release_page(
                             filename, limit=6, offset=release_page * 6,
                         )
+                    folder_rows, folder_total = ScanStagingStore.read_folder_page(
+                        filename, limit=50, offset=folder_page * 50,
+                    )
                     rows, total = ScanStagingStore.read_page(
                         filename, query=query, source_kind=source_filter,
-                        game_identity=identity or None, limit=50, offset=page * 50,
+                        game_identity=identity or None, folder_path=folder_path,
+                        limit=50, offset=page * 50,
                     )
                     page = min(page, max(0, (total - 1) // 50))
                     if page != key[3]:
                         rows, total = ScanStagingStore.read_page(
                             filename, query=query, source_kind=source_filter,
-                            game_identity=identity or None, limit=50, offset=page * 50,
+                            game_identity=identity or None, folder_path=folder_path,
+                            limit=50, offset=page * 50,
                         )
                     result = (ticket, key, (statistics, release_rows, release_total,
-                                    rows, total, page, release_page), None)
+                                    folder_rows, folder_total, rows, total, page,
+                                    release_page), None)
                 except (OSError, sqlite3.Error, ValueError) as error:
                     result = (ticket, key, None, error)
                 if stop_queries.is_set():
@@ -30248,7 +30283,10 @@ class TextureDatabaseApp:
         query_thread.start()
 
         def query_key() -> tuple[Any, ...]:
-            return (*current_filters(), state["game_identity"], state["page"], state["release_page"])
+            return (
+                *current_filters(), state["game_identity"], state["page"],
+                state["release_page"], state["folder_path"], state["folder_page"],
+            )
 
         def poll_queries() -> None:
             if stop_queries.is_set() or not dialog.winfo_exists():
@@ -30401,14 +30439,55 @@ class TextureDatabaseApp:
                     dialog, 400, refresh_page,
                 )
 
+        def render_folder_choices(rows: list[dict[str, Any]], total: int) -> None:
+            choices = {"All observed folders": ""}
+            for item in rows:
+                path = str(item["folder_path"])
+                display_path = "Scan root files" if path == "." else path
+                display_path = "".join(
+                    char if ord(char) >= 32 else "�" for char in display_path
+                )
+                label = f"{display_path} · {item['records']:,} file(s)"
+                choices[label] = path
+            active_path = state["folder_path"]
+            active_label = next(
+                (label for label, path in choices.items() if path == active_path),
+                None,
+            )
+            if active_label is None and active_path:
+                active_label = (
+                    f"{active_path} · selected folder"
+                )
+                choices[active_label] = active_path
+            state["folder_choices"] = choices
+            folder_picker.configure(values=tuple(choices))
+            folder_var.set(active_label or "All observed folders")
+            first = state["folder_page"] * state["folder_page_size"] + 1 if total else 0
+            last = min(total, state["folder_page"] * state["folder_page_size"]
+                       + state["folder_page_size"])
+            folder_page_label.configure(text=f"Folders {first}–{last} of {total:,}")
+            max_folder_page = max(
+                0, (total - 1) // state["folder_page_size"],
+            )
+            folder_previous.configure(
+                command=lambda: change_folder_page(-1),
+                state="normal" if state["folder_page"] else "disabled",
+            )
+            folder_next.configure(
+                command=lambda: change_folder_page(1),
+                state="normal" if state["folder_page"] < max_folder_page else "disabled",
+            )
+
         def apply_page(statistics: dict[str, Any], release_rows: list[dict[str, Any]],
-                       release_total: int, rows: list[dict[str, Any]], total: int,
+                       release_total: int, folder_rows: list[dict[str, Any]],
+                       folder_total: int, rows: list[dict[str, Any]], total: int,
                        page: int, release_page: int) -> None:
             state["page"] = page
             state["release_page"] = release_page
             state["total"] = total
             max_page = max(0, (total - 1) // state["page_size"])
             render_releases(release_rows, release_total)
+            render_folder_choices(folder_rows, folder_total)
             item_ids = tuple(str(row["sequence"]) for row in rows)
             display_signature = tuple(
                 (
@@ -30463,6 +30542,7 @@ class TextureDatabaseApp:
                             image_label, "Yes" if record.get("alpha") is True
                             else "No" if record.get("alpha") is False else "Unknown",
                             record.get("folder") or "No folder context",
+                            row.get("observed_folder") or "Scan root unavailable",
                         ),
                     )
                 state["displayed_ids"] = display_signature
@@ -30512,7 +30592,11 @@ class TextureDatabaseApp:
             page_label.configure(
                 text=(
                     f"{total:,} staged matches · page {state['page'] + 1} of {page_count} "
-                    "· staged rows are not committed records"
+                    + (
+                        f"· observed folder: {state['folder_path']} "
+                        if state["folder_path"] else "· all observed folders "
+                    )
+                    + "· staged rows are not committed records"
                 ),
             )
             previous.configure(
@@ -30526,6 +30610,20 @@ class TextureDatabaseApp:
         def change_page(delta: int) -> None:
             state["page"] = max(0, state["page"] + delta)
             state["displayed_ids"] = ()
+            gallery.yview_moveto(0)
+            refresh_page()
+
+        def change_folder_page(delta: int) -> None:
+            state["folder_page"] = max(0, state["folder_page"] + delta)
+            refresh_page()
+
+        def change_folder(_event: Any = None) -> None:
+            state["folder_path"] = state["folder_choices"].get(
+                folder_var.get(), "",
+            )
+            state["page"] = 0
+            state["displayed_ids"] = ()
+            state["selected"] = ""
             gallery.yview_moveto(0)
             refresh_page()
 
@@ -30634,6 +30732,8 @@ class TextureDatabaseApp:
                 f"{record.get('image_format') or Path(filename_text).suffix.lstrip('.') or 'unknown'}\n"
                 f"Transparency: {'yes' if record.get('alpha') is True else 'no' if record.get('alpha') is False else 'unknown'}\n"
                 f"Folder context: {record.get('folder') or 'none'} (evidence only)\n"
+                f"Observed folder under scan root: "
+                f"{selected.get('observed_folder') or 'unavailable'} (local path evidence)\n"
                 f"Source hint: {source_hint} (unconfirmed)\n"
                 f"Organized-dump folder evidence: {selected['dump_organization']}\n"
                 f"Replacement-location folder evidence: {selected['replacement_location']}\n"
@@ -30674,6 +30774,7 @@ class TextureDatabaseApp:
 
         table.bind("<<TreeviewSelect>>", show_selection)
         source_picker.bind("<<ComboboxSelected>>", reset_page)
+        folder_picker.bind("<<ComboboxSelected>>", change_folder)
         _trace_owned_variable(dialog, search_var, "write", reset_page)
         refresh_button.configure(command=lambda: refresh_page())
         dialog.protocol("WM_DELETE_WINDOW", self._close_scan_discoveries_dialog)

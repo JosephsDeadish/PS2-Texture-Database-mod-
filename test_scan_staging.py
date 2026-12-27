@@ -106,6 +106,61 @@ class ScanStagingStoreTests(unittest.TestCase):
         self.assertEqual(page_total, 3)
         self.assertEqual(page[0]["record"]["file_name"], "Ratchet body.png")
 
+    def test_observed_folder_facets_page_and_filter_nested_paths_across_batches(self):
+        self.writer.append_batch([
+            self.record(
+                "body-a", path="/scan/Characters/Sly/body-a.png",
+                folder="Characters/Sly",
+            ),
+            self.record(
+                "eyes", path="/scan/Characters/Sly/eyes/eyes.png",
+                folder="Characters/Sly/eyes", source_kind="replacement",
+            ),
+        ], folder_root="/scan")
+        self.writer.append_batch([
+            self.record(
+                "other", path="/scan/Characters/Ratchet/body.png",
+                folder="Characters/Ratchet",
+            ),
+            self.record(
+                "room", path="/scan/Locations/Hub/room.png",
+                folder="Locations/Hub",
+            ),
+            self.record(
+                "root", path="/scan/root.png", folder="",
+            ),
+        ], folder_root="/scan")
+
+        folders, total = ScanStagingStore.read_folder_page(
+            self.filename, limit=2,
+        )
+        self.assertEqual(total, 7)
+        self.assertEqual([item["folder_path"] for item in folders], [
+            ".", "Characters",
+        ])
+        sly = next(
+            item for item in ScanStagingStore.read_folder_page(
+                self.filename, limit=10,
+            )[0] if item["folder_path"] == "Characters/Sly"
+        )
+        self.assertEqual((sly["direct_records"], sly["records"]), (1, 2))
+        release = ScanStagingStore.read_release_page(self.filename)[0][0]
+        rows, count = ScanStagingStore.read_page(
+            self.filename, folder_path="Characters/Sly",
+            source_kind="replacement", game_identity=release["game_identity"],
+        )
+        self.assertEqual(count, 1)
+        self.assertEqual(rows[0]["record"]["id"], "eyes")
+        self.assertEqual(rows[0]["observed_folder"], "Characters/Sly/eyes")
+        rows, count = ScanStagingStore.read_page(
+            self.filename, folder_path=".",
+        )
+        self.assertEqual(count, 1)
+        self.assertEqual(rows[0]["record"]["id"], "root")
+        self.assertEqual(ScanStagingStore.read_folder_page(
+            self.filename, limit=2, offset=2,
+        )[1], total)
+
     def test_folder_organization_and_replacement_location_are_unconfirmed_filters(self):
         self.writer.append_batch([
             self.record("organized", folder="Dump/Organized"),

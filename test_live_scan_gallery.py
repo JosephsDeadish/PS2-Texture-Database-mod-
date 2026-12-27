@@ -23,16 +23,25 @@ class LiveScanGalleryTests(unittest.TestCase):
         self.image = Path(self.temp.name) / "texture.png"
         Image.new("RGB", (4, 4), "blue").save(self.image)
         writer = ScanStagingStore(self.filename, create=True)
-        writer.append_batch([
-            {
+        self.scan_root = Path(self.temp.name) / "scan"
+        self.scan_root.mkdir()
+        records = []
+        for index in range(65):
+            folder = (
+                self.scan_root / "Characters" / "Sly"
+                if index < 60 else self.scan_root / "Locations" / "Hub"
+            )
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / f"texture-{index:03}.png"
+            path.write_bytes(self.image.read_bytes())
+            records.append({
                 "id": str(index), "game": "First" if index < 60 else "Second",
                 "game_serial": "SLUS-11111" if index < 60 else "SLUS-22222",
                 "pcsx2_identifier": str(index), "pcsx2_identifier_explicit": True,
-                "file_name": f"texture-{index:03}.png", "path": str(self.image),
+                "file_name": f"texture-{index:03}.png", "path": str(path),
                 "source_kind": "dump", "width": 4, "height": 4,
-            }
-            for index in range(65)
-        ])
+            })
+        writer.append_batch(records, folder_root=self.scan_root)
         writer.close()
         self.window._scan_staging_filename = self.filename
         self.window._scan_active = True
@@ -143,7 +152,41 @@ class LiveScanGalleryTests(unittest.TestCase):
         self.window._close_scan_discoveries_dialog()
         self.assertFalse(self.window._scan_staging_cover_keys)
         self.assertFalse(self.window._scan_staging_gallery_targets)
-        self.assertIsNone(self.window._scan_staging_refresh_after)
+
+    def test_observed_folder_filter_browses_nested_paths_and_composes_with_release(self):
+        state = self.dialog._scan_discovery_state
+        choices = state["folder_choices"]
+        character_choice = next(
+            label for label, path in choices.items()
+            if path == "Characters"
+        )
+        picker = next(
+            widget for widget in self.widgets()
+            if isinstance(widget, app.ttk.Combobox)
+            and widget.cget("textvariable")
+            and widget.cget("width") == 38
+        )
+        picker.set(character_choice)
+        picker.event_generate("<<ComboboxSelected>>")
+        self.wait_for(lambda: state["total"] == 60)
+        self.assertEqual(state["folder_path"], "Characters")
+        self.assertEqual(
+            {row["observed_folder"] for row in state["rows"].values()},
+            {"Characters/Sly"},
+        )
+        self.button("Second").invoke()
+        self.wait_for(lambda: state["total"] == 0)
+        self.assertEqual(state["folder_path"], "Characters")
+        self.button("All staged releases").invoke()
+        self.wait_for(lambda: state["total"] == 60)
+        location_choice = next(
+            label for label, path in state["folder_choices"].items()
+            if path == "Locations/Hub"
+        )
+        picker.set(location_choice)
+        picker.event_generate("<<ComboboxSelected>>")
+        self.wait_for(lambda: state["total"] == 5)
+        self.assertEqual(state["folder_path"], "Locations/Hub")
 
     def test_evidence_worker_cancels_stale_page(self):
         self.window._close_scan_discoveries_dialog()

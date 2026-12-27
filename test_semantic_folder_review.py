@@ -91,6 +91,38 @@ class SemanticFolderReviewTests(unittest.TestCase):
             else:
                 self.assertEqual(items, [], relative)
 
+    def test_nested_location_material_and_texture_role_aliases_stay_reviewable(self):
+        suggestions = suggest_semantic_folder_categories([
+            "Dungeons", "Dragon Shores", "Interior", "Concrete", "Normal Map",
+        ])
+        location = next(
+            item for item in suggestions
+            if item["category_id"] == "builtin:location.levels"
+        )
+        self.assertEqual(location["confidence"], "medium")
+        self.assertEqual(location["entity_name"], "Dragon Shores")
+        self.assertEqual(location["entity_type"], "Location")
+        self.assertEqual(location["role"], "Normal map")
+        self.assertEqual(
+            location["usage_context"], "interior; normal map; material: concrete",
+        )
+        for label, expected in (
+            ("aluminium", "material: aluminum"),
+            ("skin", "material: skin"),
+            ("ambient_occlusion", "Ambient occlusion"),
+            ("base-color", "Diffuse"),
+            ("roughness", "Roughness"),
+        ):
+            with self.subTest(label=label):
+                item = suggest_semantic_folder_categories([
+                    "Characters", "Sly", label,
+                ])[0]
+                if expected.startswith("material:"):
+                    self.assertIn(expected, item.get("usage_context", ""))
+                else:
+                    self.assertEqual(item.get("role"), expected)
+                self.assertEqual(item["confidence"], "medium")
+
     def test_new_folder_evidence_rejection_and_acceptance_preserve_identity(self):
         first = self.scan("vehicles/helicopter/target-a.png", "green", "SCUS-97464", "1")
         second = self.scan("vehicles/helicopter/target-b.png", "green", "SCUS-97464", "1")

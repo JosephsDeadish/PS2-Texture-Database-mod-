@@ -101,6 +101,9 @@ _SEMANTIC_FOLDER_CATEGORIES = {
     "levels": "location.levels", "level": "location.levels",
     "towns": "location.towns", "town": "location.towns",
     "rooms": "location.rooms", "room": "location.rooms",
+    "areas": "locations", "area": "locations",
+    "dungeons": "location.levels", "dungeon": "location.levels",
+    "stages": "location.levels", "stage": "location.levels",
     "buildings": "buildings", "building": "buildings",
     "houses": "building.houses", "house": "building.houses",
     "interiors": "building.interior", "interior": "building.interior",
@@ -129,6 +132,9 @@ _SEMANTIC_ENTITY_FOLDERS = {
     "worlds": "Location", "world": "Location",
     "levels": "Location", "level": "Location",
     "towns": "Location", "town": "Location",
+    "areas": "Location", "area": "Location",
+    "dungeons": "Location", "dungeon": "Location",
+    "stages": "Location", "stage": "Location",
     "buildings": "Building", "building": "Building",
     "houses": "Building", "house": "Building",
     "rooms": "Room", "room": "Room",
@@ -152,6 +158,8 @@ _SEMANTIC_USAGE_CONTEXTS = {
     "cutscenes": "cutscene", "cutscene": "cutscene",
     "gameplay": "gameplay",
     "normal": "normal map", "normals": "normal map", "normal map": "normal map",
+    "interior room": "interior", "interior rooms": "interior",
+    "outdoor": "exterior", "outdoors": "exterior",
     "specular": "specular", "emissive": "emissive", "collision": "collision",
 }
 
@@ -160,6 +168,11 @@ _SEMANTIC_MATERIALS = {
     "brick": "brick", "bricks": "brick", "metal": "metal",
     "glass": "glass", "fabric": "fabric", "cloth": "fabric",
     "leather": "leather", "water": "water",
+    "aluminum": "aluminum", "aluminium": "aluminum",
+    "concrete": "concrete", "cement": "concrete",
+    "sand": "sand", "soil": "soil", "dirt": "soil", "earth": "soil",
+    "snow": "snow", "ice": "ice", "skin": "skin", "flesh": "skin",
+    "ceramic": "ceramic", "plastic": "plastic", "rubber": "rubber",
 }
 
 _SEMANTIC_TEXTURE_ROLES = {
@@ -185,6 +198,16 @@ _SEMANTIC_TEXTURE_ROLES = {
     "animation frames": "Animation frame",
     "diffuse": "Diffuse", "diffuse map": "Diffuse",
     "albedo": "Diffuse", "albedo map": "Diffuse",
+    "base color": "Diffuse", "base color map": "Diffuse",
+    "normal map": "Normal map", "normalmap": "Normal map",
+    "bump": "Bump", "bump map": "Bump", "bumpmap": "Bump",
+    "roughness": "Roughness", "roughness map": "Roughness",
+    "specular map": "Specular", "emissive map": "Emissive",
+    "ambient occlusion": "Ambient occlusion", "ao": "Ambient occlusion",
+    "height map": "Height", "opacity map": "Opacity",
+    "torso": "Torso", "arms": "Arms", "arm": "Arms",
+    "legs": "Legs", "leg": "Legs", "hands": "Hands", "hand": "Hands",
+    "feet": "Feet", "foot": "Feet", "mouth": "Mouth", "teeth": "Teeth",
 }
 
 _NON_ENTITY_FOLDER_LABELS = {

@@ -39,6 +39,7 @@ class ScanStagingStore:
                        revision TEXT NOT NULL,
                        source_kind TEXT NOT NULL,
                        folder TEXT NOT NULL,
+                       observed_folder TEXT NOT NULL DEFAULT '',
                        file_name TEXT NOT NULL,
                        dimensions TEXT NOT NULL,
                        image_format TEXT NOT NULL,
@@ -54,6 +55,15 @@ class ScanStagingStore:
                        ON staged_records(source_kind,sequence);
                    CREATE INDEX IF NOT EXISTS staged_records_target_idx
                        ON staged_records(target_key,sequence);
+                   CREATE TABLE IF NOT EXISTS staged_folders(
+                       folder_path TEXT PRIMARY KEY,
+                       parent_path TEXT NOT NULL,
+                       folder_name TEXT NOT NULL,
+                       direct_records INTEGER NOT NULL DEFAULT 0,
+                       records INTEGER NOT NULL DEFAULT 0
+                   );
+                   CREATE INDEX IF NOT EXISTS staged_folders_parent_idx
+                       ON staged_folders(parent_path,folder_name COLLATE NOCASE);
                    CREATE TABLE IF NOT EXISTS staged_targets(
                        target_key TEXT PRIMARY KEY,
                        occurrence_count INTEGER NOT NULL
@@ -76,6 +86,18 @@ class ScanStagingStore:
             )
             try:
                 self.connection.execute("BEGIN IMMEDIATE")
+                columns = {
+                    row[1] for row in self.connection.execute("PRAGMA table_info(staged_records)")
+                }
+                if "observed_folder" not in columns:
+                    self.connection.execute(
+                        "ALTER TABLE staged_records ADD COLUMN "
+                        "observed_folder TEXT NOT NULL DEFAULT ''"
+                    )
+                self.connection.execute(
+                    "CREATE INDEX IF NOT EXISTS staged_records_folder_idx "
+                    "ON staged_records(observed_folder,sequence)"
+                )
                 columns = {
                     row[1] for row in self.connection.execute("PRAGMA table_info(staged_games)")
                 }
@@ -124,12 +146,19 @@ class ScanStagingStore:
         *,
         semantic_rules: Iterable[dict[str, Any]] = (),
         catalog_filename: str | Path | None = None,
+        folder_root: str | Path | None = None,
     ) -> int:
         """Stage records, optionally resolving exact releases for suggestions only."""
         connection = self.connection
         if connection is None:
             raise RuntimeError("The scan staging store is not open for writing.")
+        root = (
+            Path(folder_root).expanduser().resolve(strict=False)
+            if folder_root is not None else None
+        )
         staged = []
+        folder_counts: Counter[str] = Counter()
+        direct_folder_counts: Counter[str] = Counter()
         filter_counts: Counter[str] = Counter()
         semantic_rules = tuple(semantic_rules)
         suggestion_cache: dict[tuple[str, str, str], list[dict[str, str]]] = {}
@@ -148,6 +177,27 @@ class ScanStagingStore:
             source = str(record.get("source_kind") or "")
             folder = str(record.get("folder") or "")
             filename = str(record.get("file_name") or "")
+            record_path = str(record.get("path") or record.get("local_path") or "")
+            observed_folder = ""
+            if record_path:
+                parent = Path(record_path).expanduser().resolve(strict=False).parent
+                if root is not None:
+                    try:
+                        observed_folder = parent.relative_to(root).as_posix()
+                    except ValueError:
+                        observed_folder = ""
+                else:
+                    observed_folder = parent.as_posix().lstrip("/")
+                if observed_folder in ("", "."):
+                    observed_folder = "."
+                if observed_folder:
+                    parts = observed_folder.split("/")
+                    ancestors = ["/".join(parts[:index]) for index in range(1, len(parts) + 1)]
+                    if observed_folder == ".":
+                        ancestors = ["."]
+                    for ancestor in ancestors:
+                        folder_counts[ancestor] += 1
+                    direct_folder_counts[observed_folder] += 1
             width, height = record.get("width"), record.get("height")
             dimensions = (
                 f"{width} × {height}" if width and height else "Unknown"
@@ -200,6 +250,7 @@ class ScanStagingStore:
                 str(record.get("pcsx2_identifier") or ""),
                 str(record.get("description") or ""),
                 str(record.get("image_format") or ""),
+                observed_folder,
                 folder_classification["dump_organization"],
                 folder_classification["replacement_location"],
                 " ".join(
@@ -216,7 +267,7 @@ class ScanStagingStore:
             staged.append((
                 json.dumps(record, ensure_ascii=False), searchable, target_key,
                 game_identity, game, serial, crc, region, revision, source,
-                folder, filename, dimensions, image_format, transparency,
+                folder, observed_folder, filename, dimensions, image_format, transparency,
                 json.dumps(folder_suggestions, ensure_ascii=False),
                 folder_classification["dump_organization"],
                 folder_classification["replacement_location"],
@@ -230,11 +281,29 @@ class ScanStagingStore:
                 """INSERT INTO staged_records(
                        record_json,search_text,target_key,game_identity,game,
                        game_serial,executable_crc,region,revision,source_kind,
-                       folder,file_name,dimensions,image_format,transparency,
+                       folder,observed_folder,file_name,dimensions,image_format,transparency,
                        folder_suggestions_json,dump_organization,
                        replacement_location,identity_conflict
-                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 staged,
+            )
+            connection.executemany(
+                """INSERT INTO staged_folders(
+                       folder_path,parent_path,folder_name,direct_records,records
+                   ) VALUES(?,?,?,?,?)
+                   ON CONFLICT(folder_path) DO UPDATE SET
+                       direct_records=direct_records+excluded.direct_records,
+                       records=records+excluded.records""",
+                (
+                    (
+                        path,
+                        path.rpartition("/")[0],
+                        path.rpartition("/")[2] if path != "." else "Root files",
+                        direct_folder_counts.get(path, 0),
+                        count,
+                    )
+                    for path, count in folder_counts.items()
+                ),
             )
             new_games = 0
             duplicates = 0
@@ -247,7 +316,7 @@ class ScanStagingStore:
                 )
                 new_games += cursor.rowcount
                 release_counts[row[3]] += 1
-                conflicts += row[18]
+                conflicts += row[19]
                 previous = connection.execute(
                     "SELECT occurrence_count FROM staged_targets WHERE target_key=?",
                     (row[2],),
@@ -327,6 +396,7 @@ class ScanStagingStore:
         query: str = "",
         source_kind: str = "",
         game_identity: str | None = None,
+        folder_path: str = "",
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[list[dict[str, Any]], int]:
@@ -362,16 +432,23 @@ class ScanStagingStore:
         if game_identity is not None:
             clauses.append("game_identity=?")
             parameters.append(game_identity)
+        if folder_path:
+            clauses.append(
+                "(observed_folder=? OR "
+                "(substr(observed_folder,1,length(?))=? "
+                "AND substr(observed_folder,length(?)+1,1)='/'))"
+            )
+            parameters.extend((folder_path, folder_path, folder_path, folder_path))
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         try:
             connection.execute("BEGIN")
-            if game_identity is not None and not terms and not source_kind:
+            if game_identity is not None and not terms and not source_kind and not folder_path:
                 count_row = connection.execute(
                     "SELECT records FROM staged_games WHERE game_identity=?",
                     (game_identity,),
                 ).fetchone()
                 total = count_row[0] if count_row else 0
-            elif terms or game_identity is not None:
+            elif terms or game_identity is not None or folder_path:
                 total = connection.execute(
                     "SELECT COUNT(*) FROM staged_records" + where, parameters,
                 ).fetchone()[0]
@@ -404,7 +481,7 @@ class ScanStagingStore:
                 """SELECT r.sequence,r.record_json,r.source_kind,
                           r.folder_suggestions_json,
                           r.dump_organization,r.replacement_location,r.identity_conflict,
-                          (t.occurrence_count>1) AS duplicate_target
+                          (t.occurrence_count>1) AS duplicate_target,r.observed_folder
                    FROM staged_records r JOIN staged_targets t USING(target_key)"""
                 + where + " ORDER BY r.sequence LIMIT ? OFFSET ?",
                 (*parameters, limit, offset),
@@ -422,8 +499,36 @@ class ScanStagingStore:
                 "replacement_location": row["replacement_location"],
                 "identity_conflict": bool(row["identity_conflict"]),
                 "duplicate_target": bool(row["duplicate_target"]),
+                "observed_folder": row["observed_folder"],
             })
         return results, int(total)
+
+    @staticmethod
+    def read_folder_page(
+        filename: str | Path, *, limit: int = 50, offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Read one bounded page of local, root-relative observed folders."""
+        if limit < 1 or offset < 0:
+            raise ValueError("Folder page size must be positive and offset non-negative.")
+        connection = sqlite3.connect(
+            Path(filename).resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0,
+        )
+        connection.row_factory = sqlite3.Row
+        try:
+            connection.execute("BEGIN")
+            total = connection.execute(
+                "SELECT COUNT(*) FROM staged_folders"
+            ).fetchone()[0]
+            rows = connection.execute(
+                """SELECT folder_path,parent_path,folder_name,direct_records,records
+                   FROM staged_folders
+                   ORDER BY folder_path COLLATE NOCASE,folder_path
+                   LIMIT ? OFFSET ?""",
+                (limit, offset),
+            ).fetchall()
+            return [dict(row) for row in rows], int(total)
+        finally:
+            connection.close()
 
     @staticmethod
     def read_release_page(
