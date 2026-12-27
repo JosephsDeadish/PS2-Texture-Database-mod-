@@ -876,7 +876,14 @@ class TextureComparisonWindow:
             name = tk.StringVar(master=self.window, value=_label(version))
             digest = tk.StringVar(master=self.window, value=version.get("file_sha256") or "unavailable")
             self._evidence_vars.extend((name, digest))
-            ttk.Label(evidence, text=side).grid(row=row, column=0, sticky="w", padx=(0, 5))
+            classification = str(version.get("classification") or "version").capitalize()
+            workflow = _recorded_workflow(version)
+            side_label = f"{classification} · {side}"
+            if workflow != "Workflow unspecified":
+                side_label += f" · {workflow}"
+            ttk.Label(evidence, text=side_label).grid(
+                row=row, column=0, sticky="w", padx=(0, 5),
+            )
             ttk.Entry(evidence, state="readonly", textvariable=name).grid(row=row, column=1, sticky="ew")
             ttk.Label(evidence, text="SHA-256").grid(row=row, column=2, padx=5)
             ttk.Entry(evidence, state="readonly", textvariable=digest).grid(row=row, column=3, sticky="ew")

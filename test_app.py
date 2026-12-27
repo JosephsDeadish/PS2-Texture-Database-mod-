@@ -6711,7 +6711,10 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             for widget in comparison_widgets(comparison_window)
             if isinstance(widget, app.ttk.Label)
         ]
-        self.assertTrue(any("Original ·" in label for label in comparison_labels))
+        self.assertTrue(
+            any("Original ·" in label for label in comparison_labels),
+            repr(comparison_labels),
+        )
         self.assertTrue(any(
             "Replacement ·" in label for label in comparison_labels
         ))
