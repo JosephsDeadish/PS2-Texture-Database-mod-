@@ -117,6 +117,96 @@ class ScanCatalogEvidenceTests(unittest.TestCase):
         self.assertEqual(result["textures"], [])
         self.assertEqual(result["reason"], "no_exact_target_match")
 
+    def test_new_target_gets_only_bounded_review_only_image_category_hints(self):
+        staged_path = self.root / "new-target.png"
+        staged_path.write_bytes(b"local image")
+        release_id = self.catalog.get_texture("target-a")["game_id"]
+        examples = [{
+            "release_id": release_id,
+            "classification_status": "confirmed",
+            "category_id": "builtin:environment",
+            "fingerprint": {"version": 1},
+        }]
+        suggestion = {
+            "category_id": "builtin:environment",
+            "confidence": 0.6,
+            "evidence": ["similar structure to a confirmed example"],
+            "status": "suggested",
+            "entity_name": "Forest",
+            "detail_source": "folder",
+            "path": str(self.root / "must-not-leak.png"),
+        }
+        with (
+            patch("image_fingerprints.fingerprint_file", return_value={"version": 1}) as fingerprint,
+            patch(
+                "database.SQLiteCatalog.get_confirmed_image_content_examples",
+                return_value=examples,
+            ) as confirmed_examples,
+            patch("image_fingerprints.suggest_image_content", return_value=[suggestion]) as suggest,
+        ):
+            result = ScanCatalogEvidence(self.catalog_path).inspect_page(
+                [self._card(
+                    14,
+                    pcsx2_identifier="new-slot",
+                    file_name="new.png",
+                    path=str(staged_path),
+                    folder="characters/Forest",
+                )],
+                include_image_content=True,
+            )[0]
+
+        self.assertEqual(result["status"], "new_target")
+        self.assertEqual(result["image_content_status"], "candidates")
+        self.assertEqual(result["image_content_suggestions"], [{
+            "category_id": "builtin:environment",
+            "confidence": 0.6,
+            "evidence": ["similar structure to a confirmed example"],
+            "status": "suggested",
+            "entity_name": "Forest",
+        }])
+        self.assertNotIn("path", str(result["image_content_suggestions"]))
+        fingerprint.assert_called_once_with(str(staged_path))
+        confirmed_examples.assert_called_once_with(release_id, limit=64)
+        self.assertEqual(suggest.call_args.kwargs["release_id"], release_id)
+        self.assertEqual(
+            suggest.call_args.kwargs["folder_components"],
+            ["characters", "Forest"],
+        )
+
+    def test_ambiguous_release_never_generates_image_category_hints(self):
+        self.catalog.connection.execute(
+            """INSERT INTO games(id,title,disc_serial,executable_crc,region,revision)
+               VALUES(?,?,?,?,?,?)""",
+            ("duplicate-release", "Example Game", "SLUS-12345", "AB12CD34",
+             "NTSC-U", "1.01"),
+        )
+        self.catalog.connection.commit()
+        with patch("image_fingerprints.fingerprint_file") as fingerprint:
+            result = ScanCatalogEvidence(self.catalog_path).inspect_page(
+                [self._card(15, path=str(self.root / "new-target.png"))],
+                include_image_content=True,
+            )[0]
+
+        self.assertEqual(result["status"], "ambiguous_release")
+        self.assertEqual(result["image_content_status"], "unavailable")
+        self.assertEqual(result["image_content_suggestions"], [])
+        fingerprint.assert_not_called()
+
+    def test_unavailable_staged_image_leaves_visual_hints_empty(self):
+        result = ScanCatalogEvidence(self.catalog_path).inspect_page(
+            [self._card(
+                16,
+                pcsx2_identifier="new-slot",
+                file_name="new.png",
+                path=str(self.root / "missing.png"),
+            )],
+            include_image_content=True,
+        )[0]
+
+        self.assertEqual(result["status"], "new_target")
+        self.assertEqual(result["image_content_status"], "local_image_unavailable")
+        self.assertEqual(result["image_content_suggestions"], [])
+
     def test_duplicate_full_release_is_ambiguous_and_not_matched(self):
         self.catalog.connection.execute(
             """INSERT INTO games(id,title,disc_serial,executable_crc,region,revision)

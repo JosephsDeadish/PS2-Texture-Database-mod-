@@ -28568,6 +28568,9 @@ class TextureDatabaseApp:
         evidence_cancel = getattr(dialog, "_scan_evidence_cancel", None)
         if evidence_cancel is not None:
             evidence_cancel.set()
+        image_cancel = getattr(dialog, "_scan_image_content_cancel", None)
+        if image_cancel is not None:
+            image_cancel.set()
         lod_cancel = getattr(dialog, "_scan_lod_cancel", None)
         if lod_cancel is not None:
             lod_cancel.set()
@@ -28612,7 +28615,7 @@ class TextureDatabaseApp:
             "rows": {}, "displayed_ids": (), "selected": "",
             "gallery_after": None, "gallery_cards": {}, "columns": 1,
             "release_page": 0, "release_page_size": 6, "game_identity": "",
-            "release_signature": None,
+            "release_signature": None, "image_content_for": None,
         }
         dialog._scan_discovery_state = state
         self._scan_staging_gallery_targets = {}
@@ -28766,13 +28769,29 @@ class TextureDatabaseApp:
             detail_frame, textvariable=evidence_var, style="Hint.TLabel",
             wraplength=250, justify="left",
         ).grid(row=4, column=0, sticky="ew", pady=(6, 0))
+        image_var = tk.StringVar(
+            value="Visual categories are optional, local, and review-only."
+        )
+        image_button = ttk.Button(
+            detail_frame, text="Suggest visual categories", state="disabled",
+        )
+        image_button.grid(row=5, column=0, sticky="ew", pady=(6, 0))
+        image_details = tk.Text(
+            detail_frame, height=4, width=34, wrap="word", state="disabled",
+        )
+        image_details.grid(row=6, column=0, sticky="ew")
+        self._bind_copy_menu(image_details)
+        ttk.Label(
+            detail_frame, textvariable=image_var, style="Hint.TLabel",
+            wraplength=250, justify="left",
+        ).grid(row=7, column=0, sticky="ew", pady=(6, 0))
         lod_var = tk.StringVar(value="LOD candidates: select a staged discovery.")
         ttk.Label(
             detail_frame, textvariable=lod_var, style="Hint.TLabel",
             wraplength=250, justify="left",
-        ).grid(row=5, column=0, sticky="ew", pady=(6, 0))
+        ).grid(row=8, column=0, sticky="ew", pady=(6, 0))
         lod_details = tk.Text(detail_frame, height=5, width=34, wrap="word", state="disabled")
-        lod_details.grid(row=6, column=0, sticky="ew")
+        lod_details.grid(row=9, column=0, sticky="ew")
         self._bind_copy_menu(lod_details)
         detail_frame.rowconfigure(3, weight=1)
         self._bind_copy_menu(details)
@@ -29049,13 +29068,18 @@ class TextureDatabaseApp:
         results: queue.Queue = queue.Queue(maxsize=1)
         evidence_requests: queue.Queue = queue.Queue(maxsize=1)
         evidence_results: queue.Queue = queue.Queue(maxsize=1)
+        image_requests: queue.Queue = queue.Queue(maxsize=1)
+        image_results: queue.Queue = queue.Queue(maxsize=1)
         lod_requests: queue.Queue = queue.Queue(maxsize=1)
         lod_results: queue.Queue = queue.Queue(maxsize=1)
         stop_queries = threading.Event()
         dialog._scan_query_stop = stop_queries
         catalog_filename = getattr(self, "_scan_cache_filename", None)
 
-        def evidence_worker(work: queue.Queue, output: queue.Queue, include_lod: bool) -> None:
+        def evidence_worker(
+            work: queue.Queue, output: queue.Queue, include_lod: bool,
+            include_image_content: bool = False,
+        ) -> None:
             while not stop_queries.is_set():
                 try:
                     token, cards = work.get(timeout=0.1)
@@ -29064,6 +29088,7 @@ class TextureDatabaseApp:
                 try:
                     evidence = inspect_catalog_evidence(
                         catalog_filename, cards, page_size=50, include_lod=include_lod,
+                        include_image_content=include_image_content,
                         cancel_event=token,
                     )
                     error = False
@@ -29091,12 +29116,14 @@ class TextureDatabaseApp:
                 (path, worker) for path, worker in getattr(self, "_scan_evidence_workers", ())
                 if worker.is_alive()
             ]
-            for name, work, output, include_lod in (
-                ("scan-catalog-evidence", evidence_requests, evidence_results, False),
-                ("scan-catalog-lod", lod_requests, lod_results, True),
+            for name, work, output, include_lod, include_image_content in (
+                ("scan-catalog-evidence", evidence_requests, evidence_results, False, False),
+                ("scan-catalog-image-content", image_requests, image_results, False, True),
+                ("scan-catalog-lod", lod_requests, lod_results, True, False),
             ):
                 evidence_thread = threading.Thread(
-                    target=evidence_worker, args=(work, output, include_lod),
+                    target=evidence_worker,
+                    args=(work, output, include_lod, include_image_content),
                     name=name, daemon=True,
                 )
                 self._scan_evidence_workers.append((catalog_filename, evidence_thread))
@@ -29105,14 +29132,23 @@ class TextureDatabaseApp:
         def update_evidence_label() -> None:
             if not state["selected"]:
                 evidence_var.set("Catalog evidence: select a staged discovery.")
+                image_button.configure(state="disabled")
                 return
             if not catalog_filename:
                 evidence_var.set("Catalog evidence unavailable; staged identity remains unconfirmed.")
+                image_button.configure(state="disabled")
                 return
             evidence = state.get("evidence", {}).get(state["selected"])
             if evidence is None:
                 evidence_var.set("Catalog evidence pending or unavailable; staged identity remains unconfirmed.")
+                image_button.configure(state="disabled")
                 return
+            image_button.configure(
+                state=(
+                    "normal" if evidence.get("status") == "new_target"
+                    and evidence.get("release_id") else "disabled"
+                )
+            )
             status = str(evidence.get("status", "unconfirmed")).replace("_", " ")
             reason = str(evidence.get("reason", "")).replace("_", " ")
             local_status = str(evidence.get("local_version_status", "unknown")).replace("_", " ")
@@ -29124,11 +29160,19 @@ class TextureDatabaseApp:
                 f"{'Candidate evidence truncated. ' if evidence.get('candidate_inspection_truncated') else ''}"
                 "Staged discovery is not a committed record."
             )
+            key = (state.get("evidence_key"), state["selected"])
+            if state.get("image_content_for") != key:
+                cancel_image_content()
+                set_image_content_text(
+                    "Select Suggest visual categories to inspect this local image."
+                )
 
         def request_evidence(rows: list[dict[str, Any]]) -> None:
             old = getattr(dialog, "_scan_evidence_cancel", None)
             if old is not None:
                 old.set()
+            cancel_image_content()
+            set_image_content_text("Visual category suggestions are not requested.")
             cancel_lod()
             set_lod_text("LOD candidates: waiting for provisional catalog evidence.")
             state["evidence"] = {}
@@ -29145,6 +29189,73 @@ class TextureDatabaseApp:
                 except queue.Empty:
                     pass
                 evidence_requests.put_nowait((token, rows))
+
+        def set_image_content_text(
+            message: str, suggestions: Iterable[dict[str, Any]] = (),
+        ) -> None:
+            image_var.set(message)
+            lines = []
+            for item in suggestions:
+                confidence = item.get("confidence")
+                score = (
+                    f"{round(float(confidence) * 100)}% confidence"
+                    if isinstance(confidence, (int, float)) else "unrated"
+                )
+                lines.append(
+                    f"{item.get('category_id', 'Category')} · {score} "
+                    "(suggestion; review only)"
+                )
+                lines.extend(f"  {evidence}" for evidence in item.get("evidence", ()))
+                details = " · ".join(
+                    str(item[key]) for key in ("entity_name", "role", "usage_context")
+                    if item.get(key)
+                )
+                if details:
+                    lines.append(f"  Folder hint: {details}")
+            image_details.configure(state="normal")
+            image_details.delete("1.0", "end")
+            image_details.insert("1.0", "\n".join(lines))
+            image_details.configure(state="disabled")
+
+        def cancel_image_content() -> None:
+            token = getattr(dialog, "_scan_image_content_cancel", None)
+            if token is not None:
+                token.set()
+            dialog._scan_image_content_cancel = None
+            state["image_content_for"] = None
+
+        def request_selected_image_content() -> None:
+            sequence = state["selected"]
+            key = (state.get("evidence_key"), sequence)
+            if state.get("image_content_for") == key:
+                return
+            cancel_image_content()
+            evidence = state.get("evidence", {}).get(sequence)
+            if not sequence or evidence is None or evidence.get("status") != "new_target":
+                set_image_content_text(
+                    "Visual category suggestions require one exact release and a new target."
+                )
+                return
+            row = state["rows"].get(sequence)
+            if not catalog_filename or row is None:
+                set_image_content_text("Visual category suggestions are unavailable.")
+                return
+            token = threading.Event()
+            dialog._scan_image_content_cancel = token
+            state["image_content_for"] = key
+            set_image_content_text(
+                "Checking the selected local image and bounded confirmed examples; review only."
+            )
+            try:
+                image_requests.put_nowait((token, [row]))
+            except queue.Full:
+                try:
+                    image_requests.get_nowait()
+                except queue.Empty:
+                    pass
+                image_requests.put_nowait((token, [row]))
+
+        image_button.configure(command=request_selected_image_content)
 
         def set_lod_text(message: str, candidates: Iterable[dict[str, Any]] = ()) -> None:
             lod_var.set(message)
@@ -29307,6 +29418,41 @@ class TextureDatabaseApp:
                 pass
             try:
                 while True:
+                    token, evidence, error = image_results.get_nowait()
+                    if (token is not getattr(dialog, "_scan_image_content_cancel", None)
+                            or token.is_set()
+                            or state.get("evidence_key") != query_key()):
+                        continue
+                    if error or not evidence:
+                        set_image_content_text(
+                            "Visual category suggestions unavailable; the local image could not be read."
+                        )
+                        continue
+                    result = evidence[0]
+                    if str(result.get("sequence")) != state["selected"]:
+                        continue
+                    status = result.get("image_content_status")
+                    if status == "candidates":
+                        set_image_content_text(
+                            "Possible image categories — unconfirmed; review before documenting.",
+                            result.get("image_content_suggestions", []),
+                        )
+                    elif status == "no_candidates":
+                        set_image_content_text(
+                            "No image category suggestions; no classification was changed."
+                        )
+                    elif status == "local_image_unavailable":
+                        set_image_content_text(
+                            "The staged local image is unavailable or exceeds safe fingerprint limits."
+                        )
+                    else:
+                        set_image_content_text(
+                            "Visual category suggestions are unavailable for this discovery."
+                        )
+            except queue.Empty:
+                pass
+            try:
+                while True:
                     token, evidence, error = lod_results.get_nowait()
                     if (token is not getattr(dialog, "_scan_lod_cancel", None)
                             or token.is_set() or state.get("evidence_key") != query_key()):
@@ -29353,6 +29499,8 @@ class TextureDatabaseApp:
                 token = getattr(dialog, "_scan_evidence_cancel", None)
                 if token is not None:
                     token.set()
+                cancel_image_content()
+                set_image_content_text("Visual category suggestions are not requested.")
                 cancel_lod()
                 set_lod_text("LOD candidates: waiting for provisional catalog evidence.")
                 state["evidence_key"] = key
@@ -29510,6 +29658,7 @@ class TextureDatabaseApp:
             token = getattr(dialog, "_scan_evidence_cancel", None)
             if token is not None:
                 token.set()
+            cancel_image_content()
             cancel_lod()
             set_lod_text("LOD candidates: waiting for provisional catalog evidence.")
             gallery.yview_moveto(0)
@@ -29538,6 +29687,7 @@ class TextureDatabaseApp:
                 state["selected"] = selection[0] if selection else ""
             selected = selected_rows()
             if selected is None:
+                update_evidence_label()
                 request_selected_lod()
                 return
             update_evidence_label()

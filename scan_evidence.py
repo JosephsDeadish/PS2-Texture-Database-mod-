@@ -66,6 +66,7 @@ class ScanCatalogEvidence:
         staged_cards: Iterable[dict[str, Any]],
         *,
         include_lod: bool = False,
+        include_image_content: bool = False,
         lod_limit: int | None = None,
         cancel_event: Any = None,
     ) -> list[dict[str, Any]]:
@@ -101,7 +102,10 @@ class ScanCatalogEvidence:
         try:
             try:
                 return [
-                    self._inspect_card(catalog, card, include_lod, lod_limit, cancel_event)
+                    self._inspect_card(
+                        catalog, card, include_lod, include_image_content,
+                        lod_limit, cancel_event,
+                    )
                     for card in cards
                 ]
             except Exception as error:
@@ -117,6 +121,7 @@ class ScanCatalogEvidence:
         catalog: SQLiteCatalog,
         card: dict[str, Any],
         include_lod: bool,
+        include_image_content: bool,
         lod_limit: int,
         cancel_event: Any,
     ) -> dict[str, Any]:
@@ -139,6 +144,10 @@ class ScanCatalogEvidence:
             "candidate_inspection_truncated": False,
             "lod_status": "not_requested" if not include_lod else "unavailable",
             "lod_candidates": [],
+            "image_content_status": (
+                "not_requested" if not include_image_content else "unavailable"
+            ),
+            "image_content_suggestions": [],
         }
         if record.get("scan_identity_conflict") is True:
             result.update(status="unconfirmed_conflict", reason="staged_release_conflict")
@@ -302,6 +311,10 @@ class ScanCatalogEvidence:
             )
         if not target_id:
             result.update(status="new_target", reason="no_exact_target_match")
+            if include_image_content:
+                self._suggest_image_content(
+                    catalog, record, release_id, result, cancel_event,
+                )
             return result
 
         if include_lod:
@@ -335,6 +348,57 @@ class ScanCatalogEvidence:
             else:
                 result["lod_status"] = "insufficient_indexed_fingerprints"
         return result
+
+    def _suggest_image_content(
+        self,
+        catalog: SQLiteCatalog,
+        record: dict[str, Any],
+        release_id: str,
+        result: dict[str, Any],
+        cancel_event: Any,
+    ) -> None:
+        """Return bounded, transient category hints for a new exact-release target."""
+        path = record.get("path") or record.get("local_path")
+        if not isinstance(path, str) or not path.strip() or len(path) > 4096:
+            result["image_content_status"] = "local_image_unavailable"
+            return
+        try:
+            from image_fingerprints import fingerprint_file, suggest_image_content
+
+            fingerprint = fingerprint_file(path.strip())
+        except (OSError, ValueError):
+            result["image_content_status"] = "local_image_unavailable"
+            return
+        if cancel_event is not None and cancel_event.is_set():
+            raise ScanEvidenceCancelled("Catalog evidence request cancelled.")
+        folder = record.get("folder")
+        components = (
+            [part.strip() for part in re.split(r"[/\\]", folder) if part.strip()][:32]
+            if isinstance(folder, str) and len(folder) <= 4096 else []
+        )
+        examples = catalog.get_confirmed_image_content_examples(release_id, limit=64)
+        suggestions = suggest_image_content(
+            fingerprint,
+            folder_components=components,
+            confirmed_examples=examples,
+            release_id=release_id,
+        )
+        if cancel_event is not None and cancel_event.is_set():
+            raise ScanEvidenceCancelled("Catalog evidence request cancelled.")
+        result["image_content_suggestions"] = [
+            {
+                key: item[key]
+                for key in (
+                    "category_id", "confidence", "evidence", "status",
+                    "entity_name", "entity_type", "role", "usage_context",
+                )
+                if key in item
+            }
+            for item in suggestions[:self.max_candidates]
+        ]
+        result["image_content_status"] = (
+            "candidates" if result["image_content_suggestions"] else "no_candidates"
+        )
 
     def _competing_replacements(
         self,
@@ -385,6 +449,7 @@ def inspect_catalog_evidence(
     staged_cards: Iterable[dict[str, Any]],
     *,
     include_lod: bool = False,
+    include_image_content: bool = False,
     page_size: int = _MAX_PAGE_SIZE,
     candidate_limit: int = 20,
     cancel_event: Any = None,
@@ -395,6 +460,8 @@ def inspect_catalog_evidence(
         max_page_size=page_size,
         max_candidates=candidate_limit,
     ).inspect_page(
-        staged_cards, include_lod=include_lod, lod_limit=candidate_limit,
+        staged_cards, include_lod=include_lod,
+        include_image_content=include_image_content,
+        lod_limit=candidate_limit,
         cancel_event=cancel_event,
     )
