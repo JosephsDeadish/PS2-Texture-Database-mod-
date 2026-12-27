@@ -6764,11 +6764,14 @@ class TextureDatabaseApp:
         self._game_overview_sections = ttk.Frame(self._game_overview_frame)
         self._game_overview_sections.pack(fill="both", expand=True)
         self._game_overview_missing_descriptions = tk.StringVar()
-        ttk.Label(
+        self._game_overview_review_summary_label = ttk.Label(
             self._game_overview_sections,
             textvariable=self._game_overview_missing_descriptions,
             wraplength=400, justify="left",
-        ).pack(side="left", anchor="n", padx=(0, 12))
+        )
+        self._game_overview_review_summary_label.pack(
+            side="left", anchor="n", padx=(0, 12),
+        )
         self._game_overview_review_descriptions_button = ttk.Button(
             self._game_overview_sections, text="Review missing descriptions",
             command=self._overview_review_missing_descriptions,
@@ -14690,12 +14693,11 @@ class TextureDatabaseApp:
                 return
             known = result["known"]
             self._game_overview_missing_descriptions.set(
-                f"Missing descriptions: {result['missing_descriptions']:,} "
+                f"Description reviews: {result['missing_descriptions']:,} "
                 "(includes suggestions)\n"
-                f"Missing preferred images: {result['missing_images']:,} · "
-                f"Pending image evidence: {result['pending_images']:,}\n"
-                "Review this release for scoped queues and optional counts. "
-                "Unresolved scan history remains catalog-wide."
+                f"Images missing: {result['missing_images']:,} · "
+                f"Evidence pending: {result['pending_images']:,}\n"
+                "Unresolved scan history is catalog-wide."
             )
             self._game_overview_summary.set(
                 f"{known:,} known catalog textures · Confirmed {result['confirmed']:,} · "

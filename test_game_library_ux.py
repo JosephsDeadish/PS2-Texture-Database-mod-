@@ -158,25 +158,39 @@ class GameLibraryUXTests(unittest.TestCase):
         )
         button = self.window._game_overview_review_descriptions_button
         self.assertIn(
-            "Missing descriptions: 2 (includes suggestions)",
+            "Description reviews: 2 (includes suggestions)",
             self.window._game_overview_missing_descriptions.get(),
         )
-        for dark in (False, True):
-            self.root.geometry("900x650+0+0")
-            self.window.dark_mode.set(dark)
-            self.window._apply_theme()
-            self.root.update()
-            with self.subTest(dark=dark):
-                self.assertTrue(button.winfo_ismapped())
-                self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth())
-                self.assertLessEqual(
-                    button.winfo_rootx() + button.winfo_width(),
-                    self.root.winfo_rootx() + self.root.winfo_width(),
-                )
-                self.assertLessEqual(
-                    button.winfo_rooty() + button.winfo_height(),
-                    self.root.winfo_rooty() + self.root.winfo_height(),
-                )
+        summary_label = self.window._game_overview_review_summary_label
+        for width, height in ((900, 650), (1280, 720), (1920, 1080)):
+            self.root.geometry(f"{width}x{height}+0+0")
+            for dark in (False, True):
+                self.window.dark_mode.set(dark)
+                self.window._apply_theme()
+                self.root.update()
+                with self.subTest(width=width, height=height, dark=dark):
+                    self.assertTrue(button.winfo_ismapped())
+                    self.assertTrue(summary_label.winfo_ismapped())
+                    self.assertGreaterEqual(
+                        button.winfo_width(), button.winfo_reqwidth(),
+                    )
+                    self.assertGreaterEqual(
+                        summary_label.winfo_height(),
+                        summary_label.winfo_reqheight(),
+                    )
+                    self.assertLessEqual(
+                        button.winfo_rootx() + button.winfo_width(),
+                        self.root.winfo_rootx() + self.root.winfo_width(),
+                    )
+                    self.assertLessEqual(
+                        button.winfo_rooty() + button.winfo_height(),
+                        self.root.winfo_rooty() + self.root.winfo_height(),
+                    )
+                    self.assertLessEqual(
+                        summary_label.winfo_rooty()
+                        + summary_label.winfo_height(),
+                        self.root.winfo_rooty() + self.root.winfo_height(),
+                    )
 
         button.invoke()
         self._pump_until(
