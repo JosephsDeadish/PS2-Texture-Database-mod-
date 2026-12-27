@@ -14709,6 +14709,208 @@ class SQLiteCatalog:
             ),
         }
 
+    @staticmethod
+    def _lod_family_snapshot(
+        catalog: "SQLiteCatalog", family_id: str,
+    ) -> tuple[str, dict[str, Any], list[dict[str, Any]]]:
+        family = catalog.connection.execute(
+            """SELECT e.id,e.name,e.description,e.confirmation_status,e.metadata_json,
+                      t.name AS entity_type
+               FROM entities e JOIN entity_types t ON t.id=e.entity_type_id
+               WHERE e.id=?""",
+            (family_id,),
+        ).fetchone()
+        if family is None or family["entity_type"].casefold() != "lod family":
+            raise ValueError("The selected LOD family no longer exists.")
+        documentation = {
+            "name": family["name"],
+            "description": family["description"],
+            "confirmation_status": family["confirmation_status"],
+            "metadata": json.loads(family["metadata_json"]),
+        }
+        members = [
+            {
+                "association_id": row["association_id"],
+                "texture_id": row["texture_id"],
+                "game_id": row["game_id"],
+                "pcsx2_identifier": row["pcsx2_identifier"],
+                "file_name": row["file_name"],
+                "file_sha256": row["file_sha256"],
+                "decoded_pixel_hash": row["decoded_pixel_hash"],
+                "width": row["width"],
+                "height": row["height"],
+                "role": row["role"],
+                "usage_context": row["usage_context"],
+                "confirmation_status": row["confirmation_status"],
+                "metadata": json.loads(row["metadata_json"]),
+                "contributor_id": row["contributor_id"],
+            }
+            for row in catalog.connection.execute(
+                """SELECT a.id AS association_id,a.texture_id,t.game_id,
+                          t.pcsx2_identifier,t.pcsx2_filename AS file_name,
+                          t.file_sha256,t.decoded_pixel_hash,t.width,t.height,
+                          r.name AS role,a.usage_context,a.confirmation_status,
+                          a.metadata_json,a.contributor_id
+                   FROM texture_entity_associations a
+                   JOIN textures t ON t.id=a.texture_id
+                   JOIN texture_roles r ON r.id=a.role_id
+                   WHERE a.entity_id=?
+                   ORDER BY a.texture_id,a.usage_context,a.id""",
+                (family_id,),
+            )
+        ]
+        signature = hashlib.sha256(_json({
+            "documentation": documentation,
+            "members": members,
+        }).encode("utf-8")).hexdigest()
+        return signature, documentation, members
+
+    def compare_lod_family_merge(
+        self,
+        other: "SQLiteCatalog",
+        texture_choices: dict[str, dict[str, Any]] | None = None,
+        entity_choices: dict[str, dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Describe complete LOD family differences using reviewed identity mappings."""
+        if not isinstance(other, SQLiteCatalog) or other is self:
+            raise ValueError("LOD family comparison requires a separate SQLite catalog.")
+        texture_choices = texture_choices or {}
+        entity_choices = entity_choices or {}
+        mapping_source = other._catalog_identity() + ":"
+
+        def entity_target(incoming_id: str, row: sqlite3.Row) -> str | None:
+            choice = entity_choices.get(incoming_id)
+            if choice is not None:
+                if choice.get("action") in ("keep", "update"):
+                    target = choice.get("target_id")
+                    return target if isinstance(target, str) else None
+                return None
+            saved = self.connection.execute(
+                """SELECT target_entity_id FROM entity_identity_mappings
+                   WHERE source_entity_id=?""",
+                (mapping_source + incoming_id,),
+            ).fetchone()
+            if saved:
+                return str(saved["target_entity_id"])
+            if self.connection.execute(
+                "SELECT 1 FROM entities WHERE id=?", (incoming_id,),
+            ).fetchone():
+                return incoming_id
+            incoming_type = other.connection.execute(
+                "SELECT name FROM entity_types WHERE id=?",
+                (row["entity_type_id"],),
+            ).fetchone()
+            target_type = self.connection.execute(
+                "SELECT id FROM entity_types WHERE name=? COLLATE NOCASE",
+                (incoming_type["name"],),
+            ).fetchone() if incoming_type else None
+            if target_type is None:
+                return None
+            count, candidates = self._entity_merge_candidates(
+                row, type_id=target_type["id"],
+            )
+            if count == 1:
+                return str(candidates[0]["id"])
+            return None
+
+        def texture_target(incoming_id: str) -> str | None:
+            choice = texture_choices.get(incoming_id)
+            if choice is not None:
+                action = choice.get("action")
+                target = choice.get("target_id")
+                if action == "add":
+                    return incoming_id
+                if action in ("skip", "update"):
+                    return target if isinstance(target, str) else None
+                return None
+            record = other._record_by_id(incoming_id)
+            if record is None:
+                return None
+            candidates = list(self._matching_records(record))
+            exact = [
+                candidate for candidate in candidates
+                if self._same_game_identity(candidate, record)
+                and self._same_release(candidate, record)
+            ]
+            if len(exact) == 1:
+                return str(exact[0]["id"])
+            if not candidates and not self.connection.execute(
+                "SELECT 1 FROM textures WHERE id=?", (incoming_id,),
+            ).fetchone():
+                return incoming_id
+            return None
+
+        conflicts = []
+        families = other.connection.execute(
+            """SELECT e.* FROM entities e
+               JOIN entity_types t ON t.id=e.entity_type_id
+               WHERE t.name='LOD family' COLLATE NOCASE
+               ORDER BY e.id"""
+        )
+        for source_family in families:
+            target_family_id = entity_target(source_family["id"], source_family)
+            if target_family_id is None:
+                continue
+            target_family = self.connection.execute(
+                "SELECT id FROM entities WHERE id=?", (target_family_id,),
+            ).fetchone()
+            if target_family is None:
+                continue
+            current_signature, current_documentation, current_members = (
+                self._lod_family_snapshot(self, target_family_id)
+            )
+            incoming_signature, incoming_documentation, incoming_members = (
+                self._lod_family_snapshot(other, source_family["id"])
+            )
+            mapped_members = []
+            unresolved_members = []
+            for member in incoming_members:
+                mapped_id = texture_target(member["texture_id"])
+                if mapped_id is None:
+                    unresolved_members.append(member["texture_id"])
+                    continue
+                mapped_members.append({**member, "target_texture_id": mapped_id})
+            current_by_texture = {
+                member["texture_id"]: member for member in current_members
+            }
+            incoming_by_texture = {
+                member["target_texture_id"]: member for member in mapped_members
+            }
+            membership_differs = set(current_by_texture) != set(incoming_by_texture)
+            annotations_differ = any(
+                {
+                    key: current_by_texture[texture_id][key]
+                    for key in (
+                        "role", "usage_context", "confirmation_status", "metadata",
+                    )
+                } != {
+                    key: member[key]
+                    for key in (
+                        "role", "usage_context", "confirmation_status", "metadata",
+                    )
+                }
+                for texture_id, member in incoming_by_texture.items()
+                if texture_id in current_by_texture
+            )
+            if (
+                membership_differs or annotations_differ or unresolved_members
+                or current_documentation != incoming_documentation
+            ):
+                conflicts.append({
+                    "incoming_family_id": source_family["id"],
+                    "target_family_id": target_family_id,
+                    "current_signature": current_signature,
+                    "incoming_signature": incoming_signature,
+                    "current_documentation": current_documentation,
+                    "incoming_documentation": incoming_documentation,
+                    "current_members": current_members,
+                    "incoming_members": mapped_members,
+                    "unresolved_member_ids": unresolved_members,
+                    "membership_differs": membership_differs,
+                    "annotations_differ": annotations_differ,
+                })
+        return _portable(conflicts)
+
     def _entity_merge_candidates(
         self, entity: sqlite3.Row, limit: int = 20, *, type_id: str | None = None,
     ) -> tuple[int, list[sqlite3.Row]]:
@@ -15265,6 +15467,7 @@ class SQLiteCatalog:
     def _merge_encyclopedia(
         self, connection: sqlite3.Connection, other: "SQLiteCatalog",
         choices: dict[str, dict[str, Any]], contributor_map: dict[str, str],
+        lod_family_choices: dict[str, dict[str, Any]],
     ) -> None:
         """Merge portable encyclopedia data, rejecting any unhandled conflict."""
         def contributor(identifier: str | None) -> str | None:
@@ -15276,6 +15479,31 @@ class SQLiteCatalog:
 
         def portable_json(value: str) -> str:
             return _json(_portable(json.loads(value)))
+
+        selected_target_families: set[str] = set()
+        for source_family_id, decision in lod_family_choices.items():
+            if not isinstance(decision, dict):
+                raise ValueError("Invalid LOD family merge choice.")
+            target_family_id = decision.get("target_family_id")
+            if not isinstance(target_family_id, str):
+                raise ValueError("LOD family merge choice is missing its target.")
+            if target_family_id in selected_target_families:
+                raise ValueError("Multiple incoming LOD families cannot replace one target family.")
+            selected_target_families.add(target_family_id)
+            try:
+                current_signature, _, _ = self._lod_family_snapshot(
+                    self, target_family_id,
+                )
+                incoming_signature, _, _ = self._lod_family_snapshot(
+                    other, source_family_id,
+                )
+            except ValueError as error:
+                raise ValueError("LOD family evidence is stale; compare the merge again.") from error
+            if (
+                decision.get("current_signature") != current_signature
+                or decision.get("incoming_signature") != incoming_signature
+            ):
+                raise ValueError("LOD family evidence is stale; compare the merge again.")
 
         vocabulary_maps: dict[str, dict[str, str]] = {}
         for table in ("entity_types", "texture_roles"):
@@ -15533,6 +15761,138 @@ class SQLiteCatalog:
                 raise ValueError(f"Encyclopedia metadata has unresolved texture: {identifier}.")
             return mapped["target_id"]
 
+        handled_lod_families: set[str] = set()
+        for source_family_id, decision in lod_family_choices.items():
+            action = decision.get("action")
+            target_family_id = decision.get("target_family_id")
+            if (
+                action not in ("existing", "incoming", "manual")
+                or entity_map.get(source_family_id) != target_family_id
+            ):
+                raise ValueError("Invalid or unresolved LOD family merge choice.")
+            target_family = self.get_entity(target_family_id)
+            if target_family is None or target_family["entity_type"].casefold() != "lod family":
+                raise ValueError("The selected LOD family no longer exists.")
+            release_id = target_family["metadata"].get("lod_release_game_id")
+            if not isinstance(release_id, str) or not release_id:
+                raise ValueError("LOD family is missing its exact release identity.")
+            if action == "existing":
+                handled_lod_families.add(source_family_id)
+                continue
+
+            def association_rows(
+                source_catalog: "SQLiteCatalog", family_id: str,
+                *, incoming: bool,
+            ) -> dict[str, dict[str, Any]]:
+                result: dict[str, dict[str, Any]] = {}
+                for row in source_catalog.connection.execute(
+                    """SELECT a.*,t.game_id,r.name AS role
+                       FROM texture_entity_associations a
+                       JOIN textures t ON t.id=a.texture_id
+                       JOIN texture_roles r ON r.id=a.role_id
+                       WHERE a.entity_id=? ORDER BY a.texture_id,a.id""",
+                    (family_id,),
+                ):
+                    mapped_texture = texture(row["texture_id"]) if incoming else row["texture_id"]
+                    if row["game_id"] != release_id:
+                        raise ValueError("LOD family associations cannot cross game releases.")
+                    if mapped_texture in result:
+                        raise ValueError("LOD family has multiple annotations for one member.")
+                    association = dict(row)
+                    association["texture_id"] = mapped_texture
+                    if incoming:
+                        association["role_id"] = vocabulary_maps["texture_roles"].get(
+                            row["role_id"]
+                        )
+                        association["contributor_id"] = contributor(row["contributor_id"])
+                    if not association["role_id"]:
+                        raise ValueError("LOD family member role is unavailable.")
+                    result[mapped_texture] = association
+                return result
+
+            current_rows = association_rows(
+                self, target_family_id, incoming=False,
+            )
+            incoming_rows = association_rows(
+                other, source_family_id, incoming=True,
+            )
+            if action == "incoming":
+                selected = [
+                    (texture(item["id"]), "incoming")
+                    for item in other.lod_family_members(source_family_id)
+                ]
+            else:
+                raw_members = decision.get("members")
+                if not isinstance(raw_members, list) or len(raw_members) > 5000:
+                    raise ValueError("Manual LOD family membership is invalid or too large.")
+                selected = []
+                for member in raw_members:
+                    if not isinstance(member, dict):
+                        raise ValueError("Manual LOD family member choice is invalid.")
+                    texture_id = member.get("texture_id")
+                    source = member.get("source")
+                    if source not in ("current", "incoming") or not isinstance(texture_id, str):
+                        raise ValueError("Manual LOD family member choice is invalid.")
+                    selected.append((texture_id, source))
+            selected_ids = [texture_id for texture_id, _source in selected]
+            if (
+                len(selected_ids) < 2 or len(selected_ids) != len(set(selected_ids))
+                or any(
+                    (source == "current" and texture_id not in current_rows)
+                    or (source == "incoming" and texture_id not in incoming_rows)
+                    for texture_id, source in selected
+                )
+            ):
+                raise ValueError("LOD family choices must select at least two valid members.")
+            for texture_id in selected_ids:
+                target_texture = self.get_texture(texture_id)
+                if target_texture is None or target_texture["game_id"] != release_id:
+                    raise ValueError("LOD family choices cannot cross game releases.")
+
+            chosen_rows = []
+            for order, (texture_id, source) in enumerate(selected):
+                association = dict(
+                    current_rows[texture_id] if source == "current"
+                    else incoming_rows[texture_id]
+                )
+                metadata = json.loads(association["metadata_json"] or "{}")
+                if not isinstance(metadata, dict):
+                    raise ValueError("LOD member annotations must be an object.")
+                metadata["lod_order"] = order
+                association["metadata_json"] = _json(_portable(metadata))
+                association["entity_id"] = target_family_id
+                chosen_rows.append(association)
+
+            connection.execute(
+                "DELETE FROM texture_entity_associations WHERE entity_id=?",
+                (target_family_id,),
+            )
+            for association in chosen_rows:
+                association_id = association["id"]
+                if connection.execute(
+                    "SELECT 1 FROM texture_entity_associations WHERE id=?",
+                    (association_id,),
+                ).fetchone():
+                    association_id = uuid.uuid5(
+                        TEXTURE_ID_NAMESPACE,
+                        f"lod-merge:{source_family_id}:{target_family_id}:"
+                        f"{association['texture_id']}:{association['role_id']}:"
+                        f"{association['usage_context']}",
+                    ).hex
+                connection.execute(
+                    """INSERT INTO texture_entity_associations(
+                           id,texture_id,entity_id,role_id,usage_context,
+                           confirmation_status,metadata_json,contributor_id
+                       ) VALUES(?,?,?,?,?,?,?,?)""",
+                    (
+                        association_id, association["texture_id"], target_family_id,
+                        association["role_id"], association["usage_context"],
+                        association["confirmation_status"],
+                        association["metadata_json"], association["contributor_id"],
+                    ),
+                )
+            handled_lod_families.add(source_family_id)
+
         for row in other.connection.execute("SELECT * FROM entity_aliases"):
             entity_id = entity_map.get(row["entity_id"])
             if entity_id is None:
@@ -15638,6 +15998,8 @@ class SQLiteCatalog:
                 connection.execute("INSERT INTO texture_categories VALUES(?,?,?,?)", values)
 
         for row in other.connection.execute("SELECT * FROM texture_entity_associations"):
+            if row["entity_id"] in handled_lod_families:
+                continue
             if row["entity_id"] not in entity_map:
                 continue
             target_texture = self.get_texture(texture(row["texture_id"]))
@@ -15883,6 +16245,7 @@ class SQLiteCatalog:
         contributor_id: str | None = None,
         entity_choices: dict[str, dict[str, Any]] | None = None,
         contributor_mappings: dict[str, str] | None = None,
+        lod_family_choices: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, int]:
         """Apply explicit per-record merge decisions atomically.
 
@@ -15904,6 +16267,10 @@ class SQLiteCatalog:
         ``contributor_mappings`` optionally maps incoming contributor IDs to
         explicitly reviewed target IDs. Targets must be unique across incoming
         contributors and must not overwrite a differently named local contributor.
+
+        ``lod_family_choices`` resolves complete, already-mapped families using
+        existing membership, incoming membership, or an ordered manual selection.
+        Reviewed source and target signatures are checked inside the transaction.
         """
         if not isinstance(other, SQLiteCatalog):
             raise TypeError("other must be an SQLiteCatalog.")
@@ -15930,6 +16297,10 @@ class SQLiteCatalog:
             contributor_mappings = {}
         if not isinstance(contributor_mappings, dict):
             raise TypeError("contributor_mappings must map incoming IDs to target IDs.")
+        if lod_family_choices is None:
+            lod_family_choices = {}
+        if not isinstance(lod_family_choices, dict):
+            raise TypeError("lod_family_choices must map incoming family IDs to decisions.")
         for entity_id in entity_choices:
             if other.connection.execute(
                 "SELECT 1 FROM entities WHERE id=?", (entity_id,)
@@ -15940,6 +16311,13 @@ class SQLiteCatalog:
                 "SELECT 1 FROM textures WHERE id=?", (texture_id,)
             ).fetchone() is None:
                 raise ValueError(f"Unknown incoming texture id in merge choices: {texture_id}")
+        for family_id in lod_family_choices:
+            if other.connection.execute(
+                """SELECT 1 FROM entities e JOIN entity_types t ON t.id=e.entity_type_id
+                   WHERE e.id=? AND t.name='LOD family' COLLATE NOCASE""",
+                (family_id,),
+            ).fetchone() is None:
+                raise ValueError(f"Unknown incoming LOD family in merge choices: {family_id}")
         counts = {"added": 0, "updated": 0, "skipped": 0, "unresolved": 0}
         merge_actor_contributor_id = contributor_id
         with self.transaction() as connection:
@@ -16230,7 +16608,10 @@ class SQLiteCatalog:
                            ) VALUES (?, ?)""",
                         (target_asset["id"], mapping["target_id"]),
                     )
-                self._merge_encyclopedia(connection, other, entity_choices, contributor_map)
+                self._merge_encyclopedia(
+                    connection, other, entity_choices, contributor_map,
+                    lod_family_choices,
+                )
             finally:
                 connection.execute("DROP TABLE merge_id_map")
         return counts

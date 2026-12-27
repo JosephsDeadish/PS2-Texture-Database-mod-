@@ -25499,6 +25499,7 @@ class TextureDatabaseApp:
         self, imported: SQLiteCatalog, choices: dict[str, dict[str, Any]] | None = None,
         entity_choices: dict[str, dict[str, Any]] | None = None,
         contributor_mappings: dict[str, str] | None = None,
+        lod_family_choices: dict[str, dict[str, Any]] | None = None,
     ) -> tuple[dict[str, int], Path]:
         current = self._active_sqlite_catalog()
         if current is None:
@@ -25549,6 +25550,7 @@ class TextureDatabaseApp:
             counts = current.merge_from(
                 imported, choices, entity_choices=entity_choices,
                 contributor_mappings=contributor_mappings,
+                lod_family_choices=lod_family_choices,
             )
             self._push_sqlite_catalog_capture("Import and merge community catalog", token)
         except Exception:
@@ -26618,6 +26620,14 @@ class TextureDatabaseApp:
                     if not encyclopedia.get("has_more_conflicts"):
                         break
                     detail_offset += 50
+                lod_conflicts = current.compare_lod_family_merge(
+                    imported, choices, entity_choices,
+                )
+                lod_family_choices = self._resolve_sqlite_lod_family_conflicts(
+                    current, imported, lod_conflicts,
+                )
+                if lod_family_choices is None:
+                    return
                 texture_action_counts = {
                     action: sum(
                         choice.get("action") == action
@@ -26631,6 +26641,13 @@ class TextureDatabaseApp:
                         for choice in entity_choices.values()
                     )
                     for action in ("keep", "update", "add", "skip")
+                }
+                lod_action_counts = {
+                    action: sum(
+                        choice.get("action") == action
+                        for choice in lod_family_choices.values()
+                    )
+                    for action in ("existing", "incoming", "manual")
                 }
                 entity_field_summary = (
                     TextureDatabaseApp._format_entity_field_resolution_summary(
@@ -26666,6 +26683,10 @@ class TextureDatabaseApp:
                     f"{entity_action_counts['update']} update fields · "
                     f"{entity_action_counts['add']} keep both · "
                     f"{entity_action_counts['skip']} skip)\n"
+                    f"LOD family conflicts: {len(lod_family_choices)} reviewed "
+                    f"({lod_action_counts['existing']} existing · "
+                    f"{lod_action_counts['incoming']} incoming · "
+                    f"{lod_action_counts['manual']} manual)\n"
                     f"{entity_field_summary}\n"
                     "\n"
                     "Apply these choices? The source stays unchanged and a recoverable "
@@ -26689,10 +26710,11 @@ class TextureDatabaseApp:
                         parent=self.root,
                     )
                     return
-                merge_arguments = (imported, choices, entity_choices)
-                if contributor_mappings:
-                    merge_arguments += (contributor_mappings,)
-                merge_counts, backup = self._merge_sqlite_import(*merge_arguments)
+                merge_counts, backup = self._merge_sqlite_import(
+                    imported, choices, entity_choices,
+                    contributor_mappings=contributor_mappings,
+                    lod_family_choices=lod_family_choices,
+                )
         except (OSError, ValueError, sqlite3.Error, json.JSONDecodeError, csv.Error, TypeError) as error:
             backup = getattr(self, "_last_merge_backup", None)
             detail = f"{error}\n\nRecoverable backup retained at:\n{backup}" if backup else str(error)
@@ -26721,6 +26743,7 @@ class TextureDatabaseApp:
             f"Skipped: {skipped}\n"
             f"Conflicting records detected: {comparison.get('different_count', 0)}\n"
             f"Contributor identities remapped: {len(contributor_mappings)}\n"
+            f"LOD families reviewed: {len(lod_family_choices)}\n"
             f"Unresolved: {merge_counts['unresolved']}\n"
             "Rejected: 0\n"
             f"{TextureDatabaseApp._format_entity_field_resolution_summary(entity_choices)}"
@@ -27559,6 +27582,449 @@ class TextureDatabaseApp:
         window.grab_set()
         self.root.wait_window(window)
         return result_value[0]
+
+    def _resolve_sqlite_lod_family_conflicts(
+        self,
+        current: SQLiteCatalog,
+        imported: SQLiteCatalog,
+        conflicts: list[dict[str, Any]],
+    ) -> dict[str, dict[str, Any]] | None:
+        """Review full LOD-family membership, ordering, annotations, and local previews."""
+        if not conflicts:
+            return {}
+        decisions: dict[str, dict[str, Any]] = {}
+        for conflict in conflicts:
+            current_members = {
+                item["texture_id"]: item for item in conflict["current_members"]
+            }
+            incoming_members = {
+                item["target_texture_id"]: item
+                for item in conflict["incoming_members"]
+            }
+            unresolved = conflict.get("unresolved_member_ids", [])
+            family_name = (
+                conflict.get("incoming_documentation", {}).get("name")
+                or "LOD family"
+            )
+            window = tk.Toplevel(self.root)
+            window.title(f"Resolve LOD family: {family_name}")
+            window.geometry("1120x760")
+            window.minsize(820, 580)
+            window.transient(self.root)
+            frame = ttk.Frame(window, padding=10)
+            frame.pack(fill="both", expand=True)
+            ttk.Label(
+                frame, text=f"Compare complete family: {family_name}",
+                style="Card.TLabel",
+            ).pack(anchor="w")
+            ttk.Label(
+                frame,
+                text=(
+                    "Choose existing membership, incoming membership, or manually assemble "
+                    "and order members. Shared family documentation is resolved in the "
+                    "encyclopedia field review; member annotations follow the selected side."
+                ),
+                wraplength=1080, justify="left",
+            ).pack(fill="x", pady=(4, 8))
+            docs = ttk.LabelFrame(frame, text="Shared family documentation")
+            docs.pack(fill="x", pady=(0, 8))
+            docs.columnconfigure(0, weight=1)
+            docs.columnconfigure(1, weight=1)
+            for column, label, key in (
+                (0, "Existing", "current_documentation"),
+                (1, "Incoming", "incoming_documentation"),
+            ):
+                document = conflict.get(key, {})
+                ttk.Label(docs, text=label, style="Card.TLabel").grid(
+                    row=0, column=column, sticky="w", padx=5, pady=(4, 0),
+                )
+                details = "\n".join((
+                    f"Name: {document.get('name', '')}",
+                    f"Description: {document.get('description', '') or '(none)'}",
+                    "Tags: " + ", ".join(document.get("metadata", {}).get("tags", [])),
+                ))
+                ttk.Label(
+                    docs, text=details, wraplength=510, justify="left",
+                ).grid(row=1, column=column, sticky="ew", padx=5, pady=(2, 5))
+
+            body = ttk.Frame(frame)
+            body.pack(fill="both", expand=True)
+            body.columnconfigure(0, weight=3)
+            body.columnconfigure(1, weight=2)
+            body.rowconfigure(0, weight=1)
+            table_frame = ttk.Frame(body)
+            table_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+            table_frame.columnconfigure(0, weight=1)
+            table_frame.rowconfigure(0, weight=1)
+            table = ttk.Treeview(
+                table_frame,
+                columns=("target", "existing", "incoming"),
+                show="headings", selectmode="browse",
+            )
+            for column, title, width in (
+                ("target", "Texture / exact target", 245),
+                ("existing", "Existing role / context", 200),
+                ("incoming", "Incoming role / context", 200),
+            ):
+                table.heading(column, text=title)
+                table.column(column, width=width, stretch=column == "target")
+            table.grid(row=0, column=0, sticky="nsew")
+            table_scroll = ttk.Scrollbar(
+                table_frame, orient="vertical", command=table.yview,
+            )
+            table.configure(yscrollcommand=table_scroll.set)
+            table_scroll.grid(row=0, column=1, sticky="ns")
+            self._bind_copy_menu(table)
+
+            selected_info = ttk.LabelFrame(body, text="Visual comparison")
+            selected_info.grid(row=0, column=1, sticky="nsew")
+            selected_info.columnconfigure(0, weight=1)
+            selected_info.columnconfigure(1, weight=1)
+            existing_preview = ttk.Label(
+                selected_info, text="Existing local preview unavailable",
+                anchor="center", justify="center", style="CardHint.TLabel",
+            )
+            incoming_preview = ttk.Label(
+                selected_info, text="Incoming local preview unavailable",
+                anchor="center", justify="center", style="CardHint.TLabel",
+            )
+            existing_preview.grid(row=0, column=0, sticky="nsew", padx=4, pady=4)
+            incoming_preview.grid(row=0, column=1, sticky="nsew", padx=4, pady=4)
+            preview_images: dict[str, Any] = {}
+            preview_stop = threading.Event()
+            preview_tasks: queue.Queue = queue.Queue(maxsize=2)
+            preview_results: queue.Queue = queue.Queue(maxsize=2)
+            preview_generation = {"value": 0}
+            preview_after: dict[str, str | None] = {"id": None}
+
+            def preview_worker() -> None:
+                while not preview_stop.is_set():
+                    try:
+                        ticket, side, path_text = preview_tasks.get(timeout=0.1)
+                    except queue.Empty:
+                        continue
+                    try:
+                        path = Path(path_text)
+                        stat = path.stat()
+                        if not path.is_file() or stat.st_size > MAX_THUMBNAIL_BYTES:
+                            raise ValueError("Preview skipped (file missing or over 8 MiB).")
+                        with path.open("rb") as stream:
+                            data = stream.read(MAX_THUMBNAIL_BYTES + 1)
+                        if len(data) > MAX_THUMBNAIL_BYTES:
+                            raise ValueError("Preview skipped (file exceeds 8 MiB).")
+                        encoded, metadata = _decode_preview_bytes(data, 160)
+                        result = (ticket, side, encoded, metadata, "")
+                    except (
+                        OSError, ValueError, EOFError, SyntaxError,
+                        NotImplementedError, struct.error, Image.DecompressionBombError,
+                    ) as error:
+                        result = (ticket, side, None, None, str(error))
+                    try:
+                        preview_results.put_nowait(result)
+                    except queue.Full:
+                        try:
+                            preview_results.get_nowait()
+                        except queue.Empty:
+                            pass
+                        try:
+                            preview_results.put_nowait(result)
+                        except queue.Full:
+                            pass
+
+            preview_thread = threading.Thread(
+                target=preview_worker, name="lod-merge-preview", daemon=True,
+            )
+            preview_thread.start()
+
+            def poll_previews() -> None:
+                preview_after["id"] = None
+                if preview_stop.is_set() or not window.winfo_exists():
+                    return
+                try:
+                    while True:
+                        ticket, side, encoded, metadata, error = preview_results.get_nowait()
+                        if ticket != preview_generation["value"]:
+                            continue
+                        label = existing_preview if side == "current" else incoming_preview
+                        if encoded is None:
+                            label.configure(
+                                image="", text=(
+                                    "Local preview unavailable" if not error
+                                    else f"Preview unavailable: {error[:90]}"
+                                ),
+                            )
+                            preview_images.pop(side, None)
+                            continue
+                        image = tk.PhotoImage(data=encoded)
+                        preview_images[side] = image
+                        label.configure(
+                            image=image,
+                            text=f"{metadata['width']} × {metadata['height']}",
+                            compound="top",
+                        )
+                except queue.Empty:
+                    pass
+                preview_after["id"] = window.after(50, poll_previews)
+
+            def load_previews(texture_id: str) -> None:
+                preview_generation["value"] += 1
+                ticket = preview_generation["value"]
+                for side, label, member, catalog in (
+                    ("current", existing_preview, current_members.get(texture_id), current),
+                    ("incoming", incoming_preview, incoming_members.get(texture_id), imported),
+                ):
+                    preview_images.pop(side, None)
+                    label.configure(image="", text=f"{side.title()} local preview unavailable")
+                    if member is None:
+                        continue
+                    record = catalog.get_texture(str(member["texture_id"]))
+                    path = record.get("path") if record else None
+                    if not isinstance(path, str) or not path:
+                        continue
+                    try:
+                        preview_tasks.put_nowait((ticket, side, path))
+                    except queue.Full:
+                        try:
+                            preview_tasks.get_nowait()
+                        except queue.Empty:
+                            pass
+                        try:
+                            preview_tasks.put_nowait((ticket, side, path))
+                        except queue.Full:
+                            pass
+                if preview_after["id"] is None:
+                    preview_after["id"] = window.after(50, poll_previews)
+
+            member_ids = list(dict.fromkeys((
+                *current_members.keys(), *incoming_members.keys(),
+            )))
+
+            def annotation(member: dict[str, Any] | None) -> str:
+                if member is None:
+                    return "—"
+                metadata = member.get("metadata") or {}
+                role = metadata.get("lod_member_role") or member.get("role") or "Unspecified"
+                context = metadata.get("lod_member_usage_context") or member.get(
+                    "usage_context"
+                ) or "Unspecified"
+                return f"{role} · {context}"
+
+            for texture_id in member_ids:
+                existing = current_members.get(texture_id)
+                incoming = incoming_members.get(texture_id)
+                preferred = existing or incoming or {}
+                table.insert(
+                    "", "end", iid=texture_id,
+                    values=(
+                        f"{preferred.get('pcsx2_identifier') or 'Unknown target'} · "
+                        f"{preferred.get('file_name') or texture_id} · "
+                        f"{preferred.get('width') or '?'} × {preferred.get('height') or '?'}",
+                        annotation(existing), annotation(incoming),
+                    ),
+                )
+
+            order_frame = ttk.LabelFrame(frame, text="Resolution")
+            order_frame.pack(fill="x", pady=(8, 0))
+            resolution = tk.StringVar(value="")
+            resolution_picker = ttk.Combobox(
+                order_frame, textvariable=resolution, state="readonly", width=30,
+                values=(
+                    "Keep existing family",
+                    "Use incoming family",
+                    "Manually assemble and order",
+                ),
+            )
+            resolution_picker.pack(anchor="w", padx=5, pady=4)
+            manual_frame = ttk.Frame(order_frame)
+            manual_frame.pack(fill="x", padx=5, pady=(0, 5))
+            order_list = tk.Listbox(manual_frame, height=4, exportselection=False)
+            order_list.pack(side="left", fill="x", expand=True)
+            member_source: dict[str, str] = {}
+            for texture_id in member_ids:
+                member_source[texture_id] = (
+                    "current" if texture_id in current_members else "incoming"
+                )
+                order_list.insert("end", f"{member_source[texture_id]} · {texture_id}")
+
+            def selected_member() -> str | None:
+                selection = order_list.curselection()
+                if selection:
+                    return order_list.get(selection[0]).split(" · ", 1)[1]
+                table_selection = table.selection()
+                return table_selection[0] if table_selection else None
+
+            def refresh_order_list(keep: str | None = None) -> None:
+                order_list.delete(0, "end")
+                selected_index = None
+                for index, texture_id in enumerate(member_ids):
+                    if texture_id not in member_source:
+                        continue
+                    order_list.insert("end", f"{member_source[texture_id]} · {texture_id}")
+                    if texture_id == keep:
+                        selected_index = order_list.size() - 1
+                if selected_index is not None:
+                    order_list.selection_set(selected_index)
+
+            def choose_member_source(source: str) -> None:
+                texture_id = selected_member()
+                if texture_id is None:
+                    return
+                available = (
+                    current_members if source == "current" else incoming_members
+                )
+                if texture_id not in available:
+                    messagebox.showinfo(
+                        "Member unavailable",
+                        f"This texture is not present in the {source} family.",
+                        parent=window,
+                    )
+                    return
+                member_source[texture_id] = source
+                if texture_id not in member_ids:
+                    member_ids.append(texture_id)
+                refresh_order_list(texture_id)
+
+            def exclude_member() -> None:
+                texture_id = selected_member()
+                if texture_id is not None:
+                    member_source.pop(texture_id, None)
+                    refresh_order_list()
+
+            def move_manual_member(delta: int) -> None:
+                selection = order_list.curselection()
+                if not selection:
+                    return
+                index = selection[0]
+                ordered = [
+                    order_list.get(position).split(" · ", 1)[1]
+                    for position in range(order_list.size())
+                ]
+                target = index + delta
+                if not 0 <= target < len(ordered):
+                    return
+                ordered[index], ordered[target] = ordered[target], ordered[index]
+                member_ids[:] = ordered + [
+                    item for item in member_ids if item not in ordered
+                ]
+                refresh_order_list(ordered[target])
+
+            member_actions = ttk.Frame(manual_frame)
+            member_actions.pack(side="left", padx=(6, 0))
+            ttk.Button(
+                member_actions, text="Use existing member",
+                command=lambda: choose_member_source("current"),
+            ).pack(fill="x")
+            ttk.Button(
+                member_actions, text="Use incoming member",
+                command=lambda: choose_member_source("incoming"),
+            ).pack(fill="x", pady=(3, 0))
+            ttk.Button(
+                member_actions, text="Exclude member", command=exclude_member,
+            ).pack(fill="x", pady=(3, 0))
+            ttk.Button(
+                member_actions, text="Move up",
+                command=lambda: move_manual_member(-1),
+            ).pack(side="left", pady=(3, 0))
+            ttk.Button(
+                member_actions, text="Move down",
+                command=lambda: move_manual_member(1),
+            ).pack(side="left", padx=(3, 0), pady=(3, 0))
+
+            def table_selected(_event: Any = None) -> None:
+                selection = table.selection()
+                if selection:
+                    load_previews(selection[0])
+                    try:
+                        index = next(
+                            index for index in range(order_list.size())
+                            if order_list.get(index).endswith(" · " + selection[0])
+                        )
+                        order_list.selection_clear(0, "end")
+                        order_list.selection_set(index)
+                    except StopIteration:
+                        pass
+
+            table.bind("<<TreeviewSelect>>", table_selected)
+            if member_ids:
+                table.selection_set(member_ids[0])
+                table_selected()
+            result: dict[str, Any] = {"value": None}
+
+            def close_dialog() -> None:
+                preview_stop.set()
+                after_id = preview_after.get("id")
+                if after_id:
+                    try:
+                        window.after_cancel(after_id)
+                    except tk.TclError:
+                        pass
+                window.destroy()
+
+            def accept() -> None:
+                selected_resolution = resolution.get()
+                if not selected_resolution:
+                    messagebox.showinfo(
+                        "Family resolution required",
+                        "Choose existing, incoming, or a manual membership and order.",
+                        parent=window,
+                    )
+                    return
+                action = {
+                    "Keep existing family": "existing",
+                    "Use incoming family": "incoming",
+                    "Manually assemble and order": "manual",
+                }[selected_resolution]
+                manual_members = []
+                if action == "manual":
+                    manual_members = [
+                        {
+                            "texture_id": order_list.get(index).split(" · ", 1)[1],
+                            "source": order_list.get(index).split(" · ", 1)[0],
+                        }
+                        for index in range(order_list.size())
+                    ]
+                    if len(manual_members) < 2:
+                        messagebox.showinfo(
+                            "Family needs more members",
+                            "A confirmed LOD family must contain at least two members.",
+                            parent=window,
+                        )
+                        return
+                if unresolved and action != "existing":
+                    messagebox.showinfo(
+                        "Unresolved member identities",
+                        "One or more incoming members have no safe texture mapping. "
+                        "Resolve those exact texture identities before choosing incoming "
+                        "or manual membership.",
+                        parent=window,
+                    )
+                    return
+                result["value"] = {
+                    "target_family_id": conflict["target_family_id"],
+                    "action": action,
+                    "members": manual_members,
+                    "current_signature": conflict["current_signature"],
+                    "incoming_signature": conflict["incoming_signature"],
+                }
+                close_dialog()
+
+            buttons = ttk.Frame(frame)
+            buttons.pack(fill="x", pady=(8, 0))
+            ttk.Button(
+                buttons, text="Continue merge", command=accept,
+            ).pack(side="right")
+            ttk.Button(
+                buttons, text="Cancel", command=close_dialog,
+            ).pack(side="right", padx=(0, 6))
+            window.protocol("WM_DELETE_WINDOW", close_dialog)
+            window.bind("<Escape>", lambda _event: close_dialog())
+            window.grab_set()
+            self.root.wait_window(window)
+            preview_stop.set()
+            if result["value"] is None:
+                return None
+            decisions[conflict["incoming_family_id"]] = result["value"]
+        return decisions
 
     def rename_serial_group(self) -> None:
         if getattr(self, "_scan_active", False):

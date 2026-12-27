@@ -3398,6 +3398,177 @@ class SQLiteCatalogTests(unittest.TestCase):
                 "SELECT confirmation_status FROM texture_entity_associations"
             ).fetchone()[0], "confirmed")
 
+    def test_lod_family_merge_choices_apply_complete_reviewed_membership_and_order(self):
+        for action in ("existing", "incoming", "manual"):
+            with self.subTest(action=action):
+                target_path = Path(self.temporary.name) / f"lod-{action}-target.sqlite"
+                source_path = Path(self.temporary.name) / f"lod-{action}-source.sqlite"
+                with SQLiteCatalog(target_path) as target, SQLiteCatalog(source_path) as source:
+                    records = [
+                        ("local-a", "slot-a", "base.png"),
+                        ("local-b", "slot-b", "middle.png"),
+                    ]
+                    target.import_records([
+                        self.record(id=texture_id, pcsx2_identifier=identifier,
+                                    file_name=filename, path="")
+                        for texture_id, identifier, filename in records
+                    ])
+                    source.import_records([
+                        self.record(id=texture_id, pcsx2_identifier=identifier,
+                                    file_name=filename, path="")
+                        for texture_id, identifier, filename in (
+                            ("source-a", "slot-a", "base.png"),
+                            ("source-b", "slot-b", "middle.png"),
+                            ("source-c", "slot-c", "distant.png"),
+                        )
+                    ])
+                    target_release = target.get_texture("local-a")["game_id"]
+                    source_release = source.get_texture("source-a")["game_id"]
+                    target_family = target.save_lod_family(
+                        ("local-a", "local-b"), "Shared LOD family",
+                        "Existing family notes",
+                        member_annotations={
+                            "local-a": {"role": "Base level", "usage_context": "Gameplay"},
+                            "local-b": {"role": "Middle level", "usage_context": "Gameplay"},
+                        },
+                    )
+                    source_family = source.save_lod_family(
+                        ("source-c", "source-a", "source-b"), "Shared LOD family",
+                        "Incoming family notes",
+                        member_annotations={
+                            "source-a": {"role": "Base level", "usage_context": "Gameplay"},
+                            "source-b": {"role": "Distant level", "usage_context": "Cutscene"},
+                            "source-c": {"role": "Distant level", "usage_context": "Gameplay"},
+                        },
+                    )
+                    self.assertEqual(target_release, source_release)
+                    entity_choices = {
+                        source_family: {
+                            "action": "update",
+                            "target_id": target_family,
+                            "fields": {
+                                "description": "current",
+                                "metadata_json": "current",
+                            },
+                        },
+                    }
+                    family_conflict = target.compare_lod_family_merge(
+                        source, entity_choices=entity_choices,
+                    )[0]
+                    self.assertTrue(family_conflict["membership_differs"])
+                    self.assertTrue(family_conflict["annotations_differ"])
+                    if action == "manual":
+                        members = [
+                            {"texture_id": "local-a", "source": "current"},
+                            {"texture_id": "local-b", "source": "incoming"},
+                            {"texture_id": "source-c", "source": "incoming"},
+                        ]
+                    else:
+                        members = []
+                    decision = {
+                        "target_family_id": target_family,
+                        "action": action,
+                        "members": members,
+                        "current_signature": family_conflict["current_signature"],
+                        "incoming_signature": family_conflict["incoming_signature"],
+                    }
+                    target.merge_from(
+                        source,
+                        entity_choices=entity_choices,
+                        lod_family_choices={source_family: decision},
+                    )
+                    family_members = [
+                        member["id"] for member in target.lod_family_members(target_family)
+                    ]
+                    if action == "existing":
+                        self.assertEqual(family_members, ["local-a", "local-b"])
+                    elif action == "incoming":
+                        self.assertEqual(family_members, ["source-c", "local-a", "local-b"])
+                    else:
+                        self.assertEqual(family_members, ["local-a", "local-b", "source-c"])
+                    incoming_annotation = target.connection.execute(
+                        """SELECT a.usage_context,a.metadata_json
+                           FROM texture_entity_associations a
+                           WHERE a.entity_id=? AND a.texture_id='local-b'""",
+                        (target_family,),
+                    ).fetchone()
+                    if action == "manual":
+                        self.assertEqual(incoming_annotation["usage_context"], "")
+                        self.assertEqual(
+                            json.loads(incoming_annotation["metadata_json"])[
+                                "lod_member_role"
+                            ],
+                            "Distant level",
+                        )
+
+    def test_lod_family_merge_rejects_stale_complete_family_evidence_atomically(self):
+        target_path = Path(self.temporary.name) / "lod-stale-target.sqlite"
+        source_path = Path(self.temporary.name) / "lod-stale-source.sqlite"
+        with SQLiteCatalog(target_path) as target, SQLiteCatalog(source_path) as source:
+            target.import_records([
+                self.record(id="local-a", pcsx2_identifier="slot-a", file_name="a.png", path=""),
+                self.record(id="local-b", pcsx2_identifier="slot-b", file_name="b.png", path=""),
+            ])
+            source.import_records([
+                self.record(id="source-a", pcsx2_identifier="slot-a", file_name="a.png", path=""),
+                self.record(id="source-b", pcsx2_identifier="slot-b", file_name="b.png", path=""),
+                self.record(id="source-c", pcsx2_identifier="slot-c", file_name="c.png", path=""),
+            ])
+            target_family = target.save_lod_family(
+                ("local-a", "local-b"), "Stale family", "Current notes",
+            )
+            source_family = source.save_lod_family(
+                ("source-a", "source-b", "source-c"), "Stale family", "Incoming notes",
+            )
+            entity_choices = {
+                source_family: {
+                    "action": "update", "target_id": target_family,
+                    "fields": {"description": "current", "metadata_json": "current"},
+                },
+            }
+            conflict = target.compare_lod_family_merge(
+                source, entity_choices=entity_choices,
+            )[0]
+            decision = {
+                "target_family_id": target_family,
+                "action": "incoming",
+                "current_signature": conflict["current_signature"],
+                "incoming_signature": conflict["incoming_signature"],
+            }
+            target.connection.execute(
+                "UPDATE entities SET description='Changed after review' WHERE id=?",
+                (target_family,),
+            )
+            target.connection.commit()
+            before = (
+                tuple(target.connection.execute(
+                    "SELECT * FROM entities WHERE id=?", (target_family,),
+                ).fetchone()),
+                tuple(tuple(row) for row in target.connection.execute(
+                    "SELECT * FROM texture_entity_associations ORDER BY id",
+                )),
+                target.table_count("textures"),
+            )
+
+            with self.assertRaisesRegex(ValueError, "evidence is stale"):
+                target.merge_from(
+                    source,
+                    entity_choices=entity_choices,
+                    lod_family_choices={source_family: decision},
+                )
+
+            after = (
+                tuple(target.connection.execute(
+                    "SELECT * FROM entities WHERE id=?", (target_family,),
+                ).fetchone()),
+                tuple(tuple(row) for row in target.connection.execute(
+                    "SELECT * FROM texture_entity_associations ORDER BY id",
+                )),
+                target.table_count("textures"),
+            )
+            self.assertEqual(after, before)
+            self.assertIsNone(target.get_texture("source-c"))
+
     def test_entity_collections_categories_relationships_and_manifest_round_trip(self):
         manifest = Path(self.temporary.name) / "encyclopedia.json"
         with SQLiteCatalog(self.path) as catalog:
