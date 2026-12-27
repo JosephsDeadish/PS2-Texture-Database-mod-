@@ -11,6 +11,13 @@ from app import AUTO_DETECT_GAME, TextureCatalog, TextureDatabaseApp, _load_seri
 
 
 class CatalogIdentityTests(unittest.TestCase):
+    def new_window(self):
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        window._pcsx2_texture_directory = None
+        window._scan_discoveries_button = Mock()
+        window._remember_recent_local_location = Mock()
+        return window
+
     def test_serial_title_mapping_csv_validation(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "titles.csv"
@@ -35,7 +42,7 @@ class CatalogIdentityTests(unittest.TestCase):
     def test_load_mapping_is_atomic_session_only_and_cancel_safe(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "titles.csv"
-            window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+            window = self.new_window()
             window.root = Mock()
             window.catalog = TextureCatalog([{"game": "Existing", "path": "old"}])
             window._user_title_mapping = {"SLUS-99999": "Previous"}
@@ -71,7 +78,7 @@ class CatalogIdentityTests(unittest.TestCase):
             folder.mkdir()
             path = folder / "texture.png"
             path.write_bytes(b"texture")
-            window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+            window = self.new_window()
             window.catalog = TextureCatalog()
             window._user_title_mapping = {"SLUS-20312": "Mapped GTA"}
             window.root = Mock()
@@ -96,7 +103,7 @@ class CatalogIdentityTests(unittest.TestCase):
                 path = root / (serial + " - Folder Title") / "texture.png"
                 path.parent.mkdir()
                 path.write_bytes(serial.encode())
-            window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+            window = self.new_window()
             window.catalog = TextureCatalog([
                 {"game": "Catalog GTA", "game_serial": "SLUS-20312", "path": "old"},
                 {"game": "First", "game_serial": "SLES-12345", "path": "old-a"},
@@ -118,13 +125,15 @@ class CatalogIdentityTests(unittest.TestCase):
                 dialogs.askdirectory.return_value = str(root)
                 prompts.askstring.return_value = AUTO_DETECT_GAME
                 window.scan_folder()
-                args = thread_type.call_args.kwargs["args"]
+                options = thread_type.call_args.kwargs["kwargs"]
                 window._user_title_mapping["SLES-12345"] = "Changed"
                 window.catalog.textures[0]["game"] = "Changed"
-                thread = real_thread(target=window._scan_folder_worker, args=args)
+                thread = real_thread(
+                    target=TextureDatabaseApp._scan_folder_worker_run, kwargs=options,
+                )
                 thread.start()
                 thread.join()
-                scanned, _, error = window._scan_results.get_nowait()
+                scanned, _, error, *_ = window._scan_results.get_nowait()
                 self.assertIsNone(error)
                 self.assertEqual(
                     {entry["game_serial"]: entry["game"] for entry in scanned.textures},
@@ -665,7 +674,7 @@ class CatalogIdentityTests(unittest.TestCase):
             self.assertEqual(entries["e.png"]["game"], "SLUS-33333")
 
     def test_scan_and_add_prompts_suggest_folder_labels_conservatively(self):
-        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        window = self.new_window()
         window._scan_active = False
         window.root = Mock()
         cases = [
@@ -768,7 +777,7 @@ class CatalogIdentityTests(unittest.TestCase):
             replacement = root / "replacements" / "texture.png"
             replacement.parent.mkdir()
             replacement.write_bytes(b"replacement")
-            window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+            window = self.new_window()
             window.catalog = TextureCatalog([
                 {"game": "Custom GTA", "game_serial": "SLUS-20312", "path": "old-a"},
                 {"game": "Other title", "game_serial": "SLES-12345", "path": "old-b"},
@@ -806,11 +815,13 @@ class CatalogIdentityTests(unittest.TestCase):
                 self.assertEqual(prompts.askstring.call_args.kwargs["initialvalue"], AUTO_DETECT_GAME)
                 window.catalog.textures[0]["game"] = "Edited after start"
                 flags["dumps_only"] = False
-                worker_args = thread_type.call_args.kwargs["args"]
-                thread = real_thread(target=window._scan_folder_worker, args=worker_args)
+                worker_options = thread_type.call_args.kwargs["kwargs"]
+                thread = real_thread(
+                    target=TextureDatabaseApp._scan_folder_worker_run, kwargs=worker_options,
+                )
                 thread.start()
                 thread.join()
-            scanned, skipped, error = window._scan_results.get_nowait()
+            scanned, skipped, error, *_ = window._scan_results.get_nowait()
             self.assertIsNone(error)
             self.assertEqual(skipped, 2)
             self.assertEqual(calls, [main_thread, main_thread])
@@ -820,7 +831,7 @@ class CatalogIdentityTests(unittest.TestCase):
                              {"Custom GTA", "Edited during prompt"})
 
     def test_catalog_suggestions_in_prompts_and_cancel(self):
-        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        window = self.new_window()
         window.catalog = TextureCatalog([
             {"game": "Custom GTA", "game_serial": "SLUS-20312", "path": "old"},
         ])
@@ -844,7 +855,7 @@ class CatalogIdentityTests(unittest.TestCase):
             path = Path(temporary) / "SLUS-20312" / "new.png"
             path.parent.mkdir()
             path.write_bytes(b"new")
-            window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+            window = self.new_window()
             window.catalog = TextureCatalog([
                 {"game": "Custom GTA", "game_serial": "SLUS-20312", "path": "old"},
             ])
@@ -874,7 +885,7 @@ class CatalogIdentityTests(unittest.TestCase):
                     path = Path(temporary) / relative
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_bytes(b"texture")
-                    window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+                    window = self.new_window()
                     window.catalog = TextureCatalog()
                     window.root = Mock()
                     window.refresh = Mock()
