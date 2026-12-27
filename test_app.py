@@ -3570,6 +3570,39 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             (14, 16),
         )
 
+    def test_encyclopedia_collection_reclaims_narrow_width_and_restores_preview(self):
+        self.window.open_encyclopedia()
+        self.root.update()
+        pane = self.window._encyclopedia_collection_pane
+        preview = self.window._encyclopedia_preview_frame
+        pane.add(preview, weight=1)
+        self.window._encyclopedia_preview_button.configure(text="Hide preview")
+
+        self.window._resize_encyclopedia_collection_pane(
+            SimpleNamespace(width=700),
+        )
+        self.assertNotIn(str(preview), pane.panes())
+        self.assertEqual(
+            self.window._encyclopedia_preview_button.cget("text"), "Show preview",
+        )
+        self.assertTrue(self.window._encyclopedia_collection.cget("xscrollcommand"))
+
+        self.window._resize_encyclopedia_collection_pane(
+            SimpleNamespace(width=860),
+        )
+        self.assertIn(str(preview), pane.panes())
+        self.assertEqual(
+            self.window._encyclopedia_preview_button.cget("text"), "Hide preview",
+        )
+        self.window._encyclopedia_toggle_preview()
+        self.window._resize_encyclopedia_collection_pane(
+            SimpleNamespace(width=700),
+        )
+        self.window._resize_encyclopedia_collection_pane(
+            SimpleNamespace(width=860),
+        )
+        self.assertNotIn(str(preview), pane.panes())
+
     def test_library_navigation_and_game_browse_keep_releases_distinct(self):
         if os.environ.get("PS2TDB_ACCEPTANCE_GEOMETRY"):
             self.root.geometry(os.environ["PS2TDB_ACCEPTANCE_GEOMETRY"] + "+0+0")

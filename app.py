@@ -16110,6 +16110,10 @@ class TextureDatabaseApp:
         collection_pane = ttk.Panedwindow(collection_frame, orient="horizontal")
         collection_pane.pack(fill="both", expand=True, pady=(5, 0))
         self._encyclopedia_collection_pane = collection_pane
+        self._encyclopedia_preview_auto_hidden = False
+        collection_frame.bind(
+            "<Configure>", self._resize_encyclopedia_collection_pane, add="+",
+        )
         collection_table_frame = ttk.Frame(collection_pane)
         collection_pane.add(collection_table_frame, weight=2)
         self._encyclopedia_collection_table_frame = collection_table_frame
@@ -16129,10 +16133,18 @@ class TextureDatabaseApp:
             collection_table_frame, orient="vertical",
             command=self._encyclopedia_collection.yview,
         )
-        self._encyclopedia_collection.configure(yscrollcommand=collection_scroll.set)
+        collection_horizontal_scroll = ttk.Scrollbar(
+            collection_table_frame, orient="horizontal",
+            command=self._encyclopedia_collection.xview,
+        )
+        self._encyclopedia_collection.configure(
+            yscrollcommand=collection_scroll.set,
+            xscrollcommand=collection_horizontal_scroll.set,
+        )
         self._encyclopedia_collection.pack(side="left", fill="both", expand=True)
         self._bind_copy_menu(self._encyclopedia_collection)
         collection_scroll.pack(side="right", fill="y")
+        collection_horizontal_scroll.pack(side="bottom", fill="x")
         self._encyclopedia_collection.bind(
             "<<TreeviewSelect>>", self._encyclopedia_texture_selected
         )
@@ -16205,6 +16217,10 @@ class TextureDatabaseApp:
             command=self._encyclopedia_toggle_preview,
         )
         self._encyclopedia_preview_button.pack(side="left", padx=(4, 0))
+        self._attach_tooltip(
+            self._encyclopedia_preview_button,
+            "Show the local preview when space allows; it collapses automatically in a narrow layout.",
+        )
         evidence = ttk.Frame(collection_frame)
         evidence.pack(fill="x", pady=(4, 0))
         ttk.Label(evidence, text="Entity evidence").pack(side="left")
@@ -23033,12 +23049,33 @@ class TextureDatabaseApp:
     def _encyclopedia_toggle_preview(self) -> None:
         pane = self._encyclopedia_collection_pane
         frame = self._encyclopedia_preview_frame
+        self._encyclopedia_preview_auto_hidden = False
         if str(frame) in pane.panes():
             pane.forget(frame)
             self._encyclopedia_preview_button.configure(text="Show preview")
         else:
             pane.add(frame, weight=1)
             self._encyclopedia_preview_button.configure(text="Hide preview")
+
+    def _resize_encyclopedia_collection_pane(self, event: Any) -> None:
+        pane = getattr(self, "_encyclopedia_collection_pane", None)
+        preview = getattr(self, "_encyclopedia_preview_frame", None)
+        button = getattr(self, "_encyclopedia_preview_button", None)
+        if pane is None or preview is None or button is None:
+            return
+        preview_visible = str(preview) in pane.panes()
+        if event.width < 760 and preview_visible:
+            pane.forget(preview)
+            self._encyclopedia_preview_auto_hidden = True
+            button.configure(text="Show preview")
+        elif (
+            event.width >= 840
+            and self._encyclopedia_preview_auto_hidden
+            and not preview_visible
+        ):
+            pane.add(preview, weight=1)
+            self._encyclopedia_preview_auto_hidden = False
+            button.configure(text="Hide preview")
 
     def _encyclopedia_set_evidence_texture(self, texture_id: str | None) -> None:
         self._encyclopedia_evidence_texture_id = texture_id
