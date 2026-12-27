@@ -9,7 +9,9 @@ import unittest
 from unittest.mock import patch
 
 from database import FileVersionSelection, SQLiteCatalog
-from review_temp_cleanup import STALE_SECONDS, cleanup_abandoned_reviews
+from review_temp_cleanup import (
+    STALE_SECONDS, cleanup_abandoned_reviews, cleanup_on_catalog_open,
+)
 
 
 class ReviewTempCleanupTests(unittest.TestCase):
@@ -95,6 +97,97 @@ class ReviewTempCleanupTests(unittest.TestCase):
         with patch("review_temp_cleanup._cleanup_one", side_effect=PermissionError):
             cleanup_abandoned_reviews(self.directory)
         self.assertTrue(selection.filename.exists())
+
+    def test_catalog_open_retries_after_directory_iteration_failure(self):
+        selection = self.selection()
+        self.abandon(selection)
+        catalog = self.directory / "catalog.sqlite"
+        catalog.touch()
+        with patch.object(Path, "iterdir", side_effect=PermissionError):
+            cleanup_on_catalog_open(str(catalog))
+        self.assertTrue(selection.filename.exists())
+        cleanup_on_catalog_open(str(catalog))
+        self.assertFalse(selection.filename.exists())
+        with patch("review_temp_cleanup.cleanup_abandoned_reviews") as cleanup:
+            cleanup_on_catalog_open(str(catalog))
+            cleanup.assert_not_called()
+
+    def test_catalog_open_retries_after_candidate_failure(self):
+        selection = self.selection()
+        self.abandon(selection)
+        catalog = self.directory / "catalog.sqlite"
+        catalog.touch()
+        with patch("review_temp_cleanup._cleanup_one", side_effect=PermissionError):
+            cleanup_on_catalog_open(str(catalog))
+        self.assertTrue(selection.filename.exists())
+        cleanup_on_catalog_open(str(catalog))
+        self.assertFalse(selection.filename.exists())
+        self.assertFalse(Path(str(selection.filename) + ".lock").exists())
+
+    def test_close_releases_lease_if_database_unlink_fails(self):
+        selection = self.selection()
+        lease = selection._lease
+        lease_path = Path(str(selection.filename) + ".lock")
+        original_unlink = Path.unlink
+        failure = PermissionError("database is busy")
+
+        def unlink(path, *args, **kwargs):
+            if path == selection.filename:
+                raise failure
+            return original_unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", unlink):
+            with self.assertRaises(PermissionError) as raised:
+                selection.close()
+        self.assertIs(raised.exception, failure)
+        self.assertTrue(selection.filename.exists())
+        self.assertTrue(lease.closed)
+        self.assertIsNone(selection._lease)
+        self.assertFalse(lease_path.exists())
+        selection.close()
+        self.assertFalse(selection.filename.exists())
+
+    def test_close_preserves_database_error_if_lease_unlink_also_fails(self):
+        selection = self.selection()
+        lease = selection._lease
+        lease_path = Path(str(selection.filename) + ".lock")
+        original_unlink = Path.unlink
+        failure = PermissionError("database is busy")
+
+        def unlink(path, *args, **kwargs):
+            if path == selection.filename:
+                raise failure
+            if path == lease_path:
+                raise PermissionError("lease is busy")
+            return original_unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", unlink):
+            with self.assertRaises(PermissionError) as raised:
+                selection.close()
+        self.assertIs(raised.exception, failure)
+        self.assertTrue(lease.closed)
+        self.assertIsNone(selection._lease)
+        lease_path.unlink()
+
+    def test_close_reports_lease_error_inside_an_exception_handler(self):
+        selection = self.selection()
+        lease_path = Path(str(selection.filename) + ".lock")
+        original_unlink = Path.unlink
+        failure = PermissionError("lease is busy")
+
+        def unlink(path, *args, **kwargs):
+            if path == lease_path:
+                raise failure
+            return original_unlink(path, *args, **kwargs)
+
+        try:
+            raise ValueError("unrelated")
+        except ValueError:
+            with patch.object(Path, "unlink", unlink):
+                with self.assertRaises(PermissionError) as raised:
+                    selection.close()
+        self.assertIs(raised.exception, failure)
+        lease_path.unlink()
 
 
 if __name__ == "__main__":

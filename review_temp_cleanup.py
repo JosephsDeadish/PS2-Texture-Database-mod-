@@ -45,13 +45,15 @@ def create_lease(filename: Path):
 
 
 def cleanup_abandoned_reviews(directory: Path, *, catalog: Path | None = None,
-                              now: float | None = None) -> None:
+                              now: float | None = None) -> bool:
     """Remove old, leased review files only when their lease is not held.
 
     Pre-lease files cannot be distinguished from an idle live review and are
-    intentionally left alone. All filesystem and SQLite failures are nonfatal.
+    intentionally left alone. Failures are nonfatal and return False so the
+    caller can retry an incomplete pass.
     """
     cutoff = (time.time() if now is None else now) - STALE_SECONDS
+    succeeded = True
     try:
         candidates = directory.iterdir()
         for path in candidates:
@@ -60,9 +62,11 @@ def cleanup_abandoned_reviews(directory: Path, *, catalog: Path | None = None,
             try:
                 _cleanup_one(path, cutoff, catalog)
             except (OSError, sqlite3.Error, ValueError):
+                succeeded = False
                 continue
     except OSError:
-        return
+        succeeded = False
+    return succeeded
 
 
 def cleanup_on_catalog_open(filename: str) -> None:
@@ -74,8 +78,8 @@ def cleanup_on_catalog_open(filename: str) -> None:
         with _cleaned_lock:
             if directory in _cleaned_directories:
                 return
-            _cleaned_directories.add(directory)
-        cleanup_abandoned_reviews(directory, catalog=catalog)
+            if cleanup_abandoned_reviews(directory, catalog=catalog):
+                _cleaned_directories.add(directory)
     except (OSError, ValueError):
         pass
 

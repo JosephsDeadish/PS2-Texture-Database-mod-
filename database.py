@@ -75,11 +75,24 @@ class FileVersionSelection:
                 yield {**item, **self.values}
 
     def close(self) -> None:
-        self.filename.unlink(missing_ok=True)
-        if self._lease is not None:
-            self._lease.close()
-            self._lease = None
-            self.filename.with_name(self.filename.name + ".lock").unlink(missing_ok=True)
+        unlink_failed = False
+        try:
+            self.filename.unlink(missing_ok=True)
+        except BaseException:
+            unlink_failed = True
+            raise
+        finally:
+            if self._lease is not None:
+                lease = self._lease
+                self._lease = None
+                try:
+                    try:
+                        lease.close()
+                    finally:
+                        self.filename.with_name(self.filename.name + ".lock").unlink(missing_ok=True)
+                except BaseException:
+                    if not unlink_failed:
+                        raise
 
     def visible_ids(self, identifiers: Iterable[str]) -> list[str]:
         identifiers = list(identifiers)
