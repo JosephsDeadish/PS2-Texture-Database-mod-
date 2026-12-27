@@ -142,16 +142,19 @@ local filesystem paths. `folder` is a catalog classification label, not a
 local path. The optional `texture_file_versions` array carries metadata for
 each known local version: its manifest ID and texture ID, complete release and
 replacement-target identity, source kind, original/replacement classification
-and status, format, hashes, dimensions, alpha/transparency, palette, mipmap
-count, file size, and version-scoped fingerprints. The target identity is
+and review status, organized/unorganized dump classification, active/inactive/
+backup/work-in-progress replacement classification, independent version notes,
+provenance and confidence, format, hashes, dimensions, alpha/transparency,
+palette, mipmap count, file size, and version-scoped fingerprints. The target identity is
 repeated on each version for validation; a version ID or matching hash does not
 identify a texture independently. Imported versions are unavailable metadata
 placeholders and do not point to local files. Availability, private local paths,
-image bytes, and thumbnails are not shared. Folder-derived dump organization
-and backup/WIP labels are still local-only; they are not equivalent to the
-Mod Manager's installed-pack state. Importing a manifest never locates,
+image bytes, and thumbnails are not shared. Shared workflow classifications
+describe reviewed source/version documentation, not Mod Manager installation
+state. Importing a manifest never locates,
 installs, moves, deletes, or edits user files. The current version model does
-not preserve independent per-version notes or detailed evidence provenance.
+not infer version confidence or provenance when those optional fields are
+absent from older manifests.
 
 Entity metadata can also carry optional `field_provenance` for individual
 names, descriptions, and tags, with explicit suggested/confirmed/unverified

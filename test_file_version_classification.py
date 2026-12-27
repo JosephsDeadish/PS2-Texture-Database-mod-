@@ -82,6 +82,35 @@ class FileVersionClassificationTests(unittest.TestCase):
             self.confirm(self.version(), classification="original",
                          replacement_location="backup")
 
+    def test_independent_version_documentation_is_persisted_and_validated(self):
+        version = self.version()
+        self.confirm(
+            version, classification="replacement", replacement_location="backup",
+            notes="Original dump comparison confirmed this backup.",
+            confidence=0.92,
+            provenance={"source": "manual comparison", "review_id": "review-7"},
+        )
+        saved = self.version()
+        self.assertEqual(saved["notes"], "Original dump comparison confirmed this backup.")
+        self.assertEqual(saved["confidence"], 0.92)
+        self.assertEqual(saved["provenance"], {
+            "source": "manual comparison", "review_id": "review-7",
+        })
+        self.catalog.close()
+        self.catalog = SQLiteCatalog(self.catalog_path)
+        self.assertEqual(self.version()["provenance"]["source"], "manual comparison")
+
+        saved = self.version()
+        for fields in (
+            {"confidence": 1.01},
+            {"confidence": True},
+            {"notes": "n" * 5001},
+            {"provenance": {"bad": ["nested"]}},
+        ):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                self.confirm(saved, classification="replacement", **fields)
+        self.assertEqual(self.version()["notes"], saved["notes"])
+
     def test_release_conflict_is_not_attached(self):
         with self.assertRaisesRegex(ValueError, "identity"):
             self.catalog.attach_file_versions([
@@ -315,6 +344,25 @@ class FileVersionClassificationTests(unittest.TestCase):
         self.assertEqual(self.catalog.connection.execute(
             "PRAGMA user_version"
         ).fetchone()[0], SCHEMA_VERSION)
+
+    def test_v20_migration_adds_empty_version_documentation(self):
+        version_id = self.version()["id"]
+        for column in ("provenance_json", "confidence", "notes"):
+            self.catalog.connection.execute(
+                f"ALTER TABLE texture_file_versions DROP COLUMN {column}"
+            )
+        self.catalog.connection.execute("PRAGMA user_version=20")
+        self.catalog.close()
+        self.catalog = SQLiteCatalog(self.catalog_path)
+        migrated = self.version()
+        self.assertEqual(migrated["id"], version_id)
+        self.assertEqual(migrated["notes"], "")
+        self.assertIsNone(migrated["confidence"])
+        self.assertEqual(migrated["provenance"], {})
+        self.assertEqual(
+            self.catalog.connection.execute("PRAGMA user_version").fetchone()[0],
+            SCHEMA_VERSION,
+        )
 
 
 if __name__ == "__main__":

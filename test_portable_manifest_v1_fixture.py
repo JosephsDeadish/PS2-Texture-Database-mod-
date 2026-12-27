@@ -158,6 +158,28 @@ def generate_fixture(destination):
                     ),
                 ]
                 catalog.attach_file_versions(local_versions)
+                source_versions = catalog.file_versions("example-exterior")
+                documented_version = source_versions[0]
+                catalog.set_file_version_classification(
+                    "example-exterior", documented_version["id"],
+                    expected=documented_version,
+                    classification="original", dump_organization="organized",
+                    notes="Synthetic provenance and confidence fixture.",
+                    confidence=0.875,
+                    provenance={
+                        "source": "synthetic fixture reviewer",
+                        "evidence": "/private/fixture/review-note.txt",
+                    },
+                )
+                alternate_version = next(
+                    version for version in source_versions
+                    if version["id"] != documented_version["id"]
+                )
+                catalog.set_file_version_classification(
+                    "example-exterior", alternate_version["id"],
+                    expected=alternate_version, classification="replacement",
+                    replacement_location="backup",
+                )
                 evidence["source_local_version_formats"] = sorted(
                     version["image_format"]
                     for version in catalog.file_versions("example-exterior")
@@ -1003,10 +1025,25 @@ class PortableManifestV1FixtureTests(unittest.TestCase):
             for item in versions
         ))
         self.assertTrue(all(
-            {"local_path", "local_path_key", "available", "workflow_status",
-             "replacement_location"}.isdisjoint(item)
+            {"local_path", "local_path_key", "available"}.isdisjoint(item)
             for item in manifest["texture_file_versions"]
         ))
+        self.assertEqual(
+            {(item["classification"], item["dump_organization"],
+              item["replacement_location"])
+             for item in versions},
+            {("original", "organized", "unknown"),
+             ("replacement", "unknown", "backup")},
+        )
+        documented = next(
+            item for item in versions
+            if item["notes"] == "Synthetic provenance and confidence fixture."
+        )
+        self.assertEqual(documented["confidence"], 0.875)
+        self.assertEqual(documented["provenance"]["source"], "synthetic fixture reviewer")
+        self.assertEqual(
+            documented["provenance"]["evidence"], "[local path omitted]"
+        )
         self.assertNotIn("/private/fixture", json.dumps(manifest))
 
         # Unknown extension data is ignored and cannot restore local file state.
@@ -1024,6 +1061,27 @@ class PortableManifestV1FixtureTests(unittest.TestCase):
             imported = catalog.file_versions("example-exterior")
             self.assertEqual(len(imported), 2)
             self.assertTrue(all(not item["available"] and not item["local_path"] for item in imported))
+            imported_documented = next(
+                item for item in imported if item["notes"]
+            )
+            self.assertEqual(
+                (imported_documented["classification"],
+                 imported_documented["dump_organization"]),
+                ("original", "organized"),
+            )
+            self.assertEqual(
+                imported_documented["notes"],
+                "Synthetic provenance and confidence fixture.",
+            )
+            self.assertEqual(imported_documented["confidence"], 0.875)
+            self.assertEqual(
+                imported_documented["provenance"]["source"],
+                "synthetic fixture reviewer",
+            )
+            self.assertEqual(
+                imported_documented["provenance"]["evidence"],
+                "[local path omitted]",
+            )
 
     def test_unsupported_version_and_malformed_manifest_are_rejected_atomically(self):
         unsupported = _json_copy(self.read_fixture())
@@ -1032,9 +1090,15 @@ class PortableManifestV1FixtureTests(unittest.TestCase):
         unsupported_path.write_text(json.dumps(unsupported), encoding="utf-8")
         malformed_path = self.root / "malformed.json"
         malformed_path.write_text('{"manifest_version":1,"textures":[}', encoding="utf-8")
+        invalid_version_metadata = _json_copy(self.read_fixture())
+        invalid_version_metadata["texture_file_versions"][0]["confidence"] = 1.1
+        invalid_version_path = self.root / "invalid-version-metadata.json"
+        invalid_version_path.write_text(
+            json.dumps(invalid_version_metadata), encoding="utf-8",
+        )
         with SQLiteCatalog(self.root / "reject-recipient.sqlite") as catalog:
             identity = catalog._catalog_identity()
-            for path in (unsupported_path, malformed_path):
+            for path in (unsupported_path, malformed_path, invalid_version_path):
                 with self.subTest(path=path.name), self.assertRaises(ValueError):
                     catalog.import_manifest(path)
                 self.assertEqual(catalog.table_count("textures"), 0)

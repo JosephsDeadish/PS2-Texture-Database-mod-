@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import queue
+import math
 import sqlite3
 import tempfile
 import threading
@@ -1133,6 +1134,8 @@ class FileVersionReviewWindow:
         self.review_role = tk.StringVar(value="unknown")
         self.review_organization = tk.StringVar(value="unknown")
         self.review_location = tk.StringVar(value="unknown")
+        self.review_confidence = tk.StringVar()
+        self.review_provenance_source = tk.StringVar()
         self._review_role_trace = self.review_role.trace_add("write", self._review_role_changed)
         for label, variable, choices in (
             ("Role", self.review_role, ("unknown", "original", "replacement")),
@@ -1144,6 +1147,26 @@ class FileVersionReviewWindow:
             ttk.Label(review, text=label).pack(side="left", padx=(5, 2))
             ttk.Combobox(review, textvariable=variable, values=choices,
                          state="readonly", width=16).pack(side="left")
+        documentation = ttk.LabelFrame(container, text="Version documentation", padding=5)
+        documentation.pack(fill="x", pady=(5, 0))
+        ttk.Label(documentation, text="Evidence source").grid(
+            row=0, column=0, sticky="w", padx=(0, 5),
+        )
+        ttk.Entry(documentation, textvariable=self.review_provenance_source).grid(
+            row=0, column=1, sticky="ew",
+        )
+        ttk.Label(documentation, text="Confidence (%)").grid(
+            row=0, column=2, sticky="w", padx=(8, 5),
+        )
+        ttk.Entry(documentation, textvariable=self.review_confidence, width=8).grid(
+            row=0, column=3, sticky="w",
+        )
+        ttk.Label(documentation, text="Version notes").grid(
+            row=1, column=0, sticky="nw", padx=(0, 5), pady=(4, 0),
+        )
+        self.review_notes = tk.Text(documentation, height=3, wrap="word")
+        self.review_notes.grid(row=1, column=1, columnspan=3, sticky="ew", pady=(4, 0))
+        documentation.columnconfigure(1, weight=1)
         ttk.Button(review, text="Confirm classification",
                    command=self.confirm_classification).pack(side="left", padx=8)
         actions = ttk.Frame(container)
@@ -1207,6 +1230,15 @@ class FileVersionReviewWindow:
             self.review_role.set(version.get("classification") or "unknown")
             self.review_organization.set(version.get("dump_organization") or "unknown")
             self.review_location.set(version.get("replacement_location") or "unknown")
+            confidence = version.get("confidence")
+            self.review_confidence.set(
+                "" if confidence is None else f"{confidence * 100:g}"
+            )
+            self.review_provenance_source.set(
+                str(version.get("provenance", {}).get("source", ""))
+            )
+            self.review_notes.delete("1.0", "end")
+            self.review_notes.insert("1.0", version.get("notes", ""))
         for index, widget in enumerate(self.details):
             widget.configure(state="normal")
             widget.delete("1.0", "end")
@@ -1245,6 +1277,9 @@ class FileVersionReviewWindow:
             f"RGB hash: {value('rgb_hash')}",
             f"Alpha hash: {value('alpha_hash')}",
             f"Perceptual hash: {value('perceptual_hash')}",
+            f"Confidence: {value('confidence')} · Provenance: "
+            f"{value('provenance')}",
+            f"Version notes: {value('notes')}",
         ))
 
     def confirm_classification(self) -> None:
@@ -1262,6 +1297,28 @@ class FileVersionReviewWindow:
             "dump_organization": self.review_organization.get(),
             "replacement_location": self.review_location.get(),
         }
+        notes = self.review_notes.get("1.0", "end-1c")
+        if len(notes) > 5000:
+            self.status.set("Version notes must be at most 5000 characters.")
+            return
+        confidence_text = self.review_confidence.get().strip()
+        try:
+            confidence = None if not confidence_text else float(confidence_text) / 100
+        except ValueError:
+            self.status.set("Confidence must be a number from 0 to 100.")
+            return
+        if confidence is not None and (
+            not math.isfinite(confidence) or not 0 <= confidence <= 1
+        ):
+            self.status.set("Confidence must be a number from 0 to 100.")
+            return
+        provenance = dict(expected.get("provenance") or {})
+        source = self.review_provenance_source.get().strip()
+        if source:
+            provenance["source"] = source
+        else:
+            provenance.pop("source", None)
+        values.update(notes=notes, confidence=confidence, provenance=provenance)
         results: queue.Queue = queue.Queue(maxsize=1)
         verify_version = self.database.verify_file_version_for_classification
         self._classification_pending = True

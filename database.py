@@ -164,7 +164,7 @@ def _reviewable_folder_suggestions(
     return suggestions
 
 
-SCHEMA_VERSION = 20
+SCHEMA_VERSION = 21
 MANIFEST_VERSION = 1
 FINGERPRINT_SEARCH_CACHE_MAX_BYTES = 512 * 1024 * 1024
 HASH_FIELDS = (
@@ -174,6 +174,7 @@ HASH_FIELDS = (
     "alpha_hash",
     "perceptual_hash",
 )
+_UNSET_FILE_VERSION_VALUE = object()
 VERSION_EVIDENCE_FIELDS = (
     "source_kind", "classification", "classification_status", "dump_organization",
     "replacement_location", "workflow_status",
@@ -507,6 +508,24 @@ def _portable(value: Any) -> Any:
     if isinstance(value, dict):
         return {_portable(key): _portable(item) for key, item in value.items()}
     return value
+
+
+def _clean_file_version_provenance(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict) or len(value) > 32:
+        raise ValueError("Version provenance must be an object with at most 32 fields.")
+    cleaned: dict[str, Any] = {}
+    for key, item in value.items():
+        if not isinstance(key, str) or not key.strip() or len(key) > 100:
+            raise ValueError("Version provenance contains an invalid field name.")
+        if isinstance(item, str):
+            if len(item) > 1000:
+                raise ValueError("Version provenance text must be at most 1000 characters.")
+        elif item is not None and type(item) not in (bool, int, float):
+            raise ValueError("Version provenance values must be scalar.")
+        elif type(item) is float and not math.isfinite(item):
+            raise ValueError("Version provenance numbers must be finite.")
+        cleaned[key] = item
+    return cleaned
 
 
 def _clean_record(raw: dict[str, Any]) -> dict[str, Any]:
@@ -1427,6 +1446,9 @@ class SQLiteCatalog:
         if version == 19:
             self._migrate_v19_to_v20()
             version = 20
+        if version == 20:
+            self._migrate_v20_to_v21()
+            version = 21
         if version == SCHEMA_VERSION:
             self._validate_schema()
             self.fts5_available = self._enable_fts and self._has_fts()
@@ -1562,6 +1584,7 @@ class SQLiteCatalog:
         self._migrate_v17_to_v18()
         self._migrate_v18_to_v19()
         self._migrate_v19_to_v20()
+        self._migrate_v20_to_v21()
         self.fts5_available = self._create_fts() if self._enable_fts else False
 
     def _migrate_v1_to_v2(self) -> None:
@@ -2225,6 +2248,32 @@ class SQLiteCatalog:
                 "Could not migrate SQLite catalog schema version 19 to 20."
             ) from error
 
+    def _migrate_v20_to_v21(self) -> None:
+        try:
+            self._validate_schema(schema_version=20)
+            with self.transaction() as connection:
+                columns = {
+                    row["name"] for row in connection.execute(
+                        "PRAGMA table_info(texture_file_versions)"
+                    )
+                }
+                additions = {
+                    "notes": "TEXT NOT NULL DEFAULT ''",
+                    "confidence": "REAL CHECK(confidence IS NULL OR "
+                        "(confidence >= 0 AND confidence <= 1))",
+                    "provenance_json": "TEXT NOT NULL DEFAULT '{}'",
+                }
+                for name, definition in additions.items():
+                    if name not in columns:
+                        connection.execute(
+                            f"ALTER TABLE texture_file_versions ADD COLUMN {name} {definition}"
+                        )
+                connection.execute("PRAGMA user_version=21")
+        except sqlite3.Error as error:
+            raise ValueError(
+                "Could not migrate SQLite catalog schema version 20 to 21."
+            ) from error
+
     def _set_catalog_identity(self, identity: str) -> None:
         if not isinstance(identity, str) or not re.fullmatch(
             r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-"
@@ -2545,6 +2594,10 @@ class SQLiteCatalog:
                 raise ValueError(
                     "SQLite catalog schema is missing the correction exception index."
                 )
+        if schema_version >= 21:
+            expected["texture_file_versions"].update({
+                "notes", "confidence", "provenance_json",
+            })
         if schema_version == 1:
             expected["textures"].discard("local_path_key")
         if schema_version < 4:
@@ -3937,6 +3990,7 @@ class SQLiteCatalog:
         versions = []
         for row in rows:
             version = dict(row)
+            version["provenance"] = json.loads(version.get("provenance_json") or "{}")
             version["available"] = bool(
                 version["available"] and self._file_available(version["local_path"])
             )
@@ -3975,8 +4029,11 @@ class SQLiteCatalog:
         self, texture_id: str, version_id: str, *, expected: dict[str, Any],
         classification: str, dump_organization: str = "unknown",
         replacement_location: str = "unknown", verified_signature: tuple | None = None,
+        notes: Any = _UNSET_FILE_VERSION_VALUE,
+        confidence: Any = _UNSET_FILE_VERSION_VALUE,
+        provenance: Any = _UNSET_FILE_VERSION_VALUE,
     ) -> None:
-        """Confirm a reviewed local version without changing its source file."""
+        """Confirm version classification and documentation without changing source files."""
         if classification not in ("original", "replacement", "unknown"):
             raise ValueError("Invalid file-version role.")
         if dump_organization not in ("unknown", "organized", "unorganized"):
@@ -3992,7 +4049,8 @@ class SQLiteCatalog:
         required = (
             "id", "texture_id", "local_path", "file_sha256", "source_kind", "classification",
             "classification_status", "dump_organization", "replacement_location",
-            "workflow_status", "classification_revision", "available",
+            "workflow_status", "classification_revision", "available", "notes",
+            "confidence", "provenance_json",
         )
         if not isinstance(expected, dict) or any(key not in expected for key in required):
             raise ValueError("A complete version snapshot is required; refresh review.")
@@ -4021,13 +4079,30 @@ class SQLiteCatalog:
                     != verified_signature
                 ):
                     raise ValueError("The local file changed; rescan before review.")
+            if notes is _UNSET_FILE_VERSION_VALUE:
+                notes = expected["notes"]
+            elif not isinstance(notes, str) or len(notes) > 5000:
+                raise ValueError("Version notes must be text of at most 5000 characters.")
+            if confidence is _UNSET_FILE_VERSION_VALUE:
+                confidence = expected["confidence"]
+            elif confidence is not None and (
+                type(confidence) not in (int, float)
+                or not math.isfinite(confidence) or not 0 <= confidence <= 1
+            ):
+                raise ValueError("Version confidence must be between 0 and 1.")
+            if provenance is _UNSET_FILE_VERSION_VALUE:
+                provenance = json.loads(expected["provenance_json"] or "{}")
+            provenance = _clean_file_version_provenance(provenance)
             connection.execute(
                 """UPDATE texture_file_versions SET classification=?,dump_organization=?,
                        replacement_location=?,classification_status='confirmed',
-                       workflow_status='confirmed',
+                       workflow_status='confirmed',notes=?,confidence=?,provenance_json=?,
                        classification_revision=classification_revision+1
                    WHERE id=? AND texture_id=?""",
-                (classification, dump_organization, replacement_location, version_id, texture_id),
+                (
+                    classification, dump_organization, replacement_location, notes,
+                    confidence, _json(provenance), version_id, texture_id,
+                ),
             )
 
     def duplicate_target_page(
@@ -12278,7 +12353,9 @@ class SQLiteCatalog:
         columns = (
             "texture_id", *HASH_FIELDS, "width", "height", "image_format", "alpha",
             "transparency_json", "palette_json", "mipmap_count", "source_kind",
-            "classification", "classification_status", "file_size",
+            "classification", "classification_status", "dump_organization",
+            "replacement_location", "workflow_status", "file_size", "notes", "confidence",
+            "provenance_json",
         )
         for item in versions:
             if not isinstance(item, dict):
@@ -12317,11 +12394,30 @@ class SQLiteCatalog:
                 raise ValueError("Duplicate texture file version id.") from error
             classification = item.get("classification", "unknown")
             status = item.get("classification_status", "unverified")
+            organization = item.get("dump_organization", "unknown")
+            replacement_location = item.get("replacement_location", "unknown")
+            workflow_status = item.get("workflow_status", "unverified")
             if (classification not in ("unknown", "original", "replacement")
                     or status not in ("unverified", "suggested", "confirmed")
+                    or organization not in ("unknown", "organized", "unorganized")
+                    or replacement_location not in (
+                        "unknown", "active", "inactive", "backup", "work in progress",
+                    )
+                    or workflow_status not in ("unverified", "suggested", "confirmed")
+                    or (classification != "original" and organization != "unknown")
+                    or (classification != "replacement" and replacement_location != "unknown")
                     or not isinstance(item.get("image_format", ""), str)
-                    or not isinstance(item.get("source_kind", ""), str)):
+                    or not isinstance(item.get("source_kind", ""), str)
+                    or not isinstance(item.get("notes", ""), str)
+                    or len(item.get("notes", "")) > 5000):
                 raise ValueError("Malformed texture file version classification.")
+            confidence = item.get("confidence")
+            if confidence is not None and (
+                type(confidence) not in (int, float)
+                or not math.isfinite(confidence) or not 0 <= confidence <= 1
+            ):
+                raise ValueError("Malformed texture file version confidence.")
+            provenance = _clean_file_version_provenance(item.get("provenance", {}))
             cleaned = _clean_record({
                 **{field: item.get(field) for field in HASH_FIELDS},
                 "file_name": "version", "width": item.get("width"),
@@ -12338,7 +12434,9 @@ class SQLiteCatalog:
                     for field in ("transparency", "palette")
                 ),
                 cleaned["mipmap_count"], _portable(item.get("source_kind", "")),
-                classification, status, cleaned["file_size"],
+                classification, status, organization, replacement_location, workflow_status,
+                cleaned["file_size"], _portable(item.get("notes", "")), confidence,
+                _json(_portable(provenance)),
             )
             previous = connection.execute(
                 "SELECT " + ",".join(columns) + " FROM texture_file_versions WHERE id=?",
@@ -17259,7 +17357,9 @@ class SQLiteCatalog:
                     """SELECT v.id,v.texture_id,v.file_sha256,v.decoded_pixel_hash,v.rgb_hash,
                               v.alpha_hash,v.perceptual_hash,v.width,v.height,v.image_format,v.alpha,
                               v.transparency_json,v.palette_json,v.mipmap_count,v.source_kind,
-                              v.classification,v.classification_status,v.file_size,
+                              v.classification,v.classification_status,v.dump_organization,
+                              v.replacement_location,v.workflow_status,v.file_size,
+                              v.notes,v.confidence,v.provenance_json,
                               g.title AS target_game,g.disc_serial AS target_game_serial,
                               g.executable_crc AS target_executable_crc,g.region AS target_region,
                               g.revision AS target_revision,
@@ -17273,6 +17373,7 @@ class SQLiteCatalog:
                     if index:
                         stream.write(",")
                     item = dict(row)
+                    item["provenance"] = json.loads(item.pop("provenance_json") or "{}")
                     item["target"] = {
                         field: item.pop("target_" + field)
                         for field in (

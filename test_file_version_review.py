@@ -204,11 +204,26 @@ class FileVersionReviewTests(unittest.TestCase):
         self.review._selection_changed()
         self.review.review_role.set("replacement")
         self.review.review_location.set("work in progress")
+        self.review.review_confidence.set("87.5")
+        self.review.review_provenance_source.set("Manual file comparison")
+        self.review.review_notes.insert("1.0", "Verified against the local dump.")
         self.review.confirm_classification()
         self.wait_for(lambda: not self.review._classification_pending)
         self.assertIn("confirmed", self.review.status.get())
         self.assertEqual(self.review.versions[item_id]["replacement_location"],
                          "work in progress")
+        self.assertEqual(self.review.versions[item_id]["confidence"], 0.875)
+        self.assertEqual(
+            self.review.versions[item_id]["provenance"]["source"],
+            "Manual file comparison",
+        )
+        self.assertEqual(
+            self.review.versions[item_id]["notes"],
+            "Verified against the local dump.",
+        )
+        evidence = self.review._evidence(self.review.versions[item_id])
+        self.assertIn("Manual file comparison", evidence)
+        self.assertIn("Verified against the local dump.", evidence)
         values = self.review.table.item(item_id, "values")
         self.assertIn(values[1], ("active", "backup"))
         self.assertEqual(values[2], "Work in progress (confirmed)")
