@@ -71,10 +71,40 @@ class ScanRecognitionQueueTests(unittest.TestCase):
                 game_identity=identity, batch_size=20,
             )
         self.assertEqual(again["skipped"], 1)
+        self.assertEqual(again["skip_reasons"], {"decided": 1})
         self.assertEqual(
             ScanStagingStore.read_suggestions_keyset(self.filename, limit=1)[0]["status"],
             "rejected",
         )
+
+    def test_changed_evidence_is_reported_without_replacing_it(self):
+        self.writer.append_batch(self.records(0, 1), folder_root=self.root)
+        staged = ScanStagingStore.read_records_keyset(self.filename, limit=1)[0]
+        self.writer.save_suggestions([{
+            "sequence": staged["sequence"],
+            "record_signature": staged["record_signature"],
+            "expected_evidence_signature": None,
+            "suggestion": {"status": "original"},
+        }])
+        original = ScanStagingStore.read_suggestions_keyset(self.filename, limit=1)[0]
+
+        def inspect(_catalog, rows, **_kwargs):
+            self.writer.save_suggestions([{
+                "sequence": staged["sequence"],
+                "record_signature": staged["record_signature"],
+                "expected_evidence_signature": original["evidence_signature"],
+                "suggestion": {"status": "newer"},
+            }])
+            return [{"sequence": rows[0]["sequence"], "status": "outdated"}]
+
+        with patch("scan_recognition_queue.inspect_catalog_evidence", side_effect=inspect):
+            result = recognize_staged_scope(self.filename, "catalog.sqlite")
+
+        self.assertEqual(result["stored"], 0)
+        self.assertEqual(result["skipped"], 1)
+        self.assertEqual(result["skip_reasons"], {"stale_evidence": 1})
+        saved = ScanStagingStore.read_suggestions_keyset(self.filename, limit=1)[0]
+        self.assertEqual(saved["suggestion"]["status"], "newer")
 
     def test_cancellation_stops_between_batches(self):
         self.writer.append_batch(self.records(0, 100), folder_root=self.root)

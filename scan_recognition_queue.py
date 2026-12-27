@@ -19,7 +19,7 @@ def recognize_staged_scope(
     cancel_event: Any = None,
     progress_callback: Any = None,
     batch_size: int = 25,
-) -> dict[str, int | bool]:
+) -> dict[str, int | bool | dict[str, int]]:
     """Inspect an initial snapshot in bounded keyset pages, retaining review evidence."""
     if type(batch_size) is not int or not 1 <= batch_size <= 100:
         raise ValueError("Recognition batch size must be between 1 and 100.")
@@ -29,17 +29,18 @@ def recognize_staged_scope(
         )
     except ScanStagingCancelled:
         return {"processed": 0, "total": 0, "stored": 0, "skipped": 0,
-                "cancelled": True}
+                "skip_reasons": {}, "cancelled": True}
 
     processed = 0
     stored = 0
     skipped = 0
+    skip_reasons: dict[str, int] = {}
     cursor = 0
     if progress_callback:
         progress_callback(processed, total)
     if cancel_event is not None and cancel_event.is_set():
         return {"processed": 0, "total": total, "stored": 0, "skipped": 0,
-                "cancelled": True}
+                "skip_reasons": {}, "cancelled": True}
     writer = ScanStagingStore(staging_filename, create=True)
     try:
         while cursor < max_sequence:
@@ -113,16 +114,20 @@ def recognize_staged_scope(
             processed += len(rows)
             stored += sum(item["outcome"] == "stored" for item in outcomes)
             skipped += sum(item["outcome"] != "stored" for item in outcomes)
+            for item in outcomes:
+                outcome = item["outcome"]
+                if outcome != "stored":
+                    skip_reasons[outcome] = skip_reasons.get(outcome, 0) + 1
             cursor = rows[-1]["sequence"]
             if progress_callback:
                 progress_callback(processed, total)
     except (ScanEvidenceCancelled, ScanStagingCancelled):
         return {"processed": processed, "total": total, "stored": stored,
-                "skipped": skipped, "cancelled": True}
+                "skipped": skipped, "skip_reasons": skip_reasons, "cancelled": True}
     finally:
         writer.close()
     return {
         "processed": processed, "total": total, "stored": stored,
-        "skipped": skipped,
+        "skipped": skipped, "skip_reasons": skip_reasons,
         "cancelled": bool(cancel_event is not None and cancel_event.is_set()),
     }
