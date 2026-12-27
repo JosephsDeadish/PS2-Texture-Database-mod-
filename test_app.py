@@ -6385,8 +6385,9 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         ).fetchone()["id"]
         farm = database.create_entity("Farm House", "Building")
         kitchen = database.create_entity("Kitchen", "Room")
+        barn = database.create_entity("Barn", "Building")
         with database.transaction() as connection:
-            for entity_id in (farm, kitchen):
+            for entity_id in (farm, kitchen, barn):
                 connection.execute(
                     "INSERT INTO entity_games(entity_id,game_id) VALUES(?,?)",
                     (entity_id, release_id),
@@ -6398,6 +6399,14 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         database.associate_texture(
             "browse-hierarchy-texture", kitchen, role="Wall",
             usage_context="Interior", confirmation_status="confirmed",
+        )
+        database.associate_texture(
+            "browse-hierarchy-texture", farm, role="Wall",
+            confirmation_status="suggested",
+        )
+        database.associate_texture(
+            "browse-hierarchy-texture", barn, role="Wall",
+            confirmation_status="suggested",
         )
 
         self.window.open_encyclopedia()
@@ -6416,6 +6425,19 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.window._encyclopedia_hierarchy_open(SimpleNamespace(widget=tree))
         category_iid = tree.get_children(release_iid)[0]
         self.assertEqual(tree.item(category_iid, "text"), "Buildings")
+        uncategorized_iid = next(
+            iid for iid in tree.get_children(release_iid)
+            if tree.item(iid, "text") == "Uncategorized entities"
+        )
+        tree.focus(uncategorized_iid)
+        self.window._encyclopedia_hierarchy_open(SimpleNamespace(widget=tree))
+        barn_iid = next(
+            iid for iid in tree.get_children(uncategorized_iid)
+            if tree.item(iid, "text") == "Barn"
+        )
+        self.assertIn(
+            "direct documented: 1", tree.item(barn_iid, "values")[2],
+        )
         tree.selection_set(category_iid)
         self.window._encyclopedia_hierarchy_select()
         tree.focus(category_iid)
@@ -6433,6 +6455,9 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         entity_iid = next(
             iid for iid in tree.get_children(category_iid)
             if tree.item(iid, "text") == "Farm House"
+        )
+        self.assertIn(
+            "direct documented: 1", tree.item(entity_iid, "values")[2],
         )
         tree.focus(entity_iid)
         self.window._encyclopedia_hierarchy_open(SimpleNamespace(widget=tree))

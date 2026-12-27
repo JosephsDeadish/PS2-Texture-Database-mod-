@@ -11,6 +11,7 @@ import shutil
 import tempfile
 import unittest
 import uuid
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -126,8 +127,22 @@ def generate_fixture(destination):
     generated_ids = _stable_uuid4()
     evidence = {}
     scratch_root = Path(tempfile.mkdtemp(prefix="portable-manifest-v1-source-"))
+    original_transaction = SQLiteCatalog.transaction
+    random_uuid4 = uuid.uuid4
+
+    @contextmanager
+    def transaction_with_random_savepoint(catalog):
+        # Transaction bookkeeping must not consume persistent fixture IDs.
+        with ExitStack() as stack:
+            with patch.object(database.uuid, "uuid4", side_effect=random_uuid4):
+                connection = stack.enter_context(original_transaction(catalog))
+            yield connection
+
     try:
-        with patch.object(database.uuid, "uuid4", side_effect=lambda: next(generated_ids)):
+        with (
+            patch.object(database.uuid, "uuid4", side_effect=lambda: next(generated_ids)),
+            patch.object(SQLiteCatalog, "transaction", transaction_with_random_savepoint),
+        ):
             catalog_path = scratch_root / "fixture.sqlite"
             with SQLiteCatalog(catalog_path) as catalog:
                 catalog.import_manifest(SEED_MANIFEST)
@@ -754,6 +769,20 @@ class PortableManifestV1FixtureTests(unittest.TestCase):
         self.assertEqual(evidence["source_local_version_formats"], ["dds", "png"])
         self.assertEqual(evidence["source_versions_available"], [False, False])
         self.assertTrue(evidence["missing_path_is_unavailable"])
+
+    def test_fixture_ids_ignore_additional_catalog_transactions(self):
+        initialize = SQLiteCatalog._initialize
+
+        def initialize_with_extra_transactions(catalog):
+            initialize(catalog)
+            with catalog.transaction():
+                with catalog.transaction():
+                    pass
+
+        generated = self.root / "extra-transactions.json"
+        with patch.object(SQLiteCatalog, "_initialize", initialize_with_extra_transactions):
+            generate_fixture(generated)
+        self.assertEqual(json.loads(generated.read_text(encoding="utf-8")), self.read_fixture())
 
     def test_fixture_covers_release_identity_classification_and_evidence(self):
         manifest = self.read_fixture()

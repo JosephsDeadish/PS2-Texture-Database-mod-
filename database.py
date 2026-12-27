@@ -165,7 +165,7 @@ def _reviewable_folder_suggestions(
     return suggestions
 
 
-SCHEMA_VERSION = 23
+SCHEMA_VERSION = 25
 MANIFEST_VERSION = 1
 FINGERPRINT_SEARCH_CACHE_MAX_BYTES = 512 * 1024 * 1024
 HASH_FIELDS = (
@@ -1457,6 +1457,12 @@ class SQLiteCatalog:
         if version == 22:
             self._migrate_v22_to_v23()
             version = 23
+        if version == 23:
+            self._migrate_v23_to_v24()
+            version = 24
+        if version == 24:
+            self._migrate_v24_to_v25()
+            version = 25
         if version == SCHEMA_VERSION:
             self._validate_schema()
             self.fts5_available = self._enable_fts and self._has_fts()
@@ -1595,6 +1601,8 @@ class SQLiteCatalog:
         self._migrate_v20_to_v21()
         self._migrate_v21_to_v22()
         self._migrate_v22_to_v23()
+        self._migrate_v23_to_v24()
+        self._migrate_v24_to_v25()
         self.fts5_available = self._create_fts() if self._enable_fts else False
 
     def _migrate_v1_to_v2(self) -> None:
@@ -2348,6 +2356,60 @@ class SQLiteCatalog:
                 "Could not migrate SQLite catalog schema version 22 to 23."
             ) from error
 
+    def _migrate_v23_to_v24(self) -> None:
+        try:
+            self._validate_schema(schema_version=23)
+            with self.transaction() as connection:
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS local_version_rejections(
+                           version_id TEXT NOT NULL REFERENCES texture_file_versions(id)
+                               ON DELETE CASCADE,
+                           suggestion_json TEXT NOT NULL,
+                           PRIMARY KEY(version_id,suggestion_json)
+                       ) WITHOUT ROWID"""
+                )
+                self._validate_schema(schema_version=24)
+                connection.execute("PRAGMA user_version=24")
+        except sqlite3.Error as error:
+            raise ValueError(
+                "Could not migrate SQLite catalog schema version 23 to 24."
+            ) from error
+
+    def _migrate_v24_to_v25(self) -> None:
+        try:
+            self._validate_schema(schema_version=24)
+            with self.transaction() as connection:
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS scan_summaries(
+                           id INTEGER PRIMARY KEY AUTOINCREMENT, scan_id TEXT NOT NULL UNIQUE,
+                           created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                           summary_json TEXT NOT NULL
+                       )"""
+                )
+                connection.execute(
+                    """CREATE INDEX IF NOT EXISTS scan_summaries_date_idx
+                       ON scan_summaries(created_at DESC, id DESC)"""
+                )
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS scan_summary_items(
+                           scan_id TEXT NOT NULL REFERENCES scan_summaries(scan_id) ON DELETE CASCADE,
+                           record_number INTEGER NOT NULL,
+                           action TEXT NOT NULL, reason TEXT NOT NULL,
+                           texture_id TEXT NOT NULL, file_name TEXT NOT NULL,
+                           game_serial TEXT NOT NULL, pcsx2_identifier TEXT NOT NULL,
+                           target_game_id TEXT NOT NULL, target_identifier TEXT NOT NULL,
+                           PRIMARY KEY(scan_id, record_number)
+                       ) WITHOUT ROWID"""
+                )
+                connection.execute(
+                    """CREATE INDEX IF NOT EXISTS scan_summary_items_action_idx
+                       ON scan_summary_items(scan_id, action, record_number)"""
+                )
+                self._validate_schema(schema_version=25)
+                connection.execute("PRAGMA user_version=25")
+        except sqlite3.Error as error:
+            raise ValueError("Could not migrate SQLite catalog schema version 24 to 25.") from error
+
     def _set_catalog_identity(self, identity: str) -> None:
         if not isinstance(identity, str) or not re.fullmatch(
             r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-"
@@ -2700,6 +2762,20 @@ class SQLiteCatalog:
             raise ValueError(
                 "SQLite catalog schema is missing the scan recognition texture index."
             )
+        if schema_version >= 24:
+            expected["local_version_rejections"] = {"version_id", "suggestion_json"}
+        if schema_version >= 25:
+            expected["scan_summaries"] = {"id", "scan_id", "created_at", "summary_json"}
+            expected["scan_summary_items"] = {
+                "scan_id", "record_number", "action", "reason", "texture_id",
+                "file_name", "game_serial", "pcsx2_identifier", "target_game_id",
+                "target_identifier",
+            }
+            for index in ("scan_summaries_date_idx", "scan_summary_items_action_idx"):
+                if not self.connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?", (index,)
+                ).fetchone():
+                    raise ValueError(f"SQLite catalog schema is missing the {index} index.")
         if schema_version == 1:
             expected["textures"].discard("local_path_key")
         if schema_version < 4:
@@ -2968,6 +3044,124 @@ class SQLiteCatalog:
             "SELECT 1 FROM game_titles WHERE game_id=? AND normalized_title=?",
             (game["id"], title.casefold()),
         ).fetchone() is None
+
+    def save_scan_summary(
+        self, scan_id: str, summary: dict[str, int], items: Iterable[Any],
+    ) -> None:
+        """Store immutable integration outcomes in the enclosing scan transaction."""
+        if not isinstance(scan_id, str) or not re.fullmatch(r"[0-9a-f]{32}", scan_id):
+            raise ValueError("A valid local scan identifier is required.")
+        keys = (
+            "total_scanned", "recognized", "imported", "linked", "ambiguous",
+            "conflicts", "skipped", "discovery_skipped", "versions_added",
+            "classifications_confirmed", "replacement_excluded", "dumps_only",
+            "unreadable", "invalid", "duplicate",
+        )
+        if set(summary) != set(keys) or any(
+            type(summary[key]) is not int or summary[key] < 0 for key in keys
+        ):
+            raise ValueError("Invalid scan summary counts.")
+        with self.transaction() as connection:
+            connection.execute(
+                "INSERT INTO scan_summaries(scan_id,summary_json) VALUES (?,?)",
+                (scan_id, _json(summary)),
+            )
+            for item in items:
+                if item["action"] not in ("recognized", "imported", "ambiguous", "conflict", "skipped"):
+                    raise ValueError("Invalid scan outcome.")
+                connection.execute(
+                    """INSERT INTO scan_summary_items
+                       (scan_id,record_number,action,reason,texture_id,file_name,
+                        game_serial,pcsx2_identifier,target_game_id,target_identifier)
+                       VALUES (?,?,?,?,?,?,?,?,COALESCE(
+                           (SELECT game_id FROM textures WHERE id=?),''),COALESCE(
+                           (SELECT pcsx2_identifier FROM textures WHERE id=?),''))""",
+                    (scan_id, item["record_number"], item["action"], item["reason"],
+                     item["texture_id"], item["file_name"], item["game_serial"],
+                     item["pcsx2_identifier"], item["texture_id"], item["texture_id"]),
+                )
+
+    def scan_summary_page(
+        self, *, limit: int = 50, offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        if type(limit) is not int or not 1 <= limit <= 500 or type(offset) is not int or offset < 0:
+            raise ValueError("Invalid scan history page.")
+        total = self.connection.execute("SELECT COUNT(*) FROM scan_summaries").fetchone()[0]
+        rows = self.connection.execute(
+            """SELECT * FROM scan_summaries ORDER BY created_at DESC,id DESC
+               LIMIT ? OFFSET ?""", (limit, offset),
+        )
+        return [
+            {"scan_id": row["scan_id"], "created_at": row["created_at"],
+             "summary": json.loads(row["summary_json"])} for row in rows
+        ], int(total)
+
+    def scan_summary_item_page(
+        self, scan_id: str, *, action: str = "all", limit: int = 50, offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        if action not in ("all", "recognized", "imported", "ambiguous", "conflict", "skipped"):
+            raise ValueError("Unknown scan outcome.")
+        if type(limit) is not int or not 1 <= limit <= 500 or type(offset) is not int or offset < 0:
+            raise ValueError("Invalid scan outcome page.")
+        where = "i.scan_id=?" + (" AND i.action=?" if action != "all" else "")
+        args = (scan_id, action) if action != "all" else (scan_id,)
+        total = self.connection.execute(
+            "SELECT COUNT(*) FROM scan_summary_items i WHERE " + where, args,
+        ).fetchone()[0]
+        rows = self.connection.execute(
+            """SELECT i.*, CASE WHEN i.action IN ('recognized','imported') AND t.id IS NOT NULL
+                       AND t.game_id=i.target_game_id AND t.pcsx2_identifier=i.target_identifier
+                       THEN i.texture_id ELSE '' END AS navigable_texture_id
+               FROM scan_summary_items i LEFT JOIN textures t ON t.id=i.texture_id
+               WHERE """ + where + " ORDER BY i.record_number LIMIT ? OFFSET ?",
+            (*args, limit, offset),
+        )
+        return [dict(row) for row in rows], int(total)
+
+    def scan_summary_navigable_texture(self, scan_id: str, record_number: int) -> str:
+        row = self.connection.execute(
+            """SELECT t.id FROM scan_summary_items i JOIN textures t ON t.id=i.texture_id
+               WHERE i.scan_id=? AND i.record_number=?
+                 AND i.action IN ('recognized','imported')
+                 AND t.game_id=i.target_game_id AND t.pcsx2_identifier=i.target_identifier""",
+            (scan_id, record_number),
+        ).fetchone()
+        return str(row["id"]) if row else ""
+
+    def export_scan_summary(self, scan_id: str, destination: str | Path) -> None:
+        """Stream a path-free metadata report; local free text is intentionally omitted."""
+        self._require_separate_export_destination(Path(destination))
+        row = self.connection.execute(
+            "SELECT * FROM scan_summaries WHERE scan_id=?", (scan_id,)
+        ).fetchone()
+        if row is None:
+            raise ValueError("The scan summary no longer exists.")
+        def safe(value: str) -> str:
+            return value if re.fullmatch(r"[A-Za-z0-9_. -]{0,255}", value) else ""
+        with open(destination, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write('{"format":"ps2tdb-scan-summary","version":1,"scan":')
+            json.dump(
+                {"scan_id": scan_id, "created_at": row["created_at"],
+                 "summary": json.loads(row["summary_json"])}, stream, ensure_ascii=False,
+            )
+            stream.write(',"outcomes":[')
+            first = True
+            for item in self.connection.execute(
+                """SELECT record_number,action,file_name,game_serial,pcsx2_identifier
+                   FROM scan_summary_items WHERE scan_id=? ORDER BY record_number""", (scan_id,),
+            ):
+                if not first:
+                    stream.write(",")
+                first = False
+                json.dump({
+                    "record_number": item["record_number"],
+                    "action": item["action"] if item["action"] in (
+                        "recognized", "imported", "ambiguous", "conflict", "skipped"
+                    ) else "unknown",
+                    "file_name": safe(item["file_name"]), "game_serial": safe(item["game_serial"]),
+                    "pcsx2_identifier": safe(item["pcsx2_identifier"]),
+                }, stream, ensure_ascii=False)
+            stream.write("]}\n")
 
     def archive_scan_recognition_reviews(
         self, scan_id: str, rows: Iterable[dict[str, Any]],
@@ -3402,6 +3596,7 @@ class SQLiteCatalog:
         classification_decision_callback: Any = None,
         recognition_decision_callback: Any = None,
         before_commit_callback: Any = None,
+        scan_summary_callback: Any = None,
     ) -> ScanImportResult:
         """Recognize or add local scan entries using serial and explicit replacement identity.
 
@@ -4260,6 +4455,8 @@ class SQLiteCatalog:
             cancelled()
             if before_commit_callback is not None:
                 before_commit_callback()
+            if scan_summary_callback is not None:
+                scan_summary_callback(result)
             cancelled()
             source_cursor = connection.execute(
                 """SELECT local_path,file_sha256,file_size,file_mtime_ns,
@@ -4942,6 +5139,13 @@ class SQLiteCatalog:
                     "suggested" if after["dump_organization"] != "unknown"
                     or after["replacement_location"] != "unknown" else "unverified"
                 )
+            suggestion = self._version_suggestion(after)
+            if connection.execute(
+                "SELECT 1 FROM local_version_rejections "
+                "WHERE version_id=? AND suggestion_json=?",
+                (version_id, _json(suggestion)),
+            ).fetchone():
+                after.update(self._suppress_version_suggestion(suggestion))
             if before != after:
                 if action_id:
                     connection.execute(
@@ -4985,13 +5189,18 @@ class SQLiteCatalog:
         if texture is None:
             return []
         rows = self.connection.execute(
-            """SELECT * FROM texture_file_versions WHERE texture_id=?
+            """SELECT v.*,
+                      (SELECT json_group_array(json(r.suggestion_json))
+                       FROM local_version_rejections r WHERE r.version_id=v.id)
+                       AS rejections_json
+               FROM texture_file_versions v WHERE texture_id=?
                ORDER BY local_path_key, file_sha256, id""",
             (texture_id,),
         )
         versions = []
         for row in rows:
             version = dict(row)
+            version["rejections"] = json.loads(version.pop("rejections_json") or "[]")
             version["provenance"] = json.loads(version.get("provenance_json") or "{}")
             version["available"] = bool(
                 version["available"] and self._file_available(version["local_path"])
@@ -5077,39 +5286,12 @@ class SQLiteCatalog:
             classification != "replacement" and replacement_location != "unknown"
         ):
             raise ValueError("Workflow state must match the selected role.")
-        required = (
-            "id", "texture_id", "local_path", "file_sha256", "source_kind", "classification",
-            "classification_status", "dump_organization", "replacement_location",
-            "workflow_status", "classification_revision", "available", "notes",
-            "confidence", "provenance_json",
-        )
-        if not isinstance(expected, dict) or any(key not in expected for key in required):
-            raise ValueError("A complete version snapshot is required; refresh review.")
-        if expected["available"] and verified_signature is None:
+        if isinstance(expected, dict) and expected.get("available") and verified_signature is None:
             verified_signature = self.verify_file_version_for_classification(expected)
         with self.transaction() as connection:
-            row = connection.execute(
-                "SELECT * FROM texture_file_versions WHERE id=? AND texture_id=?",
-                (version_id, texture_id),
-            ).fetchone()
-            if row is None or any(
-                row[key] != expected[key] for key in required if key != "available"
-            ):
-                raise ValueError("The local file version changed; refresh review.")
-            if bool(expected.get("available")) != bool(
-                row["available"] and self._file_available(row["local_path"])
-            ):
-                raise ValueError("The local file availability changed; refresh review.")
-            if expected.get("available"):
-                try:
-                    stat = Path(row["local_path"]).stat()
-                except OSError as error:
-                    raise ValueError("The local file is unavailable; refresh review.") from error
-                if (
-                    (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino)
-                    != verified_signature
-                ):
-                    raise ValueError("The local file changed; rescan before review.")
+            self._validate_file_version_snapshot(
+                connection, texture_id, version_id, expected, verified_signature,
+            )
             if notes is _UNSET_FILE_VERSION_VALUE:
                 notes = expected["notes"]
             elif not isinstance(notes, str) or len(notes) > 5000:
@@ -5135,6 +5317,41 @@ class SQLiteCatalog:
                     confidence, _json(provenance), version_id, texture_id,
                 ),
             )
+
+    def _validate_file_version_snapshot(
+        self, connection: sqlite3.Connection, texture_id: str, version_id: str,
+        expected: dict[str, Any], verified_signature: tuple | None,
+    ) -> None:
+        required = (
+            "id", "texture_id", "local_path", "file_sha256", "source_kind", "classification",
+            "classification_status", "dump_organization", "replacement_location",
+            "workflow_status", "classification_revision", "available", "notes",
+            "confidence", "provenance_json",
+        )
+        if not isinstance(expected, dict) or any(key not in expected for key in required):
+            raise ValueError("A complete version snapshot is required; refresh review.")
+        row = connection.execute(
+            "SELECT * FROM texture_file_versions WHERE id=? AND texture_id=?",
+            (version_id, texture_id),
+        ).fetchone()
+        if row is None or any(
+            row[key] != expected[key] for key in required if key != "available"
+        ):
+            raise ValueError("The local file version changed; refresh review.")
+        if bool(expected.get("available")) != bool(
+            row["available"] and self._file_available(row["local_path"])
+        ):
+            raise ValueError("The local file availability changed; refresh review.")
+        if expected.get("available"):
+            try:
+                stat = Path(row["local_path"]).stat()
+            except OSError as error:
+                raise ValueError("The local file is unavailable; refresh review.") from error
+            if (
+                (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino)
+                != verified_signature
+            ):
+                raise ValueError("The local file changed; rescan before review.")
 
     def set_file_version_classifications(
         self, texture_id: str, classifications: Iterable[dict[str, Any]], *,
@@ -5191,6 +5408,105 @@ class SQLiteCatalog:
                             if key in item
                         },
                     )
+        return len(entries)
+
+    @staticmethod
+    def _version_suggestion(version: dict[str, Any]) -> dict[str, Any]:
+        return {key: version[key] for key in (
+            "source_kind", "classification", "classification_status",
+            "dump_organization", "replacement_location", "workflow_status",
+        )}
+
+    @staticmethod
+    def _suppress_version_suggestion(suggestion: dict[str, Any]) -> dict[str, Any]:
+        result = dict(suggestion)
+        if (result["classification_status"] == "suggested"
+                and result["workflow_status"] != "confirmed"):
+            result.update(classification="unknown", classification_status="unverified")
+        if result["workflow_status"] == "suggested":
+            result.update(dump_organization="unknown", replacement_location="unknown",
+                          workflow_status="unverified")
+        return result
+
+    def decide_file_version_suggestions(
+        self, texture_id: str, entries: Iterable[dict[str, Any]], decision: str, *,
+        cancel_event: Any | None = None,
+    ) -> int:
+        """Reject or reconsider selected exact version suggestions atomically."""
+        if decision not in ("reject", "reconsider"):
+            raise ValueError("Invalid local-version suggestion decision.")
+        if not isinstance(entries, Sequence):
+            entries = list(islice(entries, 501))
+            if len(entries) > 500:
+                raise ValueError("One-shot local-version iterables are limited to 500 records.")
+        if not entries:
+            raise ValueError("Select one or more local versions.")
+        if any(not isinstance(item, dict) for item in entries):
+            raise ValueError("Each local-version review must be a record.")
+        ids = [str(item.get("version_id") or "") for item in entries]
+        if any(not value for value in ids) or len(set(ids)) != len(ids):
+            raise ValueError("Each selected local version must be unique.")
+        for item in entries:
+            if cancel_event is not None and cancel_event.is_set():
+                raise ValueError("Local-version review was cancelled.")
+            expected = item.get("expected")
+            if not isinstance(expected, dict) or "rejections" not in expected:
+                raise ValueError("A complete version snapshot is required; refresh review.")
+            if expected.get("available") and item.get("verified_signature") is None:
+                item["verified_signature"] = self.verify_file_version_for_classification(expected)
+        with self.transaction() as connection:
+            for item in entries:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ValueError("Local-version review was cancelled.")
+                version_id, expected = str(item["version_id"]), item["expected"]
+                self._validate_file_version_snapshot(
+                    connection, texture_id, version_id, expected,
+                    item.get("verified_signature"),
+                )
+                stored = [json.loads(row[0]) for row in connection.execute(
+                    "SELECT suggestion_json FROM local_version_rejections "
+                    "WHERE version_id=? ORDER BY suggestion_json", (version_id,),
+                )]
+                if sorted(map(_json, stored)) != sorted(map(_json, expected["rejections"])):
+                    raise ValueError("The local file version changed; refresh review.")
+                current = self._version_suggestion(expected)
+                if decision == "reject":
+                    if stored:
+                        raise ValueError("Reconsider the existing rejection first.")
+                    if not any(current[key] == "suggested" for key in (
+                        "classification_status", "workflow_status",
+                    )):
+                        raise ValueError("The selected version has no suggestion to reject.")
+                    target = self._suppress_version_suggestion(current)
+                    if target == current:
+                        raise ValueError(
+                            "The suggestion is protected by confirmed workflow metadata."
+                        )
+                    connection.execute(
+                        "INSERT INTO local_version_rejections VALUES(?,?)",
+                        (version_id, _json(current)),
+                    )
+                else:
+                    if not stored:
+                        raise ValueError("The selected version has no rejection to reconsider.")
+                    connection.execute(
+                        "DELETE FROM local_version_rejections WHERE version_id=?", (version_id,),
+                    )
+                    target = stored[0] if current == self._suppress_version_suggestion(
+                        stored[0]
+                    ) else current
+                connection.execute(
+                    """UPDATE texture_file_versions SET classification=?,
+                           classification_status=?,dump_organization=?,
+                           replacement_location=?,workflow_status=?,
+                           classification_revision=classification_revision+1
+                       WHERE id=? AND texture_id=?""",
+                    (target["classification"], target["classification_status"],
+                     target["dump_organization"], target["replacement_location"],
+                     target["workflow_status"], version_id, texture_id),
+                )
+            if cancel_event is not None and cancel_event.is_set():
+                raise ValueError("Local-version review was cancelled.")
         return len(entries)
 
     def apply_folder_workflow_rules(
@@ -5274,7 +5590,7 @@ class SQLiteCatalog:
             while True:
                 check_cancelled()
                 batch = connection.execute(
-                    """SELECT id,local_path_key,classification,classification_status,
+                    """SELECT id,local_path_key,source_kind,classification,classification_status,
                               workflow_status,dump_organization,replacement_location
                        FROM texture_file_versions
                        WHERE local_path_key>=? AND local_path_key<?
@@ -5313,6 +5629,19 @@ class SQLiteCatalog:
                     classification, state = matched_rule
                     organization = state if classification == "original" else "unknown"
                     location = state if classification == "replacement" else "unknown"
+                    candidate = {
+                        "source_kind": row["source_kind"], "classification": classification,
+                        "classification_status": "suggested",
+                        "dump_organization": organization, "replacement_location": location,
+                        "workflow_status": "suggested",
+                    }
+                    if connection.execute(
+                        "SELECT 1 FROM local_version_rejections "
+                        "WHERE version_id=? AND suggestion_json=?",
+                        (row["id"], _json(candidate)),
+                    ).fetchone():
+                        counts["protected"] += 1
+                        continue
                     if (
                         (
                             row["classification"], row["dump_organization"],
@@ -5722,6 +6051,16 @@ class SQLiteCatalog:
                         raise ValueError(
                             "Equivalent local-version keys have conflicting evidence or "
                             "classification; review those versions before consolidation."
+                        )
+                    def version_rejections(version_id: str) -> list[str]:
+                        return [row[0] for row in connection.execute(
+                            "SELECT suggestion_json FROM local_version_rejections "
+                            "WHERE version_id=? ORDER BY suggestion_json", (version_id,),
+                        )]
+                    if version_rejections(version["id"]) != version_rejections(duplicate["id"]):
+                        raise ValueError(
+                            "Equivalent local versions have conflicting suggestion rejections; "
+                            "review those versions before consolidation."
                         )
                     keep_version_id = duplicate["id"]
                     version_map[version["id"]] = keep_version_id
@@ -11170,7 +11509,7 @@ class SQLiteCatalog:
         self, release_id: str, *, category_id: str | None = None,
         limit: int = 50, offset: int = 0,
     ) -> tuple[list[dict[str, Any]], int]:
-        """Page top-level release entities, optionally within a category subtree."""
+        """Page release entities with direct texture documentation counts."""
         if not isinstance(release_id, str) or not release_id:
             raise ValueError("Choose a game release before browsing entities.")
         if not 1 <= limit <= 100 or offset < 0:
@@ -11237,7 +11576,8 @@ class SQLiteCatalog:
                         FROM texture_entity_associations a
                         JOIN textures t ON t.id=a.texture_id
                         WHERE a.entity_id=root.id AND t.game_id=?
-                          AND a.confirmation_status='confirmed') AS documented_count,
+                          AND ({documentation_status_sql("t")}) IN
+                              ('Confirmed','Partially documented')) AS documented_count,
                        (SELECT COUNT(DISTINCT r.source_entity_id)
                         FROM entity_relationships r
                         JOIN entity_relation_types rt

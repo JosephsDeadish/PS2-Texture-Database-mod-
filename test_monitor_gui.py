@@ -340,6 +340,43 @@ class MonitoringGuiTests(unittest.TestCase):
         self.assertIn("Replacement target coverage", titles)
         self.assertEqual(self.window.sqlite_catalog.coverage_summary()["target_count"], 0)
 
+    def test_monitor_controls_and_long_paths_remain_accessible_at_compact_width(self):
+        self.root.deiconify()
+        self.window.open_monitoring_workspace()
+        state = self.window._monitor_workspace
+        dialog = state["dialog"]
+        self.root.update()
+        dialog.geometry("900x650")
+        for tree_name in ("directories", "events"):
+            tree = state[tree_name]
+            tree.insert("", "end", values=("Long release " * 20,) * len(tree["columns"]))
+        for dark in (False, True):
+            self.window.dark_mode.set(dark)
+            self.window._apply_theme()
+            for _ in range(5):
+                self.root.update()
+            toolbar = state["controls_toolbar"]
+            self.assertLessEqual(dialog.winfo_width(), 900)
+            for button in toolbar.winfo_children():
+                self.assertTrue(button.winfo_ismapped())
+                self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth())
+                self.assertLessEqual(
+                    button.winfo_rootx() + button.winfo_width(),
+                    dialog.winfo_rootx() + dialog.winfo_width(),
+                )
+                self.assertLessEqual(
+                    button.winfo_rooty() + button.winfo_height(),
+                    dialog.winfo_rooty() + dialog.winfo_height(),
+                )
+            for tree_name in ("directories", "events"):
+                tree = state[tree_name]
+                tree.xview_moveto(0)
+                self.root.update()
+                self.assertLess(tree.xview()[1], 1.0)
+                tree.xview_moveto(1)
+                self.root.update()
+                self.assertAlmostEqual(tree.xview()[1], 1.0)
+
     def test_monitor_history_filters_and_reviews_the_selected_pending_file(self):
         directory = Path(self.temporary.name) / "review"
         directory.mkdir()

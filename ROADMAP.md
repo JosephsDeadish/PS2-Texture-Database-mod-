@@ -23,6 +23,13 @@ separately.
 
 ## Current checkpoint follow-up
 
+- Encyclopedia hierarchy root counts now use the shared documentation model
+  for directly associated textures in the selected release; descendant textures
+  remain separate. Thirteen focused status tests passed, including rendered
+  hierarchy tests. Live Monitoring's populated directory and activity tables
+  have horizontal scrolling, a compact action panel, and a responsive main
+  toolbar. Four focused Linux/Xvfb layout and navigation tests passed in light
+  and dark themes. Native Windows/DPI and real-catalog acceptance remain open.
 - Release overview description counts and the linked description-review
   filter now include folder/filename-generated suggestions as requiring review,
   rather than treating generated text as an authored description. The count
@@ -43,9 +50,21 @@ separately.
   confidence, and provenance remain independent. The Review Center now supports
   rejecting and reconsidering every filtered folder-category suggestion across
   pages, with persistent per-texture/version rejection evidence, release/root
-  scope guards, cancellation rollback, and undo/redo. A separate rejection
-  state and reconsideration action for local file-version role suggestions
-  remain open.
+  scope guards, cancellation rollback, and undo/redo. Local-version review now
+  supports persistent role/workflow suggestion rejection and reconsideration,
+  bulk decisions, stale snapshot checks, and undo/redo. GUI decisions are
+  limited to 500 versions; verification can be cancelled, but the subsequent
+  atomic update runs on the UI thread and cannot be cancelled there. One
+  rejection per version is retained until reconsidered. A focused 120-test
+  version-review run passed, including rendered GUI and schema migration tests.
+- Completed SQLite scans now store paginated summary history and historical
+  outcomes, with identity-checked record navigation and path-free metadata
+  export. Cancellation and failed integration roll back history. Canceled
+  scans, monitoring imports, and older scans have no summaries; large exports
+  currently run synchronously. A focused 87-test scan/history run passed.
+- Schema v25 adds local-version rejection and scan-summary storage; older
+  application versions may not open upgraded catalogs. Back up before opening
+  an existing catalog with this version.
 - A shared Python/SQLite documentation-status model now distinguishes
   Confirmed, Suggested, Partially documented, and Undocumented. The game
   library exposes matching per-release counts and status filters; the overview
@@ -57,15 +76,17 @@ separately.
   rows, filters, and metadata exports. The committed scan-review dialog
   summarizes recognition outcomes, rule-driven local-version classifications,
   folder suggestions, and skip reasons, with direct links to the existing
-  recognition and folder-suggestion queues. Other workspace aggregates and a
-  separately persisted/exportable scan-summary history remain open; native
+  recognition and folder-suggestion queues. Additional workspace aggregates
+  remain open; native
   Windows and real-catalog acceptance are unverified.
 - Focused current-snapshot checks passed for rendered game-library/overview,
   gallery, Review Center, inspector, and local-version review behavior, plus
   SQLite status, encyclopedia-query, bulk rollback, and undo/redo coverage.
   The detailed test counts and temporary Linux/Xvfb command context are in
   `docs/REAL-WORLD-TESTING.md`; the full Linux/Xvfb suite ran 1,160 tests but
-  has one failure remaining in portable-manifest fixture regeneration. The
+  previously had one failure in portable-manifest fixture regeneration. The
+  fixture builder now isolates persistent deterministic IDs from transaction
+  savepoints; six fixture and four compatibility tests pass. The
   responsive community-hub and background-job cancellation regressions pass
   in focused reruns. The latest
   focused update passed 76 local-

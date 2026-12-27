@@ -1265,11 +1265,13 @@ class FileVersionReviewWindow:
         self, parent: tk.Misc, database: Any, texture_id: str, *,
         classification_callback: Callable[..., None] | None = None,
         bulk_classification_callback: Callable[..., int] | None = None,
+        suggestion_decision_callback: Callable[..., int] | None = None,
     ) -> None:
         self.database = database
         self.texture_id = texture_id
         self.classification_callback = classification_callback
         self.bulk_classification_callback = bulk_classification_callback
+        self.suggestion_decision_callback = suggestion_decision_callback
         self.window = tk.Toplevel(parent)
         self.window.title("Local file-version review")
         self.window.geometry("1100x700")
@@ -1296,7 +1298,8 @@ class FileVersionReviewWindow:
                  "evidence, not proof of identity; files may have changed since scanning. "
                  "Folder states are exact-name hints, not confirmed workflow status. "
                  "Scan source is historical evidence; a confirmed role may differ. "
-                 "Select one record to review and confirm its classification.",
+                 "Reject clears the selected role/workflow suggestions together, not "
+                 "confirmed metadata. Reconsider restores unchanged suggestions.",
             wraplength=1050,
         ).pack(fill="x")
         self.documentation_frame.pack(fill="x")
@@ -1385,6 +1388,10 @@ class FileVersionReviewWindow:
         actions = ttk.Frame(container)
         actions.pack(fill="x", pady=(6, 0))
         ttk.Button(actions, text="Refresh", command=self.refresh).pack(side="left")
+        ttk.Button(actions, text="Reject suggestions",
+                   command=lambda: self.decide_suggestions("reject")).pack(side="left", padx=4)
+        ttk.Button(actions, text="Reconsider rejections",
+                   command=lambda: self.decide_suggestions("reconsider")).pack(side="left")
         ttk.Button(actions, text="Compare selected", command=self.compare).pack(side="right")
         ttk.Label(container, textvariable=self.status, wraplength=1050).pack(fill="x")
         self.window.protocol("WM_DELETE_WINDOW", self.close)
@@ -1416,7 +1423,9 @@ class FileVersionReviewWindow:
             self.table.insert("", "end", iid=item_id, values=(
                 item.get("classification") or "unknown",
                 _folder_location_evidence(item["local_path"], item.get("source_kind")),
-                _recorded_workflow(item),
+                _recorded_workflow(item) + (
+                    " · Rejected suggestion" if item.get("rejections") else ""
+                ),
                 "Available" if item.get("available") else "Unavailable",
                 "Preferred" if item.get("is_preferred") else "",
                 item.get("local_path") or "",
@@ -1504,6 +1513,7 @@ class FileVersionReviewWindow:
             f"Workflow review: {value('workflow_status')} · "
             f"Dump organization: {value('dump_organization')} · "
             f"Replacement state: {value('replacement_location')}",
+            f"Rejected suggestions: {version.get('rejections') or 'none'}",
             "Folder evidence: "
             + _folder_location_evidence(
                 str(version.get("local_path") or ""), version.get("source_kind"),
@@ -1565,6 +1575,29 @@ class FileVersionReviewWindow:
             {"version_id": version_id, "expected": dict(self.versions[version_id]), **values}
             for version_id in selected
         ]
+        self._verify_and_apply_classification(selected, items, values, None)
+
+    def decide_suggestions(self, decision: str) -> None:
+        if self._classification_pending:
+            self.status.set("A classification review is already in progress.")
+            return
+        selected = self._selected_ids()
+        if not selected:
+            self.status.set("Select one or more local versions.")
+            return
+        if len(selected) > 500:
+            self.status.set("Select at most 500 versions per suggestion decision.")
+            return
+        items = [
+            {"version_id": version_id, "expected": dict(self.versions[version_id])}
+            for version_id in selected
+        ]
+        self._verify_and_apply_classification(selected, items, {}, decision)
+
+    def _verify_and_apply_classification(
+        self, selected: list[str], items: list[dict[str, Any]],
+        values: dict[str, Any], decision: str | None,
+    ) -> None:
         results: queue.Queue = queue.Queue(maxsize=1)
         verify_version = self.database.verify_file_version_for_classification
         cancel_event = threading.Event()
@@ -1573,8 +1606,12 @@ class FileVersionReviewWindow:
         self._classification_cancel_event = cancel_event
         self.cancel_classification_button.configure(state="normal")
         self.status.set(
-            f"Checking local evidence for {len(items):,} version(s) before confirmation…"
+            f"Checking local evidence for {len(items):,} version(s) before review…"
         )
+        action_name = {
+            "reject": "reject suggestions",
+            "reconsider": "reconsider rejections",
+        }.get(decision, "confirm classification")
 
         def verify() -> None:
             try:
@@ -1604,11 +1641,15 @@ class FileVersionReviewWindow:
             if error is not None:
                 self.status.set(
                     str(error) if "cancelled" in error.casefold()
-                    else f"Could not confirm classification: {error}"
+                    else f"Could not {action_name}: {error}"
                 )
                 return
             try:
-                if len(selected) == 1:
+                if decision is not None:
+                    apply = (self.suggestion_decision_callback
+                             or self.database.decide_file_version_suggestions)
+                    apply(self.texture_id, items, decision, cancel_event=cancel_event)
+                elif len(selected) == 1:
                     item = items[0]
                     apply = (
                         self.classification_callback
@@ -1626,13 +1667,14 @@ class FileVersionReviewWindow:
                     )
                     apply(self.texture_id, items)
             except (sqlite3.Error, OSError, ValueError) as error:
-                self.status.set(f"Could not confirm classification: {error}")
+                self.status.set(f"Could not {action_name}: {error}")
                 return
             self.refresh()
             self._classification_result_selection = tuple(selected)
-            self._classification_result_message = (
-                f"Classification confirmed for {len(selected):,} local version(s)."
+            action = {"reject": "Suggestions rejected", "reconsider": "Rejections reconsidered"}.get(
+                decision, "Classification confirmed",
             )
+            self._classification_result_message = f"{action} for {len(selected):,} local version(s)."
             self.table.selection_set(*selected)
             self._selection_changed()
 

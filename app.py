@@ -4223,13 +4223,42 @@ class TextureDatabaseApp:
         if database is None or database.get_texture(texture_id) is None:
             return
 
+        self._open_file_version_review(database, texture_id)
+
+    def _open_file_version_review(self, database: SQLiteCatalog, texture_id: str) -> None:
         FileVersionReviewWindow(
             self.root, database, texture_id,
             classification_callback=lambda target_id, version_id, **fields:
                 self._confirm_local_file_version(database, target_id, version_id, **fields),
             bulk_classification_callback=lambda target_id, items:
                 self._confirm_local_file_versions(database, target_id, items),
+            suggestion_decision_callback=lambda target_id, items, decision, **options:
+                self._decide_local_file_version_suggestions(
+                    database, target_id, items, decision, **options,
+                ),
         )
+
+    def _decide_local_file_version_suggestions(
+        self, database: SQLiteCatalog, texture_id: str, items: list[dict[str, Any]],
+        decision: str, **options: Any,
+    ) -> int:
+        if self._active_sqlite_catalog() is not database:
+            raise ValueError("The active catalog changed; reopen version review.")
+        token = database.create_catalog_undo_capture()
+        try:
+            count = database.decide_file_version_suggestions(
+                texture_id, items, decision, **options,
+            )
+        except (sqlite3.Error, OSError, ValueError):
+            database.discard_catalog_undo_capture(token)
+            raise
+        self._push_sqlite_catalog_capture(
+            "Reject local version suggestions" if decision == "reject"
+            else "Reconsider local version suggestions", token,
+        )
+        self._review_center_refresh_history_buttons()
+        self.refresh()
+        return count
 
     def _confirm_local_file_version(
         self, database: SQLiteCatalog, texture_id: str, version_id: str, **fields: Any,
@@ -4784,6 +4813,7 @@ class TextureDatabaseApp:
 
         scanning_menu = tk.Menu(settings_menu, tearoff=False)
         scanning_menu.add_command(label="Scan texture folder…", command=self.scan_folder)
+        scanning_menu.add_command(label="Scan summary history…", command=self.open_scan_summary_history)
         scanning_menu.add_command(
             label="Guided setup and first scan…", command=self.open_guided_setup,
         )
@@ -11150,14 +11180,7 @@ class TextureDatabaseApp:
             row is not None and database is not None
             and database is self._review_center_database
         ):
-            def confirm_version(texture_id: str, version_id: str, **fields: Any) -> None:
-                self._confirm_local_file_version(
-                    database, texture_id, version_id, **fields,
-                )
-
-            FileVersionReviewWindow(
-                self.root, database, row["id"], classification_callback=confirm_version,
-            )
+            self._open_file_version_review(database, row["id"])
 
     def _review_center_undo(self) -> None:
         if not getattr(self, "_sqlite_undo_history", ()):
@@ -17008,7 +17031,8 @@ class TextureDatabaseApp:
                 category_iid, kind="entity", text=entity["name"],
                 values=(
                     entity["entity_type"], f"{entity['texture_count']:,}",
-                    entity["confirmation_status"],
+                    f"{entity['confirmation_status']} · "
+                    f"direct documented: {entity['documented_count']:,}",
                 ),
                 has_children=bool(entity["child_count"]),
             )
@@ -17052,7 +17076,8 @@ class TextureDatabaseApp:
                 parent_iid, kind="entity", text=entity["name"],
                 values=(
                     entity["entity_type"], f"{entity['texture_count']:,}",
-                    entity["confirmation_status"],
+                    f"{entity['confirmation_status']} · "
+                    f"direct documented: {entity['documented_count']:,}",
                 ),
                 has_children=bool(entity["child_count"]),
             )
@@ -17612,7 +17637,7 @@ class TextureDatabaseApp:
         directory_frame.columnconfigure(0, weight=1)
         directories = ttk.Treeview(
             directory_frame, columns=("release", "kind", "root"),
-            show="headings", height=4, selectmode="extended",
+            show="headings", height=2, selectmode="extended",
         )
         for column, title, width in (
             ("release", "Game / release", 300),
@@ -17620,12 +17645,22 @@ class TextureDatabaseApp:
             ("root", "Local directory", 540),
         ):
             directories.heading(column, text=title)
-            directories.column(column, width=width, minwidth=100, stretch=column == "root")
+            directories.column(column, width=width, minwidth=width, stretch=column == "root")
         directories.grid(row=0, column=0, sticky="ew")
+        directory_scroll = ttk.Scrollbar(
+            directory_frame, orient="vertical", command=directories.yview,
+        )
+        directories.configure(yscrollcommand=directory_scroll.set)
+        directory_scroll.grid(row=0, column=1, sticky="ns")
+        directory_scroll_x = ttk.Scrollbar(
+            directory_frame, orient="horizontal", command=directories.xview,
+        )
+        directories.configure(xscrollcommand=directory_scroll_x.set)
+        directory_scroll_x.grid(row=1, column=0, sticky="ew")
         self._bind_copy_menu(directories)
         state["directories"] = directories
         directory_buttons = ttk.Frame(directory_frame)
-        directory_buttons.grid(row=1, column=0, sticky="w", pady=(6, 0))
+        directory_buttons.grid(row=2, column=0, sticky="w", pady=(6, 0))
 
         events_frame = ttk.LabelFrame(
             dialog, text="Recent discovered, changed, renamed, and missing files",
@@ -17659,41 +17694,48 @@ class TextureDatabaseApp:
         self._semantic_review_preview_targets[context] = {
             "dialog": dialog, "database": database, "label": preview, "image": None,
         }
+        detail_actions = ttk.Frame(details_frame)
+        detail_actions.pack(fill="x", pady=(6, 0))
+        for column in range(2):
+            detail_actions.columnconfigure(column, weight=1)
         ttk.Button(
-            details_frame, text="Open catalog record",
+            detail_actions, text="Open record",
             command=lambda: self._open_monitored_event(events),
-        ).pack(anchor="w", pady=(6, 0))
+        ).grid(row=0, column=0, sticky="ew", padx=(0, 3), pady=2)
         overview_button = ttk.Button(
-            details_frame, text="Open game overview",
+            detail_actions, text="Game overview",
             command=self._open_monitored_game_overview, state="disabled",
         )
-        overview_button.pack(anchor="w", pady=(4, 0))
+        overview_button.grid(row=0, column=1, sticky="ew", pady=2)
         state["overview_button"] = overview_button
         ttk.Button(
-            details_frame, text="Open selected entity",
+            detail_actions, text="Open entity",
             command=lambda: self._open_monitored_entity(),
-        ).pack(anchor="w", pady=(4, 0))
+        ).grid(row=1, column=0, sticky="ew", padx=(0, 3), pady=2)
         lod_button = ttk.Button(
-            details_frame, text="Review LOD family…",
+            detail_actions, text="Review LOD…",
             command=self._open_monitored_lod_review, state="disabled",
         )
-        lod_button.pack(anchor="w", pady=(4, 0))
+        lod_button.grid(row=1, column=1, sticky="ew", pady=2)
         self._attach_tooltip(
             lod_button,
             "Compare release-scoped LOD candidates for the uniquely resolved catalog texture.",
         )
         state["lod_button"] = lod_button
         versions_button = ttk.Button(
-            details_frame, text="Review saved versions…",
+            detail_actions, text="Saved versions…",
             command=self._open_monitored_versions, state="disabled",
         )
-        versions_button.pack(anchor="w", pady=(4, 0))
+        versions_button.grid(row=2, column=0, sticky="ew", padx=(0, 3), pady=2)
         state["versions_button"] = versions_button
         review_button = ttk.Button(
-            details_frame, text="Review recognition decision…",
+            detail_actions, text="Recognition…",
             command=self._open_monitored_review, state="disabled",
         )
-        review_button.pack(anchor="w", pady=(4, 0))
+        review_button.grid(row=2, column=1, sticky="ew", pady=2)
+        self._attach_tooltip(
+            review_button, "Review the selected activity's queued recognition decision.",
+        )
         state["review_button"] = review_button
         events = ttk.Treeview(
             events_frame, columns=("time", "event", "release", "path"),
@@ -17704,7 +17746,7 @@ class TextureDatabaseApp:
             ("release", "Game / release", 250), ("path", "Local file", 520),
         ):
             events.heading(column, text=title)
-            events.column(column, width=width, minwidth=80, stretch=column == "path")
+            events.column(column, width=width, minwidth=width, stretch=column == "path")
         events.grid(row=0, column=0, sticky="nsew")
         self._bind_copy_menu(events)
         self._attach_tooltip(
@@ -17715,12 +17757,17 @@ class TextureDatabaseApp:
         event_scroll = ttk.Scrollbar(events_frame, orient="vertical", command=events.yview)
         events.configure(yscrollcommand=event_scroll.set)
         event_scroll.grid(row=0, column=1, sticky="ns")
+        event_scroll_x = ttk.Scrollbar(
+            events_frame, orient="horizontal", command=events.xview,
+        )
+        events.configure(xscrollcommand=event_scroll_x.set)
+        event_scroll_x.grid(row=1, column=0, sticky="ew")
         state["events"] = events
         state["selected_events"] = {}
         events.bind("<Double-1>", lambda _event: self._open_monitored_event(events))
         events.bind("<<TreeviewSelect>>", lambda _event: self._update_monitor_details())
         event_filters = ttk.Frame(events_frame)
-        event_filters.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        event_filters.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
         event_kind = tk.StringVar(value="All activity")
         event_status = tk.StringVar(value="All statuses")
         event_query = tk.StringVar(value="")
@@ -17761,7 +17808,7 @@ class TextureDatabaseApp:
             events_frame, text="No monitoring activity yet. Start monitoring a local directory.",
             style="Hint.TLabel",
         )
-        empty_events.grid(row=2, column=0, columnspan=2, sticky="w", pady=(5, 0))
+        empty_events.grid(row=3, column=0, columnspan=2, sticky="w", pady=(5, 0))
         state["empty_events"] = empty_events
         for variable in (event_kind, event_status, event_query):
             variable.trace_add("write", lambda *_args: self._schedule_monitor_poll())
@@ -17782,7 +17829,8 @@ class TextureDatabaseApp:
             wraplength=820, justify="left",
         ).grid(row=0, column=0, sticky="w")
         buttons = ttk.Frame(controls)
-        buttons.grid(row=1, column=0, sticky="w", pady=(7, 0))
+        buttons.grid(row=1, column=0, sticky="ew", pady=(7, 0))
+        state["controls_toolbar"] = buttons
 
         def refresh_directories() -> None:
             for child in directories.get_children():
@@ -18001,6 +18049,7 @@ class TextureDatabaseApp:
         ttk.Button(buttons, text="Replacement coverage…", command=self.open_texture_coverage).pack(
             side="left",
         )
+        self._bind_responsive_toolbar(buttons, minimum_cell_width=210)
         ttk.Checkbutton(
             controls, text="Auto-generate fingerprints for newly recognized targets",
             variable=auto_fingerprint,
@@ -18608,7 +18657,7 @@ class TextureDatabaseApp:
             texture_id and database is not None
             and database is state.get("database")
         ):
-            FileVersionReviewWindow(self.root, database, texture_id)
+            self._open_file_version_review(database, texture_id)
 
     def _open_monitored_lod_review(self) -> None:
         state = self._monitor_workspace or {}
@@ -22895,7 +22944,7 @@ class TextureDatabaseApp:
                 parent=self.root,
             )
             return
-        FileVersionReviewWindow(self.root, database, texture_id)
+        self._open_file_version_review(database, texture_id)
 
     def _encyclopedia_compare_selected_lods(self) -> None:
         texture_id = self._encyclopedia_selected_texture_id()
@@ -30438,6 +30487,202 @@ class TextureDatabaseApp:
         except (OSError, ValueError, sqlite3.Error) as error:
             messagebox.showerror("Could not export report", str(error))
 
+    def open_scan_summary_history(self) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            messagebox.showinfo(
+                "Scan summary history", "Open a SQLite catalog to browse scan history.",
+                parent=self.root,
+            )
+            return
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Scan summary history")
+        dialog.geometry("1050x700")
+        dialog.minsize(620, 420)
+        dialog.transient(self.root)
+        frame = ttk.Frame(dialog, padding=10)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(
+            frame, text="Completed SQLite scans · historical outcomes are not changed by later edits or undo.",
+        ).pack(anchor="w")
+        scan_frame = ttk.Frame(frame)
+        scan_frame.pack(fill="x", pady=(5, 0))
+        scan_frame.columnconfigure(0, weight=1)
+        scans = ttk.Treeview(
+            scan_frame, columns=("date", "scanned", "matched", "new", "review", "skipped"),
+            show="headings", height=5, selectmode="browse",
+        )
+        for column, title in (
+            ("date", "Completed (UTC)"), ("scanned", "Scanned"),
+            ("matched", "Matched"), ("new", "New"), ("review", "Ambiguous / conflict"),
+            ("skipped", "Skipped"),
+        ):
+            scans.heading(column, text=title)
+            scans.column(column, width=145, stretch=True)
+        scan_vertical = ttk.Scrollbar(scan_frame, orient="vertical", command=scans.yview)
+        scan_horizontal = ttk.Scrollbar(scan_frame, orient="horizontal", command=scans.xview)
+        scans.configure(yscrollcommand=scan_vertical.set, xscrollcommand=scan_horizontal.set)
+        scans.grid(row=0, column=0, sticky="nsew")
+        scan_vertical.grid(row=0, column=1, sticky="ns")
+        scan_horizontal.grid(row=1, column=0, sticky="ew")
+        scan_pager = ttk.Frame(frame)
+        scan_pager.pack(fill="x")
+        scan_label = ttk.Label(scan_pager)
+        scan_label.pack(side="left", expand=True)
+        details = ttk.Label(frame, text="Select a scan.", wraplength=1000)
+        details.pack(anchor="w", pady=6)
+        filter_bar = ttk.Frame(frame)
+        filter_bar.pack(fill="x")
+        ttk.Label(filter_bar, text="Outcome:").pack(side="left")
+        action = tk.StringVar(value="all")
+        action_box = ttk.Combobox(
+            filter_bar, textvariable=action, state="readonly", width=16,
+            values=("all", "recognized", "imported", "ambiguous", "conflict", "skipped"),
+        )
+        action_box.pack(side="left", padx=6)
+        item_frame = ttk.Frame(frame)
+        item_frame.pack(fill="both", expand=True, pady=5)
+        item_frame.columnconfigure(0, weight=1)
+        item_frame.rowconfigure(0, weight=1)
+        items = ttk.Treeview(
+            item_frame, columns=("number", "action", "serial", "identifier", "file", "reason"),
+            show="headings", selectmode="browse",
+        )
+        for column, title, width in (
+            ("number", "#", 55), ("action", "Outcome", 105), ("serial", "Serial", 110),
+            ("identifier", "PCSX2 identifier", 160), ("file", "File", 160),
+            ("reason", "Historical reason", 390),
+        ):
+            items.heading(column, text=title)
+            items.column(column, width=width, stretch=column == "reason")
+        item_vertical = ttk.Scrollbar(item_frame, orient="vertical", command=items.yview)
+        item_horizontal = ttk.Scrollbar(item_frame, orient="horizontal", command=items.xview)
+        items.configure(yscrollcommand=item_vertical.set, xscrollcommand=item_horizontal.set)
+        items.grid(row=0, column=0, sticky="nsew")
+        item_vertical.grid(row=0, column=1, sticky="ns")
+        item_horizontal.grid(row=1, column=0, sticky="ew")
+        item_pager = ttk.Frame(frame)
+        item_pager.pack(fill="x")
+        item_label = ttk.Label(item_pager)
+        item_label.pack(side="left", expand=True)
+        state: dict[str, Any] = {
+            "scan_page": 0, "item_page": 0, "scan_id": "", "scan_rows": {},
+            "item_rows": {}, "scan_total": 0, "item_total": 0,
+        }
+        page_size = 50
+
+        def load_items() -> None:
+            items.delete(*items.get_children())
+            state["item_rows"] = {}
+            if not state["scan_id"]:
+                item_label.configure(text="No scan selected")
+                return
+            rows, total = database.scan_summary_item_page(
+                state["scan_id"], action=action.get(), limit=page_size,
+                offset=state["item_page"] * page_size,
+            )
+            state["item_total"] = total
+            for row in rows:
+                iid = str(row["record_number"])
+                state["item_rows"][iid] = row
+                items.insert("", "end", iid=iid, values=(
+                    row["record_number"], row["action"], row["game_serial"],
+                    row["pcsx2_identifier"], row["file_name"], row["reason"],
+                ))
+            item_label.configure(text=f"Outcomes · page {state['item_page'] + 1} · {total:,} total")
+
+        def select_scan(_event: Any = None) -> None:
+            selected = scans.selection()
+            state["scan_id"] = selected[0] if selected else ""
+            state["item_page"] = 0
+            if selected:
+                summary = state["scan_rows"][selected[0]]["summary"]
+                details.configure(text=(
+                    f"Linked: {summary['linked']:,} · local versions added: {summary['versions_added']:,} · "
+                    f"classifications confirmed: {summary['classifications_confirmed']:,} · "
+                    f"discovery exclusions: {_scan_skip_summary(summary)}"
+                ))
+            else:
+                details.configure(text="Select a scan.")
+            load_items()
+
+        def load_scans() -> None:
+            scans.delete(*scans.get_children())
+            state["scan_id"] = ""
+            rows, total = database.scan_summary_page(
+                limit=page_size, offset=state["scan_page"] * page_size,
+            )
+            state["scan_total"] = total
+            state["scan_rows"] = {row["scan_id"]: row for row in rows}
+            for row in rows:
+                summary = row["summary"]
+                scans.insert("", "end", iid=row["scan_id"], values=(
+                    row["created_at"], summary["total_scanned"], summary["recognized"],
+                    summary["imported"], f"{summary['ambiguous']} / {summary['conflicts']}",
+                    summary["skipped"] + summary["discovery_skipped"],
+                ))
+            scan_label.configure(text=f"Scans · page {state['scan_page'] + 1} · {total:,} total")
+            select_scan()
+
+        def turn_page(kind: str, step: int) -> None:
+            page = f"{kind}_page"
+            total = state[f"{kind}_total"]
+            state[page] = max(0, min(state[page] + step, max(0, (total - 1) // page_size)))
+            (load_scans if kind == "scan" else load_items)()
+
+        for parent, kind in ((scan_pager, "scan"), (item_pager, "item")):
+            ttk.Button(parent, text="Previous", command=lambda k=kind: turn_page(k, -1)).pack(side="left")
+            ttk.Button(parent, text="Next", command=lambda k=kind: turn_page(k, 1)).pack(side="right")
+        scans.bind("<<TreeviewSelect>>", select_scan)
+        action_box.bind("<<ComboboxSelected>>", lambda _event: (
+            state.update(item_page=0), load_items(),
+        ))
+
+        def open_selected() -> None:
+            selected = items.selection()
+            row = state["item_rows"].get(selected[0]) if selected else None
+            texture_id = (
+                database.scan_summary_navigable_texture(state["scan_id"], row["record_number"])
+                if row else ""
+            )
+            if texture_id:
+                self.open_texture_by_id(texture_id)
+            else:
+                messagebox.showinfo(
+                    "Scan outcome", "This historical outcome has no available catalog record.",
+                    parent=dialog,
+                )
+
+        def export_selected() -> None:
+            if not state["scan_id"]:
+                messagebox.showinfo("Export scan summary", "Select a scan first.", parent=dialog)
+                return
+            destination = filedialog.asksaveasfilename(
+                parent=dialog, title="Export scan summary", defaultextension=".json",
+                filetypes=(("JSON report", "*.json"),),
+            )
+            if not destination:
+                return
+            try:
+                database.export_scan_summary(state["scan_id"], destination)
+            except (OSError, sqlite3.Error, ValueError) as error:
+                messagebox.showerror("Export scan summary", str(error), parent=dialog)
+                return
+            messagebox.showinfo("Export scan summary", "Metadata-only report exported.", parent=dialog)
+
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x", pady=(6, 0))
+        ttk.Button(buttons, text="Open catalog record", command=open_selected).pack(side="left")
+        ttk.Button(buttons, text="Export selected scan…", command=export_selected).pack(side="left", padx=6)
+        ttk.Button(buttons, text="Close", command=dialog.destroy).pack(side="right")
+        items.bind("<Double-1>", lambda _event: open_selected())
+        items.bind("<Return>", lambda _event: open_selected())
+        dialog._scan_history_scans = scans
+        dialog._scan_history_items = items
+        dialog._scan_history_state = state
+        load_scans()
+        scans.focus_set()
+
     def scan_folder(
         self, folder: str | None = None, game: str | None = None,
     ) -> None:
@@ -32882,6 +33127,8 @@ class TextureDatabaseApp:
                 "database_filename": database.filename,
                 "review_filename": review_path,
                 "staging_filename": getattr(self, "_scan_staging_filename", None),
+                "scan_id": getattr(self, "_scan_staging_scan_id", None),
+                "skipped_reasons": dict(getattr(self, "_scan_skipped_reasons", {})),
                 "cancel_event": self._scan_cancel_event,
                 "shutdown_event": self._application_shutdown_event,
                 "results": self._scan_integration_results,
@@ -32940,11 +33187,14 @@ class TextureDatabaseApp:
         shutdown_event: threading.Event, results: queue.Queue,
         progress_queue: queue.Queue,
         staging_filename: str | None = None,
+        scan_id: str | None = None,
+        skipped_reasons: dict[str, int] | None = None,
     ) -> None:
         review_connection = None
         staging_connection = None
         try:
             review_connection = sqlite3.connect(review_filename)
+            review_connection.row_factory = sqlite3.Row
             review_connection.execute(
                 """CREATE TABLE review_items(
                        record_number INTEGER PRIMARY KEY,
@@ -33082,6 +33332,26 @@ class TextureDatabaseApp:
                         pass
 
             with SQLiteCatalog(database_filename) as worker_catalog:
+                def save_summary(result: Any) -> None:
+                    if not scan_id:
+                        return
+                    keys = (
+                        "total_scanned", "recognized", "imported", "linked", "ambiguous",
+                        "conflicts", "skipped", "versions_added", "classifications_confirmed",
+                    )
+                    summary = {key: int(getattr(result, key)) for key in keys}
+                    summary["discovery_skipped"] = int(skipped)
+                    for key in ("replacement_excluded", "dumps_only", "unreadable", "invalid", "duplicate"):
+                        summary[key] = int((skipped_reasons or {}).get(key, 0))
+                    worker_catalog.save_scan_summary(
+                        scan_id, summary,
+                        review_connection.execute(
+                            """SELECT record_number,action,reason,texture_id,file_name,
+                                      game_serial,pcsx2_identifier
+                               FROM review_items ORDER BY record_number"""
+                        ),
+                    )
+
                 def apply_recognition(
                     number: int, decision: Any, record: dict[str, Any],
                     scan_action_id: str,
@@ -33108,6 +33378,7 @@ class TextureDatabaseApp:
                     classification_decision_callback=classification_decision,
                     recognition_decision_callback=apply_recognition,
                     before_commit_callback=review_connection.commit,
+                    scan_summary_callback=save_summary,
                 )
             review_connection.close()
             review_connection = None
@@ -34601,7 +34872,7 @@ class TextureDatabaseApp:
             )
         ttk.Button(
             container, text="Review versions…",
-            command=lambda: FileVersionReviewWindow(self.root, database, texture_id),
+            command=lambda: self._open_file_version_review(database, texture_id),
         ).pack(anchor="e", pady=(8, 0))
 
         def choose_preview() -> None:

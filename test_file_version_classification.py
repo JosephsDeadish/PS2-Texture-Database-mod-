@@ -69,6 +69,151 @@ class FileVersionClassificationTests(unittest.TestCase):
                          ("replacement", "suggested"))
         self.assertEqual(self.path.read_bytes(), b"second version")
 
+    def test_rejection_persists_rescan_rules_and_reconsideration(self):
+        snapshot = self.version()
+        entry = {"version_id": snapshot["id"], "expected": snapshot}
+        self.catalog.decide_file_version_suggestions("target", [entry], "reject")
+        self.catalog.close()
+        self.catalog = SQLiteCatalog(self.catalog_path)
+        rejected = self.version()
+        self.assertEqual(rejected["classification_status"], "unverified")
+        self.assertEqual(rejected["workflow_status"], "unverified")
+        self.assertEqual(len(rejected["rejections"]), 1)
+        self.catalog.integrate_scanned_records([self.record()])
+        self.catalog.apply_folder_workflow_rules(self.root, [{
+            "name": "backups", "classification": "replacement", "workflow_state": "backup",
+        }])
+        rejected = self.version()
+        self.assertEqual((rejected["classification_status"], rejected["workflow_status"]),
+                         ("unverified", "unverified"))
+        self.catalog.decide_file_version_suggestions(
+            "target", [{"version_id": rejected["id"], "expected": rejected}], "reconsider",
+        )
+        restored = self.version()
+        self.assertEqual((restored["classification"], restored["replacement_location"]),
+                         ("replacement", "backup"))
+        self.assertEqual(restored["classification_status"], "suggested")
+        self.assertEqual(restored["rejections"], [])
+
+    def test_v23_migration_preserves_existing_versions(self):
+        before = self.version()
+        self.catalog.connection.execute("DROP TABLE scan_summary_items")
+        self.catalog.connection.execute("DROP TABLE scan_summaries")
+        self.catalog.connection.execute("DROP TABLE local_version_rejections")
+        self.catalog.connection.execute("PRAGMA user_version=23")
+        self.catalog.connection.commit()
+        self.catalog.close()
+        self.catalog = SQLiteCatalog(self.catalog_path)
+        self.assertEqual(self.catalog.connection.execute("PRAGMA user_version").fetchone()[0],
+                         SCHEMA_VERSION)
+        after = self.version()
+        for key in ("id", "texture_id", "file_sha256", "classification",
+                    "classification_status", "replacement_location"):
+            self.assertEqual(after[key], before[key])
+        self.assertEqual(after["rejections"], [])
+
+    def test_bulk_rejection_is_atomic_undoable_and_stale_safe(self):
+        second = self.root / "replacements" / "active" / "second.png"
+        second.parent.mkdir(parents=True)
+        second.write_bytes(b"second")
+        self.catalog.attach_file_versions([("target", self.record(
+            path=second, file_sha256=hashlib.sha256(second.read_bytes()).hexdigest(),
+        ))])
+        snapshots = self.catalog.file_versions("target")
+        entries = [{"version_id": v["id"], "expected": v} for v in snapshots]
+        stale = [dict(item, expected=dict(item["expected"])) for item in entries]
+        stale[-1]["expected"]["classification_revision"] += 1
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.catalog.decide_file_version_suggestions("target", stale, "reject")
+        self.assertTrue(all(not v["rejections"] for v in self.catalog.file_versions("target")))
+        cancelled = threading.Event()
+        cancelled.set()
+        with self.assertRaisesRegex(ValueError, "cancelled"):
+            self.catalog.decide_file_version_suggestions(
+                "target", entries, "reject", cancel_event=cancelled,
+            )
+        token = self.catalog.create_catalog_undo_capture()
+        self.assertEqual(self.catalog.decide_file_version_suggestions(
+            "target", entries, "reject",
+        ), 2)
+        self.catalog.finalize_catalog_undo_capture(token)
+        self.catalog.apply_catalog_undo_capture(token, undo=True)
+        self.assertTrue(all(not v["rejections"] for v in self.catalog.file_versions("target")))
+        self.catalog.apply_catalog_undo_capture(token, undo=False)
+        self.assertTrue(all(v["rejections"] for v in self.catalog.file_versions("target")))
+        rejected = self.catalog.file_versions("target")
+        token = self.catalog.create_catalog_undo_capture()
+        self.catalog.decide_file_version_suggestions("target", [
+            {"version_id": v["id"], "expected": v} for v in rejected
+        ], "reconsider")
+        self.catalog.finalize_catalog_undo_capture(token)
+        self.catalog.apply_catalog_undo_capture(token, undo=True)
+        self.assertTrue(all(v["rejections"] for v in self.catalog.file_versions("target")))
+        self.catalog.apply_catalog_undo_capture(token, undo=False)
+        self.assertTrue(all(not v["rejections"] for v in self.catalog.file_versions("target")))
+
+    def test_decisions_reject_changed_bytes_and_cancel_during_transaction(self):
+        second = self.root / "replacements" / "active" / "second.png"
+        second.parent.mkdir(parents=True)
+        second.write_bytes(b"second")
+        self.catalog.attach_file_versions([("target", self.record(
+            path=second, file_sha256=hashlib.sha256(second.read_bytes()).hexdigest(),
+        ))])
+        snapshots = self.catalog.file_versions("target")
+        entries = [{"version_id": v["id"], "expected": v} for v in snapshots]
+        self.path.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.catalog.decide_file_version_suggestions("target", entries, "reject")
+        self.path.write_bytes(b"first version")
+
+        class CancelAfterFirstUpdate:
+            calls = 0
+            def is_set(self):
+                self.calls += 1
+                return self.calls >= 4
+
+        with self.assertRaisesRegex(ValueError, "cancelled"):
+            self.catalog.decide_file_version_suggestions(
+                "target", entries, "reject", cancel_event=CancelAfterFirstUpdate(),
+            )
+        self.assertTrue(all(not v["rejections"] for v in self.catalog.file_versions("target")))
+
+    def test_rejection_never_overwrites_confirmed_metadata_or_other_versions(self):
+        original = self.version()
+        self.confirm(original, classification="replacement", replacement_location="backup",
+                     notes="confirmed")
+        confirmed = self.version()
+        with self.assertRaisesRegex(ValueError, "no suggestion"):
+            self.catalog.decide_file_version_suggestions("target", [{
+                "version_id": confirmed["id"], "expected": confirmed,
+            }], "reject")
+        self.assertEqual(self.version()["notes"], "confirmed")
+        self.path.write_bytes(b"new content")
+        self.catalog.attach_file_versions([("target", self.record())])
+        new = next(v for v in self.catalog.file_versions("target") if v["id"] != original["id"])
+        self.catalog.decide_file_version_suggestions("target", [{
+            "version_id": new["id"], "expected": new,
+        }], "reject")
+        old = next(v for v in self.catalog.file_versions("target") if v["id"] == original["id"])
+        self.assertEqual((old["classification_status"], old["notes"]), ("confirmed", "confirmed"))
+
+    def test_reject_workflow_suggestion_preserves_confirmed_role(self):
+        version = self.version()
+        self.catalog.connection.execute(
+            "UPDATE texture_file_versions SET classification_status='confirmed' WHERE id=?",
+            (version["id"],),
+        )
+        self.catalog.connection.commit()
+        version = self.version()
+        self.catalog.decide_file_version_suggestions("target", [{
+            "version_id": version["id"], "expected": version,
+        }], "reject")
+        result = self.version()
+        self.assertEqual((result["classification"], result["classification_status"]),
+                         ("replacement", "confirmed"))
+        self.assertEqual((result["replacement_location"], result["workflow_status"]),
+                         ("unknown", "unverified"))
+
     def test_stale_review_and_changed_file_are_rejected(self):
         snapshot = self.version()
         self.confirm(snapshot, classification="replacement", replacement_location="backup")

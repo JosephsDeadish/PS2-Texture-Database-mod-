@@ -122,6 +122,59 @@ class DocumentationStatusTests(unittest.TestCase):
         )
         self.assertEqual(count, 0)
 
+    def test_entity_root_counts_use_texture_status_and_release_scope(self):
+        release_id = self.catalog.game_library_page()[0][0]["id"]
+        entity = self.catalog.create_entity("Root", "Character")
+        other = self.catalog.create_entity("Other", "Character")
+        with self.catalog.transaction() as connection:
+            connection.execute(
+                "INSERT INTO entity_games(entity_id,game_id) VALUES(?,?)",
+                (entity, release_id),
+            )
+        for texture_id in ("authored", "category", "partial", "undocumented"):
+            self.catalog.associate_texture(
+                texture_id, entity, confirmation_status="suggested",
+            )
+        self.catalog.associate_texture(
+            "authored", entity, role="Face", confirmation_status="suggested",
+        )
+        self.catalog.associate_texture(
+            "partial", other, confirmation_status="confirmed",
+        )
+        other_release = self.record("other-release", description="Other release")
+        other_release["region"] = "PAL"
+        self.catalog.import_records([other_release])
+        other_release_id = self.catalog.connection.execute(
+            "SELECT id FROM games WHERE region='PAL'"
+        ).fetchone()["id"]
+        with self.catalog.transaction() as connection:
+            connection.execute(
+                "INSERT INTO entity_games(entity_id,game_id) VALUES(?,?)",
+                (entity, other_release_id),
+            )
+        self.catalog.associate_texture(
+            "other-release", entity, confirmation_status="confirmed",
+        )
+
+        rows, total = self.catalog.encyclopedia_entity_roots_page(
+            release_id, limit=1,
+        )
+        self.assertEqual(total, 1)
+        self.assertEqual(rows[0]["id"], entity)
+        self.assertEqual(rows[0]["texture_count"], 4)
+        self.assertEqual(rows[0]["documented_count"], 3)
+        self.assertEqual(
+            self.catalog.encyclopedia_entity_roots_page(release_id, limit=1, offset=1),
+            ([], 1),
+        )
+        category = self.catalog.add_category("Root category")
+        self.catalog.assign_entity_category(entity, category)
+        rows, total = self.catalog.encyclopedia_entity_roots_page(
+            release_id, category_id=category,
+        )
+        self.assertEqual(total, 1)
+        self.assertEqual(rows[0]["documented_count"], 3)
+
     def test_sql_alias_is_validated(self):
         with self.assertRaises(ValueError):
             documentation_status_sql("t; DROP TABLE textures")

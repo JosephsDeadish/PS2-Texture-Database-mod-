@@ -72,13 +72,14 @@ The application can open and save standalone SQLite `.ps2tdb` catalogs while
 retaining JSON/CSV/TXT import and export compatibility. Opening an existing
 JSON/CSV/TXT catalog automatically creates an adjacent SQLite database and a
 SHA-256-verified `.bak` copy of the original; it never deletes or overwrites
-that legacy source. `SQLiteCatalog` provides schema version 23, transactional
+that legacy source. `SQLiteCatalog` provides schema version 25, transactional
 imports, SQLite WAL journaling, indexed lookups, paginated search, FTS5 when
 available, and a normalized token-index fallback. `export_legacy(...)` writes
 the existing JSON/CSV/TXT formats, and SQLite's online backup API is exposed as
 `backup_to(...)`.
-Opening a schema-v22 catalog upgrades it to v23 with an index for release-scoped
-scan history. Older application versions may not open the upgraded catalog;
+Opening older SQLite catalogs upgrades them through v25, adding release-scoped
+scan-history indexing, local version-review rejections, and scan summaries.
+Older application versions may not open the upgraded catalog;
 make a backup before upgrading. Read-only readers require the current schema.
 The read-only `SQLiteCatalog.compare(other, detail_limit=1000)` API streams
 through the incoming catalog, matches by the original PCSX2 filename and
@@ -440,6 +441,15 @@ review shows the game/release and target, documentation, recorded hashes,
 dimensions, formats, transparency, and local paths. Comparisons support
 checkerboard, black, and white backgrounds. Hashes describe the recorded scan
 and may be stale; review does not modify files or save a conflict decision.
+Select one or more versions to reject their current role and workflow
+suggestions together or reconsider a rejection. Rejections are local to the
+exact file version and persist across rescans; confirmed metadata is protected.
+Reconsideration restores the suggestion only if its recorded state is unchanged.
+Reconsider an existing rejection before rejecting another suggestion for that version.
+These decisions support catalog undo/redo. The review window limits each
+suggestion decision to 500 versions. Verification can be cancelled; the
+subsequent atomic database update runs on the UI thread and cannot be cancelled
+from the window.
 
 Use **Review local file conflicts…** in the File menu or texture workspace
 to browse paginated groups of file versions with the same exact release and
@@ -528,6 +538,14 @@ because their historical normalization cannot be established.
   files, guesses a description from each filename and its parent folders, and
   records the file path, size, hash, and available width, height, and alpha
   metadata. Unknown format metadata is left as `Unknown`.
+- **Settings → Scanning → Scan summary history…** browses completed SQLite folder-scan
+  summaries and their original per-record outcomes in pages. Open a linked
+  catalog record only when it still exists; undo does not rewrite the historical
+  outcome. Export a selected scan as a metadata-only JSON report without local
+  paths or free-text reasons. The report is not a portable catalog import.
+  Canceled or failed scans, monitored imports, and older scans without summary
+  records are not reconstructed; existing recognition-review history remains
+  available.
 - Scans recognize serials such as `SLUS_203.12` and `SLES-12345` in game
   folders and normalize them to `SLUS-20312` and `SLES-12345`. Additional
   recognized prefixes include `SCCS` and `PAPX` (including demo discs). A single
@@ -768,6 +786,11 @@ because their historical normalization cannot be established.
 The database stores catalog records and paths; it does not copy texture assets.
 Moving a texture later may make its saved path stale, but the catalog record
 and searchable metadata remain available so it can be relinked.
+
+In the encyclopedia hierarchy, a root entity's documented direct-texture count
+is scoped to the selected release and counts textures with confirmed or partial
+documentation. Suggested-only textures are excluded; child entity textures are
+not included.
 
 ## Texture organization
 

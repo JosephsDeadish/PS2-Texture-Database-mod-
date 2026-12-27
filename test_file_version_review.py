@@ -13,6 +13,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from database import SQLiteCatalog
+from app import TextureDatabaseApp
 from texture_inspector import FileVersionReviewWindow
 
 
@@ -314,6 +315,40 @@ class FileVersionReviewTests(unittest.TestCase):
             self.assertEqual(
                 self.review.versions[item_id]["classification_status"], before[item_id],
             )
+
+    def test_bulk_reject_and_reconsider_in_review(self):
+        selected = list(self.review.versions)[:2]
+        self.review.table.selection_set(selected)
+        self.review.decide_suggestions("reject")
+        self.wait_for(lambda: not self.review._classification_pending)
+        self.assertIn("rejected", self.review.status.get().casefold())
+        self.assertTrue(all(self.review.versions[item]["rejections"] for item in selected))
+        self.review.decide_suggestions("reconsider")
+        self.wait_for(lambda: not self.review._classification_pending)
+        self.assertIn("reconsidered", self.review.status.get().casefold())
+        self.assertTrue(all(not self.review.versions[item]["rejections"] for item in selected))
+        self.review.decide_suggestions("reconsider")
+        self.wait_for(lambda: not self.review._classification_pending)
+        self.assertIn("Could not reconsider rejections", self.review.status.get())
+
+    def test_application_records_suggestion_decisions_in_undo_history(self):
+        owner = object.__new__(TextureDatabaseApp)
+        owner._active_sqlite_catalog = lambda: self.catalog
+        owner._review_center_refresh_history_buttons = lambda: None
+        owner.refresh = lambda: None
+        owner._sqlite_undo_history = []
+        owner._sqlite_redo_history = []
+        version = next(iter(self.review.versions.values()))
+        owner._decide_local_file_version_suggestions(
+            self.catalog, "target",
+            [{"version_id": version["id"], "expected": version}], "reject",
+        )
+        token = owner._sqlite_undo_history[-1][2]["token"]
+        self.assertTrue(next(v for v in self.catalog.file_versions("target")
+                             if v["id"] == version["id"])["rejections"])
+        self.catalog.apply_catalog_undo_capture(token, undo=True)
+        self.assertFalse(next(v for v in self.catalog.file_versions("target")
+                              if v["id"] == version["id"])["rejections"])
 
     def test_closed_review_is_not_retained_by_classification_worker(self):
         for destroy_parent in (False, True):
