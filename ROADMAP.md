@@ -34,6 +34,13 @@ separately.
   hidden. A broader run encountered a schema-validation error during concurrent
   database changes; the affected integration test passed on a stable snapshot,
   but the broader run is not claimed as passing.
+- The linked-texture table now has horizontal scrolling so every column remains
+  reachable, and its local preview collapses below the detail-pane width
+  threshold and restores after widening when it was automatically hidden.
+  Explicitly hidden previews stay hidden. A populated rendered regression
+  exercises the behavior in both themes. Focused runs passed 16 encyclopedia
+  and community tests. The full 860×700 and 1600×1000 acceptance matrix still
+  needs native layout review.
 - Review Center cards separate documentation/classification from evidence/file
   health; counts, search controls, and queue details reflow at narrower widths.
   At 860×700 the overview can collapse, leaving populated rows and evidence
@@ -46,6 +53,12 @@ separately.
   269-test focused GUI/backend regression passed. Some specialized
   paths, including missing-image Review Center details, still materialize
   versions and require separate scalability work.
+- The reported concurrent backup/schema-validation error has no preserved
+  traceback, so its original cause remains unknown. Two backups racing to
+  upgrade a v24 catalog now have a deterministic regression: both complete,
+  both pass full backup validation, and the source reaches schema v25. The
+  existing integration failure was not reproduced; validation remains strict.
+  Six automatic-backup tests and 24 rendered local-version review tests passed.
 - The home overview now loads four-state documentation totals and recent game
   identity checks through the existing cancellable SQLite reader rather than on
   the Tk thread. Leaving the overview cancels its reader; changed-catalog

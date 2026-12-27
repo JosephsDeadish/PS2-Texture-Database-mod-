@@ -21,6 +21,22 @@ run had 18 passes and one `Backup failed catalog schema validation` error
 during concurrent database changes. The affected merge/save/reopen test passed
 on the stable snapshot; the broader run is not claimed as passing.
 
+The linked-texture table now exposes a horizontal scrollbar, and its local
+preview automatically collapses at narrow detail-pane widths and restores on
+widening if it was automatically hidden. Explicit preview hiding is retained.
+A populated rendered GUI regression passed in light and dark themes. The full
+multi-size rendered acceptance matrix has not yet been repeated after this
+change.
+
+The schema-validation failure had no saved traceback, so its original cause
+cannot be identified from the report. A new barrier-synchronized regression
+starts two automatic backups while both connections upgrade a schema-v24
+catalog. Both backups pass strict full validation and the source reaches v25.
+This concurrency case passed, but does not prove it reproduces the previously
+reported failure; validation was not weakened. The focused runs passed six
+automatic-backup and 24 rendered local-version review tests, plus 16
+encyclopedia/community tests.
+
 Review Center cards now distinguish documentation/classification from
 evidence/file health, and counts, search controls, and details reflow. The
 overview collapses and evidence moves beside the queue at 860×700; three

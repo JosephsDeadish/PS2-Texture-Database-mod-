@@ -1,6 +1,8 @@
 import sqlite3
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -66,6 +68,44 @@ class AutomaticBackupTests(unittest.TestCase):
         self.assertTrue(backup.name.startswith("ps2tdb-auto-"))
         with SQLiteCatalog(backup) as verified:
             self.assertIsNotNone(verified.get_texture("backup-target"))
+
+    def test_concurrent_backups_serialize_idempotent_schema_upgrade(self):
+        catalog = self.make_catalog()
+        with catalog.transaction() as connection:
+            connection.execute("DROP TABLE scan_summary_items")
+            connection.execute("DROP TABLE scan_summaries")
+            connection.execute("PRAGMA user_version=24")
+        catalog.close()
+
+        migration_barrier = threading.Barrier(2)
+        migrate = SQLiteCatalog._migrate_v24_to_v25
+
+        def synchronized_migration(instance):
+            migration_barrier.wait(timeout=10)
+            return migrate(instance)
+
+        with patch.object(
+            SQLiteCatalog, "_migrate_v24_to_v25", synchronized_migration,
+        ):
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                futures = [
+                    workers.submit(
+                        create_automatic_backup,
+                        self.database_path,
+                        self.settings,
+                    )
+                    for _ in range(2)
+                ]
+                backups = [future.result(timeout=30)[0] for future in futures]
+
+        self.assertEqual(len(set(backups)), 2)
+        for backup in backups:
+            SQLiteCatalog._validate_backup_file(backup)
+        with SQLiteCatalog(self.database_path) as upgraded:
+            self.assertEqual(
+                upgraded.connection.execute("PRAGMA user_version").fetchone()[0],
+                25,
+            )
 
     def test_retention_uses_verified_count_age_and_storage_but_keeps_latest(self):
         catalog = self.make_catalog()

@@ -3571,10 +3571,33 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         )
 
     def test_encyclopedia_collection_reclaims_narrow_width_and_restores_preview(self):
+        database = self.window.sqlite_catalog
+        database.import_records([self.record(
+            id="responsive-encyclopedia-texture",
+            file_name="responsive-encyclopedia.png",
+            pcsx2_identifier="responsive-encyclopedia",
+            related=[],
+        )])
+        entity_id = database.create_entity("Responsive Entity", "Character")
+        database.associate_texture(
+            "responsive-encyclopedia-texture", entity_id, role="Body",
+        )
         self.window.open_encyclopedia()
+        self.window._encyclopedia_search_var.set("Responsive Entity")
+        self.window._encyclopedia_search(reset=True)
+        self.window._encyclopedia_open_entity(entity_id)
         self.root.update()
         pane = self.window._encyclopedia_collection_pane
         preview = self.window._encyclopedia_preview_frame
+        self.assertIn(
+            "responsive-encyclopedia-texture",
+            self.window._encyclopedia_collection.get_children(),
+        )
+        for dark in (False, True):
+            self.window.dark_mode.set(dark)
+            self.window._apply_theme()
+            self.root.update()
+            self.assertEqual(self.window.dark_mode.get(), dark)
         pane.add(preview, weight=1)
         self.window._encyclopedia_preview_button.configure(text="Hide preview")
 
