@@ -284,6 +284,144 @@ class GameLibraryUXTests(unittest.TestCase):
                     widget.winfo_rooty() + widget.winfo_height(), card_bottom,
                 )
 
+    def test_encyclopedia_back_forward_restores_search_context_and_history(self):
+        database = self.window.sqlite_catalog
+        alpha = database.create_entity("Navigation Alpha", "Location")
+        beta = database.create_entity("Navigation Beta", "Location")
+        gamma = database.create_entity("Navigation Gamma", "Location")
+        self.window.open_encyclopedia()
+        self.window._encyclopedia_type_var.set("Location")
+        self.window._encyclopedia_search_var.set("Navigation Alpha")
+        self.window._encyclopedia_search(reset=True)
+        self.window._encyclopedia_open_entity(alpha)
+        self.window._encyclopedia_search_var.set("Navigation Beta")
+        self.window._encyclopedia_search(reset=True)
+        self.window._encyclopedia_open_entity(beta)
+        self.window._encyclopedia_search_var.set("Navigation Gamma")
+        self.window._encyclopedia_search(reset=True)
+        self.window._encyclopedia_open_entity(gamma)
+
+        self.window._encyclopedia_back_button.invoke()
+        self.assertEqual(self.window._encyclopedia_entity_id, beta)
+        self.assertEqual(self.window._encyclopedia_search_var.get(), "Navigation Beta")
+        self.assertEqual(self.window._encyclopedia_type_var.get(), "Location")
+        self.window._encyclopedia_back_button.invoke()
+        self.assertEqual(self.window._encyclopedia_entity_id, alpha)
+        self.assertEqual(self.window._encyclopedia_search_var.get(), "Navigation Alpha")
+
+        self.window._encyclopedia_forward_button.invoke()
+        self.assertEqual(self.window._encyclopedia_entity_id, beta)
+        self.window._encyclopedia_forward_button.invoke()
+        self.assertEqual(self.window._encyclopedia_entity_id, gamma)
+
+        self.window._encyclopedia_visit_history(0)
+        self.assertEqual(self.window._encyclopedia_entity_id, alpha)
+        self.assertEqual(self.window._encyclopedia_search_var.get(), "Navigation Alpha")
+        self.assertEqual(self.window._encyclopedia_forward_navigation[-1], gamma)
+
+    def test_canceled_draft_keeps_encyclopedia_history_selection_and_filters(self):
+        database = self.window.sqlite_catalog
+        alpha = database.create_entity("Draft Alpha", "Location")
+        beta = database.create_entity("Draft Beta", "Location")
+        gamma = database.create_entity("Draft Gamma", "Location")
+        self.window.open_encyclopedia()
+        self.window._encyclopedia_type_var.set("Location")
+        for name, entity_id in (
+            ("Draft Alpha", alpha), ("Draft Beta", beta), ("Draft Gamma", gamma),
+        ):
+            self.window._encyclopedia_search_var.set(name)
+            self.window._encyclopedia_search(reset=True)
+            self.window._encyclopedia_open_entity(entity_id)
+
+        self.window._encyclopedia_go_back()
+        self.assertEqual(self.window._encyclopedia_entity_id, beta)
+        self.window._encyclopedia_list.selection_set(0)
+        self.window._detail_id = "library-ux-texture"
+        self.window._detail_baseline = self.window._detail_values()
+        self.window.detail_vars["description"].set("Uncommitted inspector draft")
+        self.assertTrue(self.window._detail_draft_dirty())
+        self.window._encyclopedia_inspector_active = True
+
+        def snapshot():
+            return (
+                self.window._encyclopedia_entity_id,
+                list(self.window._encyclopedia_navigation),
+                list(self.window._encyclopedia_navigation_queries),
+                [dict(context) for context in self.window._encyclopedia_navigation_contexts],
+                list(self.window._encyclopedia_forward_navigation),
+                list(self.window._encyclopedia_forward_queries),
+                [dict(context) for context in self.window._encyclopedia_forward_contexts],
+                self.window._encyclopedia_search_var.get(),
+                self.window._encyclopedia_type_var.get(),
+                self.window._encyclopedia_category_filter.get(),
+                self.window._encyclopedia_game_filter.get(),
+                self.window._encyclopedia_release_filter.get(),
+                self.window._encyclopedia_entity_offset,
+                self.window._encyclopedia_list.curselection(),
+            )
+
+        with patch.object(self.window, "_confirm_detail_draft", return_value=False) as confirm:
+            for navigate in (
+                self.window._encyclopedia_go_back,
+                self.window._encyclopedia_go_forward,
+                lambda: self.window._encyclopedia_visit_history(0),
+            ):
+                before = snapshot()
+                navigate()
+                self.assertEqual(snapshot(), before)
+            self.assertEqual(confirm.call_count, 3)
+
+    def test_populated_entity_cards_render_at_small_and_large_sizes_in_both_themes(self):
+        database = self.window.sqlite_catalog
+        entity_id = database.create_entity(
+            "Populated Browsing Example", "Character",
+            description=(
+                "A documented character with a release-scoped linked texture "
+                "and a useful summary for browsing."
+            ),
+            confirmation_status="confirmed",
+        )
+        database.associate_texture(
+            "library-ux-texture", entity_id, role="Portrait",
+            confirmation_status="confirmed",
+        )
+        self.window.open_encyclopedia()
+        self.window._encyclopedia_search_var.set("Populated Browsing Example")
+        self.window._encyclopedia_search(reset=True)
+        self.window._encyclopedia_toggle_entity_cards()
+
+        for width, height in ((900, 650), (1280, 900)):
+            self.root.geometry(f"{width}x{height}+0+0")
+            for dark in (False, True):
+                with self.subTest(width=width, height=height, dark=dark):
+                    self.window.dark_mode.set(dark)
+                    self.window._apply_theme()
+                    self.window._encyclopedia_render_entity_cards()
+                    self._pump_until(
+                        lambda: self.window._gallery_cards.get(
+                            ("entity-cards", entity_id), {},
+                        ).get("frame") is not None,
+                    )
+                    self.root.update()
+                    card = self.window._gallery_cards[
+                        ("entity-cards", entity_id)
+                    ]["frame"]
+                    labels = [
+                        widget for widget in card.winfo_children()
+                        if isinstance(widget, app.ttk.Label)
+                    ]
+                    self.assertTrue(
+                        any(
+                            "A documented character" in str(label.cget("text"))
+                            for label in labels
+                        ),
+                    )
+                    self.assertTrue(card.winfo_ismapped())
+                    self.assertGreater(card.winfo_width(), 0)
+                    self.assertGreater(card.winfo_height(), 0)
+                    self.assertEqual(self.root.winfo_width(), width)
+                    self.assertEqual(self.root.winfo_height(), height)
+
 
 if __name__ == "__main__":
     unittest.main()

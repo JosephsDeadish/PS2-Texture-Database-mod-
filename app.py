@@ -3647,6 +3647,15 @@ class TextureDatabaseApp:
                 or context in ("entity", "entity-cards")
             ) and role_line:
                 role_label.pack(fill="x")
+            if context == "entity-cards":
+                description = str(row.get("entity_description") or "").strip()
+                if description:
+                    if len(description) > 220:
+                        description = description[:217].rstrip() + "…"
+                    ttk.Label(
+                        frame, text=description, anchor="center", justify="center",
+                        wraplength=size + 32, style="GalleryHint.TLabel",
+                    ).pack(fill="x", pady=(2, 0))
             metadata = row.get("metadata") or {}
             has_authored_description = bool(
                 row.get("description")
@@ -13541,6 +13550,10 @@ class TextureDatabaseApp:
         self._encyclopedia_related_offset = 0
         self._encyclopedia_navigation = []
         self._encyclopedia_navigation_queries: list[str] = []
+        self._encyclopedia_navigation_contexts: list[dict[str, Any]] = []
+        self._encyclopedia_forward_navigation: list[str] = []
+        self._encyclopedia_forward_queries: list[str] = []
+        self._encyclopedia_forward_contexts: list[dict[str, Any]] = []
         self._encyclopedia_entities = []
         self._encyclopedia_game_choices = database.game_choices()
         self._encyclopedia_game_identities = {}
@@ -14045,10 +14058,17 @@ class TextureDatabaseApp:
         navigation = ttk.Frame(right)
         self._encyclopedia_navigation_frame = navigation
         navigation.pack(fill="x", pady=(5, 0))
-        ttk.Button(
+        self._encyclopedia_back_button = ttk.Button(
             navigation, text="← Back",
             command=self._encyclopedia_go_back,
-        ).pack(side="left")
+        )
+        self._encyclopedia_back_button.pack(side="left")
+        self._encyclopedia_forward_button = ttk.Button(
+            navigation, text="Forward →",
+            command=self._encyclopedia_go_forward,
+            state="disabled",
+        )
+        self._encyclopedia_forward_button.pack(side="left", padx=(3, 0))
         self._encyclopedia_related_list = ttk.Combobox(navigation, state="readonly")
         self._encyclopedia_related_list.pack(side="left", fill="x", expand=True, padx=4)
         self._encyclopedia_related_list.bind(
@@ -14761,6 +14781,65 @@ class TextureDatabaseApp:
         else:
             self._encyclopedia_visit_history(history_index)
 
+    def _encyclopedia_capture_navigation_context(self) -> dict[str, Any]:
+        return {
+            "query": self._encyclopedia_search_var.get(),
+            "offset": self._encyclopedia_entity_offset,
+            "type": self._encyclopedia_type_var.get(),
+            "category": self._encyclopedia_category_filter.get(),
+            "game": self._encyclopedia_game_filter.get(),
+            "release": self._encyclopedia_release_filter.get(),
+        }
+
+    def _encyclopedia_confirm_texture_navigation(self, entity_id: str) -> bool:
+        return (
+            entity_id == self._encyclopedia_entity_id
+            or not getattr(self, "_encyclopedia_inspector_active", False)
+            or self._confirm_detail_draft()
+        )
+
+    def _encyclopedia_restore_navigation_context(
+        self, context: dict[str, Any] | None, fallback_query: str = "",
+    ) -> None:
+        context = context or {"query": fallback_query}
+        self._encyclopedia_search_var.set(context.get("query", fallback_query))
+        self._encyclopedia_type_var.set(context.get("type", "All types"))
+        self._encyclopedia_category_filter.set(
+            context.get("category", "All categories"),
+        )
+        game = context.get("game", "All games")
+        if game not in self._encyclopedia_game_filter_ids:
+            game = "All games"
+        self._encyclopedia_game_filter.set(game)
+        self._refresh_encyclopedia_release_choices()
+        release = context.get("release", "All releases")
+        self._encyclopedia_release_filter.set(
+            release if release in self._encyclopedia_release_filter_ids
+            else "All releases",
+        )
+        try:
+            self._encyclopedia_entity_offset = max(
+                0, int(context.get("offset", 0)),
+            )
+        except (TypeError, ValueError):
+            self._encyclopedia_entity_offset = 0
+        self._encyclopedia_search(reset=False)
+
+    def _encyclopedia_update_navigation_buttons(self) -> None:
+        back = getattr(self, "_encyclopedia_back_button", None)
+        forward = getattr(self, "_encyclopedia_forward_button", None)
+        if back is not None and back.winfo_exists():
+            back.configure(
+                state="normal" if self._encyclopedia_navigation else "disabled",
+            )
+        if forward is not None and forward.winfo_exists():
+            forward.configure(
+                state=(
+                    "normal" if self._encyclopedia_forward_navigation
+                    else "disabled"
+                ),
+            )
+
     def _encyclopedia_load_parents(self, *, reset: bool = False) -> None:
         database = self._active_sqlite_catalog()
         picker = getattr(self, "_encyclopedia_parent_picker", None)
@@ -14830,20 +14909,48 @@ class TextureDatabaseApp:
             self._encyclopedia_open_entity(parent_id)
 
     def _encyclopedia_visit_history(self, index: int) -> None:
+        if not 0 <= index < len(self._encyclopedia_navigation):
+            return
         entity_id = self._encyclopedia_navigation[index]
+        if not self._encyclopedia_confirm_texture_navigation(entity_id):
+            return
         if not self._encyclopedia_confirm_editor_changes():
             return
+        current_id = self._encyclopedia_entity_id
+        current_context = getattr(
+            self, "_encyclopedia_current_navigation_context",
+            self._encyclopedia_capture_navigation_context(),
+        )
+        current_query = current_context.get(
+            "query", self._encyclopedia_search_var.get().strip(),
+        )
+        self._encyclopedia_forward_navigation.clear()
+        self._encyclopedia_forward_queries.clear()
+        self._encyclopedia_forward_contexts.clear()
+        if current_id is not None:
+            self._encyclopedia_forward_navigation.append(current_id)
+            self._encyclopedia_forward_queries.append(current_query)
+            self._encyclopedia_forward_contexts.append(current_context)
+            del self._encyclopedia_forward_navigation[:-100]
+            del self._encyclopedia_forward_queries[:-100]
+            del self._encyclopedia_forward_contexts[:-100]
         query = (
             self._encyclopedia_navigation_queries[index]
             if index < len(self._encyclopedia_navigation_queries) else ""
         )
+        context = (
+            self._encyclopedia_navigation_contexts[index]
+            if index < len(self._encyclopedia_navigation_contexts) else None
+        )
         del self._encyclopedia_navigation[index:]
         del self._encyclopedia_navigation_queries[index:]
-        self._encyclopedia_search_var.set(query)
-        self._encyclopedia_search(reset=True)
+        del self._encyclopedia_navigation_contexts[index:]
+        self._encyclopedia_restore_navigation_context(context, query)
         self._encyclopedia_open_entity(
             entity_id, remember=False, confirm_editor_changes=False,
+            search_if_missing=False,
         )
+        self._encyclopedia_update_navigation_buttons()
 
     def _encyclopedia_window_destroyed(self, event: Any) -> None:
         if event.widget is getattr(self, "_encyclopedia_window", None):
@@ -14917,6 +15024,13 @@ class TextureDatabaseApp:
             self._encyclopedia_render_entity_cards(rows)
         self._encyclopedia_refresh_hierarchy_roots(rows)
         self._encyclopedia_update_related_choices()
+        current_entity_id = getattr(self, "_encyclopedia_entity_id", None)
+        if current_entity_id and any(
+            row["id"] == current_entity_id for row in rows
+        ):
+            self._encyclopedia_current_navigation_context = (
+                self._encyclopedia_capture_navigation_context()
+            )
 
     def _encyclopedia_render_entity_cards(
         self, entities: list[dict[str, Any]] | None = None,
@@ -14938,6 +15052,12 @@ class TextureDatabaseApp:
         except (ValueError, sqlite3.DatabaseError) as error:
             self.status.set(f"Entity cards unavailable: {error}")
             return
+        descriptions = {
+            entity["id"]: entity.get("description", "")
+            for entity in entities
+        }
+        for card in cards:
+            card["entity_description"] = descriptions.get(card["id"], "")
         self._render_gallery(
             "entity-cards", self._encyclopedia_entity_cards_contents, cards,
         )
@@ -15858,8 +15978,19 @@ class TextureDatabaseApp:
         if remember and previous is not None and previous != entity_id:
             self._encyclopedia_navigation.append(previous)
             self._encyclopedia_navigation_queries.append(previous_query)
+            self._encyclopedia_navigation_contexts.append(
+                getattr(
+                    self, "_encyclopedia_current_navigation_context",
+                    self._encyclopedia_capture_navigation_context(),
+                ),
+            )
             del self._encyclopedia_navigation[:-100]
             del self._encyclopedia_navigation_queries[:-100]
+            del self._encyclopedia_navigation_contexts[:-100]
+            self._encyclopedia_forward_navigation.clear()
+            self._encyclopedia_forward_queries.clear()
+            self._encyclopedia_forward_contexts.clear()
+            self._encyclopedia_update_navigation_buttons()
         if remember and search_if_missing:
             rows = getattr(self, "_encyclopedia_entities", [])
             if not any(row["id"] == entity_id for row in rows):
@@ -15913,6 +16044,9 @@ class TextureDatabaseApp:
         self._encyclopedia_load_collection(reset=True)
         self._encyclopedia_update_breadcrumbs()
         self._encyclopedia_clean_editor_state = self._encyclopedia_editor_state()
+        self._encyclopedia_current_navigation_context = (
+            self._encyclopedia_capture_navigation_context()
+        )
 
     def export_selected_entity(self) -> None:
         database = self._active_sqlite_catalog()
@@ -20526,19 +20660,76 @@ class TextureDatabaseApp:
             self._encyclopedia_open_entity(rows[index]["entity_id"])
 
     def _encyclopedia_go_back(self) -> None:
-        if self._encyclopedia_navigation:
-            if not self._encyclopedia_confirm_editor_changes():
-                return
-            entity_id = self._encyclopedia_navigation.pop()
-            query = (
-                self._encyclopedia_navigation_queries.pop()
-                if self._encyclopedia_navigation_queries else ""
-            )
-            self._encyclopedia_search_var.set(query)
-            self._encyclopedia_search(reset=True)
-            self._encyclopedia_open_entity(
-                entity_id, remember=False, confirm_editor_changes=False,
-            )
+        if not self._encyclopedia_navigation:
+            return
+        target_id = self._encyclopedia_navigation[-1]
+        if not self._encyclopedia_confirm_texture_navigation(target_id):
+            return
+        if not self._encyclopedia_confirm_editor_changes():
+            return
+        current_id = self._encyclopedia_entity_id
+        current_context = getattr(
+            self, "_encyclopedia_current_navigation_context",
+            self._encyclopedia_capture_navigation_context(),
+        )
+        current_query = current_context.get(
+            "query", self._encyclopedia_search_var.get().strip(),
+        )
+        if current_id is not None:
+            self._encyclopedia_forward_navigation.append(current_id)
+            self._encyclopedia_forward_queries.append(current_query)
+            self._encyclopedia_forward_contexts.append(current_context)
+        entity_id = self._encyclopedia_navigation.pop()
+        query = (
+            self._encyclopedia_navigation_queries.pop()
+            if self._encyclopedia_navigation_queries else ""
+        )
+        context = (
+            self._encyclopedia_navigation_contexts.pop()
+            if self._encyclopedia_navigation_contexts else None
+        )
+        self._encyclopedia_restore_navigation_context(context, query)
+        self._encyclopedia_open_entity(
+            entity_id, remember=False, confirm_editor_changes=False,
+            search_if_missing=False,
+        )
+        self._encyclopedia_update_navigation_buttons()
+
+    def _encyclopedia_go_forward(self) -> None:
+        if not self._encyclopedia_forward_navigation:
+            return
+        target_id = self._encyclopedia_forward_navigation[-1]
+        if not self._encyclopedia_confirm_texture_navigation(target_id):
+            return
+        if not self._encyclopedia_confirm_editor_changes():
+            return
+        current_id = self._encyclopedia_entity_id
+        current_context = getattr(
+            self, "_encyclopedia_current_navigation_context",
+            self._encyclopedia_capture_navigation_context(),
+        )
+        current_query = current_context.get(
+            "query", self._encyclopedia_search_var.get().strip(),
+        )
+        if current_id is not None:
+            self._encyclopedia_navigation.append(current_id)
+            self._encyclopedia_navigation_queries.append(current_query)
+            self._encyclopedia_navigation_contexts.append(current_context)
+        entity_id = self._encyclopedia_forward_navigation.pop()
+        query = (
+            self._encyclopedia_forward_queries.pop()
+            if self._encyclopedia_forward_queries else ""
+        )
+        context = (
+            self._encyclopedia_forward_contexts.pop()
+            if self._encyclopedia_forward_contexts else None
+        )
+        self._encyclopedia_restore_navigation_context(context, query)
+        self._encyclopedia_open_entity(
+            entity_id, remember=False, confirm_editor_changes=False,
+            search_if_missing=False,
+        )
+        self._encyclopedia_update_navigation_buttons()
 
     def _encyclopedia_new(self) -> None:
         if not self._encyclopedia_confirm_editor_changes():

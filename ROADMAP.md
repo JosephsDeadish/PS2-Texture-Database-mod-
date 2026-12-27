@@ -23,6 +23,28 @@ separately.
 
 ## Current checkpoint follow-up
 
+- Encyclopedia cards now show bounded descriptions, and Back/Forward restores
+  entity search and filter context while respecting unsaved texture drafts.
+  Ten focused tests passed under Linux/Xvfb; rendered card checks covered
+  900×650 and 1280×900 in light and dark themes. The application minimum size
+  prevented a 610×470 check.
+- Local version comparison now offers fit, zoom, keyboard panning and overlay
+  blending, with responsive controls and cleanup for slow image workers.
+  Twenty-two inspector tests passed under Linux/Xvfb; rendered checks covered
+  680×480 and 1400×900 in simulated light and dark themes. Native Windows,
+  real-catalog workflows and broader lifecycle validation remain outstanding.
+- Guided setup's path validation now includes a selected first-scan folder and
+  brings its diagnostics into view without starting a scan. Six focused tests
+  passed under Linux/Xvfb. Rendered checks at 610×470 and 1200×900 used light
+  and simulated dark themes; pre-existing text clipping remains at large
+  sizes, and native Windows acceptance is outstanding.
+- The separate Mod Manager's current default-branch commit remains
+  `64be86df70728f4212b516ffe82d61cdeab74957`. Its catalogue loader reads
+  per-type JSON arrays of mod entries, not the `.ps2tdb.json` manifest-v1
+  object. Repository code searches for `ps2tdb`, `manifest_version`, and
+  `texture_file_versions` returned no matches. This is a read-only inspection,
+  not proof that no alternate integration exists or a consumer acceptance
+  test; production fixture import and reviewed update behavior remain open.
 - Same-release visual category suggestions now retain the bounded confirmed
   example that produced the visual score: catalog texture ID, exact
   replacement-target identifier, target filename, source image role, heuristic

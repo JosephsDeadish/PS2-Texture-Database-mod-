@@ -198,6 +198,7 @@ class GuidedSetupWizard:
 
         diagnostic_frame = ttk.LabelFrame(body, text="Path validation", padding=8)
         diagnostic_frame.pack(fill="both", expand=True, pady=(0, 8))
+        self.diagnostic_frame = diagnostic_frame
         diagnostic_row = ttk.Frame(diagnostic_frame)
         diagnostic_row.pack(fill="both", expand=True)
         text_style = ttk.Style(self.window)
@@ -220,7 +221,10 @@ class GuidedSetupWizard:
         self.diagnostics_text.bind("<Control-c>", self._copy_diagnostics)
 
         buttons = footer
-        ttk.Button(buttons, text="Validate paths", command=self._validate).pack(side="left")
+        self.validate_button = ttk.Button(
+            buttons, text="Validate paths", command=self._validate_paths,
+        )
+        self.validate_button.pack(side="left")
         ttk.Button(buttons, text="Cancel", command=self.window.destroy).pack(side="right")
         ttk.Button(buttons, text="Save setup", command=self._save).pack(
             side="right", padx=(0, 6),
@@ -507,6 +511,16 @@ class GuidedSetupWizard:
         self.diagnostics_text.configure(state="disabled")
         self.diagnostics_text.yview_moveto(0)
         return not errors
+
+    def _validate_paths(self) -> None:
+        self._validate(require_scan=bool(self.scan_folder.get().strip()))
+        self.window.update_idletasks()
+        region = self.canvas.bbox("all")
+        if region and region[3] > region[1]:
+            self.canvas.yview_moveto(
+                (self.diagnostic_frame.winfo_y() - region[1]) / (region[3] - region[1])
+            )
+        self.diagnostics_text.focus_set()
 
     def _save(self) -> None:
         if not self._validate():

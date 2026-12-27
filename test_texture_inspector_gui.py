@@ -4,6 +4,7 @@ import tempfile
 import threading
 import time
 import unittest
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -149,10 +150,14 @@ class TextureInspectorGuiTests(unittest.TestCase):
         inspector.actual_size()
         self.assertEqual(inspector.scale, 1)
         inspector._pixel_at(SimpleNamespace(
-            x=round(inspector.image_box[0] + 30),
-            y=round(inspector.image_box[1] + 20),
+            x=inspector.image_box[0] + 30.5,
+            y=inspector.image_box[1] + 20.5,
         ))
         self.assertIn("Pixel (30, 20) · RGBA (30, 60, 225, 0)", inspector.status.get())
+        inspector._pixel_at(SimpleNamespace(
+            x=inspector.image_box[0] - 0.1, y=inspector.image_box[1] + 20.5,
+        ))
+        self.assertIn("Pixel (30, 20)", inspector.status.get())
 
         x = round(inspector.image_box[0] + 30.25 * inspector.display_scale)
         y = round(inspector.image_box[1] + 20.25 * inspector.display_scale)
@@ -250,6 +255,45 @@ class TextureInspectorGuiTests(unittest.TestCase):
         for image in images:
             with self.assertRaises(ValueError):
                 image.getpixel((0, 0))
+
+    def test_comparison_reports_unexpected_decode_errors(self):
+        with patch("texture_inspector.decode_local_image", side_effect=RuntimeError("decode failed")):
+            comparison = self._track_window(
+                TextureComparisonWindow(self.root, self.versions[0], self.versions[1])
+            )
+            self._pump_until(lambda: "decode failed" in comparison.status.get())
+        self.assertEqual(comparison.images, [None, None])
+
+    def test_comparison_close_during_slow_decode_releases_late_image(self):
+        started = threading.Event()
+        release = threading.Event()
+        decoded = []
+
+        def slow_decode(_path):
+            started.set()
+            release.wait(5)
+            image = Image.new("RGBA", (4, 4))
+            decoded.append(image)
+            return image, {}
+
+        with patch("texture_inspector.decode_local_image", side_effect=slow_decode):
+            comparison = TextureComparisonWindow(self.root, self.versions[0], self.versions[1])
+            self.assertTrue(started.wait(5))
+            worker = comparison._load_thread
+            reference = weakref.ref(comparison)
+            try:
+                comparison.close()
+                self.assertTrue(worker.is_alive())
+                del comparison
+                gc.collect()
+                self.assertIsNone(reference())
+            finally:
+                release.set()
+                worker.join(5)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(len(decoded), 1)
+            with self.assertRaises(ValueError):
+                decoded[0].getpixel((0, 0))
 
     def test_version_selection_controls_contextual_comparison(self):
         extra = dict(self.versions[1], id="another", local_path=str(self.original_path))

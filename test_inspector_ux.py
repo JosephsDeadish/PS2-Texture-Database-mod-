@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from PIL import Image
 
-from texture_inspector import TextureInspectorWindow
+from texture_inspector import TextureComparisonWindow, TextureInspectorWindow
 
 
 class InspectorUxTests(unittest.TestCase):
@@ -25,7 +25,7 @@ class InspectorUxTests(unittest.TestCase):
                 {"width": 64, "height": 32, "format": "PNG", "has_alpha": False},
             ),
         )
-        self.decoder.start()
+        self.decode_mock = self.decoder.start()
         self.inspector = TextureInspectorWindow(
             self.root, [self.version], texture={"description": "Original notes"},
             on_annotate=lambda version: self.actions.append(("atlas", version)),
@@ -170,6 +170,82 @@ class InspectorUxTests(unittest.TestCase):
         self.assertTrue(inspector._controls_wrapped)
         self.assertLessEqual(inspector.image_box[2], inspector.canvas.winfo_width())
         self.assertLessEqual(inspector.image_box[3], inspector.canvas.winfo_height())
+
+    def test_comparison_rendered_controls_blend_and_keyboard_at_sizes_and_themes(self):
+        other = dict(self.version, id="version-2", local_path="other.png",
+                     classification="replacement")
+        self.decode_mock.side_effect = lambda path: (
+            Image.new("RGBA", (64, 32), (240, 20, 10, 255)
+                      if path == "example.png" else (10, 30, 230, 255)),
+            {"width": 64, "height": 32, "format": "PNG", "has_alpha": False},
+        )
+        comparison = TextureComparisonWindow(self.root, self.version, other)
+        try:
+            self.wait_for(lambda: all(comparison.images))
+            style = ttk.Style(comparison.window)
+            style.theme_use("clam")
+            for theme, background, foreground in (
+                ("light", "#ffffff", "#111111"),
+                ("dark", "#252e3a", "#e8edf5"),
+            ):
+                style.configure("TFrame", background=background)
+                style.configure("TLabel", background=background, foreground=foreground)
+                style.configure("TLabelframe", background=background)
+                style.configure("TLabelframe.Label", background=background, foreground=foreground)
+                style.configure("TEntry", fieldbackground=background, foreground=foreground)
+                for geometry in ("680x480", "1400x900"):
+                    with self.subTest(theme=theme, geometry=geometry):
+                        comparison.window.geometry(geometry)
+                        comparison.mode.set("Side by side")
+                        comparison.fit_to_view()
+                        self.root.update()
+                        for widget in (
+                            comparison.layout_picker, comparison.background_picker,
+                            comparison.opacity_scale, comparison.status_label,
+                            comparison.help_label, *comparison.canvases,
+                        ):
+                            self.assertTrue(widget.winfo_ismapped())
+                            self.assertGreater(widget.winfo_width(), 1)
+                            self.assertGreaterEqual(widget.winfo_rootx(), comparison.window.winfo_rootx())
+                            self.assertLessEqual(
+                                widget.winfo_rootx() + widget.winfo_width(),
+                                comparison.window.winfo_rootx() + comparison.window.winfo_width(),
+                            )
+                            self.assertLessEqual(
+                                widget.winfo_rooty() + widget.winfo_height(),
+                                comparison.window.winfo_rooty() + comparison.window.winfo_height(),
+                            )
+                        self.assertGreater(comparison.canvases[0].winfo_height(), 60)
+                        comparison.mode.set("Overlay")
+                        self.root.update()
+                        comparison.opacity.set(0)
+                        self.root.update()
+                        self.assertEqual(comparison.window.tk.call(
+                            str(comparison.photos[0]), "get", 10, 10,
+                        ), (240, 20, 10))
+                        comparison.opacity.set(100)
+                        self.root.update()
+                        self.assertEqual(comparison.window.tk.call(
+                            str(comparison.photos[0]), "get", 10, 10,
+                        ), (10, 30, 230))
+                        comparison.actual_size()
+                        canvas = comparison._overlay_canvas
+                        canvas.focus_force()
+                        self.root.update()
+                        canvas.event_generate("<KeyPress-plus>")
+                        self.root.update()
+                        self.assertAlmostEqual(comparison.scale, 1.2)
+                        canvas.event_generate("<KeyPress-Right>")
+                        self.root.update()
+                        self.assertEqual(comparison.offset[0], 32)
+                        canvas.event_generate("<KeyPress-f>")
+                        self.root.update()
+                        self.assertTrue(comparison.fit)
+                        self.assertEqual(comparison.offset, [0.0, 0.0])
+                        self.assertLessEqual(64 * comparison.scale, canvas.winfo_width())
+                        self.assertLessEqual(32 * comparison.scale, canvas.winfo_height())
+        finally:
+            comparison.close()
 
 
 if __name__ == "__main__":

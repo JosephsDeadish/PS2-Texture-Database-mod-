@@ -764,8 +764,8 @@ class TextureInspectorWindow:
         if self.image is None:
             return
         left, top, width, height = self.image_box
-        x = round((event.x - left) / self.display_scale)
-        y = round((event.y - top) / self.display_scale)
+        x = math.floor((event.x - left) / self.display_scale)
+        y = math.floor((event.y - top) / self.display_scale)
         if 0 <= x < self.image.width and 0 <= y < self.image.height:
             rgba = self.image.getpixel((x, y))
             self.status.set(
@@ -797,28 +797,56 @@ class TextureComparisonWindow:
         self.window = tk.Toplevel(parent)
         self.window.title("Local version comparison")
         self.window.geometry("1100x720")
+        self.window.minsize(680, 480)
         self.versions = (original, replacement)
         self.images: list[Image.Image | None] = [None, None]
         self.photos: list[ImageTk.PhotoImage | None] = [None, None]
         self.mode = tk.StringVar(value="Side by side")
         self.background = tk.StringVar(value="Checkerboard")
+        self.opacity = tk.DoubleVar(value=50)
+        self.opacity_text = tk.StringVar(value="Right: 50%")
+        self.zoom_text = tk.StringVar(value="Zoom: —")
         self.scale = 1.0
+        self.fit = True
         self.offset = [0.0, 0.0]
         self._closed = False
         self._load_generation = 0
         self._load_results: queue.Queue[tuple[int, Any]] = queue.Queue(maxsize=1)
+        self._load_stop = threading.Event()
+        self._load_lock = threading.Lock()
+        self._load_poll_after_id: str | None = None
         toolbar = ttk.Frame(self.window, padding=8)
         toolbar.pack(fill="x")
-        ttk.Label(toolbar, text="Layout").pack(side="left")
-        ttk.Combobox(
+        ttk.Label(toolbar, text="Layout").grid(row=0, column=0, sticky="w")
+        self.layout_picker = ttk.Combobox(
             toolbar, textvariable=self.mode, state="readonly", width=15,
             values=("Side by side", "Overlay"),
-        ).pack(side="left", padx=(5, 16))
-        ttk.Label(toolbar, text="Background").pack(side="left")
-        ttk.Combobox(
+        )
+        self.layout_picker.grid(row=0, column=1, padx=(5, 16), sticky="w")
+        ttk.Label(toolbar, text="Background").grid(row=0, column=2, sticky="w")
+        self.background_picker = ttk.Combobox(
             toolbar, textvariable=self.background, state="readonly", width=13,
             values=("Checkerboard", "Black", "White"),
-        ).pack(side="left", padx=5)
+        )
+        self.background_picker.grid(row=0, column=3, padx=5, sticky="w")
+        view_controls = ttk.Frame(toolbar)
+        view_controls.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(5, 0))
+        for text, command in (
+            ("Fit", self.fit_to_view), ("100%", self.actual_size),
+            ("Zoom −", lambda: self._zoom(1 / 1.2)),
+            ("Zoom +", lambda: self._zoom(1.2)),
+        ):
+            ttk.Button(view_controls, text=text, command=command).pack(side="left", padx=(0, 4))
+        ttk.Label(view_controls, textvariable=self.zoom_text).pack(side="left", padx=(4, 0))
+        blend_controls = ttk.Frame(toolbar)
+        blend_controls.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(5, 0))
+        ttk.Label(blend_controls, textvariable=self.opacity_text).pack(side="left")
+        self.opacity_scale = ttk.Scale(
+            blend_controls, from_=0, to=100, variable=self.opacity,
+            orient="horizontal", length=180,
+        )
+        self.opacity_scale.pack(side="left", padx=6)
+        ttk.Label(blend_controls, text="Overlay blend (0% left, 100% right)").pack(side="left")
         _show_documentation(self.window, texture)
         evidence = ttk.LabelFrame(self.window, text="Compared local versions", padding=4)
         evidence.pack(fill="x", padx=8)
@@ -833,75 +861,87 @@ class TextureComparisonWindow:
             ttk.Entry(evidence, state="readonly", textvariable=name).grid(row=row, column=1, sticky="ew")
             ttk.Label(evidence, text="SHA-256").grid(row=row, column=2, padx=5)
             ttk.Entry(evidence, state="readonly", textvariable=digest).grid(row=row, column=3, sticky="ew")
-        self.mode.trace_add("write", lambda *_args: self._draw())
-        self.background.trace_add("write", lambda *_args: self._draw())
+        self._traces = (
+            (self.mode, self.mode.trace_add("write", lambda *_args: self._layout_changed())),
+            (self.background, self.background.trace_add("write", lambda *_args: self._draw())),
+            (self.opacity, self.opacity.trace_add("write", lambda *_args: self._opacity_changed())),
+        )
         self.status = tk.StringVar(value="Loading local images…")
         self.canvases = []
         self.panel = ttk.Frame(self.window)
-        self.panel.pack(fill="both", expand=True)
         self.labels = []
         for index, version in enumerate(self.versions):
             pane = ttk.Frame(self.panel)
             pane.pack(side="left", fill="both", expand=True)
             ttk.Label(
                 pane,
-                text=f"{'Left' if index == 0 else 'Right'} · {_label(version)}",
+                text="Left" if index == 0 else "Right",
             ).pack(fill="x")
-            canvas = tk.Canvas(pane, background="#777777", highlightthickness=0)
+            canvas = tk.Canvas(pane, background="#777777", highlightthickness=0, takefocus=1)
             canvas.pack(fill="both", expand=True)
-            canvas.bind("<Configure>", lambda _event: self._draw())
-            canvas.bind("<ButtonPress-2>", self._pan_start)
-            canvas.bind("<B2-Motion>", self._pan_move)
-            canvas.bind("<MouseWheel>", self._wheel_zoom)
+            self._bind_canvas(canvas)
             self.canvases.append(canvas)
             self.labels.append(pane)
         self.status_label = ttk.Label(
             self.window, textvariable=self.status, anchor="w", padding=8,
         )
-        self.status_label.pack(fill="x")
+        self.status_label.pack(side="bottom", fill="x")
+        self.help_label = ttk.Label(
+            self.window, text="Canvas: +/− zoom · arrows pan · F fit · 0 100% · middle-drag pan",
+            anchor="w", padding=(8, 0, 8, 4),
+        )
+        self.help_label.pack(side="bottom", fill="x")
+        self.panel.pack(fill="both", expand=True)
         self.window.protocol("WM_DELETE_WINDOW", self.close)
         self._load_thread = threading.Thread(
-            target=self._load, name="texture-comparison-decode", daemon=True,
+            target=TextureComparisonWindow._load,
+            args=(self.versions, self._load_generation, self._load_results,
+                  self._load_stop, self._load_lock),
+            name="texture-comparison-decode", daemon=True,
         )
         self._load_thread.start()
-        self.window.after(40, self._poll_load)
+        self._schedule_load_poll()
 
-    def _load(self) -> None:
-        generation = self._load_generation
-        versions = self.versions
+    @staticmethod
+    def _load(
+        versions: tuple[dict[str, Any], dict[str, Any]], generation: int,
+        results: queue.Queue, stop: threading.Event, lock: Any,
+    ) -> None:
         decoded = []
         try:
             for item in versions:
+                if stop.is_set():
+                    break
                 decoded.append(decode_local_image(item["local_path"]))
             result: tuple[Any, str] = (decoded, "")
-        except (OSError, ValueError, EOFError, SyntaxError, NotImplementedError,
-                Image.DecompressionBombError) as caught:
+        except Exception as caught:
             for image, _metadata in decoded:
                 image.close()
             result = ([], str(caught))
-        if self._closed or generation != self._load_generation:
-            for image, _metadata in result[0]:
-                image.close()
-            return
-        while not self._closed:
-            try:
-                self._load_results.put((generation, result), timeout=0.1)
+        with lock:
+            if not stop.is_set():
+                results.put_nowait((generation, result))
                 return
-            except queue.Full:
-                continue
+        for image, _metadata in result[0]:
+            image.close()
+
+    def _schedule_load_poll(self) -> None:
+        if not self._closed and self._load_poll_after_id is None:
+            self._load_poll_after_id = self.window.after(40, self._poll_load)
 
     def _poll_load(self) -> None:
+        self._load_poll_after_id = None
         if self._closed:
             return
         try:
             generation, result = self._load_results.get_nowait()
         except queue.Empty:
-            self.window.after(40, self._poll_load)
+            self._schedule_load_poll()
             return
         if generation != self._load_generation:
             for image, _metadata in result[0]:
                 image.close()
-            self.window.after(40, self._poll_load)
+            self._schedule_load_poll()
             return
         self._loaded(result[0], result[1])
 
@@ -920,15 +960,84 @@ class TextureComparisonWindow:
             f"RGBA fingerprints: {self.versions[0].get('decoded_pixel_hash') or 'unavailable'} / "
             f"{self.versions[1].get('decoded_pixel_hash') or 'unavailable'}"
         )
-        self.scale = min(
-            1.0,
-            300 / max(max(image.width, image.height) for image in self.images),
-        )
+        self.fit_to_view()
+
+    def _bind_canvas(self, canvas: tk.Canvas) -> None:
+        canvas.bind("<Configure>", self._canvas_resized)
+        canvas.bind("<Button-1>", lambda event: event.widget.focus_set())
+        canvas.bind("<ButtonPress-2>", self._pan_start)
+        canvas.bind("<B2-Motion>", self._pan_move)
+        canvas.bind("<MouseWheel>", self._wheel_zoom)
+        canvas.bind("<Button-4>", lambda _event: self._zoom(1.2))
+        canvas.bind("<Button-5>", lambda _event: self._zoom(1 / 1.2))
+        for key, factor in (("plus", 1.2), ("equal", 1.2), ("minus", 1 / 1.2)):
+            canvas.bind(f"<KeyPress-{key}>", lambda _event, factor=factor: self._zoom(factor))
+        canvas.bind("<KeyPress-f>", lambda _event: self.fit_to_view())
+        canvas.bind("<KeyPress-0>", lambda _event: self.actual_size())
+        for key, dx, dy in (("Left", -32, 0), ("Right", 32, 0), ("Up", 0, -32), ("Down", 0, 32)):
+            canvas.bind(
+                f"<KeyPress-{key}>",
+                lambda _event, dx=dx, dy=dy: self._keyboard_pan(dx, dy),
+            )
+
+    def _layout_changed(self) -> None:
+        self._draw()
+        if self.fit:
+            self.window.after_idle(self._canvas_resized)
+
+    def _opacity_changed(self) -> None:
+        self.opacity_text.set(f"Right: {self.opacity.get():.0f}%")
+        if self.mode.get() == "Overlay":
+            self._draw()
+
+    def _canvas_resized(self, _event: Any = None) -> None:
+        if self._closed or any(image is None for image in self.images):
+            return
+        if self.fit:
+            canvas = (getattr(self, "_overlay_canvas", None)
+                      if self.mode.get() == "Overlay" else self.canvases[0])
+            if canvas is None or canvas.winfo_width() <= 1 or canvas.winfo_height() <= 1:
+                return
+            width = max(image.width for image in self.images)
+            height = max(image.height for image in self.images)
+            self.scale = min(max(1, canvas.winfo_width() - 24) / width,
+                             max(1, canvas.winfo_height() - 24) / height)
+        self._draw()
+
+    def fit_to_view(self) -> None:
+        self.fit = True
+        self.offset = [0.0, 0.0]
+        self._canvas_resized()
+
+    def actual_size(self) -> None:
+        self.fit = False
+        self.scale = 1.0
+        self.offset = [0.0, 0.0]
+        self._draw()
+
+    def _zoom(self, factor: float) -> None:
+        if any(image is None for image in self.images):
+            return
+        self.fit = False
+        self.scale = min(8.0, max(0.02, self.scale * factor))
+        self._draw()
+
+    def _keyboard_pan(self, dx: int, dy: int) -> None:
+        if any(image is None for image in self.images):
+            return
+        self.fit = False
+        self.offset[0] += dx
+        self.offset[1] += dy
         self._draw()
 
     def _draw(self) -> None:
         if self._closed or any(image is None for image in self.images):
             return
+        width = max(image.width for image in self.images)
+        height = max(image.height for image in self.images)
+        self.scale = min(self.scale, 4096 / width, 4096 / height,
+                         (MAX_IMAGE_PIXELS / (width * height)) ** 0.5)
+        self.zoom_text.set(f"Zoom: {self.scale * 100:.0f}%")
         overlay = self.mode.get() == "Overlay"
         for canvas in self.canvases:
             canvas.delete("all")
@@ -939,22 +1048,16 @@ class TextureComparisonWindow:
             holder = getattr(self, "_overlay_canvas", None)
             if holder is None:
                 self._overlay_canvas = tk.Canvas(
-                    self.window, background="#777777", highlightthickness=0,
+                    self.window, background="#777777", highlightthickness=0, takefocus=1,
                 )
-                self._overlay_canvas.bind("<ButtonPress-2>", self._pan_start)
-                self._overlay_canvas.bind("<B2-Motion>", self._pan_move)
-                self._overlay_canvas.bind("<MouseWheel>", self._wheel_zoom)
-                self._overlay_canvas.bind(
-                    "<Configure>", lambda _event: self._draw_overlay()
-                    if not self._closed and self.mode.get() == "Overlay" else None,
-                )
-            self._overlay_canvas.pack(fill="both", expand=True, before=self.status_label)
+                self._bind_canvas(self._overlay_canvas)
+            self._overlay_canvas.pack(fill="both", expand=True)
             self._draw_overlay()
             return
         overlay_canvas = getattr(self, "_overlay_canvas", None)
         if overlay_canvas is not None:
             overlay_canvas.pack_forget()
-        self.panel.pack(fill="both", expand=True, before=self.status_label)
+        self.panel.pack(fill="both", expand=True)
         for pane in self.labels:
             pane.pack(side="left", fill="both", expand=True)
         for index, (canvas, source) in enumerate(zip(self.canvases, self.images)):
@@ -979,7 +1082,7 @@ class TextureComparisonWindow:
                     )
 
     def _draw_on_canvas(self, canvas: tk.Canvas, source: Image.Image, slot: int) -> None:
-        factor = min(self.scale, (MAX_IMAGE_PIXELS / (source.width * source.height)) ** 0.5)
+        factor = self.scale
         width, height = max(1, round(source.width * factor)), max(1, round(source.height * factor))
         display = source.resize((width, height), Image.Resampling.LANCZOS)
         self.photos[slot] = ImageTk.PhotoImage(display, master=self.window)
@@ -993,10 +1096,7 @@ class TextureComparisonWindow:
         left, right = self.images
         if canvas.winfo_width() <= 1 or canvas.winfo_height() <= 1:
             return
-        width = max(1, canvas.winfo_width() - 20)
-        height = max(1, canvas.winfo_height() - 20)
-        scale = min(self.scale, width / max(left.width, right.width),
-                    height / max(left.height, right.height))
+        scale = self.scale
         size = (
             max(1, round(max(left.width, right.width) * scale)),
             max(1, round(max(left.height, right.height) * scale)),
@@ -1014,7 +1114,7 @@ class TextureComparisonWindow:
                 resized, ((size[0] - resized.width) // 2, (size[1] - resized.height) // 2),
             )
             resized.close()
-        blended = Image.blend(layer1, layer2, 0.5)
+        blended = Image.blend(layer1, layer2, self.opacity.get() / 100)
         layer1.close()
         layer2.close()
         self.photos[0] = ImageTk.PhotoImage(blended, master=self.window)
@@ -1032,6 +1132,7 @@ class TextureComparisonWindow:
 
     def _pan_move(self, event: Any) -> None:
         if hasattr(self, "_pan"):
+            self.fit = False
             self.offset = [
                 self._pan[2] + event.x - self._pan[0],
                 self._pan[3] + event.y - self._pan[1],
@@ -1039,11 +1140,29 @@ class TextureComparisonWindow:
             self._draw()
 
     def _wheel_zoom(self, event: Any) -> None:
-        self.scale = min(8.0, max(0.02, self.scale * (1.15 if event.delta > 0 else 1 / 1.15)))
-        self._draw()
+        if event.delta:
+            self._zoom(1.2 if event.delta > 0 else 1 / 1.2)
 
     def close(self) -> None:
         self._closed = True
+        for variable, trace in self._traces:
+            variable.trace_remove("write", trace)
+        self._traces = ()
+        if self._load_poll_after_id is not None:
+            try:
+                self.window.after_cancel(self._load_poll_after_id)
+            except tk.TclError:
+                pass
+            self._load_poll_after_id = None
+        with self._load_lock:
+            self._load_stop.set()
+            while True:
+                try:
+                    _generation, (decoded, _error) = self._load_results.get_nowait()
+                except queue.Empty:
+                    break
+                for image, _metadata in decoded:
+                    image.close()
         worker = getattr(self, "_load_thread", None)
         if worker is not None and worker is not threading.current_thread():
             worker.join(timeout=1.0)

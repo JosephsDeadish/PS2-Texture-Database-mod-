@@ -62,6 +62,57 @@ class GuidedSetupUxTests(unittest.TestCase):
         wizard._copy_diagnostics()
         self.assertIn(str(missing_path), wizard.window.clipboard_get())
 
+    def test_validate_paths_checks_a_selected_scan_folder_without_starting_scan(self):
+        scans = []
+        saved = []
+        wizard = self.make_wizard(
+            on_save=lambda *values: saved.append(values),
+            on_start_scan=lambda *values: scans.append(values),
+        )
+        self.addCleanup(wizard.window.destroy)
+        wizard.window.update()
+
+        wizard.validate_button.invoke()
+        self.assertIn("checked when you start", wizard.diagnostics.get())
+
+        missing = Path(self.temporary.name) / "missing"
+        wizard.scan_folder.set(str(missing))
+        wizard.validate_button.invoke()
+        self.assertIn("directory does not exist", wizard.diagnostics.get())
+        self.assertIn(str(missing), wizard.diagnostics.get())
+        self.assertFalse(missing.exists())
+
+        wizard.scan_folder.set(self.temporary.name)
+        wizard.validate_button.invoke()
+        self.assertIn("directory is empty", wizard.diagnostics.get())
+        (Path(self.temporary.name) / "dump.png").write_bytes(b"texture")
+        wizard.validate_button.invoke()
+        self.assertIn("First-scan folder: readable directory", wizard.diagnostics.get())
+        self.assertEqual(saved, [])
+        self.assertEqual(scans, [])
+
+    def test_validate_reveals_diagnostics_at_narrow_and_large_sizes(self):
+        for geometry in ("610x470", "1200x900"):
+            with self.subTest(geometry=geometry):
+                wizard = self.make_wizard()
+                try:
+                    wizard.window.geometry(geometry)
+                    wizard.scan_folder.set(str(Path(self.temporary.name) / "missing"))
+                    wizard.window.update()
+                    wizard.validate_button.invoke()
+                    wizard.window.update()
+                    canvas_top = wizard.canvas.winfo_rooty()
+                    canvas_bottom = canvas_top + wizard.canvas.winfo_height()
+                    text_top = wizard.diagnostics_text.winfo_rooty()
+                    text_bottom = text_top + wizard.diagnostics_text.winfo_height()
+                    self.assertGreaterEqual(text_top, canvas_top)
+                    self.assertLessEqual(text_bottom, canvas_bottom)
+                    self.assertTrue(wizard.validate_button.winfo_ismapped())
+                    self.assertIn("directory does not exist",
+                                  wizard.diagnostics_text.get("1.0", "end-1c"))
+                finally:
+                    wizard.window.destroy()
+
     def test_keyboard_shortcuts_save_or_cancel_without_changing_callbacks(self):
         saved = []
         wizard = self.make_wizard(on_save=lambda *values: saved.append(values))
