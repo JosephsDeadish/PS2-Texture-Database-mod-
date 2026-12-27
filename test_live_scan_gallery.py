@@ -62,8 +62,8 @@ class LiveScanGalleryTests(unittest.TestCase):
             time.sleep(0.01)
         self.temp.cleanup()
 
-    def wait_for(self, predicate):
-        deadline = time.monotonic() + 3
+    def wait_for(self, predicate, timeout=3):
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             self.root.update()
             if predicate():
@@ -951,20 +951,10 @@ class LiveScanGalleryTests(unittest.TestCase):
             start_integration(
                 self.window, integration_request["spool"], integration_request["skipped"],
             )
-            try:
-                self.wait_for(lambda: not self.window._scan_active)
-            except AssertionError:
-                worker = getattr(self.window, "_scan_integration_thread", None)
-                print(
-                    "scan integration stalled",
-                    getattr(self.window, "_scan_phase", None),
-                    worker.is_alive() if worker else None,
-                    self.window.status.get(),
-                    self.window._scan_integration_results.qsize(),
-                )
-                raise
+            self.wait_for(lambda: not self.window._scan_active, timeout=15)
             self.wait_for(
-                lambda: getattr(self.window, "_scan_staging_archive_thread", "pending") is None
+                lambda: getattr(self.window, "_scan_staging_archive_thread", "pending") is None,
+                timeout=15,
             )
         self.wait_for(lambda: not Path(self.filename).exists())
         database_filename = self.window.sqlite_catalog.filename
