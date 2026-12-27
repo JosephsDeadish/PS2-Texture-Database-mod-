@@ -23,6 +23,20 @@ separately.
 
 ## Current checkpoint follow-up
 
+- The existing LOD candidate review now compares path-free normalized samples at
+  16×16, 8×8 and 4×4, including edge structure. It distinguishes review-only
+  possible LODs, near-identical resized versions and structurally similar
+  recolor/related variants, with dimensions, aspect ratio and confirmed
+  category/entity-role documentation as corroborating evidence. These are
+  advisory hints only: visual similarity never creates an LOD family or
+  establishes an exact identity. Synthetic reduced-detail, resize, recolor and
+  documented-context cases pass in `test_image_fingerprints` (41 tests).
+- The release-scoped game overview now reports encyclopedia-entry, LOD-family
+  and local-file-version counts and opens the existing encyclopedia filtered
+  to that release's LOD families. The new Back/Forward regression verifies
+  scope restoration; its visibility assertion waits for Tk's idle geometry
+  pass after repacking. `test_game_library_ux` passed 12 rendered tests and
+  the Tk-enabled `test_app` suite passed 242 tests under Linux/Xvfb.
 - Review-only visual category matches now check the eight square rotations and
   mirror symmetries when direct normalized samples fail, and report the
   orientation and comparison distances. Exact-release confirmed-example
@@ -33,9 +47,9 @@ separately.
   informative regions repeat; thresholds were tightened after review to reduce
   broad color-background matches. They reuse normalized local samples and
   existing durable evidence, and never establish identity. Resolution-normalized
-  fingerprints compare differing sizes; explicit multiscale LOD and recolor/
-  related-texture suggestions remain open. `test_image_fingerprints` passed 40
-  focused tests under Linux with the pinned Pillow 13.0.0.
+  fingerprints compare differing sizes; multiscale LOD and recolor/related
+  variant hints are now implemented in the existing review path as described
+  above. Their accuracy on real user catalogs remains unverified.
 - Scan undo now retains its reversible row deltas; redo replays the captured
   inverse transaction only if target state still matches, maintaining exact
   texture identity, versions, relationships and search. Repeated undo/redo,
@@ -56,13 +70,15 @@ separately.
   teardown-focused run passed 91 tests across six GUI modules. The historical
   intermittent Tk `Variable`/`Image` finalizer issue is not claimed resolved:
   other worker paths and native Windows teardown still need broader validation.
-- The existing game overview now reports its release's missing-description
-  count and opens the existing description-review queue with exact release
-  scope. Back/Forward restores applicable search, filters and selection, while
-  stale filter values absent from current choices fall back safely. A populated
-  light/dark rendered regression passed at 900×650; `test_game_library_ux`
-  passed 11 tests. Broader gallery/inspector presentation and other contextual
-  handoffs remain open; no duplicate review workspace was added.
+- The existing game overview reports its release's missing-description count
+  and opens the existing description-review queue with exact release scope.
+  It now also surfaces encyclopedia, LOD-family and local-version counts and
+  routes into the release-filtered LOD-family view. Back/Forward restores
+  applicable search, filters and selection, while stale filter values absent
+  from current choices fall back safely. Populated light/dark workspace
+  renderings and 12 `test_game_library_ux` regressions pass under Linux/Xvfb.
+  Broader gallery/inspector presentation and other contextual handoffs remain
+  open; no duplicate review workspace was added.
 - Existing same-release visual category suggestions now compare color
   distributions alongside perceptual, alpha and local RGB evidence, with
   measured distances in review evidence. Imported confirmed examples can use

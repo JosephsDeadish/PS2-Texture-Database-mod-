@@ -7,6 +7,24 @@ scope, not release readiness.
 
 ## Current checkpoint follow-up
 
+The existing LOD review now compares path-free normalized samples at 16×16,
+8×8 and 4×4, including edge structure. It offers review-only possible-LOD,
+resized-version and recolor/related-variant hints, and includes dimensions,
+aspect ratio and confirmed category/entity-role documentation as corroborating
+evidence. None of these hints creates an LOD family or proves identity.
+`test_image_fingerprints` passed **41 tests**, including synthetic reduced-detail,
+resize, recolor and documented-context cases.
+
+The release overview now reports encyclopedia-entry, LOD-family and local-file
+version counts and opens the existing encyclopedia filtered to that release's
+LOD families. Back navigation restores the overview and forward navigation
+restores the filtered encyclopedia context. A Tk idle geometry update is needed
+before checking that the repacked overview is mapped. `test_game_library_ux`
+passed **12 rendered tests** and the Tk-enabled `test_app` suite passed
+**242 tests**, all under Linux/Xvfb. Existing populated workspace checks cover
+light and dark themes; this is synthetic acceptance, not native Windows/DPI or
+real-catalog validation.
+
 Rotation and mirror-aware review matches now compare normalized samples under
 the eight square symmetries when direct comparisons do not match. Evidence
 reports the candidate orientation and numeric distance; the synthetic negative
@@ -17,8 +35,9 @@ matching now suggests possible shared atlas/tiling content when informative
 regions repeat; after code review the RGB and perceptual-distance thresholds
 were tightened to reduce matches from broad similar backgrounds. This is
 review-only evidence, still scoped to confirmed examples in one exact release.
-`test_image_fingerprints` passed **40 tests** with Pillow 13.0.0 on Linux.
-Multiscale LOD and recolor/related-variant suggestions remain unimplemented.
+`test_image_fingerprints` passed **41 tests** with Pillow 13.0.0 on Linux.
+Multiscale and recolor/related-variant hints are implemented in the existing
+LOD review, but their accuracy on real user catalogs has not been evaluated.
 
 Scan redo now replays the inverse of scan undo's captured row changes, with
 target-state checks before mutation. Tests cover repeated undo/redo, later edits,
@@ -42,12 +61,15 @@ historical intermittent Tk `Variable`/`Image` finalizer warning is not claimed
 resolved: this is synthetic Linux/Xvfb coverage, not exhaustive worker-path or
 native-Windows teardown validation.
 
-The existing game overview now reports missing descriptions for its exact
-release and links to the existing filtered review queue. Back/Forward restores
-the query, release scope and selected row, and rejects filter values no longer
-present in current choices. `test_game_library_ux` passed **11 rendered tests**;
-the populated overview was checked in light and dark themes at 900×650.
-Broader contextual navigation and gallery/inspector presentation work remain.
+The existing game overview reports missing descriptions for its exact release
+and links to the existing filtered review queue. It also summarizes
+encyclopedia entries, LOD families and local file versions, and routes to the
+existing encyclopedia with exact release scope and the LOD-family filter.
+Back/Forward restores the applicable query, release scope and selected row, and
+rejects filter values no longer present in current choices. `test_game_library_ux`
+passed **12 rendered tests**; populated workspace checks exercise light and
+dark themes. Broader contextual navigation and gallery/inspector presentation
+work remain.
 
 Same-release visual category evidence now compares color histograms along with
 existing image evidence and reports measured distances. Imported confirmed
