@@ -49,6 +49,7 @@ from image_fingerprints import fingerprint_file
 from image_decoding import decode_image_bytes
 from scan_staging import ScanStagingStore
 from scan_evidence import ScanEvidenceCancelled, inspect_catalog_evidence
+from scan_recognition_queue import recognize_staged_scope
 from texture_organization import (
     ORGANIZATION_PRESETS,
     OrganizationError,
@@ -29439,6 +29440,9 @@ class TextureDatabaseApp:
         lod_cancel = getattr(dialog, "_scan_lod_cancel", None)
         if lod_cancel is not None:
             lod_cancel.set()
+        scope_cancel = getattr(dialog, "_scan_scope_recognition_cancel", None)
+        if scope_cancel is not None:
+            scope_cancel.set()
         self._scan_staging_preview_target = None
         self._scan_staging_gallery_targets = {}
         for key in getattr(self, "_scan_staging_cover_keys", set()):
@@ -29484,6 +29488,7 @@ class TextureDatabaseApp:
             "folder_choices": {},
             "release_signature": None, "image_content_for": None,
             "image_content_results": {}, "image_content_progress": None,
+            "saved_recognition": {}, "recognition_scope": None,
         }
         dialog._scan_discovery_state = state
         self._scan_staging_gallery_targets = {}
@@ -29557,6 +29562,17 @@ class TextureDatabaseApp:
         folder_page_label.pack(side="left", padx=4)
         folder_next = ttk.Button(folder_row, text="→", width=3)
         folder_next.pack(side="left")
+        scope_button = ttk.Button(
+            folder_row, text="Recognize selected scope",
+            state="normal" if getattr(self, "_scan_cache_filename", None) else "disabled",
+        )
+        scope_button.pack(side="left", padx=(6, 0))
+        scope_status = tk.StringVar(value="Scope recognition is review-only.")
+        ttk.Label(
+            filter_row, textvariable=scope_status, style="Hint.TLabel",
+        ).grid(row=3, column=0, sticky="w")
+        dialog._scan_scope_recognition_button = scope_button
+        dialog._scan_scope_recognition_status = scope_status
         panes = ttk.Panedwindow(filter_row, orient="horizontal")
         panes.grid(row=2, column=0, sticky="nsew")
         releases_frame = ttk.Frame(panes, padding=(0, 0, 8, 0))
@@ -29659,17 +29675,21 @@ class TextureDatabaseApp:
             detail_frame, textvariable=evidence_var, style="Hint.TLabel",
             wraplength=250, justify="left",
         ).grid(row=4, column=0, sticky="ew", pady=(6, 0))
+        open_documented_button = ttk.Button(
+            detail_frame, text="Open documented texture", state="disabled",
+        )
+        open_documented_button.grid(row=5, column=0, sticky="ew", pady=(4, 0))
         image_var = tk.StringVar(
             value="Visual categories are optional, local, and review-only."
         )
         image_button = ttk.Button(
             detail_frame, text="Suggest visual categories", state="disabled",
         )
-        image_button.grid(row=5, column=0, sticky="ew", pady=(6, 0))
+        image_button.grid(row=6, column=0, sticky="ew", pady=(6, 0))
         image_details = tk.Text(
             detail_frame, height=4, width=34, wrap="word", state="disabled",
         )
-        image_details.grid(row=6, column=0, sticky="ew")
+        image_details.grid(row=7, column=0, sticky="ew")
         self._bind_copy_menu(image_details)
         dialog._scan_image_content_button = image_button
         dialog._scan_image_content_status = image_var
@@ -29677,14 +29697,14 @@ class TextureDatabaseApp:
         ttk.Label(
             detail_frame, textvariable=image_var, style="Hint.TLabel",
             wraplength=250, justify="left",
-        ).grid(row=7, column=0, sticky="ew", pady=(6, 0))
+        ).grid(row=8, column=0, sticky="ew", pady=(6, 0))
         lod_var = tk.StringVar(value="LOD candidates: select a staged discovery.")
         ttk.Label(
             detail_frame, textvariable=lod_var, style="Hint.TLabel",
             wraplength=250, justify="left",
-        ).grid(row=8, column=0, sticky="ew", pady=(6, 0))
+        ).grid(row=9, column=0, sticky="ew", pady=(6, 0))
         lod_details = tk.Text(detail_frame, height=5, width=34, wrap="word", state="disabled")
-        lod_details.grid(row=9, column=0, sticky="ew")
+        lod_details.grid(row=10, column=0, sticky="ew")
         self._bind_copy_menu(lod_details)
         detail_frame.rowconfigure(3, weight=1)
         self._bind_copy_menu(details)
@@ -29966,9 +29986,62 @@ class TextureDatabaseApp:
         image_progress: queue.Queue = queue.Queue(maxsize=1)
         lod_requests: queue.Queue = queue.Queue(maxsize=1)
         lod_results: queue.Queue = queue.Queue(maxsize=1)
+        scope_results: queue.Queue = queue.Queue(maxsize=1)
         stop_queries = threading.Event()
         dialog._scan_query_stop = stop_queries
         catalog_filename = getattr(self, "_scan_cache_filename", None)
+
+        def start_scope_recognition() -> None:
+            active = getattr(dialog, "_scan_scope_recognition_cancel", None)
+            if active is not None:
+                active.set()
+                scope_button.configure(state="disabled", text="Cancelling…")
+                scope_status.set("Cancelling scoped recognition; completed evidence is retained.")
+                return
+            if not catalog_filename:
+                return
+            token = threading.Event()
+            dialog._scan_scope_recognition_cancel = token
+            scope = (state["folder_path"] or None, state["game_identity"] or None)
+            state["recognition_scope"] = scope
+            scope_button.configure(text="Cancel scope recognition")
+            scope_status.set(
+                "Preparing folder/release scope; results require explicit review."
+            )
+
+            def publish(kind: str, payload: Any) -> None:
+                try:
+                    scope_results.put_nowait((token, kind, payload))
+                except queue.Full:
+                    try:
+                        scope_results.get_nowait()
+                    except queue.Empty:
+                        pass
+                    try:
+                        scope_results.put_nowait((token, kind, payload))
+                    except queue.Full:
+                        pass
+
+            def worker() -> None:
+                try:
+                    result = recognize_staged_scope(
+                        filename, catalog_filename, folder_path=scope[0],
+                        game_identity=scope[1], cancel_event=token,
+                        progress_callback=lambda done, total: publish(
+                            "progress", (done, total),
+                        ),
+                    )
+                    publish("complete", result)
+                except Exception as error:
+                    publish("error", str(error))
+
+            thread = threading.Thread(
+                target=worker, name="scan-scope-recognition", daemon=True,
+            )
+            self._scan_staging_query_workers.append((filename, thread))
+            thread.start()
+
+        scope_button.configure(command=start_scope_recognition)
 
         def evidence_worker(
             work: queue.Queue, output: queue.Queue, include_lod: bool,
@@ -30046,6 +30119,15 @@ class TextureDatabaseApp:
                 evidence_thread.start()
 
         def update_evidence_label() -> None:
+            selected_evidence = state.get("evidence", {}).get(state["selected"], {})
+            targets = selected_evidence.get("textures", ())
+            can_open = (
+                selected_evidence.get("status") == "known_target"
+                and selected_evidence.get("release_id")
+                and len(targets) == 1
+                and targets[0].get("texture_id")
+            )
+            open_documented_button.configure(state="normal" if can_open else "disabled")
             eligible = [
                 sequence for sequence, evidence in state.get("evidence", {}).items()
                 if evidence.get("status") == "new_target" and evidence.get("release_id")
@@ -30070,17 +30152,39 @@ class TextureDatabaseApp:
             )
             if not state["selected"]:
                 evidence_var.set("Catalog evidence: select a staged discovery.")
+                show_selected_image_content()
                 return
             if not catalog_filename:
                 evidence_var.set("Catalog evidence unavailable; staged identity remains unconfirmed.")
+                show_selected_image_content()
                 return
             evidence = state.get("evidence", {}).get(state["selected"])
             if evidence is None:
                 evidence_var.set("Catalog evidence pending or unavailable; staged identity remains unconfirmed.")
+                show_selected_image_content()
                 return
             status = str(evidence.get("status", "unconfirmed")).replace("_", " ")
             reason = str(evidence.get("reason", "")).replace("_", " ")
             local_status = str(evidence.get("local_version_status", "unknown")).replace("_", " ")
+            documentation = evidence.get("target_documentation") or {}
+            associations = documentation.get("associations", ())
+            confirmed_summary = ""
+            if documentation.get("status") == "confirmed":
+                labels = [
+                    " · ".join(filter(None, (
+                        item.get("entity_name", ""), item.get("role", ""),
+                        item.get("usage_context", ""),
+                    )))
+                    for item in associations[:2]
+                ]
+                confirmed_summary = (
+                    "\nConfirmed catalog documentation: "
+                    + (", ".join(labels) if labels else
+                       f"{len(documentation.get('categories', ()))} categor"
+                       + ("y" if len(documentation.get("categories", ())) == 1 else "ies"))
+                    + (" · more available" if documentation.get("truncated") else "")
+                    + "."
+                )
             evidence_var.set(
                 f"Provisional catalog evidence: {status}"
                 f"{' · ' + reason if reason else ''}.\n"
@@ -30088,8 +30192,40 @@ class TextureDatabaseApp:
                 f"competing replacements: {len(evidence.get('competing_replacements', []))}. "
                 f"{'Candidate evidence truncated. ' if evidence.get('candidate_inspection_truncated') else ''}"
                 "Staged discovery is not a committed record."
+                + confirmed_summary
             )
             show_selected_image_content()
+
+        def open_documented_target() -> None:
+            evidence = state.get("evidence", {}).get(state["selected"], {})
+            targets = evidence.get("textures", ())
+            database = self._active_sqlite_catalog()
+            if (
+                evidence.get("status") != "known_target"
+                or not evidence.get("release_id")
+                or len(targets) != 1
+                or database is None
+                or Path(database.filename) != Path(catalog_filename or "")
+            ):
+                return
+            target = targets[0]
+            record = database.get_texture(target.get("texture_id", ""))
+            if (
+                record is None
+                or record["game_id"] != evidence["release_id"]
+                or record["pcsx2_identifier"].casefold()
+                != str(target.get("pcsx2_identifier") or "").casefold()
+                or record["file_name"].casefold()
+                != str(target.get("file_name") or "").casefold()
+            ):
+                evidence_var.set(
+                    "Catalog target changed; refresh the staged evidence before opening it."
+                )
+                open_documented_button.configure(state="disabled")
+                return
+            self.open_texture_by_id(record["id"])
+
+        open_documented_button.configure(command=open_documented_target)
 
         def request_evidence(rows: list[dict[str, Any]]) -> None:
             old = getattr(dialog, "_scan_evidence_cancel", None)
@@ -30116,6 +30252,7 @@ class TextureDatabaseApp:
 
         def set_image_content_text(
             message: str, suggestions: Iterable[dict[str, Any]] = (),
+            semantic: Iterable[dict[str, Any]] = (),
         ) -> None:
             image_var.set(message)
             lines = []
@@ -30152,6 +30289,13 @@ class TextureDatabaseApp:
                 )
                 if details:
                     lines.append(f"  Folder hint: {details}")
+            for item in semantic:
+                lines.append(
+                    f"{str(item.get('kind') or 'metadata').replace('_', ' ').title()}: "
+                    f"{item.get('value') or 'unknown'} (suggestion; review only)"
+                )
+                if item.get("evidence"):
+                    lines.append(f"  {item['evidence']}")
             image_details.configure(state="normal")
             image_details.delete("1.0", "end")
             image_details.insert("1.0", "\n".join(lines))
@@ -30173,12 +30317,23 @@ class TextureDatabaseApp:
         def show_selected_image_content() -> None:
             sequence = state["selected"]
             result = state.get("image_content_results", {}).get(sequence)
+            saved = state.get("saved_recognition", {}).get(sequence)
+            if saved is not None:
+                if saved.get("stale"):
+                    set_image_content_text(
+                        "Saved recognition evidence is stale; generate it again before review."
+                    )
+                    return
+                result = saved.get("suggestion")
             if result is not None:
                 status = result.get("image_content_status")
-                if status == "candidates":
+                semantic = result.get("semantic_suggestions", [])
+                if status == "candidates" or semantic:
                     set_image_content_text(
-                        "Possible image categories — unconfirmed; review before documenting.",
+                        "Possible image and semantic hints — unconfirmed; review before documenting."
+                        + (f" Staged review state: {saved['status']}." if saved else ""),
                         result.get("image_content_suggestions", []),
+                        semantic,
                     )
                 elif status == "no_candidates":
                     set_image_content_text(
@@ -30187,6 +30342,10 @@ class TextureDatabaseApp:
                 elif status == "local_image_unavailable":
                     set_image_content_text(
                         "The staged local image is unavailable or exceeds safe fingerprint limits."
+                    )
+                elif status == "stale_scan_hash":
+                    set_image_content_text(
+                        "The local image changed since scanning; rescan before recognition."
                     )
                 else:
                     set_image_content_text(
@@ -30346,9 +30505,12 @@ class TextureDatabaseApp:
                             game_identity=identity or None, folder_path=folder_path,
                             limit=50, offset=page * 50,
                         )
+                    saved_recognition = ScanStagingStore.read_suggestions_by_sequence(
+                        filename, (row["sequence"] for row in rows),
+                    )
                     result = (ticket, key, (statistics, release_rows, release_total,
                                     folder_rows, folder_total, rows, total, page,
-                                    release_page), None)
+                                    release_page, saved_recognition), None)
                 except (OSError, sqlite3.Error, ValueError) as error:
                     result = (ticket, key, None, error)
                 if stop_queries.is_set():
@@ -30382,6 +30544,35 @@ class TextureDatabaseApp:
         def poll_queries() -> None:
             if stop_queries.is_set() or not dialog.winfo_exists():
                 return
+            try:
+                while True:
+                    token, kind, payload = scope_results.get_nowait()
+                    if token is not getattr(dialog, "_scan_scope_recognition_cancel", None):
+                        continue
+                    if kind == "progress":
+                        done, total = payload
+                        scope_status.set(
+                            f"Scoped recognition: {done:,} of {total:,} discoveries checked; "
+                            "suggestions require review."
+                        )
+                    else:
+                        dialog._scan_scope_recognition_cancel = None
+                        state["recognition_scope"] = None
+                        scope_button.configure(
+                            state="normal", text="Recognize selected scope",
+                        )
+                        if kind == "error":
+                            scope_status.set(f"Scoped recognition could not complete: {payload}")
+                        else:
+                            prefix = "Cancelled" if payload["cancelled"] else "Completed"
+                            scope_status.set(
+                                f"{prefix}: {payload['processed']:,} of {payload['total']:,} "
+                                f"checked; {payload['stored']:,} evidence item(s) saved, "
+                                f"{payload['skipped']:,} retained or stale. Review required."
+                            )
+                        refresh_page()
+            except queue.Empty:
+                pass
             try:
                 while True:
                     ticket, key, payload, error = results.get_nowait()
@@ -30506,6 +30697,17 @@ class TextureDatabaseApp:
                 getattr(dialog, "_owned_after_ids", set()).discard(after_id)
             if not dialog.winfo_exists():
                 return
+            current_scope = (state["folder_path"] or None, state["game_identity"] or None)
+            scope_token = getattr(dialog, "_scan_scope_recognition_cancel", None)
+            if (
+                scope_token is not None
+                and state.get("recognition_scope") != current_scope
+            ):
+                scope_token.set()
+                scope_button.configure(state="disabled", text="Cancelling…")
+                scope_status.set(
+                    "Scope changed; cancelling previous recognition. Completed evidence is retained."
+                )
             key = query_key()
             if state.get("query_current_key") != key:
                 state["query_generation"] = state.get("query_generation", 0) + 1
@@ -30581,10 +30783,14 @@ class TextureDatabaseApp:
         def apply_page(statistics: dict[str, Any], release_rows: list[dict[str, Any]],
                        release_total: int, folder_rows: list[dict[str, Any]],
                        folder_total: int, rows: list[dict[str, Any]], total: int,
-                       page: int, release_page: int) -> None:
+                       page: int, release_page: int,
+                       saved_recognition: list[dict[str, Any]]) -> None:
             state["page"] = page
             state["release_page"] = release_page
             state["total"] = total
+            state["saved_recognition"] = {
+                str(row["sequence"]): row for row in saved_recognition
+            }
             max_page = max(0, (total - 1) // state["page_size"])
             render_releases(release_rows, release_total)
             render_folder_choices(folder_rows, folder_total)
@@ -30661,6 +30867,7 @@ class TextureDatabaseApp:
                     clear_cover()
                     cover.configure(image="", text="Local game cover unavailable")
                 schedule_gallery()
+            show_selected_image_content()
             processed, skipped_count, _staged_reported = self._read_scan_live_progress()
             matches = (
                 "Catalog matching is pending until scanning ends."

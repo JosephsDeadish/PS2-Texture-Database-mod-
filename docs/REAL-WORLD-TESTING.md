@@ -7,6 +7,31 @@ scope, not release readiness.
 
 ## Current checkpoint follow-up
 
+Scoped recognition can now process a snapshot of the selected release and
+observed folder in bounded batches without navigating every page. Progress,
+cancellation and saved evidence are available in the staged browser; changing
+scope cancels the worker, while changing pages retains completed evidence.
+Exact documented targets have a guarded navigation action. Source/version and
+semantic context are review evidence, not proof of an entity or a catalog
+classification.
+
+The staging database now supports signature-checked saved suggestions and
+explicit decision primitives, and the scan transaction exposes a checked,
+undo-aware local-source classification callback, but the application scan
+worker does not yet invoke it. This is not yet a complete, durable
+recognition-review workflow: the temporary staging database is removed after
+scanning, and semantic, category, entity and LOD decisions are not applied to
+the catalog. Review persistence through scan completion, connected review and
+safe confirmation of those types remain open.
+
+Focused synthetic queue tests processed 5,000 staged records in batches of at
+most 100 and checked cancellation and page-independent scope. Populated
+Linux/Xvfb checks exercised saved-evidence navigation in both themes and guarded
+exact-target navigation. Separately, implementation agents reported 58 staging,
+20 evidence and 37 scan-recognition tests passing. These do not establish native
+Windows, real-catalog accuracy, full-suite behavior or resolution of Tk
+finalizer warnings.
+
 Observed-folder browsing is now available in the live scan discoveries
 workspace. The disposable staging SQLite store indexes root-relative folder
 facets and supports paginated selection of a folder with nested descendants;

@@ -2,6 +2,7 @@ import unittest
 from pathlib import Path
 import tempfile
 import threading
+import hashlib
 from unittest.mock import patch
 
 from database import ScanCancelled, SQLiteCatalog
@@ -364,6 +365,269 @@ class SQLiteScanRecognitionTests(unittest.TestCase):
             ).fetchone()[0],
             0,
         )
+
+    def _scan_record_with_file(self, path, **overrides):
+        path = Path(path)
+        content = path.read_bytes()
+        stat = path.stat()
+        return self.record(
+            path=str(path),
+            file_sha256=hashlib.sha256(content).hexdigest(),
+            file_size=stat.st_size,
+            file_mtime_ns=stat.st_mtime_ns,
+            file_ctime_ns=stat.st_ctime_ns,
+            file_inode=stat.st_ino,
+            source_kind="replacement",
+            **overrides,
+        )
+
+    @staticmethod
+    def _classification_confirmation(record, *, texture_id=None):
+        return {
+            "status": "confirmed",
+            "correction": {
+                "texture_id": texture_id or record["id"],
+                "classification": "replacement",
+                "dump_organization": "unknown",
+                "replacement_location": "active",
+            },
+            "evidence": {
+                "record_number": 1,
+                **{
+                    field: record[field]
+                    for field in (
+                        "game_serial", "pcsx2_identifier", "file_name",
+                        "executable_crc", "region", "revision", "path",
+                        "file_sha256",
+                    )
+                },
+            },
+        }
+
+    def test_confirmed_scan_classification_is_transactional_and_undoable(self):
+        self.catalog.import_records([self.record(path="")])
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "scan.png"
+            path.write_bytes(b"scanned replacement")
+            scanned = self._scan_record_with_file(path)
+            confirmation = self._classification_confirmation(scanned)
+
+            result = self.catalog.integrate_scanned_records(
+                [scanned],
+                classification_decision_callback=lambda number: (
+                    confirmation if number == 1 else None
+                ),
+            )
+
+            self.assertEqual(result.classifications_confirmed, 1)
+            version = self.catalog.file_versions("known-texture")[0]
+            self.assertEqual(version["classification"], "replacement")
+            self.assertEqual(version["classification_status"], "confirmed")
+            self.assertEqual(version["replacement_location"], "active")
+            self.assertEqual(version["classification_revision"], 1)
+
+            self.assertEqual(self.catalog.undo_scanned_import(result.undo_token), 1)
+            self.assertEqual(self.catalog.file_versions("known-texture"), [])
+            self.assertEqual(self.catalog.get_texture("known-texture")["path"], "")
+
+    def test_confirmed_classification_undo_restores_preexisting_version(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "known.png"
+            path.write_bytes(b"same local file")
+            scanned = self._scan_record_with_file(path)
+            existing = dict(scanned, source_kind="dump")
+            self.catalog.import_records([existing])
+            confirmation = self._classification_confirmation(scanned)
+
+            result = self.catalog.integrate_scanned_records(
+                [scanned],
+                classification_decision_callback=lambda _number: confirmation,
+            )
+
+            self.assertEqual(result.classifications_confirmed, 1)
+            current = self.catalog.file_versions("known-texture")[0]
+            self.assertEqual(current["classification_status"], "confirmed")
+            self.assertEqual(current["classification_revision"], 1)
+            self.assertEqual(self.catalog.undo_scanned_import(result.undo_token), 1)
+
+            restored = self.catalog.file_versions("known-texture")[0]
+            self.assertEqual(restored["source_kind"], "dump")
+            self.assertEqual(restored["classification"], "original")
+            self.assertEqual(restored["classification_status"], "suggested")
+            self.assertEqual(restored["classification_revision"], 0)
+
+    def test_scan_does_not_overwrite_existing_confirmed_version_metadata(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "known.png"
+            path.write_bytes(b"same local file")
+            scanned = self._scan_record_with_file(path)
+            existing = dict(scanned, source_kind="dump")
+            self.catalog.import_records([existing])
+            self.catalog.connection.execute(
+                """UPDATE texture_file_versions SET classification='original',
+                       classification_status='confirmed',dump_organization='organized',
+                       workflow_status='confirmed',classification_revision=3
+                   WHERE texture_id='known-texture'"""
+            )
+            self.catalog.connection.commit()
+            confirmation = self._classification_confirmation(scanned)
+
+            result = self.catalog.integrate_scanned_records(
+                [scanned],
+                classification_decision_callback=lambda _number: confirmation,
+            )
+
+            self.assertEqual(result.classifications_confirmed, 0)
+            version = self.catalog.file_versions("known-texture")[0]
+            self.assertEqual(version["source_kind"], "dump")
+            self.assertEqual(version["classification"], "original")
+            self.assertEqual(version["classification_status"], "confirmed")
+            self.assertEqual(version["dump_organization"], "organized")
+            self.assertEqual(version["classification_revision"], 3)
+
+    def test_stale_scan_bytes_do_not_confirm_classification(self):
+        self.catalog.import_records([self.record(path="")])
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "scan.png"
+            path.write_bytes(b"original scan bytes")
+            scanned = self._scan_record_with_file(path)
+            confirmation = self._classification_confirmation(scanned)
+
+            def stale_confirmation(_number):
+                path.write_bytes(b"changed after confirmation")
+                return confirmation
+
+            result = self.catalog.integrate_scanned_records(
+                [scanned], classification_decision_callback=stale_confirmation,
+            )
+
+            self.assertEqual(result.classifications_confirmed, 0)
+            version = self.catalog.file_versions("known-texture")[0]
+            self.assertNotEqual(version["classification_status"], "confirmed")
+            self.assertTrue(any(
+                "source bytes or file signature changed" in decision.reason
+                for decision in result.decisions
+            ))
+
+    def test_source_change_after_confirmation_rolls_back_before_commit(self):
+        self.catalog.import_records([self.record(path="")])
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "scan.png"
+            path.write_bytes(b"confirmed scan bytes")
+            scanned = self._scan_record_with_file(path)
+            confirmation = self._classification_confirmation(scanned)
+
+            def change_source():
+                path.write_bytes(b"changed before commit")
+
+            with self.assertRaisesRegex(ValueError, "changed before commit"):
+                self.catalog.integrate_scanned_records(
+                    [scanned],
+                    classification_decision_callback=lambda _number: confirmation,
+                    before_commit_callback=change_source,
+                )
+
+        self.assertEqual(self.catalog.file_versions("known-texture"), [])
+        self.assertEqual(self.catalog.get_texture("known-texture")["path"], "")
+        self.assertEqual(
+            self.catalog.connection.execute(
+                "SELECT COUNT(*) FROM scan_undo_version_evidence"
+            ).fetchone()[0],
+            0,
+        )
+
+    def test_classification_target_conflict_is_not_applied(self):
+        self.catalog.import_records([
+            self.record(path=""),
+            self.record(
+                id="different-release",
+                revision="2.00",
+                file_name="other.png",
+                pcsx2_identifier="other-target",
+                path="",
+            ),
+        ])
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "scan.png"
+            path.write_bytes(b"scanned replacement")
+            scanned = self._scan_record_with_file(path)
+            confirmation = self._classification_confirmation(
+                scanned, texture_id="different-release",
+            )
+
+            result = self.catalog.integrate_scanned_records(
+                [scanned],
+                classification_decision_callback=lambda _number: confirmation,
+            )
+
+            self.assertEqual(result.classifications_confirmed, 0)
+            version = self.catalog.file_versions("known-texture")[0]
+            self.assertNotEqual(version["classification_status"], "confirmed")
+            self.assertTrue(any(
+                "confirmed target does not match" in decision.reason
+                for decision in result.decisions
+            ))
+
+    def test_inferred_target_identity_is_never_classified(self):
+        self.catalog.import_records([self.record(path="")])
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "scan.png"
+            path.write_bytes(b"scanned replacement")
+            scanned = self._scan_record_with_file(
+                path, pcsx2_identifier_explicit=False,
+            )
+            confirmation = self._classification_confirmation(scanned)
+
+            result = self.catalog.integrate_scanned_records(
+                [scanned],
+                classification_decision_callback=lambda _number: confirmation,
+            )
+
+            self.assertEqual(result.classifications_confirmed, 0)
+            version = self.catalog.file_versions("known-texture")[0]
+            self.assertNotEqual(version["classification_status"], "confirmed")
+
+    def test_classification_callback_failure_rolls_back_everything(self):
+        first_target = self.record(id="first-target", path="", file_name="first.png",
+                                   pcsx2_identifier="first-target")
+        second_target = self.record(id="second-target", path="", file_name="second.png",
+                                    pcsx2_identifier="second-target")
+        self.catalog.import_records([first_target, second_target])
+        with tempfile.TemporaryDirectory() as temporary:
+            first_path = Path(temporary) / "first.png"
+            second_path = Path(temporary) / "second.png"
+            first_path.write_bytes(b"first file")
+            second_path.write_bytes(b"second file")
+            first = self._scan_record_with_file(
+                first_path, id="first-target", file_name="first.png",
+                pcsx2_identifier="first-target",
+            )
+            second = self._scan_record_with_file(
+                second_path, id="second-target", file_name="second.png",
+                pcsx2_identifier="second-target",
+            )
+            first_confirmation = self._classification_confirmation(first)
+
+            def fail_second(number):
+                if number == 1:
+                    return first_confirmation
+                raise RuntimeError("injected classification callback failure")
+
+            with self.assertRaisesRegex(RuntimeError, "classification callback"):
+                self.catalog.integrate_scanned_records(
+                    [first, second],
+                    classification_decision_callback=fail_second,
+                )
+
+        for table in (
+            "texture_file_versions", "scan_undo_version_evidence", "scan_undo_added",
+        ):
+            self.assertEqual(
+                self.catalog.connection.execute(
+                    f"SELECT COUNT(*) FROM {table}"
+                ).fetchone()[0],
+                0,
+            )
 
     def test_cancellation_after_last_decision_still_rolls_back_before_commit(self):
         cancellation = threading.Event()

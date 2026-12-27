@@ -229,6 +229,142 @@ class LiveScanGalleryTests(unittest.TestCase):
             self.assertTrue(all(call[0] == "scan-catalog-evidence" for call in calls))
             self.assertEqual(set(state["evidence"]), set(state["rows"]))
 
+    def test_exact_documented_target_navigation_rechecks_release_and_identity(self):
+        self.window._close_scan_discoveries_dialog()
+        database = self.window.sqlite_catalog
+        database.import_records([{
+            "id": "documented", "game": "Example", "game_serial": "SLUS-12345",
+            "file_name": "target.png", "pcsx2_identifier": "target",
+            "pcsx2_identifier_explicit": True,
+        }])
+        target = database.get_texture("documented")
+        self.window._scan_cache_filename = database.filename
+
+        def evidence(_filename, cards, **_kwargs):
+            return [{
+                "sequence": card["sequence"], "status": "known_target",
+                "release_id": target["game_id"],
+                "textures": [{
+                    "texture_id": target["id"],
+                    "pcsx2_identifier": target["pcsx2_identifier"],
+                    "file_name": target["file_name"],
+                }],
+            } for card in cards]
+
+        with patch.object(app, "inspect_catalog_evidence", side_effect=evidence), \
+             patch.object(self.window, "open_texture_by_id") as open_texture:
+            self.window.open_scan_discoveries()
+            self.dialog = self.window._scan_staging_window
+            state = self.dialog._scan_discovery_state
+            self.wait_for(lambda: len(state.get("evidence", {})) == 50)
+            next(iter(state["gallery_cards"].values()))["button"].invoke()
+            button = self.button("Open documented texture")
+            self.wait_for(lambda: not button.instate(("disabled",)))
+            button.invoke()
+            open_texture.assert_called_once_with("documented")
+            database.connection.execute(
+                "UPDATE textures SET pcsx2_identifier='changed' WHERE id=?",
+                ("documented",),
+            )
+            button.invoke()
+            open_texture.assert_called_once()
+            self.assertTrue(button.instate(("disabled",)))
+
+    def test_scoped_recognition_remains_on_page_change_and_cancels_on_scope_change(self):
+        self.window._close_scan_discoveries_dialog()
+        self.window._scan_cache_filename = "catalog-for-mocked-scope.sqlite"
+        started = threading.Event()
+        release = threading.Event()
+        calls = []
+
+        def recognize(_staging, _catalog, *, folder_path, game_identity,
+                      cancel_event, progress_callback):
+            calls.append((folder_path, game_identity, cancel_event))
+            progress_callback(1, 65)
+            started.set()
+            release.wait(3)
+            return {
+                "processed": 1, "total": 65, "stored": 1, "skipped": 0,
+                "cancelled": cancel_event.is_set(),
+            }
+
+        self.addCleanup(release.set)
+        with patch.object(app, "recognize_staged_scope", side_effect=recognize), \
+             patch.object(app, "inspect_catalog_evidence", return_value=[]):
+            self.window.open_scan_discoveries()
+            self.dialog = self.window._scan_staging_window
+            state = self.dialog._scan_discovery_state
+            self.wait_for(lambda: len(state["rows"]) == 50)
+            self.button("Recognize selected scope").invoke()
+            self.wait_for(started.is_set)
+            self.assertEqual(calls[0][:2], (None, None))
+            self.button("Next →").invoke()
+            self.wait_for(lambda: state["page"] == 1)
+            self.assertFalse(calls[0][2].is_set())
+            self.button("Second").invoke()
+            self.wait_for(lambda: calls[0][2].is_set())
+            release.set()
+            self.wait_for(lambda: "Cancelled:" in self.dialog._scan_scope_recognition_status.get())
+            self.assertTrue(self.dialog._scan_scope_recognition_button.instate(("!disabled",)))
+
+    def test_scoped_evidence_reappears_after_page_navigation(self):
+        self.window._close_scan_discoveries_dialog()
+        self.window._scan_cache_filename = "catalog-for-mocked-scope.sqlite"
+
+        def recognize(staging, _catalog, *, progress_callback, **_kwargs):
+            records = ScanStagingStore.read_records_keyset(staging, limit=100)
+            writer = ScanStagingStore(staging, create=True)
+            try:
+                writer.save_suggestions([{
+                    "sequence": row["sequence"],
+                    "record_signature": row["record_signature"],
+                    "expected_evidence_signature": None,
+                    "suggestion": {
+                        "sequence": row["sequence"], "status": "new_target",
+                        "image_content_status": "candidates",
+                        "image_content_suggestions": [{
+                            "category_id": "builtin:characters", "confidence": 0.6,
+                            "evidence": ["Folder and visual context."],
+                        }],
+                    },
+                } for row in records])
+            finally:
+                writer.close()
+            progress_callback(len(records), len(records))
+            return {"processed": len(records), "total": len(records),
+                    "stored": len(records), "skipped": 0, "cancelled": False}
+
+        with patch.object(app, "recognize_staged_scope", side_effect=recognize), \
+             patch.object(app, "inspect_catalog_evidence", return_value=[]):
+            self.window.open_scan_discoveries()
+            self.dialog = self.window._scan_staging_window
+            state = self.dialog._scan_discovery_state
+            self.wait_for(lambda: len(state["rows"]) == 50)
+            self.button("Recognize selected scope").invoke()
+            self.wait_for(lambda: "Completed:" in self.dialog._scan_scope_recognition_status.get())
+            self.wait_for(lambda: len(state["saved_recognition"]) == 50)
+            next(iter(state["gallery_cards"].values()))["button"].invoke()
+            self.assertIn("builtin:characters", self.dialog._scan_image_content_details.get("1.0", "end"))
+            for dark in (False, True):
+                self.window.dark_mode.set(dark)
+                self.window._apply_theme()
+                self.root.update()
+                self.assertTrue(self.dialog._scan_scope_recognition_button.winfo_viewable())
+                self.assertIn(
+                    "builtin:characters",
+                    self.dialog._scan_image_content_details.get("1.0", "end"),
+                )
+            self.button("Next →").invoke()
+            self.wait_for(lambda: state["page"] == 1 and len(state["saved_recognition"]) == 15
+                          and bool(state["gallery_cards"]))
+            next(iter(state["gallery_cards"].values()))["button"].invoke()
+            self.assertIn("builtin:characters", self.dialog._scan_image_content_details.get("1.0", "end"))
+            self.button("← Previous").invoke()
+            self.wait_for(lambda: state["page"] == 0 and len(state["saved_recognition"]) == 50
+                          and bool(state["gallery_cards"]))
+            next(iter(state["gallery_cards"].values()))["button"].invoke()
+            self.assertIn("builtin:characters", self.dialog._scan_image_content_details.get("1.0", "end"))
+
     def test_page_scoped_visual_suggestions_report_progress_and_cancel_when_scope_changes(self):
         self.window._close_scan_discoveries_dialog()
         self.window._scan_cache_filename = "catalog-for-mocked-page-suggestions.sqlite"

@@ -7,12 +7,17 @@ import json
 import re
 import sqlite3
 from collections import Counter
+from itertools import islice
 from pathlib import Path
 from typing import Any, Iterable
 
 from game_identity import (
     classify_folder_location, normalize_serial, suggest_semantic_folder_categories,
 )
+
+
+class ScanStagingCancelled(RuntimeError):
+    """A staging request was cancelled; any write was rolled back."""
 
 
 class ScanStagingStore:
@@ -82,6 +87,15 @@ class ScanStagingStore:
                    CREATE TABLE IF NOT EXISTS staging_filter_counts(
                        filter_key TEXT PRIMARY KEY,
                        records INTEGER NOT NULL
+                   );
+                   CREATE TABLE IF NOT EXISTS staged_recognition(
+                       sequence INTEGER PRIMARY KEY REFERENCES staged_records(sequence),
+                       record_signature TEXT NOT NULL,
+                       evidence_signature TEXT NOT NULL,
+                       suggestion_json TEXT NOT NULL,
+                       status TEXT NOT NULL CHECK(status IN
+                           ('suggested','confirmed','corrected','rejected')),
+                       correction_json TEXT
                    );"""
             )
             try:
@@ -388,6 +402,371 @@ class ScanStagingStore:
         if self.connection is not None:
             self.connection.close()
             self.connection = None
+
+    @staticmethod
+    def _canonical_json(value: Any) -> str:
+        return json.dumps(
+            value, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+            allow_nan=False,
+        )
+
+    @staticmethod
+    def record_signature(sequence: int, record: dict[str, Any]) -> str:
+        """SHA-256 of compact sorted-key UTF-8 JSON [sequence, record].
+
+        JSON uses ensure_ascii=False and allow_nan=False. This signs the entire
+        immutable staged record, including local paths, and its staging sequence;
+        it is not a catalog identity.
+        """
+        if type(sequence) is not int or sequence < 1 or not isinstance(record, dict):
+            raise ValueError("A positive sequence and record object are required.")
+        data = ScanStagingStore._canonical_json([sequence, record])
+        return hashlib.sha256(data.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def evidence_signature(record_signature: str, suggestion: dict[str, Any]) -> str:
+        """SHA-256 of compact sorted-key UTF-8 JSON [record_signature, suggestion]."""
+        data = ScanStagingStore._canonical_json([record_signature, suggestion])
+        return hashlib.sha256(data.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _check_cancel(cancel_event: Any) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise ScanStagingCancelled("Staging request cancelled.")
+
+    @staticmethod
+    def _scope(
+        after_sequence: int, limit: int, folder_path: str | None,
+        game_identity: str | None, through_sequence: int | None = None,
+    ) -> tuple[list[str], list[Any]]:
+        if type(after_sequence) is not int or after_sequence < 0:
+            raise ValueError("The sequence cursor must be a non-negative integer.")
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("Page size must be between 1 and 100.")
+        if folder_path is not None and (not isinstance(folder_path, str) or not folder_path):
+            raise ValueError("Folder must be a non-empty observed folder path or None.")
+        if game_identity is not None and not isinstance(game_identity, str):
+            raise ValueError("Game identity must be a string or None.")
+        clauses = ["r.sequence>?"]
+        params: list[Any] = [after_sequence]
+        if through_sequence is not None:
+            if type(through_sequence) is not int or through_sequence < 0:
+                raise ValueError("The snapshot boundary must be a non-negative integer.")
+            clauses.append("r.sequence<=?")
+            params.append(through_sequence)
+        if folder_path is not None:
+            clauses.append(
+                "(r.observed_folder=? OR "
+                "(r.observed_folder>=? AND r.observed_folder<?))"
+            )
+            params.extend((folder_path, folder_path + "/", folder_path + "0"))
+        if game_identity is not None:
+            clauses.append("r.game_identity=?")
+            params.append(game_identity)
+        return clauses, params
+
+    @staticmethod
+    def _read_keyset(
+        filename: str | Path, *, after_sequence: int, limit: int,
+        folder_path: str | None, game_identity: str | None,
+        through_sequence: int | None, status: str | None, suggestions: bool,
+        cancel_event: Any, sequences: list[int] | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses, params = ScanStagingStore._scope(
+            after_sequence, limit, folder_path, game_identity, through_sequence,
+        )
+        if sequences is not None:
+            clauses.append("r.sequence IN (" + ",".join("?" for _ in sequences) + ")")
+            params.extend(sequences)
+        if status is not None:
+            if status not in ("suggested", "confirmed", "corrected", "rejected"):
+                raise ValueError("Unknown suggestion status.")
+            clauses.append("s.status=?")
+            params.append(status)
+        ScanStagingStore._check_cancel(cancel_event)
+        connection = sqlite3.connect(
+            Path(filename).resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0,
+        )
+        connection.row_factory = sqlite3.Row
+        if cancel_event is not None:
+            connection.set_progress_handler(lambda: int(cancel_event.is_set()), 1000)
+        try:
+            columns = (
+                ",s.record_signature AS saved_record_signature,s.evidence_signature,"
+                "s.suggestion_json,s.status,s.correction_json"
+                if suggestions else ""
+            )
+            join = " JOIN staged_recognition s ON s.sequence=r.sequence" if suggestions else ""
+            rows = connection.execute(
+                "SELECT r.sequence,r.record_json,r.observed_folder,r.game_identity"
+                + columns + " FROM staged_records r" + join + " WHERE "
+                + " AND ".join(clauses) + " ORDER BY r.sequence LIMIT ?",
+                (*params, limit),
+            ).fetchall()
+            results = []
+            for row in rows:
+                ScanStagingStore._check_cancel(cancel_event)
+                record = json.loads(row["record_json"])
+                signature = ScanStagingStore.record_signature(row["sequence"], record)
+                result = {
+                    "sequence": row["sequence"], "record": record,
+                    "record_signature": signature,
+                    "observed_folder": row["observed_folder"],
+                    "game_identity": row["game_identity"],
+                }
+                if suggestions:
+                    suggestion = json.loads(row["suggestion_json"])
+                    result.update({
+                        "suggestion": suggestion, "status": row["status"],
+                        "correction": (
+                            json.loads(row["correction_json"])
+                            if row["correction_json"] is not None else None
+                        ),
+                        "evidence_signature": row["evidence_signature"],
+                        "stale": (
+                            signature != row["saved_record_signature"]
+                            or ScanStagingStore.evidence_signature(signature, suggestion)
+                            != row["evidence_signature"]
+                        ),
+                    })
+                results.append(result)
+            ScanStagingStore._check_cancel(cancel_event)
+            return results
+        except sqlite3.OperationalError as error:
+            if cancel_event is not None and cancel_event.is_set():
+                raise ScanStagingCancelled("Staging request cancelled.") from error
+            raise
+        finally:
+            connection.close()
+
+    @staticmethod
+    def read_records_keyset(
+        filename: str | Path, *, after_sequence: int = 0, limit: int = 100,
+        folder_path: str | None = None, game_identity: str | None = None,
+        through_sequence: int | None = None, cancel_event: Any = None,
+    ) -> list[dict[str, Any]]:
+        """Read scan records by sequence; folder includes descendants, release is exact."""
+        return ScanStagingStore._read_keyset(
+            filename, after_sequence=after_sequence, limit=limit,
+            folder_path=folder_path, game_identity=game_identity,
+            through_sequence=through_sequence, status=None,
+            suggestions=False, cancel_event=cancel_event,
+        )
+
+    @staticmethod
+    def read_suggestions_keyset(
+        filename: str | Path, *, after_sequence: int = 0, limit: int = 100,
+        folder_path: str | None = None, game_identity: str | None = None,
+        status: str | None = None, through_sequence: int | None = None,
+        cancel_event: Any = None,
+    ) -> list[dict[str, Any]]:
+        """Read saved evidence and decisions. A stale result cannot be decided."""
+        return ScanStagingStore._read_keyset(
+            filename, after_sequence=after_sequence, limit=limit,
+            folder_path=folder_path, game_identity=game_identity,
+            through_sequence=through_sequence, status=status,
+            suggestions=True, cancel_event=cancel_event,
+        )
+
+    @staticmethod
+    def read_suggestions_by_sequence(
+        filename: str | Path, sequences: Iterable[int], *, cancel_event: Any = None,
+    ) -> list[dict[str, Any]]:
+        """Look up at most 100 unique sequences; return existing rows in sequence order."""
+        ScanStagingStore._check_cancel(cancel_event)
+        batch = list(islice(iter(sequences), 101))
+        if (len(batch) > 100 or any(type(value) is not int or value < 1 for value in batch)
+                or len(set(batch)) != len(batch)):
+            raise ValueError("Provide at most 100 unique positive sequences.")
+        if not batch:
+            return []
+        return ScanStagingStore._read_keyset(
+            filename, after_sequence=0, limit=100, folder_path=None,
+            game_identity=None, through_sequence=None, status=None, suggestions=True,
+            cancel_event=cancel_event, sequences=batch,
+        )
+
+    @staticmethod
+    def snapshot_scope(
+        filename: str | Path, folder_path: str | None = None,
+        game_identity: str | None = None, *, cancel_event: Any = None,
+    ) -> tuple[int, int]:
+        """Return (record count, max sequence) from one snapshot; empty maximum is 0.
+
+        Pass max_sequence as through_sequence to subsequent keyset reads. Later
+        appends are excluded; this does not freeze evidence or decision updates.
+        """
+        clauses, params = ScanStagingStore._scope(0, 100, folder_path, game_identity)
+        ScanStagingStore._check_cancel(cancel_event)
+        connection = sqlite3.connect(
+            Path(filename).resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0,
+        )
+        if cancel_event is not None:
+            connection.set_progress_handler(lambda: int(cancel_event.is_set()), 1000)
+        try:
+            total, maximum = connection.execute(
+                "SELECT COUNT(*),COALESCE(MAX(r.sequence),0) FROM staged_records r WHERE "
+                + " AND ".join(clauses), params,
+            ).fetchone()
+            ScanStagingStore._check_cancel(cancel_event)
+            return int(total), int(maximum)
+        except sqlite3.OperationalError as error:
+            if cancel_event is not None and cancel_event.is_set():
+                raise ScanStagingCancelled("Staging request cancelled.") from error
+            raise
+        finally:
+            connection.close()
+
+    def save_suggestions(
+        self, items: Iterable[dict[str, Any]], *, cancel_event: Any = None,
+    ) -> list[dict[str, Any]]:
+        """CAS-save up to 100 evidence objects; decided suggestions are never replaced.
+
+        Each item has sequence, record_signature, expected_evidence_signature
+        (None means absent), and suggestion (a JSON object up to 64 KiB).
+        Results have sequence and outcome: stored, decided, missing_record,
+        stale_record, or stale_evidence. The whole batch rolls back on cancellation.
+        """
+        connection = self.connection
+        if connection is None:
+            raise RuntimeError("The scan staging store is not open for writing.")
+        self._check_cancel(cancel_event)
+        batch = list(islice(iter(items), 101))
+        if len(batch) > 100:
+            raise ValueError("At most 100 suggestions may be saved at once.")
+        prepared = []
+        seen = set()
+        for item in batch:
+            if not isinstance(item, dict):
+                raise ValueError("Each suggestion must be an object.")
+            sequence = item.get("sequence")
+            record_sig = item.get("record_signature")
+            expected = item.get("expected_evidence_signature")
+            suggestion = item.get("suggestion")
+            if (type(sequence) is not int or sequence < 1 or sequence in seen
+                    or not isinstance(record_sig, str)
+                    or (expected is not None and not isinstance(expected, str))
+                    or "expected_evidence_signature" not in item
+                    or not isinstance(suggestion, dict)):
+                raise ValueError("Invalid suggestion item.")
+            encoded = self._canonical_json(suggestion)
+            if len(encoded.encode("utf-8")) > 65536:
+                raise ValueError("Suggestion exceeds 64 KiB.")
+            seen.add(sequence)
+            prepared.append((sequence, record_sig, expected, encoded))
+        self._check_cancel(cancel_event)
+        if cancel_event is not None:
+            connection.set_progress_handler(lambda: int(cancel_event.is_set()), 1000)
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            results = []
+            for sequence, record_sig, expected, encoded in prepared:
+                self._check_cancel(cancel_event)
+                row = connection.execute(
+                    """SELECT r.record_json,s.record_signature,s.evidence_signature,
+                              s.suggestion_json,s.status
+                       FROM staged_records r LEFT JOIN staged_recognition s USING(sequence)
+                       WHERE r.sequence=?""", (sequence,),
+                ).fetchone()
+                if row is None:
+                    outcome = "missing_record"
+                elif row[4] is not None and row[4] != "suggested":
+                    outcome = "decided"
+                elif self.record_signature(sequence, json.loads(row[0])) != record_sig:
+                    outcome = "stale_record"
+                elif row[2] != expected or (
+                    row[2] is not None and (
+                        row[1] != record_sig or
+                        self.evidence_signature(record_sig, json.loads(row[3])) != row[2]
+                    )
+                ):
+                    outcome = "stale_evidence"
+                else:
+                    signature = self.evidence_signature(record_sig, json.loads(encoded))
+                    connection.execute(
+                        """INSERT INTO staged_recognition
+                           (sequence,record_signature,evidence_signature,suggestion_json,status)
+                           VALUES(?,?,?,?, 'suggested')
+                           ON CONFLICT(sequence) DO UPDATE SET
+                               record_signature=excluded.record_signature,
+                               evidence_signature=excluded.evidence_signature,
+                               suggestion_json=excluded.suggestion_json""",
+                        (sequence, record_sig, signature, encoded),
+                    )
+                    outcome = "stored"
+                results.append({"sequence": sequence, "outcome": outcome})
+            self._check_cancel(cancel_event)
+            connection.commit()
+            return results
+        except BaseException as error:
+            connection.rollback()
+            if isinstance(error, sqlite3.OperationalError) and cancel_event is not None and cancel_event.is_set():
+                raise ScanStagingCancelled("Staging request cancelled.") from error
+            raise
+        finally:
+            connection.set_progress_handler(None, 0)
+
+    def decide_suggestion(
+        self, sequence: int, *, record_signature: str, evidence_signature: str,
+        action: str, correction: dict[str, Any] | None = None,
+        cancel_event: Any = None,
+    ) -> bool:
+        """Atomically decide current evidence; False means missing, stale or decided.
+
+        action is confirm, correct or reject. Only correct accepts/requires a
+        nonempty correction JSON object, bounded to 64 KiB. Decisions are final.
+        """
+        connection = self.connection
+        if connection is None:
+            raise RuntimeError("The scan staging store is not open for writing.")
+        if (type(sequence) is not int or sequence < 1
+                or not isinstance(record_signature, str)
+                or not isinstance(evidence_signature, str)
+                or action not in ("confirm", "correct", "reject")):
+            raise ValueError("Invalid decision.")
+        if action == "correct":
+            if not isinstance(correction, dict) or not correction:
+                raise ValueError("A correction must be a nonempty object.")
+            encoded = self._canonical_json(correction)
+            if len(encoded.encode("utf-8")) > 65536:
+                raise ValueError("Correction exceeds 64 KiB.")
+        elif correction is not None:
+            raise ValueError("Only a correction decision accepts correction data.")
+        else:
+            encoded = None
+        self._check_cancel(cancel_event)
+        if cancel_event is not None:
+            connection.set_progress_handler(lambda: int(cancel_event.is_set()), 1000)
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """SELECT r.record_json,s.record_signature,s.evidence_signature,
+                          s.suggestion_json,s.status
+                   FROM staged_records r JOIN staged_recognition s USING(sequence)
+                   WHERE r.sequence=?""", (sequence,),
+            ).fetchone()
+            valid = bool(
+                row and row[4] == "suggested"
+                and row[1] == record_signature and row[2] == evidence_signature
+                and self.record_signature(sequence, json.loads(row[0])) == record_signature
+                and self.evidence_signature(record_signature, json.loads(row[3])) == evidence_signature
+            )
+            if valid:
+                connection.execute(
+                    "UPDATE staged_recognition SET status=?,correction_json=? WHERE sequence=?",
+                    ({"confirm": "confirmed", "correct": "corrected", "reject": "rejected"}[action],
+                     encoded, sequence),
+                )
+            self._check_cancel(cancel_event)
+            connection.commit()
+            return valid
+        except BaseException as error:
+            connection.rollback()
+            if isinstance(error, sqlite3.OperationalError) and cancel_event is not None and cancel_event.is_set():
+                raise ScanStagingCancelled("Staging request cancelled.") from error
+            raise
+        finally:
+            connection.set_progress_handler(None, 0)
 
     @staticmethod
     def read_page(

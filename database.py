@@ -420,6 +420,7 @@ class ScanImportResult:
     recognized: int = 0
     linked: int = 0
     versions_added: int = 0
+    classifications_confirmed: int = 0
     candidate_matching_seconds: float = 0.0
     database_transaction_seconds: float = 0.0
     skipped: int = 0
@@ -2874,6 +2875,7 @@ class SQLiteCatalog:
         cancel_check: Any = None,
         progress_callback: Any = None,
         review_callback: Any = None,
+        classification_decision_callback: Any = None,
         before_commit_callback: Any = None,
     ) -> ScanImportResult:
         """Recognize or add local scan entries using serial and explicit replacement identity.
@@ -2882,6 +2884,18 @@ class SQLiteCatalog:
         supported without building a second in-memory copy. Existing texture metadata and
         hashes are never merged from scan rows; a recognized row may only repair a missing
         or unavailable local path.
+
+        ``classification_decision_callback(record_number)`` may return an explicitly
+        confirmed staging decision for that JSONL record, or ``None``. The accepted
+        payload is ``{"status": "confirmed", "correction": {...}, "evidence": {...}}``.
+        ``correction`` must contain ``texture_id``, ``classification`` (``original`` or
+        ``replacement``), ``dump_organization`` and ``replacement_location``. ``evidence``
+        must contain ``record_number``, ``game_serial``, ``pcsx2_identifier``,
+        ``file_name``, ``executable_crc``, ``region``, ``revision``, ``path`` and
+        ``file_sha256`` captured when the user confirmed the decision. Stale evidence,
+        inferred target identifiers, incomplete release evidence, authored classifications,
+        and unavailable or changed source files are not applied. Callback exceptions abort
+        the whole transaction.
         """
         result = ScanImportResult()
         integration_started = time.perf_counter()
@@ -2927,6 +2941,203 @@ class SQLiteCatalog:
             if self._scan_cancelled(cancel_check):
                 raise ScanCancelled("Scan integration cancelled; no changes were committed.")
 
+        def source_signature(item: os.stat_result) -> tuple[int, int, int, int]:
+            return item.st_size, item.st_mtime_ns, item.st_ctime_ns, item.st_ino
+
+        def apply_confirmed_classification(
+            number: int, record: dict[str, Any], texture_id: str,
+            version_id: str | None,
+        ) -> str:
+            if classification_decision_callback is None:
+                return ""
+            payload = classification_decision_callback(number)
+            if payload is None or not isinstance(payload, dict):
+                return ""
+            if payload.get("status") != "confirmed":
+                return ""
+            correction = payload.get("correction")
+            evidence = payload.get("evidence")
+            if not isinstance(correction, dict) or not isinstance(evidence, dict):
+                return " The saved classification confirmation is incomplete and was not applied."
+
+            expected_fields = (
+                "record_number", "game_serial", "pcsx2_identifier", "file_name",
+                "executable_crc", "region", "revision", "path", "file_sha256",
+            )
+            if (
+                type(evidence.get("record_number")) is not int
+                or evidence["record_number"] != number
+                or any(field not in evidence for field in expected_fields)
+            ):
+                return " The saved classification evidence is stale and was not applied."
+            if (
+                evidence["game_serial"] != record["game_serial"]
+                or str(evidence["pcsx2_identifier"]).casefold()
+                    != record["pcsx2_identifier"].casefold()
+                or _pcsx2_filename_key(str(evidence["file_name"]))
+                    != _pcsx2_filename_key(record["file_name"])
+                or str(evidence["executable_crc"]).casefold()
+                    != record["executable_crc"].casefold()
+                or str(evidence["region"]).casefold() != record["region"].casefold()
+                or str(evidence["revision"]).casefold() != record["revision"].casefold()
+                or _path_key(str(evidence["path"])) != _path_key(record["path"])
+                or str(evidence["file_sha256"]).casefold()
+                    != record["file_sha256"].casefold()
+            ):
+                return " The saved classification evidence is stale and was not applied."
+
+            target_id = str(correction.get("texture_id") or "")
+            if (
+                not target_id or target_id != texture_id or version_id is None
+                or not record["pcsx2_identifier_explicit"]
+            ):
+                return " The confirmed target does not match an explicit scan identity; classification was not applied."
+            if not all(record[field] for field in ("executable_crc", "region", "revision")):
+                return " Release evidence is incomplete; classification was not applied."
+
+            target = connection.execute(
+                """SELECT t.id,t.pcsx2_filename,t.pcsx2_identifier,
+                          t.pcsx2_identifier_explicit,
+                          g.disc_serial,g.executable_crc,g.region,g.revision
+                   FROM textures t JOIN games g ON g.id=t.game_id
+                   WHERE t.id=?""",
+                (target_id,),
+            ).fetchone()
+            if (
+                target is None
+                or not target["pcsx2_identifier_explicit"]
+                or target["disc_serial"] != record["game_serial"]
+                or target["pcsx2_identifier"].casefold()
+                    != record["pcsx2_identifier"].casefold()
+                or _pcsx2_filename_key(target["pcsx2_filename"])
+                    != _pcsx2_filename_key(record["file_name"])
+                or any(
+                    not target[field]
+                    or target[field].casefold() != record[field].casefold()
+                    for field in ("executable_crc", "region", "revision")
+                )
+            ):
+                return " The catalog target or release no longer matches the confirmed evidence; classification was not applied."
+
+            classification = correction.get("classification")
+            dump_organization = correction.get("dump_organization", "unknown")
+            replacement_location = correction.get("replacement_location", "unknown")
+            if classification not in ("original", "replacement"):
+                raise ValueError("A confirmed scan classification must be original or replacement.")
+            if dump_organization not in ("unknown", "organized", "unorganized"):
+                raise ValueError("Invalid confirmed dump organization.")
+            if replacement_location not in (
+                "unknown", "active", "inactive", "backup", "work in progress",
+            ):
+                raise ValueError("Invalid confirmed replacement location.")
+            if (classification != "original" and dump_organization != "unknown") or (
+                classification != "replacement" and replacement_location != "unknown"
+            ):
+                raise ValueError("Confirmed workflow state must match the selected classification.")
+
+            version = connection.execute(
+                """SELECT * FROM texture_file_versions
+                   WHERE id=? AND texture_id=?""",
+                (version_id, target_id),
+            ).fetchone()
+            if (
+                version is None
+                or _path_key(version["local_path"]) != _path_key(record["path"])
+                or version["file_sha256"].casefold() != record["file_sha256"].casefold()
+                or not version["available"]
+                or version["classification_status"] == "confirmed"
+                or version["workflow_status"] == "confirmed"
+            ):
+                return " The local file version is unavailable, changed, or already authored; classification was not applied."
+            expected_hash = record["file_sha256"]
+            if not re.fullmatch(r"[0-9a-fA-F]{64}", expected_hash):
+                return " The scan has no verifiable file SHA-256; classification was not applied."
+            try:
+                source = Path(record["path"])
+                before_stat = source.stat()
+                digest = hashlib.sha256()
+                with source.open("rb") as stream:
+                    while chunk := stream.read(1024 * 1024):
+                        digest.update(chunk)
+                after_stat = source.stat()
+            except OSError:
+                return " The scanned source file is unavailable; classification was not applied."
+            signature = source_signature(after_stat)
+            if (
+                source_signature(before_stat) != signature
+                or digest.hexdigest().casefold() != expected_hash.casefold()
+                or (
+                    record["file_size"] is not None
+                    and record["file_size"] != signature[0]
+                )
+                or (
+                    record["file_mtime_ns"] is not None
+                    and record["file_mtime_ns"] != signature[1]
+                )
+                or (
+                    record["file_ctime_ns"] is not None
+                    and record["file_ctime_ns"] != signature[2]
+                )
+                or (
+                    record["file_inode"] is not None
+                    and record["file_inode"] != signature[3]
+                )
+            ):
+                return " The scanned source bytes or file signature changed; classification was not applied."
+
+            before = {key: version[key] for key in VERSION_EVIDENCE_FIELDS}
+            previous_revision = version["classification_revision"]
+            after = dict(before)
+            after.update({
+                "classification": classification,
+                "classification_status": "confirmed",
+                "dump_organization": dump_organization,
+                "replacement_location": replacement_location,
+                "workflow_status": "confirmed",
+            })
+            previous_undo = connection.execute(
+                """SELECT before_json FROM scan_undo_version_evidence
+                   WHERE action_id=? AND version_id=?""",
+                (token, version_id),
+            ).fetchone()
+            if previous_undo is not None:
+                undo_before = json.loads(previous_undo["before_json"])
+                undo_before.setdefault("classification_revision", previous_revision)
+            else:
+                undo_before = dict(before)
+                undo_before["classification_revision"] = previous_revision
+            connection.execute(
+                """INSERT INTO scan_undo_version_evidence(
+                       action_id,texture_id,version_id,before_json,after_json
+                   ) VALUES(?,?,?,?,?)
+                   ON CONFLICT(action_id,version_id) DO UPDATE SET
+                       before_json=excluded.before_json,after_json=excluded.after_json""",
+                (
+                    token, target_id, version_id, _json(undo_before),
+                    _json(after),
+                ),
+            )
+            connection.execute(
+                """UPDATE texture_file_versions SET classification=?,
+                       classification_status='confirmed',dump_organization=?,
+                       replacement_location=?,workflow_status='confirmed',
+                       classification_revision=classification_revision+1
+                   WHERE id=? AND texture_id=?""",
+                (
+                    classification, dump_organization, replacement_location,
+                    version_id, target_id,
+                ),
+            )
+            connection.execute(
+                """INSERT INTO scan_confirmed_source_checks(
+                       action_id,record_number,local_path,file_sha256,file_size,
+                       file_mtime_ns,file_ctime_ns,file_inode
+                   ) VALUES(?,?,?,?,?,?,?,?)""",
+                (token, number, str(source), expected_hash.casefold(), *signature),
+            )
+            result.classifications_confirmed += 1
+            return ""
+
         with self.transaction() as connection:
             connection.execute(
                 """CREATE TEMP TABLE IF NOT EXISTS scan_import_input(
@@ -2936,6 +3147,15 @@ class SQLiteCatalog:
                        target_filename TEXT NOT NULL DEFAULT '',
                        release_key TEXT NOT NULL DEFAULT '',
                        content_key TEXT NOT NULL DEFAULT '',
+                       PRIMARY KEY(action_id,record_number)
+                   )"""
+            )
+            connection.execute(
+                """CREATE TEMP TABLE IF NOT EXISTS scan_confirmed_source_checks(
+                       action_id TEXT NOT NULL, record_number INTEGER NOT NULL,
+                       local_path TEXT NOT NULL, file_sha256 TEXT NOT NULL,
+                       file_size INTEGER NOT NULL, file_mtime_ns INTEGER NOT NULL,
+                       file_ctime_ns INTEGER NOT NULL, file_inode INTEGER NOT NULL,
                        PRIMARY KEY(action_id,record_number)
                    )"""
             )
@@ -3247,6 +3467,9 @@ class SQLiteCatalog:
                         "Recognized by normalized game serial and exact explicit PCSX2 "
                         "replacement identity; existing metadata and hashes were preserved."
                     )
+                    reason += apply_confirmed_classification(
+                        number, record, match["id"], _version_id,
+                    )
                     if new_path and new_path != old_path and self._file_available(old_path):
                         reason += " The existing local file path is valid and was retained."
                     elif new_path and new_path != old_path and not old_path:
@@ -3356,6 +3579,13 @@ class SQLiteCatalog:
                 self._insert_record(connection, record)
                 result.linked += int(bool(record["path"]))
                 result.versions_added += int(bool(record["path"]))
+                version_row = None
+                if record["path"]:
+                    version_row = connection.execute(
+                        """SELECT id FROM texture_file_versions
+                           WHERE texture_id=? AND local_path_key=? AND file_sha256=?""",
+                        (record["id"], _path_key(record["path"]), record["file_sha256"]),
+                    ).fetchone()
                 connection.execute(
                     """INSERT INTO scan_undo_added(
                            action_id,texture_id,game_id,record_number
@@ -3381,7 +3611,11 @@ class SQLiteCatalog:
                     )
                 decide(
                     number, "imported",
-                    "Added as a new texture under the matching serial and release identity.",
+                    "Added as a new texture under the matching serial and release identity."
+                    + apply_confirmed_classification(
+                        number, record, record["id"],
+                        version_row["id"] if version_row is not None else None,
+                    ),
                     record["id"],
                 )
 
@@ -3494,6 +3728,47 @@ class SQLiteCatalog:
             if before_commit_callback is not None:
                 before_commit_callback()
             cancelled()
+            source_cursor = connection.execute(
+                """SELECT local_path,file_sha256,file_size,file_mtime_ns,
+                          file_ctime_ns,file_inode
+                   FROM scan_confirmed_source_checks WHERE action_id=?
+                   ORDER BY record_number""",
+                (token,),
+            )
+            while rows := source_cursor.fetchmany(100):
+                for row in rows:
+                    cancelled()
+                    source = Path(row["local_path"])
+                    expected_hash = row["file_sha256"]
+                    expected_signature = (
+                        row["file_size"], row["file_mtime_ns"],
+                        row["file_ctime_ns"], row["file_inode"],
+                    )
+                    try:
+                        before_stat = source.stat()
+                        digest = hashlib.sha256()
+                        with source.open("rb") as stream:
+                            while chunk := stream.read(1024 * 1024):
+                                cancelled()
+                                digest.update(chunk)
+                        after_stat = source.stat()
+                    except OSError as error:
+                        raise ValueError(
+                            "A confirmed scan source became unavailable before commit."
+                        ) from error
+                    if (
+                        source_signature(before_stat) != expected_signature
+                        or source_signature(after_stat) != expected_signature
+                        or digest.hexdigest().casefold() != expected_hash
+                    ):
+                        raise ValueError(
+                            "A confirmed scan source changed before commit; the scan was rolled back."
+                        )
+            connection.execute(
+                "DELETE FROM scan_confirmed_source_checks WHERE action_id=?",
+                (token,),
+            )
+            cancelled()
 
         result.database_transaction_seconds = time.perf_counter() - integration_started
         result.decisions = [item[3] for item in decision_heap]
@@ -3556,13 +3831,8 @@ class SQLiteCatalog:
                        OR (r.version_id IS NULL AND
                            (v.classification_revision>0 OR v.classification_status='confirmed'
                             OR v.workflow_status='confirmed'))
-                       OR (v.id IN (
-                           SELECT version_id FROM scan_undo_versions WHERE action_id=?
-                       ) AND (v.classification_revision>0
-                              OR v.classification_status='confirmed'
-                              OR v.workflow_status='confirmed'))
                    ) LIMIT 1""",
-                (token, token, token, token, token, token, token),
+                (token, token, token, token, token, token),
             ).fetchone():
                 raise ValueError(
                     "A local file version was reviewed after scanning; undo was cancelled."
@@ -3720,8 +3990,11 @@ class SQLiteCatalog:
                 connection.execute(
                     """UPDATE texture_file_versions SET source_kind=?,classification=?,
                            classification_status=?,dump_organization=?,replacement_location=?,
-                           workflow_status=? WHERE id=? AND texture_id=?""",
+                           workflow_status=?,
+                           classification_revision=COALESCE(?,classification_revision)
+                       WHERE id=? AND texture_id=?""",
                     (*(before[key] for key in VERSION_EVIDENCE_FIELDS),
+                     before.get("classification_revision"),
                      row["version_id"], row["texture_id"]),
                 )
             connection.execute(
@@ -3913,14 +4186,20 @@ class SQLiteCatalog:
             ).fetchone()
             before = {key: previous[key] for key in VERSION_EVIDENCE_FIELDS}
             after = dict(before)
-            after["source_kind"] = source_kind
-            if previous["classification_status"] != "confirmed":
+            if (
+                previous["classification_status"] != "confirmed"
+                and previous["workflow_status"] != "confirmed"
+            ):
+                after["source_kind"] = source_kind
                 after["classification"] = classification
                 after["classification_status"] = classification_status
             effective_source = {
                 "original": "dump", "replacement": "replacement",
             }.get(after["classification"], source_kind)
-            if previous["workflow_status"] != "confirmed":
+            if (
+                previous["classification_status"] != "confirmed"
+                and previous["workflow_status"] != "confirmed"
+            ):
                 effective_location = (
                     classify_folder_location(local_file_parent(path), source_kind=effective_source)
                     if effective_source in ("dump", "replacement")

@@ -38,6 +38,20 @@ def _text(record: dict[str, Any], key: str, *aliases: str) -> tuple[str, bool]:
     return (values[0] if values else ""), False
 
 
+def _safe_catalog_text(value: Any, *, limit: int = _MAX_TEXT_LENGTH) -> str:
+    """Keep bounded labels while rejecting values that look like local paths."""
+    if not isinstance(value, str):
+        return ""
+    clean = value.strip()
+    if (
+        not clean or len(clean) > limit or any(ord(char) < 32 for char in clean)
+        or "/" in clean or "\\" in clean
+        or re.match(r"^[A-Za-z]:", clean)
+    ):
+        return ""
+    return clean
+
+
 class ScanCatalogEvidence:
     """Resolve staged scan records against the catalog without sharing connections.
 
@@ -151,10 +165,21 @@ class ScanCatalogEvidence:
             "candidate_inspection_truncated": False,
             "lod_status": "not_requested" if not include_lod else "unavailable",
             "lod_candidates": [],
+            "target_documentation": {
+                "status": "unavailable",
+                "categories": [],
+                "associations": [],
+                "entity_relationships": [],
+                "lod_family_members": [],
+                "texture_relationships": [],
+                "truncated": False,
+            },
+            "version_context": [],
             "image_content_status": (
                 "not_requested" if not include_image_content else "unavailable"
             ),
             "image_content_suggestions": [],
+            "semantic_suggestions": [],
         }
         if record.get("scan_identity_conflict") is True:
             result.update(status="unconfirmed_conflict", reason="staged_release_conflict")
@@ -263,6 +288,8 @@ class ScanCatalogEvidence:
             result.update(status="known_target", reason="exact_release_and_target_match")
             versions = catalog.connection.execute(
                 """SELECT id,source_kind,classification,available,local_path_key,
+                          classification_status,dump_organization,
+                          replacement_location,workflow_status,
                           file_sha256,decoded_pixel_hash,rgb_hash,alpha_hash
                    FROM texture_file_versions
                    WHERE texture_id=?
@@ -297,6 +324,33 @@ class ScanCatalogEvidence:
                 }
                 for row in versions[:self.max_candidates]
             ]
+            result["version_context"] = [
+                {
+                    "version_id": row["id"],
+                    **(
+                        {"classification": row["classification"]}
+                        if row["classification_status"] == "confirmed" else {}
+                    ),
+                    "classification_status": row["classification_status"],
+                    **(
+                        {
+                            "dump_organization": row["dump_organization"],
+                            "replacement_location": row["replacement_location"],
+                        }
+                        if row["workflow_status"] == "confirmed" else {}
+                    ),
+                    "workflow_status": row["workflow_status"],
+                    "confirmation_status": "confirmed",
+                }
+                for row in versions[:self.max_candidates]
+                if (
+                    row["classification_status"] == "confirmed"
+                    or row["workflow_status"] == "confirmed"
+                )
+            ]
+            result["target_documentation"] = self._target_documentation(
+                catalog, target_id, release_id,
+            )
             matched_version = next((
                 row for row in versions[:self.max_candidates]
                 if staged_path_key
@@ -356,6 +410,179 @@ class ScanCatalogEvidence:
                 result["lod_status"] = "insufficient_indexed_fingerprints"
         return result
 
+    def _target_documentation(
+        self, catalog: SQLiteCatalog, texture_id: str, release_id: str,
+    ) -> dict[str, Any]:
+        """Read only bounded, explicitly confirmed, path-free target documentation."""
+        cap = self.max_candidates
+        categories = catalog.connection.execute(
+            """SELECT c.id,c.name
+               FROM texture_categories tc
+               JOIN categories c ON c.id=tc.category_id
+               WHERE tc.texture_id=? AND tc.confirmation_status='confirmed'
+               ORDER BY c.id LIMIT ?""",
+            (texture_id, cap + 1),
+        ).fetchall()
+        associations = catalog.connection.execute(
+            """SELECT a.entity_id,e.name AS entity_name,et.name AS entity_type,
+                      r.name AS role,a.usage_context
+               FROM texture_entity_associations a
+               JOIN entities e ON e.id=a.entity_id
+               JOIN entity_types et ON et.id=e.entity_type_id
+               JOIN texture_roles r ON r.id=a.role_id
+               WHERE a.texture_id=? AND a.confirmation_status='confirmed'
+                 AND e.confirmation_status='confirmed'
+               ORDER BY a.entity_id,r.name COLLATE NOCASE,a.usage_context LIMIT ?""",
+            (texture_id, cap + 1),
+        ).fetchall()
+        truncated = len(categories) > cap or len(associations) > cap
+        category_items = [
+            {"category_id": row["id"], "name": _safe_catalog_text(row["name"]),
+             "confirmation_status": "confirmed"}
+            for row in categories[:cap]
+        ]
+        association_items = []
+        entity_ids = []
+        for row in associations[:cap]:
+            entity_name = _safe_catalog_text(row["entity_name"])
+            entity_type = _safe_catalog_text(row["entity_type"])
+            role = _safe_catalog_text(row["role"])
+            context = _safe_catalog_text(row["usage_context"])
+            if not entity_name or not entity_type or not role:
+                continue
+            entity_ids.append(row["entity_id"])
+            association_items.append({
+                "entity_id": row["entity_id"],
+                "entity_name": entity_name,
+                "entity_type": entity_type,
+                "role": role,
+                "usage_context": context,
+                "confirmation_status": "confirmed",
+            })
+
+        relationships: list[dict[str, Any]] = []
+        if entity_ids:
+            placeholders = ",".join("?" for _ in entity_ids)
+            rows = catalog.connection.execute(
+                f"""SELECT r.source_entity_id,r.target_entity_id,r.relation_type,
+                           source.name AS source_name,target.name AS target_name
+                    FROM entity_relationships r
+                    JOIN entities source ON source.id=r.source_entity_id
+                    JOIN entities target ON target.id=r.target_entity_id
+                    WHERE source.confirmation_status='confirmed'
+                      AND target.confirmation_status='confirmed'
+                      AND EXISTS(
+                          SELECT 1 FROM entity_games eg
+                          WHERE eg.entity_id=source.id AND eg.game_id=?
+                      )
+                      AND EXISTS(
+                          SELECT 1 FROM entity_games eg
+                          WHERE eg.entity_id=target.id AND eg.game_id=?
+                      )
+                      AND (r.source_entity_id IN ({placeholders})
+                           OR r.target_entity_id IN ({placeholders}))
+                    ORDER BY r.relation_type,r.source_entity_id,r.target_entity_id
+                    LIMIT ?""",
+                (release_id, release_id, *entity_ids, *entity_ids, cap + 1),
+            ).fetchall()
+            truncated |= len(rows) > cap
+            relationships = [
+                {
+                    "source_entity_id": row["source_entity_id"],
+                    "source_entity_name": _safe_catalog_text(row["source_name"]),
+                    "target_entity_id": row["target_entity_id"],
+                    "target_entity_name": _safe_catalog_text(row["target_name"]),
+                    "relation_type": _safe_catalog_text(row["relation_type"]),
+                    "confirmation_status": "confirmed",
+                }
+                for row in rows[:cap]
+                if (
+                    _safe_catalog_text(row["source_name"])
+                    and _safe_catalog_text(row["target_name"])
+                    and _safe_catalog_text(row["relation_type"])
+                )
+            ]
+
+        lod_members: list[dict[str, Any]] = []
+        lod_entity_ids = [
+            row["entity_id"] for row in associations[:cap]
+            if _safe_catalog_text(row["entity_type"]).casefold() == "lod family"
+        ]
+        if lod_entity_ids:
+            placeholders = ",".join("?" for _ in lod_entity_ids)
+            rows = catalog.connection.execute(
+                f"""SELECT DISTINCT t.id,t.pcsx2_identifier,t.pcsx2_filename
+                    FROM texture_entity_associations a
+                    JOIN textures t ON t.id=a.texture_id
+                    JOIN entities e ON e.id=a.entity_id
+                    JOIN entity_types et ON et.id=e.entity_type_id
+                    WHERE t.game_id=? AND a.confirmation_status='confirmed'
+                      AND e.confirmation_status='confirmed'
+                      AND et.name='LOD family' COLLATE NOCASE
+                      AND a.texture_id<>?
+                      AND a.entity_id IN ({placeholders})
+                    ORDER BY t.id LIMIT ?""",
+                (release_id, texture_id, *lod_entity_ids, cap + 1),
+            ).fetchall()
+            truncated |= len(rows) > cap
+            lod_members = [
+                {
+                    "texture_id": row["id"],
+                    "pcsx2_identifier": _safe_catalog_text(row["pcsx2_identifier"]),
+                    "file_name": _safe_catalog_text(row["pcsx2_filename"]),
+                    "confirmation_status": "confirmed",
+                }
+                for row in rows[:cap]
+                if (
+                    _safe_catalog_text(row["pcsx2_identifier"])
+                    and _safe_catalog_text(row["pcsx2_filename"])
+                )
+            ]
+
+        texture_rows = catalog.connection.execute(
+            """SELECT r.relation_type,t.id AS related_texture_id,
+                      t.pcsx2_identifier,t.pcsx2_filename
+               FROM texture_relationships r
+               JOIN textures source ON source.id=r.source_texture_id
+               JOIN textures t ON t.id=CASE WHEN r.source_texture_id=?
+                                            THEN r.target_texture_id
+                                            ELSE r.source_texture_id END
+               WHERE (r.source_texture_id=? OR r.target_texture_id=?)
+                 AND source.game_id=(SELECT game_id FROM textures WHERE id=?)
+                 AND t.game_id=source.game_id
+                 AND r.relation_type IN ('variant_of','lod_rejected')
+               ORDER BY r.relation_type,t.id LIMIT ?""",
+            (texture_id, texture_id, texture_id, texture_id, cap + 1),
+        ).fetchall()
+        truncated |= len(texture_rows) > cap
+        texture_relationships = [
+            {
+                "related_texture_id": row["related_texture_id"],
+                "pcsx2_identifier": _safe_catalog_text(row["pcsx2_identifier"]),
+                "file_name": _safe_catalog_text(row["pcsx2_filename"]),
+                "relation_type": row["relation_type"],
+                "confirmation_status": "confirmed",
+            }
+            for row in texture_rows[:cap]
+            if (
+                _safe_catalog_text(row["pcsx2_identifier"])
+                and _safe_catalog_text(row["pcsx2_filename"])
+            )
+        ]
+        has_documentation = bool(
+            category_items or association_items or relationships
+            or lod_members or texture_relationships
+        )
+        return {
+            "status": "confirmed" if has_documentation else "undocumented",
+            "categories": category_items,
+            "associations": association_items,
+            "entity_relationships": relationships,
+            "lod_family_members": lod_members,
+            "texture_relationships": texture_relationships,
+            "truncated": truncated,
+        }
+
     def _suggest_image_content(
         self,
         catalog: SQLiteCatalog,
@@ -378,6 +605,9 @@ class ScanCatalogEvidence:
             return
         if cancel_event is not None and cancel_event.is_set():
             raise ScanEvidenceCancelled("Catalog evidence request cancelled.")
+        if self._staged_hashes_disagree(record, fingerprint):
+            result["image_content_status"] = "stale_scan_hash"
+            return
         folder = record.get("folder")
         components = (
             [part.strip() for part in re.split(r"[/\\]", folder) if part.strip()][:32]
@@ -404,9 +634,230 @@ class ScanCatalogEvidence:
             }
             for item in suggestions[:self.max_candidates]
         ]
+        result["semantic_suggestions"] = self._suggest_confirmed_semantics(
+            catalog, fingerprint, examples, release_id,
+        )
         result["image_content_status"] = (
             "candidates" if result["image_content_suggestions"] else "no_candidates"
         )
+
+    @staticmethod
+    def _staged_hashes_disagree(
+        record: dict[str, Any], fingerprint: dict[str, Any],
+    ) -> bool:
+        """Reject image suggestions when any recorded scan digest is stale."""
+        aliases = {
+            "file_sha256": "file_sha256",
+            "decoded_pixel_hash": "rgba_sha256",
+            "rgb_hash": "rgb_sha256",
+            "alpha_hash": "alpha_sha256",
+            "perceptual_hash": "phash64",
+        }
+        available: dict[str, str] = {}
+        items = fingerprint.get("fingerprints")
+        if isinstance(items, (list, tuple)):
+            for item in islice(items, 16):
+                if isinstance(item, dict):
+                    algorithm, digest = item.get("algorithm"), item.get("digest")
+                    if isinstance(algorithm, str) and isinstance(digest, str):
+                        available[algorithm] = digest.strip().lower()
+        if isinstance(fingerprint.get("file_sha256"), str):
+            available["file_sha256"] = fingerprint["file_sha256"].strip().lower()
+
+        for field, algorithm in aliases.items():
+            raw = record.get(field)
+            if raw in (None, ""):
+                continue
+            if not isinstance(raw, str):
+                return True
+            expected_length = 16 if field == "perceptual_hash" else 64
+            staged = raw.strip().lower()
+            if (
+                len(staged) != expected_length
+                or not re.fullmatch(r"[0-9a-f]+", staged)
+            ):
+                return True
+            if staged != available.get(algorithm, ""):
+                return True
+        return False
+
+    def _suggest_confirmed_semantics(
+        self,
+        catalog: SQLiteCatalog,
+        fingerprint: dict[str, Any],
+        examples: list[dict[str, Any]],
+        release_id: str,
+    ) -> list[dict[str, Any]]:
+        """Suggest shared metadata only after multiple strong same-release matches."""
+        from image_fingerprints import hamming_distance
+
+        def digests(value: Any) -> dict[str, str]:
+            found: dict[str, str] = {}
+            if not isinstance(value, dict):
+                return found
+            items = value.get("fingerprints")
+            if not isinstance(items, (list, tuple)):
+                return found
+            for item in islice(items, 16):
+                if not isinstance(item, dict):
+                    continue
+                algorithm, digest = item.get("algorithm"), item.get("digest")
+                expected = 64 if algorithm == "rgba_sha256" else 16 if algorithm == "phash64" else 0
+                if (
+                    expected and isinstance(digest, str) and len(digest) == expected
+                    and re.fullmatch(r"[0-9a-fA-F]+", digest)
+                ):
+                    found[algorithm] = digest.lower()
+            return found
+
+        staged_digests = digests(fingerprint)
+        matched_examples: dict[str, dict[str, Any]] = {}
+        for example in islice(examples, 64):
+            if (
+                not isinstance(example, dict)
+                or example.get("release_id") != release_id
+                or example.get("classification_status") != "confirmed"
+            ):
+                continue
+            texture_id = example.get("texture_id")
+            example_digests = digests(example.get("fingerprint"))
+            exact_pixels = (
+                staged_digests.get("rgba_sha256")
+                and staged_digests["rgba_sha256"] == example_digests.get("rgba_sha256")
+            )
+            close_perceptual = False
+            if (
+                not exact_pixels and staged_digests.get("phash64")
+                and example_digests.get("phash64")
+            ):
+                try:
+                    close_perceptual = hamming_distance(
+                        staged_digests["phash64"], example_digests["phash64"],
+                    ) <= 4
+                except (TypeError, ValueError):
+                    close_perceptual = False
+            if isinstance(texture_id, str) and (exact_pixels or close_perceptual):
+                matched_examples[texture_id] = example
+
+        if len(matched_examples) < 2:
+            return []
+        candidate_ids = sorted(matched_examples)
+        candidate_placeholders = ",".join("?" for _ in candidate_ids)
+        category_rows = catalog.connection.execute(
+            f"""SELECT tc.texture_id,tc.category_id
+                FROM texture_categories tc
+                JOIN textures t ON t.id=tc.texture_id
+                WHERE t.game_id=? AND tc.confirmation_status='confirmed'
+                  AND tc.texture_id IN ({candidate_placeholders})
+                ORDER BY tc.texture_id,tc.category_id LIMIT 201""",
+            (release_id, *candidate_ids),
+        ).fetchall()
+        categories_by_texture: dict[str, set[str]] = {}
+        for row in category_rows:
+            categories_by_texture.setdefault(row["texture_id"], set()).add(
+                row["category_id"],
+            )
+        matched_examples = {
+            texture_id: example
+            for texture_id, example in matched_examples.items()
+            if texture_id in categories_by_texture
+        }
+        if len(matched_examples) < 2:
+            return []
+        ids = sorted(matched_examples)
+        placeholders = ",".join("?" for _ in ids)
+        parameters = (release_id, *ids)
+        support: dict[tuple[str, str], set[str]] = {}
+        for texture_id in ids:
+            for category_id in categories_by_texture.get(texture_id, ()):
+                safe_category_id = _safe_catalog_text(category_id)
+                if safe_category_id:
+                    support.setdefault(("category", safe_category_id), set()).add(
+                        texture_id,
+                    )
+        association_rows = catalog.connection.execute(
+            f"""SELECT a.texture_id,et.name AS entity_type,r.name AS role,
+                       a.usage_context
+                FROM texture_entity_associations a
+                JOIN textures t ON t.id=a.texture_id
+                JOIN entities e ON e.id=a.entity_id
+                JOIN entity_types et ON et.id=e.entity_type_id
+                JOIN texture_roles r ON r.id=a.role_id
+                WHERE t.game_id=? AND a.texture_id IN ({placeholders})
+                  AND a.confirmation_status='confirmed'
+                  AND e.confirmation_status='confirmed'
+                ORDER BY a.texture_id,a.entity_id,a.role_id,a.usage_context
+                LIMIT 201""",
+            parameters,
+        ).fetchall()
+        for row in association_rows:
+            texture_id = row["texture_id"]
+            for kind, raw in (
+                ("entity_type", row["entity_type"]),
+                ("role", row["role"]),
+                ("usage_context", row["usage_context"]),
+            ):
+                value = _safe_catalog_text(raw)
+                if value:
+                    support.setdefault((kind, value), set()).add(texture_id)
+
+        versions = catalog.connection.execute(
+            f"""SELECT v.texture_id,v.classification,v.dump_organization,
+                       replacement_location,workflow_status
+                FROM texture_file_versions v
+                JOIN textures t ON t.id=v.texture_id
+                WHERE t.game_id=? AND v.texture_id IN ({placeholders})
+                  AND v.classification_status='confirmed'
+                  AND v.workflow_status='confirmed'
+                ORDER BY v.texture_id,v.id LIMIT 201""",
+            parameters,
+        ).fetchall()
+        for row in versions:
+            texture_id = row["texture_id"]
+            location_value = (
+                row["replacement_location"]
+                if row["classification"] == "replacement"
+                else row["dump_organization"]
+                if row["classification"] == "original" else ""
+            )
+            value = _safe_catalog_text(location_value)
+            if value and value.casefold() not in {"unknown", "unspecified"}:
+                support.setdefault(("file_location", value), set()).add(texture_id)
+
+        lod_rows = catalog.connection.execute(
+            f"""SELECT DISTINCT a.texture_id
+                FROM texture_entity_associations a
+                JOIN textures t ON t.id=a.texture_id
+                JOIN entities e ON e.id=a.entity_id
+                JOIN entity_types et ON et.id=e.entity_type_id
+                WHERE t.game_id=? AND a.texture_id IN ({placeholders})
+                  AND a.confirmation_status='confirmed'
+                  AND e.confirmation_status='confirmed'
+                  AND et.name='LOD family' COLLATE NOCASE
+                LIMIT 201""",
+            parameters,
+        ).fetchall()
+        for row in lod_rows:
+            support.setdefault(("lod_family", "member"), set()).add(row["texture_id"])
+
+        suggestions = []
+        for (kind, value), texture_ids in support.items():
+            if len(texture_ids) < 2:
+                continue
+            suggestions.append({
+                "kind": kind,
+                "value": value,
+                "support_count": len(texture_ids),
+                "evidence": (
+                    f"Shared confirmed metadata across {len(texture_ids)} strongly "
+                    "matching examples from this exact release."
+                ),
+                "status": "suggested",
+            })
+        return sorted(
+            suggestions,
+            key=lambda item: (-item["support_count"], item["kind"], item["value"].casefold()),
+        )[:self.max_candidates]
 
     def _competing_replacements(
         self,

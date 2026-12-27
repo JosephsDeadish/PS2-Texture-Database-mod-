@@ -103,6 +103,107 @@ class ScanCatalogEvidenceTests(unittest.TestCase):
         self.assertEqual(result["status"], "known_target")
         self.assertEqual(result["textures"][0]["texture_id"], "target-a")
 
+    def test_known_target_exposes_only_bounded_confirmed_path_free_documentation(self):
+        target = self.catalog.get_texture("target-a")
+        release_id = target["game_id"]
+        category_id = self.catalog.add_category("/home/private/catalog-label")
+        self.catalog.set_texture_category(
+            "target-a", category_id, confirmation_status="confirmed",
+        )
+        suggested_category_id = self.catalog.add_category("Review only")
+        self.catalog.set_texture_category(
+            "target-a", suggested_category_id, confirmation_status="suggested",
+        )
+        entity_id = self.catalog.create_entity(
+            "Safe Character", "Character",
+            game_id=release_id, confirmation_status="confirmed",
+        )
+        self.catalog.associate_texture(
+            "target-a", entity_id, role="Body", usage_context="/private/scene",
+            confirmation_status="confirmed",
+        )
+        unsafe_entity_id = self.catalog.create_entity(
+            r"C:\Users\private\entity-label", "Character",
+            game_id=release_id, confirmation_status="confirmed",
+        )
+        self.catalog.associate_texture(
+            "target-a", unsafe_entity_id, role="Face",
+            confirmation_status="confirmed",
+        )
+        lod_id = self.catalog.create_entity(
+            "Known LOD family", "LOD family", game_id=release_id,
+            confirmation_status="confirmed",
+            metadata={"lod_release_game_id": release_id},
+        )
+        self.catalog.associate_texture(
+            "target-a", lod_id, role="Member", confirmation_status="confirmed",
+        )
+        self.catalog.connection.execute(
+            """UPDATE texture_file_versions
+               SET classification_status='confirmed',workflow_status='confirmed',
+                   replacement_location='active'
+               WHERE texture_id='target-a'""",
+        )
+        self.catalog.connection.commit()
+        self._add_texture("target-b", "slot-b", "target-b.png")
+        self.catalog.connection.execute(
+            """INSERT INTO texture_entity_associations(
+                   id,texture_id,entity_id,role_id,confirmation_status
+               ) SELECT 'lod-member-b','target-b',?,id,'confirmed'
+                 FROM texture_roles WHERE name='Member' COLLATE NOCASE""",
+            (lod_id,),
+        )
+        self.catalog.connection.execute(
+            """INSERT INTO texture_relationships(
+                   source_texture_id,target_texture_id,relation_type
+               ) VALUES('target-a','target-b','variant_of')""",
+        )
+        self.catalog.connection.commit()
+
+        result = ScanCatalogEvidence(self.catalog_path).inspect_page([
+            self._card(44),
+        ])[0]
+
+        documentation = result["target_documentation"]
+        self.assertEqual(documentation["status"], "confirmed")
+        self.assertEqual(
+            [item["category_id"] for item in documentation["categories"]],
+            [category_id],
+        )
+        self.assertEqual(documentation["categories"][0]["confirmation_status"], "confirmed")
+        body_association = next(
+            item for item in documentation["associations"] if item["role"] == "Body"
+        )
+        self.assertEqual(body_association["usage_context"], "")
+        self.assertTrue(documentation["lod_family_members"])
+        self.assertEqual(
+            documentation["texture_relationships"][0]["relation_type"],
+            "variant_of",
+        )
+        self.assertEqual(result["version_context"][0]["replacement_location"], "active")
+        self.assertEqual(result["version_context"][0]["confirmation_status"], "confirmed")
+        self.assertNotIn(str(self.root), str(documentation))
+        self.assertNotIn("private", str(documentation).casefold())
+        self.assertNotIn(str(self.root), str(result["version_context"]))
+
+    def test_target_documentation_results_are_candidate_bounded(self):
+        self.catalog.set_texture_category(
+            "target-a", self.catalog.add_category("First"),
+            confirmation_status="confirmed",
+        )
+        self.catalog.set_texture_category(
+            "target-a", self.catalog.add_category("Second"),
+            confirmation_status="confirmed",
+        )
+
+        result = ScanCatalogEvidence(
+            self.catalog_path, max_candidates=1,
+        ).inspect_page([self._card(45)])[0]
+
+        documentation = result["target_documentation"]
+        self.assertEqual(len(documentation["categories"]), 1)
+        self.assertTrue(documentation["truncated"])
+
     def test_resolved_release_with_missing_target_is_new_target_not_hash_match(self):
         self._add_texture(
             "target-by-same-hash", "other-slot", "other.png",
@@ -182,6 +283,145 @@ class ScanCatalogEvidenceTests(unittest.TestCase):
             suggest.call_args.kwargs["folder_components"],
             ["characters", "Forest"],
         )
+
+    def test_new_target_suggests_shared_semantics_only_with_multiple_same_release_matches(self):
+        self._add_texture("example-b", "slot-b", "example-b.png")
+        release_id = self.catalog.get_texture("target-a")["game_id"]
+        category_id = self.catalog.add_category("Characters")
+        role_entities = []
+        for texture_id in ("target-a", "example-b"):
+            self.catalog.set_texture_category(
+                texture_id, category_id, confirmation_status="confirmed",
+            )
+            entity_id = self.catalog.create_entity(
+                f"Character {texture_id}", "Character", game_id=release_id,
+                confirmation_status="confirmed",
+            )
+            role_entities.append(entity_id)
+            self.catalog.associate_texture(
+                texture_id, entity_id, role="Body", usage_context="cutscene",
+                confirmation_status="confirmed",
+            )
+        examples = [
+            {
+                "release_id": release_id,
+                "classification_status": "confirmed",
+                "category_id": category_id,
+                "texture_id": texture_id,
+                "fingerprint": {
+                    "fingerprints": [{
+                        "algorithm": "rgba_sha256", "version": 1, "digest": "a" * 64,
+                    }],
+                },
+            }
+            for texture_id in ("target-a", "example-b")
+        ]
+        with (
+            patch(
+                "image_fingerprints.fingerprint_file",
+                return_value={
+                    "file_sha256": "c" * 64,
+                    "fingerprints": [{
+                        "algorithm": "rgba_sha256", "version": 1, "digest": "a" * 64,
+                    }],
+                },
+            ),
+            patch(
+                "database.SQLiteCatalog.get_confirmed_image_content_examples",
+                return_value=examples,
+            ),
+            patch("image_fingerprints.suggest_image_content", return_value=[]),
+        ):
+            result = ScanCatalogEvidence(self.catalog_path).inspect_page(
+                [self._card(
+                    46, pcsx2_identifier="new-slot", file_name="new.png",
+                    path=str(self.root / "new.png"),
+                )],
+                include_image_content=True,
+            )[0]
+
+        suggestions = result["semantic_suggestions"]
+        self.assertEqual(result["image_content_suggestions"], [])
+        self.assertEqual(result["image_content_status"], "no_candidates")
+        self.assertEqual(
+            {item["kind"] for item in suggestions},
+            {"category", "entity_type", "role", "usage_context"},
+        )
+        self.assertTrue(all(item["status"] == "suggested" for item in suggestions))
+        self.assertTrue(all(item["support_count"] == 2 for item in suggestions))
+        self.assertNotIn("Character target-a", str(suggestions))
+        self.assertNotIn(role_entities[0], str(suggestions))
+
+    def test_new_target_semantics_ignore_confirmed_examples_from_another_release(self):
+        self._add_texture("example-b", "slot-b", "example-b.png")
+        release_id = self.catalog.get_texture("target-a")["game_id"]
+        category_id = self.catalog.add_category("Characters")
+        for texture_id in ("target-a", "example-b"):
+            self.catalog.set_texture_category(
+                texture_id, category_id, confirmation_status="confirmed",
+            )
+        examples = [
+            {
+                "release_id": release_id if texture_id == "target-a" else "other-release",
+                "classification_status": "confirmed",
+                "category_id": category_id,
+                "texture_id": texture_id,
+                "fingerprint": {
+                    "fingerprints": [{
+                        "algorithm": "rgba_sha256", "version": 1, "digest": "a" * 64,
+                    }],
+                },
+            }
+            for texture_id in ("target-a", "example-b")
+        ]
+        with (
+            patch(
+                "image_fingerprints.fingerprint_file",
+                return_value={"fingerprints": [{
+                    "algorithm": "rgba_sha256", "version": 1, "digest": "a" * 64,
+                }]},
+            ),
+            patch(
+                "database.SQLiteCatalog.get_confirmed_image_content_examples",
+                return_value=examples,
+            ),
+            patch("image_fingerprints.suggest_image_content", return_value=[]),
+        ):
+            result = ScanCatalogEvidence(self.catalog_path).inspect_page(
+                [self._card(
+                    47, pcsx2_identifier="new-slot", file_name="new.png",
+                    path=str(self.root / "new.png"),
+                )],
+                include_image_content=True,
+            )[0]
+
+        self.assertEqual(result["semantic_suggestions"], [])
+
+    def test_stale_staged_hash_suppresses_image_content_suggestions(self):
+        staged = self._card(
+            48, pcsx2_identifier="new-slot", file_name="new.png",
+            path=str(self.root / "new.png"), file_sha256="a" * 64,
+        )
+        with (
+            patch(
+                "image_fingerprints.fingerprint_file",
+                return_value={
+                    "file_sha256": "b" * 64,
+                    "fingerprints": [{
+                        "algorithm": "rgba_sha256", "version": 1, "digest": "c" * 64,
+                    }],
+                },
+            ),
+            patch("image_fingerprints.suggest_image_content") as suggest,
+        ):
+            result = ScanCatalogEvidence(self.catalog_path).inspect_page(
+                [staged], include_image_content=True,
+            )[0]
+
+        self.assertEqual(result["image_content_status"], "stale_scan_hash")
+        self.assertEqual(result["image_content_suggestions"], [])
+        self.assertEqual(result["semantic_suggestions"], [])
+        suggest.assert_not_called()
 
     def test_ambiguous_release_never_generates_image_category_hints(self):
         self.catalog.connection.execute(

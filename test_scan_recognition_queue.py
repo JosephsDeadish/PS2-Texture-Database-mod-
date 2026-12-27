@@ -1,0 +1,140 @@
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from scan_recognition_queue import recognize_staged_scope
+from scan_staging import ScanStagingStore
+
+
+class ScanRecognitionQueueTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.filename = self.root / "staging.sqlite"
+        self.writer = ScanStagingStore(self.filename, create=True)
+        self.addCleanup(self.writer.close)
+
+    def records(self, start, count, folder="Characters/Sly", serial="SLUS-11111"):
+        return [{
+            "id": str(index), "game": "Game", "game_serial": serial,
+            "pcsx2_identifier": str(index), "pcsx2_identifier_explicit": True,
+            "file_name": f"{index}.png", "path": str(self.root / folder / f"{index}.png"),
+        } for index in range(start, start + count)]
+
+    def test_scoped_batches_snapshot_and_keep_decisions(self):
+        self.writer.append_batch(self.records(0, 130), folder_root=self.root)
+        self.writer.append_batch(
+            self.records(130, 10, "Other", "SLUS-22222"), folder_root=self.root,
+        )
+        identity = ScanStagingStore.read_records_keyset(
+            self.filename, limit=1,
+        )[0]["game_identity"]
+        counts = []
+        added = False
+
+        def inspect(_catalog, rows, **kwargs):
+            nonlocal added
+            counts.append(len(rows))
+            self.assertLessEqual(len(rows), 20)
+            self.assertTrue(kwargs["include_lod"])
+            if not added:
+                added = True
+                self.writer.append_batch(self.records(1000, 3), folder_root=self.root)
+            return [{
+                "sequence": row["sequence"], "status": "new_target",
+                "image_content_suggestions": [{"category_id": "builtin:characters"}],
+            } for row in rows]
+
+        progress = []
+        with patch("scan_recognition_queue.inspect_catalog_evidence", side_effect=inspect):
+            result = recognize_staged_scope(
+                self.filename, "catalog.sqlite", folder_path="Characters",
+                game_identity=identity, batch_size=20,
+                progress_callback=lambda done, total: progress.append((done, total)),
+            )
+        self.assertEqual(result["processed"], 130)
+        self.assertEqual(result["total"], 130)
+        self.assertEqual(result["stored"], 130)
+        self.assertEqual(sum(counts), 130)
+        self.assertEqual(progress[-1], (130, 130))
+        first = ScanStagingStore.read_suggestions_keyset(self.filename, limit=1)[0]
+        self.assertTrue(self.writer.decide_suggestion(
+            first["sequence"], record_signature=first["record_signature"],
+            evidence_signature=first["evidence_signature"], action="reject",
+        ))
+        with patch("scan_recognition_queue.inspect_catalog_evidence", side_effect=inspect):
+            again = recognize_staged_scope(
+                self.filename, "catalog.sqlite", folder_path="Characters",
+                game_identity=identity, batch_size=20,
+            )
+        self.assertEqual(again["skipped"], 1)
+        self.assertEqual(
+            ScanStagingStore.read_suggestions_keyset(self.filename, limit=1)[0]["status"],
+            "rejected",
+        )
+
+    def test_cancellation_stops_between_batches(self):
+        self.writer.append_batch(self.records(0, 100), folder_root=self.root)
+        cancel = threading.Event()
+
+        def inspect(_catalog, rows, **_kwargs):
+            return [{"sequence": row["sequence"]} for row in rows]
+
+        def progress(done, _total):
+            if done:
+                cancel.set()
+
+        with patch("scan_recognition_queue.inspect_catalog_evidence", side_effect=inspect):
+            result = recognize_staged_scope(
+                self.filename, "catalog.sqlite", batch_size=10,
+                cancel_event=cancel, progress_callback=progress,
+            )
+        self.assertTrue(result["cancelled"])
+        self.assertEqual(result["processed"], 10)
+        self.assertEqual(len(ScanStagingStore.read_suggestions_keyset(
+            self.filename, limit=100,
+        )), 10)
+
+    def test_large_scope_stays_in_bounded_batches(self):
+        self.writer.append_batch(self.records(0, 5000), folder_root=self.root)
+        sizes = []
+
+        def inspect(_catalog, rows, **_kwargs):
+            sizes.append(len(rows))
+            return [{"sequence": row["sequence"]} for row in rows]
+
+        with patch("scan_recognition_queue.inspect_catalog_evidence", side_effect=inspect):
+            result = recognize_staged_scope(
+                self.filename, "catalog.sqlite", batch_size=100,
+            )
+        self.assertEqual(result["processed"], 5000)
+        self.assertEqual(len(sizes), 50)
+        self.assertEqual(max(sizes), 100)
+
+    def test_source_proposal_requires_exact_known_target(self):
+        records = self.records(0, 3, "replacements/backups")
+        for record in records:
+            record["source_kind"] = "replacement"
+        self.writer.append_batch(records, folder_root=self.root)
+
+        def inspect(_catalog, rows, **_kwargs):
+            return [{
+                "sequence": row["sequence"],
+                "status": "new_target" if index == 1 else "known_target",
+                "release_id": "release",
+                "textures": [] if index == 1 else [{"texture_id": "exact"}],
+                "image_content_status": "stale_scan_hash" if index == 2 else "no_candidates",
+            } for index, row in enumerate(rows)]
+
+        with patch("scan_recognition_queue.inspect_catalog_evidence", side_effect=inspect):
+            recognize_staged_scope(self.filename, "catalog.sqlite")
+        first, second, third = ScanStagingStore.read_suggestions_keyset(self.filename)
+        self.assertEqual(first["suggestion"]["source_proposal"], {
+            "texture_id": "exact", "classification": "replacement",
+            "dump_organization": "unknown", "replacement_location": "backup",
+        })
+        self.assertNotIn("source_proposal", second["suggestion"])
+        self.assertNotIn("source_proposal", third["suggestion"])

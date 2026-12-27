@@ -1,16 +1,18 @@
 import os
 import sqlite3
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
-from scan_staging import ScanStagingStore
+from scan_staging import ScanStagingCancelled, ScanStagingStore
 
 
 class ScanStagingStoreTests(unittest.TestCase):
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory()
+        self.temporary = tempfile.TemporaryDirectory(dir=".")
         self.addCleanup(self.temporary.cleanup)
         self.filename = Path(self.temporary.name) / "staged-scan.sqlite"
         self.writer = ScanStagingStore(self.filename, create=True)
@@ -426,6 +428,325 @@ class ScanStagingStoreTests(unittest.TestCase):
         self.assertEqual(rows[0]["folder_suggestions"], [])
         with sqlite3.connect(catalog) as connection:
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM games").fetchone()[0], 3)
+
+    def recognition_item(self, card, suggestion=None, expected=None):
+        return {
+            "sequence": card["sequence"],
+            "record_signature": card["record_signature"],
+            "expected_evidence_signature": expected,
+            "suggestion": suggestion if suggestion is not None else {"candidate": "a"},
+        }
+
+    def test_recognition_decisions_survive_pages_filters_and_reopen(self):
+        self.writer.append_batch([
+            self.record("a", path="/local/source/one/a.png"),
+            self.record("b", path="/local/source/one/nested/b.png"),
+            self.record("c", path="/local/source/other/c.png", revision="1.02"),
+        ], folder_root="/local/source")
+        cards = ScanStagingStore.read_records_keyset(self.filename)
+        self.assertEqual(
+            [r["outcome"] for r in self.writer.save_suggestions(
+                self.recognition_item(card, {"candidate": card["sequence"]}) for card in cards
+            )], ["stored"] * 3,
+        )
+        suggestions = ScanStagingStore.read_suggestions_keyset(self.filename)
+        for row, action in zip(suggestions, ("confirm", "correct", "reject")):
+            self.assertTrue(self.writer.decide_suggestion(
+                row["sequence"], record_signature=row["record_signature"],
+                evidence_signature=row["evidence_signature"], action=action,
+                correction={"candidate": "manual"} if action == "correct" else None,
+            ))
+        self.writer.close()
+        self.writer = ScanStagingStore(self.filename, create=True)
+        self.addCleanup(self.writer.close)
+        first = ScanStagingStore.read_suggestions_keyset(
+            self.filename, folder_path="one", limit=1,
+        )
+        second = ScanStagingStore.read_suggestions_keyset(
+            self.filename, folder_path="one", limit=1, after_sequence=first[0]["sequence"],
+        )
+        self.assertEqual(first[0]["status"], "confirmed")
+        self.assertEqual(second[0]["status"], "corrected")
+        self.assertEqual(second[0]["correction"], {"candidate": "manual"})
+        self.assertEqual(
+            [r["sequence"] for r in ScanStagingStore.read_suggestions_keyset(
+                self.filename, game_identity=cards[2]["game_identity"], status="rejected",
+            )], [cards[2]["sequence"]],
+        )
+        self.assertEqual(
+            self.writer.save_suggestions([
+                self.recognition_item(cards[0], {"candidate": "replacement"},
+                                      first[0]["evidence_signature"])
+            ])[0]["outcome"], "decided",
+        )
+        self.assertFalse(self.writer.decide_suggestion(
+            first[0]["sequence"], record_signature=first[0]["record_signature"],
+            evidence_signature=first[0]["evidence_signature"], action="reject",
+        ))
+        self.assertEqual(ScanStagingStore.read_suggestions_keyset(self.filename)[0]["suggestion"],
+                         {"candidate": 1})
+
+    def test_stale_record_and_evidence_cannot_be_decided_or_overwritten(self):
+        self.writer.append_batch([self.record("a"), self.record("b")])
+        cards = ScanStagingStore.read_records_keyset(self.filename)
+        self.writer.save_suggestions(self.recognition_item(card) for card in cards)
+        old = ScanStagingStore.read_suggestions_keyset(self.filename)
+        self.assertEqual(self.writer.save_suggestions([
+            self.recognition_item(cards[0], {"candidate": "b"}, old[0]["evidence_signature"]),
+        ])[0]["outcome"], "stored")
+        self.assertFalse(self.writer.decide_suggestion(
+            old[0]["sequence"], record_signature=old[0]["record_signature"],
+            evidence_signature=old[0]["evidence_signature"], action="confirm",
+        ))
+        self.assertEqual(self.writer.save_suggestions([
+            self.recognition_item(cards[0], expected=old[0]["evidence_signature"]),
+        ])[0]["outcome"], "stale_evidence")
+        self.writer.connection.execute(
+            "UPDATE staged_records SET record_json=? WHERE sequence=2", ('{"changed":true}',),
+        )
+        self.writer.connection.commit()
+        changed = ScanStagingStore.read_suggestions_keyset(self.filename)[1]
+        self.assertTrue(changed["stale"])
+        self.assertFalse(self.writer.decide_suggestion(
+            old[1]["sequence"], record_signature=old[1]["record_signature"],
+            evidence_signature=old[1]["evidence_signature"], action="confirm",
+        ))
+        self.assertEqual(self.writer.save_suggestions([
+            self.recognition_item(cards[1], expected=old[1]["evidence_signature"]),
+        ])[0]["outcome"], "stale_record")
+        self.assertEqual(self.writer.save_suggestions([
+            self.recognition_item(changed, expected=changed["evidence_signature"]),
+        ])[0]["outcome"], "stale_evidence")
+        self.writer.connection.execute(
+            "UPDATE staged_recognition SET suggestion_json=? WHERE sequence=1", ('{"tampered":true}',),
+        )
+        self.writer.connection.commit()
+        tampered = ScanStagingStore.read_suggestions_keyset(self.filename)[0]
+        self.assertTrue(tampered["stale"])
+        self.assertFalse(self.writer.decide_suggestion(
+            tampered["sequence"], record_signature=tampered["record_signature"],
+            evidence_signature=tampered["evidence_signature"], action="confirm",
+        ))
+
+    def test_keysets_are_bounded_and_scope_folder_and_release_exactly(self):
+        self.writer.append_batch([
+            self.record(str(n), path=f"/local/source/{'group' if n % 2 else 'group2'}/{n}.png",
+                        revision="1.02" if n % 3 == 0 else "1.01")
+            for n in range(105)
+        ], folder_root="/local/source")
+        cards = ScanStagingStore.read_records_keyset(self.filename)
+        self.assertEqual(len(cards), 100)
+        self.assertEqual(len(ScanStagingStore.read_records_keyset(
+            self.filename, after_sequence=cards[-1]["sequence"],
+        )), 5)
+        identity = cards[0]["game_identity"]
+        scoped = ScanStagingStore.read_records_keyset(
+            self.filename, folder_path="group", game_identity=identity,
+        )
+        self.assertTrue(scoped)
+        self.assertTrue(all(r["observed_folder"] == "group" and
+                            r["game_identity"] == identity for r in scoped))
+        for limit in (0, 101, True):
+            with self.assertRaises(ValueError):
+                ScanStagingStore.read_records_keyset(self.filename, limit=limit)
+            with self.assertRaises(ValueError):
+                ScanStagingStore.read_suggestions_keyset(self.filename, limit=limit)
+        with self.assertRaises(ValueError):
+            self.writer.save_suggestions(self.recognition_item(cards[0]) for _ in range(101))
+        with self.assertRaises(ValueError):
+            self.writer.save_suggestions([self.recognition_item(cards[0])] * 2)
+
+    def test_decision_validation_and_missing_record(self):
+        self.writer.append_batch([self.record("a")])
+        card = ScanStagingStore.read_records_keyset(self.filename)[0]
+        item = self.recognition_item(card)
+        item["sequence"] = 9999
+        self.assertEqual(self.writer.save_suggestions([item])[0]["outcome"], "missing_record")
+        self.writer.save_suggestions([self.recognition_item(card)])
+        row = ScanStagingStore.read_suggestions_keyset(self.filename)[0]
+        common = dict(record_signature=row["record_signature"],
+                      evidence_signature=row["evidence_signature"])
+        for action, correction in (("bad", None), ("correct", None), ("correct", {}),
+                                   ("confirm", {"candidate": "x"}),
+                                   ("correct", {"x": "a" * 65537})):
+            with self.subTest(action=action, correction=bool(correction)):
+                with self.assertRaises(ValueError):
+                    self.writer.decide_suggestion(1, action=action, correction=correction, **common)
+        with self.assertRaises(ValueError):
+            self.writer.save_suggestions([self.recognition_item(card, {"x": "a" * 65537})])
+        self.assertEqual(ScanStagingStore.read_suggestions_keyset(self.filename)[0]["status"],
+                         "suggested")
+
+    def test_cancellation_rolls_back_whole_batch(self):
+        self.writer.append_batch([self.record("a"), self.record("b")])
+        cards = ScanStagingStore.read_records_keyset(self.filename)
+
+        class CancelOnThirdCheck:
+            calls = 0
+
+            def is_set(self):
+                self.calls += 1
+                return self.calls >= 3
+
+        with self.assertRaises(ScanStagingCancelled):
+            self.writer.save_suggestions(
+                [self.recognition_item(card) for card in cards], cancel_event=CancelOnThirdCheck(),
+            )
+        self.assertEqual(ScanStagingStore.read_suggestions_keyset(self.filename), [])
+        event = threading.Event()
+        event.set()
+        with self.assertRaises(ScanStagingCancelled):
+            ScanStagingStore.read_records_keyset(self.filename, cancel_event=event)
+        with self.assertRaises(ScanStagingCancelled):
+            self.writer.decide_suggestion(1, record_signature="x", evidence_signature="y",
+                                          action="reject", cancel_event=event)
+
+    def test_concurrent_refresh_and_decision_are_serialized(self):
+        self.writer.append_batch([self.record("a")])
+        card = ScanStagingStore.read_records_keyset(self.filename)[0]
+        self.writer.save_suggestions([self.recognition_item(card)])
+        old = ScanStagingStore.read_suggestions_keyset(self.filename)[0]
+        barrier = threading.Barrier(2)
+
+        def worker(kind):
+            writer = ScanStagingStore(self.filename, create=True)
+            try:
+                barrier.wait(timeout=10)
+                if kind == "decision":
+                    return writer.decide_suggestion(
+                        1, record_signature=old["record_signature"],
+                        evidence_signature=old["evidence_signature"], action="confirm",
+                    )
+                return writer.save_suggestions([
+                    self.recognition_item(card, {"candidate": "new"}, old["evidence_signature"]),
+                ])[0]["outcome"]
+            finally:
+                writer.close()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            decision = pool.submit(worker, "decision")
+            refresh = pool.submit(worker, "refresh")
+            decided, outcome = decision.result(timeout=20), refresh.result(timeout=20)
+        row = ScanStagingStore.read_suggestions_keyset(self.filename)[0]
+        if decided:
+            self.assertEqual((outcome, row["status"], row["suggestion"]["candidate"]),
+                             ("decided", "confirmed", "a"))
+        else:
+            self.assertEqual((outcome, row["status"], row["suggestion"]["candidate"]),
+                             ("stored", "suggested", "new"))
+
+    def test_concurrent_new_evidence_is_compare_and_set(self):
+        self.writer.append_batch([self.record("a")])
+        card = ScanStagingStore.read_records_keyset(self.filename)[0]
+        barrier = threading.Barrier(2)
+
+        def worker(candidate):
+            writer = ScanStagingStore(self.filename, create=True)
+            try:
+                barrier.wait(timeout=10)
+                return writer.save_suggestions([
+                    self.recognition_item(card, {"candidate": candidate}),
+                ])[0]["outcome"]
+            finally:
+                writer.close()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(worker, ("a", "b")))
+        self.assertCountEqual(results, ["stored", "stale_evidence"])
+        row = ScanStagingStore.read_suggestions_keyset(self.filename)[0]
+        self.assertIn(row["suggestion"]["candidate"], ("a", "b"))
+        self.assertEqual(row["record_signature"], ScanStagingStore.record_signature(
+            row["sequence"], row["record"],
+        ))
+        self.assertEqual(row["evidence_signature"], ScanStagingStore.evidence_signature(
+            row["record_signature"], row["suggestion"],
+        ))
+
+    def test_readers_see_committed_state_while_writer_has_uncommitted_decision(self):
+        self.writer.append_batch([self.record("a")])
+        card = ScanStagingStore.read_records_keyset(self.filename)[0]
+        self.writer.save_suggestions([self.recognition_item(card)])
+        self.writer.connection.execute("BEGIN IMMEDIATE")
+        self.writer.connection.execute(
+            "UPDATE staged_recognition SET status='confirmed' WHERE sequence=1"
+        )
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(ScanStagingStore.read_suggestions_keyset, self.filename)
+                self.assertEqual(future.result(timeout=5)[0]["status"], "suggested")
+        finally:
+            self.writer.connection.rollback()
+
+    def test_existing_staging_is_upgraded_on_writer_reopen(self):
+        self.writer.append_batch([self.record("a")])
+        self.writer.connection.execute("DROP TABLE staged_recognition")
+        self.writer.connection.commit()
+        self.writer.close()
+        self.writer = ScanStagingStore(self.filename, create=True)
+        self.addCleanup(self.writer.close)
+        card = ScanStagingStore.read_records_keyset(self.filename)[0]
+        self.assertEqual(self.writer.save_suggestions([self.recognition_item(card)])[0]["outcome"],
+                         "stored")
+        self.assertEqual(ScanStagingStore.read_suggestions_keyset(self.filename)[0]["status"],
+                         "suggested")
+
+    def test_scope_snapshot_excludes_later_appends_from_keyset_reads(self):
+        self.assertEqual(ScanStagingStore.snapshot_scope(self.filename), (0, 0))
+        self.writer.append_batch([
+            self.record("a", path="/local/source/one/a.png"),
+            self.record("b", path="/local/source/two/b.png", revision="1.02"),
+            self.record("c", path="/local/source/one/nested/c.png"),
+        ], folder_root="/local/source")
+        cards = ScanStagingStore.read_records_keyset(self.filename)
+        total, boundary = ScanStagingStore.snapshot_scope(
+            self.filename, "one", cards[0]["game_identity"],
+        )
+        self.assertEqual((total, boundary), (2, 3))
+        self.writer.append_batch([
+            self.record("d", path="/local/source/one/d.png"),
+        ], folder_root="/local/source")
+        bounded = ScanStagingStore.read_records_keyset(
+            self.filename, folder_path="one", game_identity=cards[0]["game_identity"],
+            through_sequence=boundary, limit=1,
+        )
+        bounded += ScanStagingStore.read_records_keyset(
+            self.filename, folder_path="one", game_identity=cards[0]["game_identity"],
+            through_sequence=boundary, after_sequence=bounded[-1]["sequence"],
+        )
+        self.assertEqual([r["sequence"] for r in bounded], [1, 3])
+        all_cards = ScanStagingStore.read_records_keyset(self.filename)
+        self.writer.save_suggestions(self.recognition_item(card) for card in all_cards)
+        self.assertEqual(
+            [r["sequence"] for r in ScanStagingStore.read_suggestions_keyset(
+                self.filename, folder_path="one", through_sequence=boundary,
+            )], [1, 3],
+        )
+        self.assertEqual(ScanStagingStore.snapshot_scope(self.filename, "missing"), (0, 0))
+        self.assertEqual(ScanStagingStore.read_records_keyset(
+            self.filename, through_sequence=0,
+        ), [])
+        with self.assertRaises(ValueError):
+            ScanStagingStore.read_records_keyset(self.filename, through_sequence=-1)
+        event = threading.Event()
+        event.set()
+        with self.assertRaises(ScanStagingCancelled):
+            ScanStagingStore.snapshot_scope(self.filename, cancel_event=event)
+
+    def test_bounded_sequence_lookup_returns_only_saved_rows_in_sequence_order(self):
+        self.writer.append_batch(self.record(str(n)) for n in range(5))
+        cards = ScanStagingStore.read_records_keyset(self.filename)
+        self.writer.save_suggestions(self.recognition_item(card) for card in cards[::2])
+        rows = ScanStagingStore.read_suggestions_by_sequence(self.filename, [5, 2, 1, 999])
+        self.assertEqual([r["sequence"] for r in rows], [1, 5])
+        self.assertTrue(all(r["evidence_signature"] and not r["stale"] for r in rows))
+        self.assertEqual(ScanStagingStore.read_suggestions_by_sequence(self.filename, []), [])
+        for invalid in ([1, 1], [True], [0], range(1, 102)):
+            with self.assertRaises(ValueError):
+                ScanStagingStore.read_suggestions_by_sequence(self.filename, invalid)
+        event = threading.Event()
+        event.set()
+        with self.assertRaises(ScanStagingCancelled):
+            ScanStagingStore.read_suggestions_by_sequence(self.filename, [1], cancel_event=event)
 
 
 if __name__ == "__main__":

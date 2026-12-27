@@ -23,6 +23,24 @@ separately.
 
 ## Current checkpoint follow-up
 
+- Scoped scan recognition now processes a snapshot of the selected release and
+  observed folder in bounded keyset batches, with progress, cancellation and
+  staged evidence retained across page changes. Exact documented targets can
+  be opened after their identity is rechecked. New semantic and confirmed
+  documentation context remains evidence, not an automatic identity decision.
+- Staging now has compare-and-set storage and explicit decision primitives, and
+  scan integration has a transaction- and undo-aware source-classification
+  callback, but the application scan worker does not yet invoke that callback.
+  These are not a complete durable recognition-review workflow: staged evidence
+  is still disposable at scan completion, and semantic,
+  entity, category and LOD decisions are not integrated into the catalog.
+  Complete connected review, durable storage, stale-evidence handling and
+  real-catalog acceptance before marking the recognition milestone complete.
+  The existing scan action is undo-only; scan redo remains open.
+- Synthetic queue coverage includes 5,000 staged records in bounded batches.
+  Focused scoped-navigation checks ran under Linux/Xvfb, including a populated
+  light/dark theme check. Native Windows/DPI, large real catalogs and the
+  outstanding Tk finalizer/worker-shutdown issues remain unverified.
 - Guided setup now reflows profile/options/footer actions and puts path labels
   above expanding entries. Seven rendered setup tests pass, including control
   bounds at 610×470, 900×690 and 1200×900; native Windows/DPI acceptance remains.
