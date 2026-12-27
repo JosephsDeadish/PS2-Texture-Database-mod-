@@ -2482,6 +2482,7 @@ class ReviewCenterQueueTests(unittest.TestCase):
     def test_correction_decision_uses_catalog_capture_for_existing_undo(self):
         window = TextureDatabaseApp.__new__(TextureDatabaseApp)
         catalog = Mock()
+        catalog.filename = ":memory:"
         catalog.create_catalog_undo_capture.return_value = "capture"
         catalog.apply_catalog_corrections.return_value = 1
         connection = Mock()
@@ -2521,6 +2522,7 @@ class ReviewCenterQueueTests(unittest.TestCase):
     def test_correction_rejection_persists_exact_selected_evidence(self):
         window = TextureDatabaseApp.__new__(TextureDatabaseApp)
         catalog = Mock()
+        catalog.filename = ":memory:"
         catalog.create_catalog_undo_capture.return_value = "capture"
         catalog.reject_catalog_corrections.return_value = 1
         connection = Mock()
@@ -2581,6 +2583,7 @@ class ReviewCenterQueueTests(unittest.TestCase):
     def test_folder_suggestion_confirm_and_reject_use_persistent_undo_capture(self):
         window = TextureDatabaseApp.__new__(TextureDatabaseApp)
         catalog = Mock()
+        catalog.filename = ":memory:"
         catalog.create_catalog_undo_capture.return_value = "capture"
         catalog.accept_semantic_folder_suggestions.return_value = 1
         catalog.reject_semantic_folder_suggestions.return_value = 1
@@ -2597,6 +2600,10 @@ class ReviewCenterQueueTests(unittest.TestCase):
         window._review_center_load_page = Mock()
         window._review_center_semantic_cursor_stack = [None]
         window._review_center_semantic_next_cursor = None
+        window._review_center_semantic_root = Mock()
+        window._review_center_semantic_root.get.return_value = ""
+        window._review_center_search = Mock()
+        window._review_center_search.get.return_value = ""
         window._review_center_queue_status = Mock()
         window.refresh = Mock()
         window.root = object()

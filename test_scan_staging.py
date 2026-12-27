@@ -151,11 +151,12 @@ class ScanStagingStoreTests(unittest.TestCase):
         self.assertEqual(rows[0]["folder_suggestions"], [{
             "category_id": "builtin:characters",
             "confidence": "medium",
-            "evidence": "Exact folder label: Characters",
+            "evidence": (
+                "Exact folder label: Characters; conflicting exact descendant roles: Head, Hair"
+            ),
             "folder_component": "Characters",
             "entity_name": "Sly",
             "entity_type": "Character",
-            "role": "Head",
             "usage_context": "portrait; head; hair; material: wood",
         }])
 

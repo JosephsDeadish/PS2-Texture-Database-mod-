@@ -19168,8 +19168,9 @@ class TextureDatabaseApp:
         dialog.minsize(850, 640)
         dialog.transient(self.root)
         dialog.columnconfigure(0, weight=1)
-        dialog.rowconfigure(2, weight=2)
-        dialog.rowconfigure(4, weight=1)
+        dialog.rowconfigure(2, weight=1)
+        dialog.rowconfigure(3, weight=1)
+        dialog.rowconfigure(4, minsize=70)
         alive = threading.Event()
         alive.set()
         cancel_event = threading.Event()
@@ -19205,7 +19206,7 @@ class TextureDatabaseApp:
         candidate_frame.rowconfigure(0, weight=1)
         columns = ("confidence", "resolution", "scale", "target", "explanation")
         candidate_table = ttk.Treeview(
-            candidate_frame, columns=columns, show="headings", selectmode="extended",
+            candidate_frame, columns=columns, show="headings", selectmode="extended", height=4,
         )
         for column, title, width in (
             ("confidence", "Confidence", 90), ("resolution", "Resolution", 100),
@@ -19229,17 +19230,18 @@ class TextureDatabaseApp:
         comparison.grid(row=3, column=0, sticky="ew")
         comparison.columnconfigure(0, weight=1)
         comparison.columnconfigure(1, weight=1)
+        comparison.rowconfigure(1, minsize=120, weight=1)
         ttk.Label(comparison, text="Reference texture").grid(row=0, column=0)
         ttk.Label(comparison, text="Selected candidate").grid(row=0, column=1)
         reference_preview = ttk.Label(
             comparison, text="No local reference image", anchor="center", relief="groove",
         )
-        reference_preview.grid(row=1, column=0, sticky="ew", padx=(0, 5))
+        reference_preview.grid(row=1, column=0, sticky="nsew", padx=(0, 5))
         candidate_preview = ttk.Label(
             comparison, text="Select a suggestion to compare", anchor="center",
             relief="groove",
         )
-        candidate_preview.grid(row=1, column=1, sticky="ew", padx=(5, 0))
+        candidate_preview.grid(row=1, column=1, sticky="nsew", padx=(5, 0))
         reference_info = tk.StringVar(value="")
         candidate_info = tk.StringVar(value="")
         ttk.Label(comparison, textvariable=reference_info).grid(row=2, column=0)
@@ -19259,7 +19261,7 @@ class TextureDatabaseApp:
         ttk.Label(dialog, textvariable=evidence_var, padding=(10, 0, 10, 6),
                   wraplength=1060).grid(row=4, column=0, sticky="ew")
 
-        family_panel = ttk.LabelFrame(dialog, text="Confirmed family · shared documentation", padding=8)
+        family_panel = ttk.LabelFrame(dialog, text="LOD family · shared documentation", padding=8)
         family_panel.grid(row=5, column=0, sticky="ew", padx=10, pady=(0, 8))
         family_panel.columnconfigure(1, weight=1)
         family_label_to_id: dict[str, str | None] = {"Create new family": None}
@@ -19289,7 +19291,9 @@ class TextureDatabaseApp:
             family_panel,
             text=(
                 "Manual order runs from highest detail to lowest detail; "
-                "legacy families retain size-based order."
+                "legacy families retain size-based order. Member role and usage notes "
+                "are family-only descriptions; they do not change association "
+                "classifications or searches."
             ),
             wraplength=660, justify="left",
         ).grid(row=3, column=0, columnspan=3, sticky="w", pady=(4, 0))
@@ -19318,20 +19322,70 @@ class TextureDatabaseApp:
         ttk.Entry(family_panel, textvariable=tags_var).grid(
             row=5, column=1, columnspan=2, sticky="ew", pady=(6, 0),
         )
+        ttk.Label(family_panel, text="Member role note (family only)").grid(
+            row=6, column=0, sticky="w", pady=(6, 0),
+        )
+        member_role_var = tk.StringVar()
+        member_role_entry = ttk.Entry(family_panel, textvariable=member_role_var, state="disabled")
+        member_role_entry.grid(row=6, column=1, columnspan=2, sticky="ew", pady=(6, 0))
+        ttk.Label(family_panel, text="Member usage context note (family only)").grid(
+            row=7, column=0, sticky="w", pady=(6, 0),
+        )
+        member_usage_var = tk.StringVar()
+        member_usage_entry = ttk.Entry(family_panel, textvariable=member_usage_var, state="disabled")
+        member_usage_entry.grid(row=7, column=1, columnspan=2, sticky="ew", pady=(6, 0))
         family_members: list[str] = list(manual_members)
+        member_annotations: dict[str, dict[str, str]] = {}
+        edited_member_annotations: dict[str, dict[str, str]] = {}
+        selected_member = {"id": None, "loading": False}
+
+        def select_member(_event: Any = None) -> None:
+            indexes = member_list.curselection()
+            member_id = family_members[indexes[0]] if len(indexes) == 1 else None
+            selected_member["id"] = member_id
+            selected_member["loading"] = True
+            annotation = member_annotations.get(member_id, {})
+            member_role_var.set(annotation.get("role", ""))
+            member_usage_var.set(annotation.get("usage_context", ""))
+            selected_member["loading"] = False
+            state = "normal" if member_id is not None else "disabled"
+            member_role_entry.configure(state=state)
+            member_usage_entry.configure(state=state)
+
+        def update_member_annotation(field: str, value: str) -> None:
+            member_id = selected_member["id"]
+            if member_id is not None and not selected_member["loading"]:
+                member_annotations.setdefault(member_id, {})[field] = value
+                edited_member_annotations.setdefault(member_id, {})[field] = value
+
+        member_role_var.trace_add(
+            "write", lambda *_args: update_member_annotation("role", member_role_var.get()),
+        )
+        member_usage_var.trace_add(
+            "write", lambda *_args: update_member_annotation("usage_context", member_usage_var.get()),
+        )
+        member_list.bind("<<ListboxSelect>>", select_member)
 
         def display_members() -> None:
+            selected_id = selected_member["id"]
             member_list.delete(0, "end")
-            for member_id in family_members:
+            for index, member_id in enumerate(family_members):
                 record = database.get_texture(member_id)
                 if record:
-                    member_list.insert(
-                        "end", f"{record['file_name']} · {record['pcsx2_identifier']}"
-                    )
+                    label = f"{record['file_name']} · {record['pcsx2_identifier']}"
+                else:
+                    label = f"Missing texture · {member_id}"
+                member_list.insert("end", label)
+                if member_id == selected_id:
+                    member_list.selection_set(index)
+            select_member()
 
         def load_family_members(_event: Any = None) -> None:
             family_id = family_label_to_id.get(family_var.get())
             family_members.clear()
+            member_annotations.clear()
+            edited_member_annotations.clear()
+            selected_member["id"] = None
             if family_id is None:
                 family_members.extend(manual_members)
                 name_var.set(f"{Path(reference['file_name']).stem} LOD family")
@@ -19341,9 +19395,16 @@ class TextureDatabaseApp:
             else:
                 family = database.get_entity(family_id)
                 if family:
-                    family_members.extend(
-                        item["id"] for item in database.lod_family_members(family_id)
-                    )
+                    for item in database.lod_family_members(family_id):
+                        family_members.append(item["id"])
+                        metadata = item["association_metadata"]
+                        member_annotations[item["id"]] = {
+                            field: metadata.get(key, "") if isinstance(metadata.get(key, ""), str) else ""
+                            for field, key in (
+                                ("role", "lod_member_role"),
+                                ("usage_context", "lod_usage_context"),
+                            )
+                        }
                     name_var.set(family["name"])
                     description_var.set(family["description"])
                     family_category_list.selection_clear(0, "end")
@@ -19388,6 +19449,12 @@ class TextureDatabaseApp:
             family_members[:] = [
                 member for index, member in enumerate(family_members) if index not in indexes
             ]
+            for member_id in list(member_annotations):
+                if member_id not in family_members:
+                    del member_annotations[member_id]
+            for member_id in list(edited_member_annotations):
+                if member_id not in family_members:
+                    del edited_member_annotations[member_id]
             display_members()
 
         def move_selected_member(direction: int) -> None:
@@ -19404,6 +19471,7 @@ class TextureDatabaseApp:
             display_members()
             member_list.selection_set(new_index)
             member_list.activate(new_index)
+            select_member()
 
         def move_member_up(_event: Any = None) -> str:
             move_selected_member(-1)
@@ -19437,6 +19505,7 @@ class TextureDatabaseApp:
                         item.strip() for item in tags_var.get().split(",")
                         if item.strip()
                     ],
+                    member_annotations=edited_member_annotations,
                 )
                 if not self._push_sqlite_catalog_capture("LOD family edit", token):
                     status_var.set("No family changes to save.")
@@ -19451,7 +19520,7 @@ class TextureDatabaseApp:
                 database.connection.total_changes,
                 database.connection.execute("PRAGMA data_version").fetchone()[0],
             )
-            status_var.set("Confirmed family saved. Individual texture documentation was preserved.")
+            status_var.set("Family saved. Individual texture documentation was preserved.")
             refresh_families(saved_id)
 
         def open_family_documentation() -> None:
@@ -19487,23 +19556,23 @@ class TextureDatabaseApp:
             load_candidates()
             status_var.set(f"Saved {len(selected_candidates)} persistent rejection(s).")
 
+        family_actions = ttk.Frame(family_panel)
+        family_actions.grid(row=8, column=1, columnspan=2, sticky="ew", pady=(6, 0))
         ttk.Button(
-            family_panel, text="Add selected catalog textures / suggestions",
+            family_actions, text="Add selected catalog textures / suggestions",
             command=add_selected_members,
-        ).grid(row=6, column=1, sticky="w", pady=(6, 0))
+        ).pack(side="left")
         ttk.Button(
-            family_panel, text="Remove selected member", command=remove_selected_members,
-        ).grid(row=6, column=1, sticky="e", pady=(6, 0))
-        ttk.Button(family_panel, text="Save family", command=save_family).grid(
-            row=6, column=2, sticky="e", pady=(6, 0),
-        )
+            family_actions, text="Remove selected member", command=remove_selected_members,
+        ).pack(side="left", padx=(6, 0))
+        ttk.Button(family_actions, text="Save family", command=save_family).pack(side="right")
         ttk.Button(
             family_panel, text="Reject selected suggestion(s)", command=reject_selected,
-        ).grid(row=6, column=0, sticky="w", pady=(6, 0))
+        ).grid(row=8, column=0, sticky="w", pady=(6, 0))
         ttk.Button(
             family_panel, text="Open family documentation in Encyclopedia",
             command=open_family_documentation,
-        ).grid(row=7, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        ).grid(row=9, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
         candidate_table.bind("<<TreeviewSelect>>", lambda _event: show_candidate())
         family_picker.bind("<<ComboboxSelected>>", load_family_members)

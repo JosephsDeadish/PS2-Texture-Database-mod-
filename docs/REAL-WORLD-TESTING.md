@@ -7,6 +7,36 @@ scope, not release readiness.
 
 ## Current checkpoint follow-up
 
+LOD-family editing now allows annotations for each selected member's role and
+usage context in that family. These are stored on its family association,
+separately from shared family documentation and individual texture fields.
+The notes do not change the association's classification fields; existing
+nonstandard roles and contexts remain distinct. The LOD comparison layout now
+reserves room for image previews and separates its actions. A populated light
+theme Linux/Xvfb screenshot with two local images was inspected at 1120×992;
+the candidate area can still clip at 720px height. This is not dark-theme or
+native Windows acceptance. After the final layout change, the focused
+`test_image_fingerprints`, `test_reverse_image_search_gui`, and
+`test_community_encyclopedia` run passed 50 tests under Xvfb; the rendered
+preview regression also passed independently.
+Folder recognition adds exact aliases and explains descendant roles;
+conflicting role evidence stays unresolved rather than selecting the first
+match.
+
+Two additional synthetic manifest-v1 tests passed for matching-hash records
+across different releases/targets, classification associations, unknown
+optional fields, path/byte exclusion, and transactional rollback on malformed
+metadata. They exercise this application's importer and exporter, not the
+separate Mod Manager. Actual cross-application acceptance remains open.
+
+The recognition-focused run of `test_game_identity`,
+`test_semantic_folder_review`, `test_scan_staging`, and
+`test_scan_recognition` ran 108 tests: 104 passed and four Tk-dependent tests
+were skipped. A broader run including `test_catalog_identity` reported
+14 errors in GUI fixtures missing application initialization attributes; no
+clean-checkout baseline was established. Native Windows and real folder-tree
+acceptance remain open.
+
 File-backed SQLite Review Center corrections now run on a background writer
 for source classification, generated-description provenance, and rejection
 of exact correction evidence. The activity strip exposes progress and
@@ -85,12 +115,13 @@ test_review_center_corrections test_semantic_folder_review`
 passed **104 tests**, including the manual-cover behavior, correction and
 semantic workflows, LOD editor, and worker shutdown. Syntax and whitespace
 checks passed. An exploratory
-`test_app` run executed 238 tests but reported eight errors; four involved an
+`test_app` run executed 238 tests but reported eight errors; five involved an
 incorrectly placed Review Center button update in legacy export, which is now
-fixed and covered by the 39 passing catalog tests. The remaining errors came
-from Review Center test doubles that omit the current Tk `after` callback or
-semantic-root state; that broad module run was not repeated and no full-suite
-pass is claimed. Native Windows, real-catalog ordering
+fixed and covered by the 39 passing catalog tests. The remaining three errors came from Review Center test doubles. Their fixtures
+now specify an in-memory catalog and the required semantic-root/search state,
+without changing assertions. A subsequent Linux/Xvfb `test_app` run passed
+234 tests without Tk finalizer warnings, before the final LOD layout change.
+No full-suite pass is claimed. Native Windows, real-catalog ordering
 acceptance, divergent-order merge resolution, and remaining Tk finalizer
 warnings remain open.
 

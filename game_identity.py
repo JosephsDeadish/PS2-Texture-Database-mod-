@@ -93,6 +93,7 @@ _SEMANTIC_FOLDER_CATEGORIES = {
     "npcs": "character.npc", "npc": "character.npc",
     "enemies": "character.enemies", "enemy": "character.enemies",
     "creatures": "character.creatures", "creature": "character.creatures",
+    "playable character": "character.playable",
     "playable characters": "character.playable",
     "locations": "locations", "location": "locations",
     "regions": "location.regions", "region": "location.regions",
@@ -105,20 +106,22 @@ _SEMANTIC_FOLDER_CATEGORIES = {
     "interiors": "building.interior", "interior": "building.interior",
     "exteriors": "building.exterior", "exterior": "building.exterior",
     "architecture": "architecture",
-    "environment": "environment", "terrain": "environment.terrain",
+    "environment": "environment", "environments": "environment",
+    "terrain": "environment.terrain",
     "vegetation": "environment.vegetation", "objects": "objects", "object": "objects",
     "props": "objects", "prop": "objects", "equipment": "equipment",
     "weapons": "equipment", "weapon": "equipment",
     "armor": "equipment", "armour": "equipment",
+    "armors": "equipment", "armours": "equipment",
     "effects": "effects", "effect": "effects",
-    "interface": "interface", "ui": "interface", "lighting": "lighting",
-    "animation": "animation",
+    "interface": "interface", "interfaces": "interface", "ui": "interface",
+    "lighting": "lighting", "animation": "animation", "animations": "animation",
 }
 
 _SEMANTIC_ENTITY_FOLDERS = {
     "characters": "Character", "character": "Character",
     "npcs": "Character", "npc": "Character",
-    "playable characters": "Character",
+    "playable character": "Character", "playable characters": "Character",
     "enemies": "Creature", "enemy": "Creature",
     "creatures": "Creature", "creature": "Creature",
     "locations": "Location", "location": "Location",
@@ -132,6 +135,7 @@ _SEMANTIC_ENTITY_FOLDERS = {
     "interiors": "Room", "interior": "Room",
     "equipment": "Equipment", "weapons": "Equipment", "weapon": "Equipment",
     "armor": "Equipment", "armour": "Equipment",
+    "armors": "Equipment", "armours": "Equipment",
     "objects": "Object", "object": "Object", "props": "Object", "prop": "Object",
 }
 
@@ -171,11 +175,16 @@ _SEMANTIC_TEXTURE_ROLES = {
     "window": "Window", "windows": "Window",
     "furniture": "Furniture", "ground": "Ground",
     "surface detail": "Surface detail", "alpha mask": "Alpha mask",
-    "transparency mask": "Transparency mask", "lightmap": "Lightmap",
-    "shadow": "Shadow", "reflection": "Reflection", "highlight": "Highlight",
-    "decal": "Decal", "detail overlay": "Detail overlay",
-    "animation frame": "Animation frame",
-    "diffuse": "Diffuse", "albedo": "Diffuse",
+    "alpha masks": "Alpha mask", "transparency mask": "Transparency mask",
+    "transparency masks": "Transparency mask", "lightmap": "Lightmap",
+    "lightmaps": "Lightmap", "shadow": "Shadow", "shadows": "Shadow",
+    "reflection": "Reflection", "reflections": "Reflection",
+    "highlight": "Highlight", "highlights": "Highlight",
+    "decal": "Decal", "decals": "Decal", "detail overlay": "Detail overlay",
+    "detail overlays": "Detail overlay", "animation frame": "Animation frame",
+    "animation frames": "Animation frame",
+    "diffuse": "Diffuse", "diffuse map": "Diffuse",
+    "albedo": "Diffuse", "albedo map": "Diffuse",
 }
 
 _NON_ENTITY_FOLDER_LABELS = {
@@ -327,16 +336,18 @@ def suggest_semantic_folder_categories(
                 }
                 entity_type = _SEMANTIC_ENTITY_FOLDERS.get(normalized)
                 candidate_index = component_index + 1
-                role = next(
-                    (
-                        _SEMANTIC_TEXTURE_ROLES[normalize_folder_component(part)]
-                        for part in components[candidate_index + 1:]
-                        if normalize_folder_component(part) in _SEMANTIC_TEXTURE_ROLES
-                    ),
-                    None,
-                )
-                if role:
-                    suggestion["role"] = role
+                roles = list(dict.fromkeys(
+                    _SEMANTIC_TEXTURE_ROLES[normalize_folder_component(part)]
+                    for part in components[candidate_index:]
+                    if normalize_folder_component(part) in _SEMANTIC_TEXTURE_ROLES
+                ))
+                if len(roles) == 1:
+                    suggestion["role"] = roles[0]
+                    suggestion["evidence"] += f"; exact descendant role: {roles[0]}"
+                elif roles:
+                    suggestion["evidence"] += (
+                        "; conflicting exact descendant roles: " + ", ".join(roles)
+                    )
                 if entity_type and candidate_index < len(components):
                     candidate = components[candidate_index].strip()
                     candidate_normalized = normalize_folder_component(candidate)

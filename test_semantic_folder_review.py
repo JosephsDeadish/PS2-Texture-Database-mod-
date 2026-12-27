@@ -416,9 +416,8 @@ class SemanticFolderReviewTests(unittest.TestCase):
         character = suggest_semantic_folder_categories(
             ["Characters", "NPC", "Ada", "Head", "Diffuse"]
         )
-        self.assertEqual(
-            {item["role"] for item in character if "role" in item}, {"Head"},
-        )
+        self.assertTrue(all("role" not in item for item in character))
+        self.assertTrue(all("Head, Diffuse" in item["evidence"] for item in character))
         self.assertEqual(
             {item["role"] for item in suggestions if "role" in item}, {"Diffuse"},
         )
@@ -439,6 +438,25 @@ class SemanticFolderReviewTests(unittest.TestCase):
         self.assertEqual(room["role"], "Wall")
         self.assertEqual(room["usage_context"], "interior; material: wood")
         self.assertNotIn(str(self.root), room["evidence"])
+
+    def test_conflicting_role_evidence_reaches_review_without_assignment(self):
+        texture_id = self.scan(
+            "Playable Character/Sly/Head/Diffuse/target.png", "red",
+        )
+        page, _ = self.catalog.semantic_folder_suggestions_page(self.root)
+        item = next(
+            item for item in page
+            if item["texture_id"] == texture_id
+            and item["category_id"] == "builtin:character.playable"
+        )
+        self.assertEqual(item["entity_name"], "Sly")
+        self.assertNotIn("role", item)
+        self.assertIn("Head, Diffuse", item["evidence"])
+        self.assertNotIn(str(self.root), item["evidence"])
+        self.assertEqual(self.catalog.accept_semantic_folder_suggestions([item]), 1)
+        self.assertEqual(
+            self.catalog.get_texture(texture_id)["pcsx2_identifier"], "target",
+        )
 
     def test_ambiguous_materials_and_workflow_folders_are_not_guessed(self):
         suggestions = suggest_semantic_folder_categories([

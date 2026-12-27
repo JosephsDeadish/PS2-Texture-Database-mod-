@@ -55,6 +55,9 @@ class ReverseImageSearchGuiTests(unittest.TestCase):
                 child for child in root.winfo_children()
                 if isinstance(child, app.tk.Toplevel) and child.title().startswith("LOD family review")
             )
+            root.deiconify()
+            dialog.deiconify()
+            root.update()
 
             def widgets(parent):
                 for child in parent.winfo_children():
@@ -62,13 +65,40 @@ class ReverseImageSearchGuiTests(unittest.TestCase):
                     yield from widgets(child)
 
             controls = list(widgets(dialog))
+            label_texts = [
+                item.cget("text") for item in controls if isinstance(item, app.ttk.Label)
+            ]
+            self.assertIn("Member role note (family only)", label_texts)
+            self.assertIn("Member usage context note (family only)", label_texts)
+            self.assertTrue(any("do not change association" in text for text in label_texts))
             table = next(item for item in controls if isinstance(item, app.ttk.Treeview))
             deadline = time.monotonic() + 8
             while not table.get_children() and time.monotonic() < deadline:
                 root.update()
                 time.sleep(0.01)
             self.assertIn("surface-low", table.get_children())
+            comparison = next(
+                item for item in controls if isinstance(item, app.ttk.Frame)
+                and item.master is dialog and int(item.grid_info()["row"]) == 3
+            )
+            previews = [
+                item for item in comparison.winfo_children()
+                if isinstance(item, app.ttk.Label) and int(item.grid_info()["row"]) == 1
+            ]
+            self.assertEqual(len(previews), 2)
+            self.assertGreaterEqual(min(item.winfo_height() for item in previews), 100)
+            self.assertGreaterEqual(table.winfo_height(), 60)
+            dialog.geometry("1120x850")
+            root.update()
+            self.assertGreaterEqual(min(item.winfo_height() for item in previews), 100)
+            self.assertGreaterEqual(table.winfo_height(), 60)
             table.selection_set("surface-low")
+            table.event_generate("<<TreeviewSelect>>")
+            deadline = time.monotonic() + 8
+            while not all(str(item.cget("image")) for item in previews) and time.monotonic() < deadline:
+                root.update()
+                time.sleep(0.01)
+            self.assertTrue(all(str(item.cget("image")) for item in previews))
             next(
                 item for item in controls if isinstance(item, app.ttk.Button)
                 and item.cget("text") == "Add selected catalog textures / suggestions"
@@ -93,6 +123,18 @@ class ReverseImageSearchGuiTests(unittest.TestCase):
             entries[(1, 2)].delete(0, "end")
             entries[(1, 2)].insert(0, "Shared arch surface documentation")
             entries[(5, 1)].insert(0, "stone arch, exterior")
+            member_list.selection_clear(0, "end")
+            member_list.selection_set(0)
+            member_list.event_generate("<<ListboxSelect>>")
+            root.update()
+            entries[(6, 1)].insert(0, "Distant")
+            entries[(7, 1)].insert(0, "Far camera")
+            member_list.selection_clear(0, "end")
+            member_list.selection_set(1)
+            member_list.event_generate("<<ListboxSelect>>")
+            root.update()
+            entries[(6, 1)].insert(0, "Close-up")
+            entries[(7, 1)].insert(0, "Near camera")
             category_list = next(
                 item for item in controls if isinstance(item, app.tk.Listbox)
                 and item.master.winfo_class() == "TLabelframe"
@@ -130,6 +172,67 @@ class ReverseImageSearchGuiTests(unittest.TestCase):
                 window.sqlite_catalog.get_texture("surface-hi")["description"],
                 "Individual high-resolution notes",
             )
+            member_metadata = {
+                item["id"]: item["association_metadata"]
+                for item in window.sqlite_catalog.lod_family_members(family_id)
+            }
+            self.assertEqual(member_metadata["surface-low"]["lod_member_role"], "Distant")
+            self.assertEqual(member_metadata["surface-low"]["lod_usage_context"], "Far camera")
+            self.assertEqual(member_metadata["surface-hi"]["lod_member_role"], "Close-up")
+            self.assertEqual(member_metadata["surface-hi"]["lod_usage_context"], "Near camera")
+            status_values = [
+                root.getvar(item.cget("textvariable"))
+                for item in controls if isinstance(item, app.ttk.Label)
+                and item.cget("textvariable")
+            ]
+            self.assertIn(
+                "Family saved. Individual texture documentation was preserved.", status_values,
+            )
+            self.assertEqual(member_list.curselection(), ())
+            self.assertEqual(str(entries[(6, 1)].cget("state")), "disabled")
+            member_list.selection_clear(0, "end")
+            member_list.selection_set(0)
+            member_list.event_generate("<<ListboxSelect>>")
+            root.update()
+            self.assertEqual(entries[(6, 1)].get(), "Distant")
+            original_get_texture = window.sqlite_catalog.get_texture
+            with patch.object(
+                window.sqlite_catalog, "get_texture",
+                side_effect=lambda identifier: (
+                    None if identifier == "surface-hi" else original_get_texture(identifier)
+                ),
+            ), patch.object(app.messagebox, "showerror") as showerror:
+                next(
+                    item for item in controls if isinstance(item, app.ttk.Button)
+                    and item.cget("text") == "Move down"
+                ).invoke()
+                self.assertEqual(member_list.get(0), "Missing texture · surface-hi")
+                self.assertEqual(entries[(6, 1)].get(), "Distant")
+                next(
+                    item for item in controls if isinstance(item, app.ttk.Button)
+                    and item.cget("text") == "Save family"
+                ).invoke()
+                self.assertIn("no longer exists", showerror.call_args.args[1])
+                next(
+                    item for item in controls if isinstance(item, app.ttk.Button)
+                    and item.cget("text") == "Move up"
+                ).invoke()
+            entries[(6, 1)].delete(0, "end")
+            entries[(6, 1)].insert(0, "Background")
+            next(
+                item for item in controls if isinstance(item, app.ttk.Button)
+                and item.cget("text") == "Save family"
+            ).invoke()
+            window.undo_catalog_change()
+            self.assertEqual(
+                window.sqlite_catalog.lod_family_members(family_id)[0]["association_metadata"]
+                ["lod_member_role"], "Distant",
+            )
+            window.redo_catalog_change()
+            self.assertEqual(
+                window.sqlite_catalog.lod_family_members(family_id)[0]["association_metadata"]
+                ["lod_member_role"], "Background",
+            )
             with patch.object(window, "open_encyclopedia") as open_workspace, \
                     patch.object(window, "_encyclopedia_open_entity") as open_entity:
                 next(
@@ -139,6 +242,7 @@ class ReverseImageSearchGuiTests(unittest.TestCase):
             open_workspace.assert_called_once_with()
             open_entity.assert_called_once_with(family_id)
 
+            window.undo_catalog_change()
             window.undo_catalog_change()
             self.assertEqual(window.sqlite_catalog.lod_families_for_texture("surface-hi"), [])
             window.redo_catalog_change()

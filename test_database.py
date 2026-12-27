@@ -356,6 +356,118 @@ class SQLiteCatalogTests(unittest.TestCase):
             self.assertNotIn("/private/unrelated.png", destination.read_text(encoding="utf-8"))
             self.assertEqual(manifest["source_catalog_id"], catalog._catalog_identity())
 
+    def test_catalog_generated_v1_matching_hashes_preserve_manager_metadata(self):
+        exported = Path(self.temporary.name) / "manager-compatible.json"
+        recipient_path = Path(self.temporary.name) / "manager-recipient.sqlite"
+        private_source = Path(self.temporary.name) / "private-manager-source.png"
+        private_source.write_bytes(b"PRIVATE TEXTURE BYTES")
+        matching_hash = "f" * 64
+        records = [
+            self.record(
+                id="manager-target-a", revision="1.00", region="NTSC-U",
+                file_name="target-a.png", pcsx2_identifier="target-a",
+                file_sha256=matching_hash, path=str(private_source),
+            ),
+            self.record(
+                id="manager-target-b", revision="2.00", region="NTSC-U",
+                file_name="target-b.png", pcsx2_identifier="target-b",
+                file_sha256=matching_hash, path=str(private_source),
+            ),
+            self.record(
+                id="manager-pal-target", revision="1.00", region="PAL",
+                file_name="pal-target.png", pcsx2_identifier="target-a",
+                file_sha256=matching_hash, path=str(private_source),
+            ),
+        ]
+
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records(records)
+            category = catalog.add_category("Manager vegetation")
+            catalog.set_texture_category("manager-target-a", category)
+            entity = catalog.create_entity(
+                "Manager wall", "Building",
+                game_identity=("serial", "SLUS-12345"),
+            )
+            catalog.assign_entity_category(entity, category)
+            catalog.associate_texture(
+                "manager-target-a", entity, role="Bark",
+                usage_context="Exterior wall", confirmation_status="confirmed",
+            )
+            catalog.export_manifest(exported)
+
+        payload = json.loads(exported.read_text(encoding="utf-8"))
+        payload["future_manager_extension"] = {"ignored": "by this consumer"}
+        for texture in payload["textures"]:
+            texture["future_optional_field"] = {"value": "unknown"}
+        exported.write_text(json.dumps(payload), encoding="utf-8")
+        text = exported.read_text(encoding="utf-8")
+        self.assertNotIn(str(private_source), text)
+        self.assertNotIn("PRIVATE TEXTURE BYTES", text)
+        self.assertNotIn("local_path", text)
+        self.assertNotIn('"path"', text)
+
+        with SQLiteCatalog(recipient_path) as recipient:
+            self.assertEqual(recipient.import_manifest(exported), 3)
+            self.assertEqual(recipient.import_manifest(exported), 0)
+            identity_releases = {
+                (
+                    item["game_serial"], item["revision"], item["region"],
+                    item["pcsx2_identifier"],
+                )
+                for item in recipient.search(limit=10)
+            }
+            self.assertEqual(identity_releases, {
+                ("SLUS-12345", "1.00", "NTSC-U", "target-a"),
+                ("SLUS-12345", "2.00", "NTSC-U", "target-b"),
+                ("SLUS-12345", "1.00", "PAL", "target-a"),
+            })
+            self.assertEqual(
+                {item["file_sha256"] for item in recipient.search(limit=10)},
+                {matching_hash},
+            )
+            self.assertEqual(recipient.get_texture("manager-target-a")["path"], "")
+            categories = recipient.connection.execute(
+                """SELECT c.name FROM texture_categories tc
+                   JOIN categories c ON c.id=tc.category_id
+                   WHERE tc.texture_id='manager-target-a'"""
+            ).fetchall()
+            self.assertEqual({item["name"] for item in categories}, {"Manager vegetation"})
+            associations = recipient.texture_entities("manager-target-a")
+            self.assertEqual(len(associations), 1)
+            self.assertEqual(associations[0]["role"], "Bark")
+            self.assertEqual(associations[0]["usage_context"], "Exterior wall")
+            self.assertEqual(associations[0]["confirmation_status"], "confirmed")
+
+    def test_manifest_late_malformed_metadata_rolls_back_all_changes(self):
+        manifest = Path(self.temporary.name) / "malformed-manager-metadata.json"
+        manifest.write_text(json.dumps({
+            "manifest_version": 1,
+            "folders": ["Must not persist"],
+            "textures": [self.record(id="valid-before-malformed", related=[])],
+            "contributors": [{"id": "curator", "display_name": "Manager Curator"}],
+            "categories": [{"name": "Missing required category id"}],
+        }), encoding="utf-8")
+
+        with SQLiteCatalog(self.path) as catalog:
+            identity = catalog._catalog_identity()
+            with self.assertRaisesRegex(ValueError, "Malformed category"):
+                catalog.import_manifest(manifest)
+            self.assertEqual(catalog.table_count("textures"), 0)
+            self.assertEqual(catalog.folders(), [])
+            self.assertEqual(
+                catalog.connection.execute(
+                    "SELECT COUNT(*) FROM categories WHERE name='Missing required category id'"
+                ).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                catalog.connection.execute(
+                    "SELECT COUNT(*) FROM contributors WHERE id='curator'"
+                ).fetchone()[0],
+                0,
+            )
+            self.assertEqual(catalog._catalog_identity(), identity)
+
     def test_manifest_release_id_scope_keeps_regions_and_replacement_targets_distinct(self):
         with SQLiteCatalog(self.path) as catalog:
             catalog.import_records([

@@ -6731,12 +6731,12 @@ class SQLiteCatalog:
         families = []
         for row in self.connection.execute(
                 """SELECT e.id,e.name,e.description,e.confirmation_status,
-                          e.metadata_json,a.id AS association_id
+                          e.metadata_json,MIN(a.id) AS association_id
                    FROM texture_entity_associations a
                    JOIN entities e ON e.id=a.entity_id
                    JOIN entity_types t ON t.id=e.entity_type_id
                    WHERE a.texture_id=? AND t.name='LOD family' COLLATE NOCASE
-                   ORDER BY e.name COLLATE NOCASE,e.id""",
+                   GROUP BY e.id ORDER BY e.name COLLATE NOCASE,e.id""",
                 (texture_id,),
         ):
             metadata = json.loads(row["metadata_json"])
@@ -6767,12 +6767,19 @@ class SQLiteCatalog:
                    FROM texture_entity_associations a
                    JOIN textures t ON t.id=a.texture_id
                    JOIN games g ON g.id=t.game_id
+                   JOIN texture_roles r ON r.id=a.role_id
                    WHERE a.entity_id=?
                      AND t.game_id=?
-                   ORDER BY t.width*t.height DESC,t.id""",
+                   ORDER BY t.width*t.height DESC,t.id,
+                            CASE WHEN r.name='LOD family member' COLLATE NOCASE
+                                      AND a.usage_context='' THEN 0 ELSE 1 END,a.id""",
                 (family_id, release_id),
             )
         ]
+        unique_members = {}
+        for member in members:
+            unique_members.setdefault(member["id"], member)
+        members = list(unique_members.values())
         explicit_order: list[tuple[int, dict[str, Any]]] = []
         unordered_members: list[dict[str, Any]] = []
         for member in members:
@@ -6780,6 +6787,7 @@ class SQLiteCatalog:
                 metadata = json.loads(member.pop("association_metadata_json") or "{}")
             except (TypeError, json.JSONDecodeError):
                 metadata = {}
+            member["association_metadata"] = metadata if isinstance(metadata, dict) else {}
             order = metadata.get("lod_order") if isinstance(metadata, dict) else None
             if isinstance(order, int) and not isinstance(order, bool) and order >= 0:
                 explicit_order.append((order, member))
@@ -6802,6 +6810,7 @@ class SQLiteCatalog:
         *, family_id: str | None = None,
         category_ids: Iterable[str] | None = None,
         tags: Iterable[str] | None = None,
+        member_annotations: dict[str, dict[str, str]] | None = None,
     ) -> str:
         identifiers = list(dict.fromkeys(str(item) for item in texture_ids))
         if len(identifiers) < 2:
@@ -6814,6 +6823,17 @@ class SQLiteCatalog:
         clean_name = str(name).strip()
         if not clean_name:
             raise ValueError("LOD family names must not be blank.")
+        if member_annotations is not None:
+            if not isinstance(member_annotations, dict) or not set(member_annotations) <= set(identifiers):
+                raise ValueError("Member annotations must refer to selected LOD family members.")
+            for annotation in member_annotations.values():
+                if not isinstance(annotation, dict) or not set(annotation) <= {"role", "usage_context"}:
+                    raise ValueError("Invalid LOD family member annotations.")
+                for key, value in annotation.items():
+                    if not isinstance(value, str) or "\x00" in value or len(value.strip()) > (
+                        120 if key == "role" else 1000
+                    ):
+                        raise ValueError("LOD member role or usage context is invalid or too long.")
         existing_family = self.get_entity(family_id) if family_id else None
         if family_id and (
             existing_family is None
@@ -6863,6 +6883,18 @@ class SQLiteCatalog:
                 tag_keys.add(tag.casefold())
                 clean_tags.append(tag)
         with self.transaction():
+            current_ids = {
+                item["id"] for item in self.lod_family_members(family_id)
+            } if family_id else set()
+            for identifier in identifiers:
+                if identifier not in current_ids and any(
+                    item["id"] != family_id
+                    for item in self.lod_families_for_texture(identifier)
+                ):
+                    raise ValueError(
+                        "A selected texture already belongs to another LOD family. "
+                        "Remove it from that family explicitly before saving."
+                    )
             if family_id is None:
                 family_id = self.create_entity(
                     clean_name, "LOD family", description=description,
@@ -6893,7 +6925,6 @@ class SQLiteCatalog:
                     raise ValueError("LOD family members must match its recorded game release.")
                 self.update_entity(
                     family_id, name=clean_name, description=description,
-                    confirmation_status="confirmed",
                     metadata={**family["metadata"], "tags": clean_tags},
                 )
             if category_ids is not None or existing_family is None:
@@ -6905,42 +6936,40 @@ class SQLiteCatalog:
                     ((family_id, category_id) for category_id in clean_categories),
                 )
             role = "LOD family member"
-            for member in self.lod_family_members(family_id):
+            current_members = self.lod_family_members(family_id)
+            for member in current_members:
                 if member["id"] not in identifiers:
-                    self.remove_texture_entity_association(member["association_id"])
-            for order, identifier in enumerate(identifiers):
-                other_families = [
-                    item for item in self.lod_families_for_texture(identifier)
-                    if item["id"] != family_id
-                ]
-                for other_family in other_families:
-                    self.remove_texture_entity_association(
-                        other_family["association_id"]
+                    self.connection.execute(
+                        "DELETE FROM texture_entity_associations WHERE texture_id=? AND entity_id=?",
+                        (member["id"], family_id),
                     )
+            member_associations = {member["id"]: member for member in current_members}
+            for order, identifier in enumerate(identifiers):
                 association_metadata = {}
-                existing_association = self.connection.execute(
-                    """SELECT metadata_json FROM texture_entity_associations
-                       WHERE texture_id=? AND entity_id=?
-                         AND role_id=(SELECT id FROM texture_roles
-                                      WHERE name=? COLLATE NOCASE)
-                         AND usage_context=''""",
-                    (identifier, family_id, role),
-                ).fetchone()
-                if existing_association is not None:
-                    try:
-                        association_metadata = json.loads(
-                            existing_association["metadata_json"] or "{}"
-                        )
-                    except (TypeError, json.JSONDecodeError):
-                        association_metadata = {}
-                if not isinstance(association_metadata, dict):
-                    association_metadata = {}
+                existing_association = member_associations.get(identifier)
+                if existing_association:
+                    association_metadata = existing_association["association_metadata"].copy()
                 association_metadata["lod_order"] = order
-                self.associate_texture(
-                    identifier, family_id, role=role,
-                    confirmation_status="confirmed",
-                    metadata=association_metadata,
-                )
+                annotation = (member_annotations or {}).get(identifier, {})
+                for field, metadata_key in (
+                    ("role", "lod_member_role"), ("usage_context", "lod_usage_context"),
+                ):
+                    if field in annotation:
+                        value = annotation[field].strip()
+                        if value:
+                            association_metadata[metadata_key] = _portable(value)
+                        else:
+                            association_metadata.pop(metadata_key, None)
+                if existing_association:
+                    self.connection.execute(
+                        "UPDATE texture_entity_associations SET metadata_json=? WHERE id=?",
+                        (_json(association_metadata), existing_association["association_id"]),
+                    )
+                else:
+                    self.associate_texture(
+                        identifier, family_id, role=role,
+                        confirmation_status="confirmed", metadata=association_metadata,
+                    )
             for index, identifier in enumerate(identifiers):
                 for other_identifier in identifiers[index + 1:]:
                     self.connection.execute(

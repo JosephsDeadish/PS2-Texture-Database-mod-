@@ -27,9 +27,67 @@ class SemanticContextTests(unittest.TestCase):
         character = next(item for item in suggestions
                          if item["category_id"] == "builtin:characters")
         self.assertEqual(character["entity_name"], "Sly")
-        self.assertEqual(character["role"], "Head")
+        self.assertNotIn("role", character)
+        self.assertIn("conflicting exact descendant roles: Head, Hair", character["evidence"])
         self.assertEqual(character["usage_context"], "portrait; head; hair; material: wood")
         self.assertEqual(character["confidence"], "medium")
+
+    def test_exact_aliases_supply_category_entity_and_role_evidence(self):
+        suggestions = game_identity.suggest_semantic_folder_categories(
+            ["Playable_Character", "Sly", "ALBEDO-MAP", "Diffuse"],
+        )
+        self.assertEqual(suggestions, [{
+            "category_id": "builtin:character.playable",
+            "confidence": "medium",
+            "evidence": "Exact folder label: Playable_Character; exact descendant role: Diffuse",
+            "folder_component": "Playable_Character",
+            "entity_name": "Sly",
+            "entity_type": "Character",
+            "role": "Diffuse",
+        }])
+        for label, category in (
+            ("Armours", "equipment"), ("Environments", "environment"),
+            ("Interfaces", "interface"), ("Animations", "animation"),
+        ):
+            with self.subTest(label=label):
+                result = game_identity.suggest_semantic_folder_categories([label])
+                self.assertEqual(result[0]["category_id"], f"builtin:{category}")
+                self.assertEqual(result[0]["evidence"], f"Exact folder label: {label}")
+        self.assertEqual(game_identity.suggest_semantic_folder_categories(
+            ["Playable Character Models", "Albedo Mapping"]
+        ), [])
+
+    def test_role_conflicts_are_relative_to_each_category_and_custom_rules(self):
+        rules = [{
+            "name": "Characters", "category_id": "custom:people",
+            "game_serial": "SLUS-12345", "release_id": "release-1",
+        }]
+        components = ["Characters", "Sly", "Head", "Rooms", "Kitchen", "Walls"]
+        suggestions = game_identity.suggest_semantic_folder_categories(
+            components, rules,
+            game_context={"game_serial": "slus_123.45", "release_id": "release-1"},
+        )
+        by_category = {item["category_id"]: item for item in suggestions}
+        for category in ("builtin:characters", "custom:people"):
+            self.assertNotIn("role", by_category[category])
+            self.assertIn("Head, Wall", by_category[category]["evidence"])
+        self.assertEqual(by_category["builtin:location.rooms"]["role"], "Wall")
+        wrong_release = game_identity.suggest_semantic_folder_categories(
+            components, rules,
+            game_context={"game_serial": "SLUS-12345", "release_id": "release-2"},
+        )
+        self.assertNotIn("custom:people", {item["category_id"] for item in wrong_release})
+
+    def test_immediate_role_and_matching_aliases_are_not_entity_names(self):
+        for components, role in (
+            (["Characters", "Heads", "Head"], "Head"),
+            (["Objects", "Alpha Masks", "alpha_mask"], "Alpha mask"),
+        ):
+            with self.subTest(components=components):
+                suggestion = game_identity.suggest_semantic_folder_categories(components)[0]
+                self.assertEqual(suggestion["role"], role)
+                self.assertNotIn("entity_name", suggestion)
+                self.assertIn(f"exact descendant role: {role}", suggestion["evidence"])
 
 
 class SerialTests(unittest.TestCase):

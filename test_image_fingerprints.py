@@ -684,6 +684,152 @@ class SQLiteImageFingerprintTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "association conflict"):
                 merged.merge_from(self.catalog)
 
+    def test_lod_member_annotations_preserve_metadata_and_round_trip(self):
+        path = self.root / "member.png"
+        Image.new("RGBA", (8, 8), (20, 60, 100, 255)).save(path)
+        self.add_texture("member-a", path, target="member-a")
+        self.add_texture("member-b", path, target="member-b")
+        self.add_texture("member-c", path, target="member-c")
+        self.add_texture("other-release", path, target="other-release", region="EU")
+        family_id = self.catalog.save_lod_family(("member-a", "member-b"), "Family")
+        other_family = self.catalog.create_entity(
+            "Other family", "LOD family",
+            metadata={"lod_release_game_id": self.catalog.get_texture("member-a")["game_id"]},
+        )
+        self.catalog.update_entity(family_id, confirmation_status="unverified")
+        self.catalog.connection.execute(
+            "DELETE FROM texture_entity_associations WHERE texture_id=? AND entity_id=?",
+            ("member-a", family_id),
+        )
+        self.catalog.associate_texture(
+            "member-a", family_id, role="Base level", usage_context="Gameplay",
+            confirmation_status="suggested", metadata={"lod_order": 0, "custom": "keep"},
+        )
+        extra_association = self.catalog.associate_texture(
+            "member-b", family_id, role="Distant level", usage_context="Cutscene",
+            confirmation_status="unverified", metadata={"custom": "untouched"},
+        )
+        other_association = self.catalog.associate_texture(
+            "member-a", other_family, role="Distant level", usage_context="Other family",
+            confirmation_status="confirmed", metadata={"other": "preserve"},
+        )
+        new_member_association = self.catalog.associate_texture(
+            "member-c", other_family, role="Base level", usage_context="Other usage",
+            confirmation_status="confirmed", metadata={"notes": "retain"},
+        )
+        with self.assertRaisesRegex(ValueError, "already belongs to another LOD family"):
+            self.catalog.save_lod_family(
+                ("member-b", "member-a", "member-c"), "Family", family_id=family_id,
+                member_annotations={"member-c": {"role": "Near"}},
+            )
+        other_row = self.catalog.connection.execute(
+            "SELECT usage_context,confirmation_status,metadata_json "
+            "FROM texture_entity_associations WHERE id=?", (other_association,),
+        ).fetchone()
+        self.assertEqual(tuple(other_row)[:2], ("Other family", "confirmed"))
+        self.assertEqual(json.loads(other_row["metadata_json"]), {"other": "preserve"})
+        new_member_row = self.catalog.connection.execute(
+            "SELECT usage_context,confirmation_status,metadata_json "
+            "FROM texture_entity_associations WHERE id=?", (new_member_association,),
+        ).fetchone()
+        self.assertEqual(tuple(new_member_row)[:2], ("Other usage", "confirmed"))
+        self.assertEqual(json.loads(new_member_row["metadata_json"]), {"notes": "retain"})
+        before_texture = self.catalog.get_texture("member-a")
+        token = self.catalog.create_catalog_undo_capture()
+        self.catalog.save_lod_family(
+            ("member-b", "member-a"), "Family", family_id=family_id,
+            member_annotations={
+                "member-a": {"role": " Close-up ", "usage_context": "Near camera"},
+                "member-b": {"role": "Distant", "usage_context": "Far camera"},
+            },
+        )
+        self.assertGreater(self.catalog.finalize_catalog_undo_capture(token), 0)
+        members = self.catalog.lod_family_members(family_id)
+        self.assertEqual([item["id"] for item in members], ["member-b", "member-a"])
+        self.assertEqual(members[1]["association_metadata"], {
+            "lod_order": 1, "custom": "keep", "lod_member_role": "Close-up",
+            "lod_usage_context": "Near camera",
+        })
+        association = self.catalog.connection.execute(
+            "SELECT confirmation_status FROM texture_entity_associations WHERE id=?",
+            (members[1]["association_id"],),
+        ).fetchone()
+        self.assertEqual(association["confirmation_status"], "suggested")
+        rows = list(self.catalog.connection.execute(
+            """SELECT r.name,a.usage_context,a.confirmation_status,a.metadata_json
+               FROM texture_entity_associations a JOIN texture_roles r ON r.id=a.role_id
+               WHERE a.entity_id=? AND a.texture_id=? ORDER BY r.name""",
+            (family_id, "member-a"),
+        ))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(tuple(rows[0])[:3], ("Base level", "Gameplay", "suggested"))
+        extra = self.catalog.connection.execute(
+            "SELECT usage_context,confirmation_status,metadata_json "
+            "FROM texture_entity_associations WHERE id=?", (extra_association,),
+        ).fetchone()
+        self.assertEqual(tuple(extra)[:2], ("Cutscene", "unverified"))
+        self.assertEqual(json.loads(extra["metadata_json"]), {"custom": "untouched"})
+        self.assertEqual(
+            {item["id"] for item in self.catalog.lod_families_for_texture("member-a")},
+            {family_id, other_family},
+        )
+        self.assertEqual(tuple(self.catalog.connection.execute(
+            "SELECT usage_context,confirmation_status,metadata_json "
+            "FROM texture_entity_associations WHERE id=?", (other_association,),
+        ).fetchone()), tuple(other_row))
+        self.assertEqual(self.catalog.get_entity(family_id)["confirmation_status"], "unverified")
+        self.assertEqual(self.catalog.get_texture("member-a"), before_texture)
+        self.catalog.apply_catalog_undo_capture(token, undo=True)
+        self.assertEqual(
+            self.catalog.lod_family_members(family_id)[0]["association_metadata"],
+            {"lod_order": 0, "custom": "keep"},
+        )
+        self.catalog.apply_catalog_undo_capture(token, undo=False)
+        self.assertEqual(self.catalog.lod_family_members(family_id), members)
+        manifest_path = self.root / "member-annotations.ps2tdb.json"
+        self.catalog.export_manifest(manifest_path)
+        with SQLiteCatalog(self.root / "member-recipient.ps2tdb") as recipient:
+            recipient.import_manifest(manifest_path)
+            self.assertEqual(recipient.lod_family_members(family_id), members)
+            imported = recipient.connection.execute(
+                """SELECT r.name,a.usage_context,a.confirmation_status
+                   FROM texture_entity_associations a JOIN texture_roles r ON r.id=a.role_id
+                   WHERE a.id=?""",
+                (members[1]["association_id"],),
+            ).fetchone()
+            self.assertEqual(tuple(imported), ("Base level", "Gameplay", "suggested"))
+        legacy_metadata = dict(members[1]["association_metadata"])
+        legacy_metadata["legacy_path"] = "/home/example/private/file"
+        self.catalog.connection.execute(
+            "UPDATE texture_entity_associations SET metadata_json=? WHERE id=?",
+            (json.dumps(legacy_metadata), members[1]["association_id"]),
+        )
+        self.catalog.save_lod_family(
+            ("member-b", "member-a"), "Family", family_id=family_id,
+            member_annotations={"member-a": {"role": ""}},
+        )
+        metadata = self.catalog.lod_family_members(family_id)[1]["association_metadata"]
+        self.assertNotIn("lod_member_role", metadata)
+        self.assertEqual(metadata["lod_usage_context"], "Near camera")
+        self.assertEqual(metadata["custom"], "keep")
+        self.assertEqual(metadata["legacy_path"], "/home/example/private/file")
+        for annotations in (
+            {"other-release": {"role": "wrong"}},
+            {"member-a": {"role": "x" * 121}},
+            {"member-a": {"usage_context": "x\x00y"}},
+            {"member-a": {"unknown": "value"}},
+        ):
+            with self.subTest(annotations=annotations), self.assertRaises(ValueError):
+                self.catalog.save_lod_family(
+                    ("member-b", "member-a"), "Family", family_id=family_id,
+                    member_annotations=annotations,
+                )
+        with self.assertRaisesRegex(ValueError, "same game release"):
+            self.catalog.save_lod_family(
+                ("member-a", "other-release"), "Family", family_id=family_id,
+                member_annotations={"member-a": {"role": "wrong release"}},
+            )
+
     def test_lod_family_falls_back_when_saved_order_is_invalid(self):
         high_path = self.root / "high-detail.png"
         low_path = self.root / "low-detail.png"

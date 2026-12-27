@@ -23,6 +23,32 @@ separately.
 
 ## Current checkpoint follow-up
 
+- LOD family review now supports editable per-member role and usage-context
+  annotations, distinct from shared family notes and individual texture
+  documentation. Existing member associations and their metadata are retained,
+  and annotations travel in portable association metadata. Exact release
+  constraints, manual ordering, and undo/redo remain in place. Membership in
+  another family is not silently removed when adding a member. The comparison
+  layout gives local previews more room and separates overlapping actions.
+  Family-only notes do not change the association's classification fields.
+  Interactive resolution of conflicting family orders during community merges
+  remains open; conflicting metadata is not silently overwritten. A populated
+  1120×992 light-theme LOD view was inspected under Linux/Xvfb with both local
+  previews; at 720px height the candidate area can still clip.
+- Hierarchical folder suggestions recognize additional exact aliases and
+  explain their descendant role evidence. Conflicting descendant roles no
+  longer produce an arbitrary single-role suggestion. These remain unconfirmed
+  hints, not visual identification of a character or location.
+- Synthetic manifest-v1 tests now exercise distinct release/target identities
+  with matching hashes, category and role associations, unknown optional
+  fields, path/byte exclusion, and rollback on invalid metadata. This is not
+  acceptance by the separate Mod Manager.
+- The incomplete Review Center `test_app` fixtures now model an in-memory
+  catalog and supply the review controls' state; their original assertions
+  remain intact. The complete `test_app` module passed 234 tests under
+  Linux/Xvfb before the final LOD layout adjustment, without Tk finalizer
+  warnings in that run. Other lifecycle warnings and broader suite/native-platform
+  acceptance remain open.
 - Selected Review Center catalog corrections for folder source, generated
   description provenance, and evidence rejection now run on a background
   SQLite writer for file-backed catalogs. The reviewed rows and folder rules
