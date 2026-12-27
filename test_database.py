@@ -297,12 +297,17 @@ class SQLiteCatalogTests(unittest.TestCase):
             versions = payload["texture_file_versions"]
             self.assertEqual(len(versions), 4)
             self.assertFalse(any(
-                {"local_path", "local_path_key", "available", "replacement_location",
-                 "workflow_status"} & version.keys() for version in versions
+                {"local_path", "local_path_key", "available"} & version.keys()
+                for version in versions
             ))
             alternate = next(item for item in versions if item["id"] == version_id)
             self.assertEqual((alternate["classification"], alternate["image_format"]),
                              ("replacement", "dds"))
+            self.assertEqual(
+                (alternate["dump_organization"], alternate["replacement_location"],
+                 alternate["workflow_status"]),
+                ("unknown", "unknown", "unverified"),
+            )
             self.assertEqual(alternate["target"]["game_serial"], "SLUS-12345")
             self.assertEqual(alternate["target"]["revision"], "1.01")
             self.assertEqual(alternate["target"]["pcsx2_identifier"], "000000000000ABCD")

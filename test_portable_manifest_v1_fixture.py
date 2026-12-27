@@ -1001,10 +1001,12 @@ class PortableManifestV1FixtureTests(unittest.TestCase):
                 imported_suggestion["metadata"]["description_origin"],
                 "folder_filename_suggestion",
             )
-            self.assertEqual(
-                catalog.file_versions("fixture-distant-terrain"),
-                [],
-            )
+            terrain_versions = catalog.file_versions("fixture-distant-terrain")
+            self.assertTrue(terrain_versions)
+            self.assertTrue(all(
+                not version["local_path"] and not version["available"]
+                for version in terrain_versions
+            ))
 
     def test_v1_shares_version_metadata_without_local_state_or_unknown_fields(self):
         evidence = generate_fixture(self.root / "source-versions.json")
