@@ -3443,6 +3443,8 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.assertEqual(existing_cover.read_bytes(), original_cover)
 
     def test_game_overview_is_distinct_and_opens_release_scoped_views(self):
+        self.root.geometry("1280x720+0+0")
+        self._pump_until(lambda: bool(self.root.winfo_ismapped()))
         self.window.sqlite_catalog.import_records([
             self.record(id="overview-release-texture", related=[]),
         ])
