@@ -73,12 +73,17 @@ separately.
 - The existing game overview reports its release's missing-description count
   and opens the existing description-review queue with exact release scope.
   It now also surfaces encyclopedia, LOD-family and local-version counts and
-  routes into the release-filtered LOD-family view. Back/Forward restores
-  applicable search, filters and selection, while stale filter values absent
-  from current choices fall back safely. Populated light/dark workspace
-  renderings and 12 `test_game_library_ux` regressions pass under Linux/Xvfb.
-  Broader gallery/inspector presentation and other contextual handoffs remain
-  open; no duplicate review workspace was added.
+  routes into the release-filtered LOD-family view. Its compact Entities menu
+  now opens the existing encyclopedia directly to Character, Creature,
+  Object, Building or Location entries for that exact release, including
+  nested locations. Back/Forward restores applicable search, filters and
+  selection, while stale filter values absent from current choices fall back
+  safely. Populated light/dark workspace renderings at 900×650 and 1280×900
+  and 13 `test_game_library_ux` regressions pass under Linux/Xvfb; the
+  Tk-enabled `test_app` suite passed 242 tests. These are synthetic checks,
+  not native Windows/DPI or real-catalog acceptance. Broader
+  gallery/inspector presentation and other contextual handoffs remain open;
+  no duplicate review workspace was added.
 - Existing same-release visual category suggestions now compare color
   distributions alongside perceptual, alpha and local RGB evidence, with
   measured distances in review evidence. Imported confirmed examples can use

@@ -5913,6 +5913,9 @@ class TextureDatabaseApp:
         self._game_overview_encyclopedia_menu = tk.Menu(
             self.root, tearoff=False,
         )
+        self._theme_menus = (
+            *self._theme_menus, self._game_overview_encyclopedia_menu,
+        )
         self._game_overview_encyclopedia_menu.add_command(
             label="All entity types", command=self._overview_open_encyclopedia,
         )

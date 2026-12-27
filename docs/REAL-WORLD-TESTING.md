@@ -66,10 +66,15 @@ and links to the existing filtered review queue. It also summarizes
 encyclopedia entries, LOD families and local file versions, and routes to the
 existing encyclopedia with exact release scope and the LOD-family filter.
 Back/Forward restores the applicable query, release scope and selected row, and
-rejects filter values no longer present in current choices. `test_game_library_ux`
-passed **12 rendered tests**; populated workspace checks exercise light and
-dark themes. Broader contextual navigation and gallery/inspector presentation
-work remain.
+rejects filter values no longer present in current choices. A compact Entities
+menu now opens the existing encyclopedia directly to Character, Creature,
+Object, Building or Location entries within the exact release; nested locations
+remain in the location view. The rendered workflow checks two releases and
+Back/Forward restoration. `test_game_library_ux` passed **13 rendered tests**,
+including populated light/dark checks at 900×650 and 1280×900; the Tk-enabled
+`test_app` suite passed **242 tests**. These synthetic Linux/Xvfb results do
+not establish native Windows/DPI or real-catalog acceptance. Broader
+gallery/inspector presentation and other contextual handoffs remain.
 
 Same-release visual category evidence now compares color histograms along with
 existing image evidence and reports measured distances. Imported confirmed

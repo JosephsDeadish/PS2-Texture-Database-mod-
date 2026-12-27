@@ -306,6 +306,10 @@ class GameLibraryUXTests(unittest.TestCase):
                 button = self.window._game_overview_encyclopedia_button
                 self.assertTrue(button.winfo_ismapped())
                 self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth())
+                self.assertEqual(
+                    str(self.window._game_overview_encyclopedia_menu.cget("background")),
+                    "#202733" if dark else "#ffffff",
+                )
                 self.assertLessEqual(
                     button.winfo_rootx() + button.winfo_width(),
                     self.root.winfo_rootx() + width,
