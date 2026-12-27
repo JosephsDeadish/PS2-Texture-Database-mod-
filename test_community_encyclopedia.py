@@ -10,6 +10,8 @@ import tempfile
 import uuid
 from unittest.mock import Mock, patch
 
+from PIL import Image
+
 import app
 from app import TextureDatabaseApp
 from database import SQLiteCatalog
@@ -1021,6 +1023,159 @@ class EncyclopediaMergeDialogTests(unittest.TestCase):
             "incoming-update-2": {
                 "action": "update", "target_id": "existing-update-2",
                 "fields": {"description": "incoming"},
+            },
+        })
+
+    def test_lod_family_dialog_shows_local_previews_and_returns_manual_order(self):
+        if app.tk is None:
+            self.skipTest("Tk is unavailable")
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest("Tk display is unavailable")
+        self.addCleanup(root.destroy)
+        root.withdraw()
+        temporary = tempfile.TemporaryDirectory(dir=Path.cwd())
+        self.addCleanup(temporary.cleanup)
+        root_path = Path(temporary.name)
+        current = SQLiteCatalog(root_path / "current.sqlite")
+        imported = SQLiteCatalog(root_path / "incoming.sqlite")
+        self.addCleanup(imported.close)
+        self.addCleanup(current.close)
+        make_record = CommunityEncyclopediaMergeTests.texture_record
+        for catalog, records in (
+            (current, (("current-a", "slot-a", "a.png"),
+                       ("current-b", "slot-b", "b.png"))),
+            (imported, (("source-b", "slot-b", "b.png"),
+                        ("source-c", "slot-c", "c.png"))),
+        ):
+            prepared = []
+            for texture_id, identifier, filename in records:
+                image_path = root_path / f"{catalog.filename}-{filename}"
+                Image.new("RGBA", (8, 8), (30, 100, 160, 255)).save(image_path)
+                prepared.append(make_record(
+                    texture_id, filename, identifier, path=str(image_path),
+                ))
+            catalog.import_records(prepared)
+
+        conflict = {
+            "incoming_family_id": "incoming-family",
+            "target_family_id": "current-family",
+            "current_signature": "current-evidence",
+            "incoming_signature": "incoming-evidence",
+            "current_documentation": {
+                "name": "Terrain LOD", "description": "Current notes",
+                "metadata": {"tags": ["terrain"]},
+            },
+            "incoming_documentation": {
+                "name": "Terrain LOD", "description": "Incoming notes",
+                "metadata": {"tags": ["terrain", "distant"]},
+            },
+            "current_members": [
+                {
+                    "texture_id": texture_id, "pcsx2_identifier": identifier,
+                    "file_name": f"{identifier}.png", "width": 8, "height": 8,
+                    "role": "LOD family member", "usage_context": "",
+                    "metadata": {"lod_member_role": "Base level"},
+                }
+                for texture_id, identifier in (
+                    ("current-a", "slot-a"), ("current-b", "slot-b"),
+                )
+            ],
+            "incoming_members": [
+                {
+                    "texture_id": source_id, "target_texture_id": target_id,
+                    "pcsx2_identifier": identifier, "file_name": f"{identifier}.png",
+                    "width": 8, "height": 8,
+                    "role": "LOD family member", "usage_context": "",
+                    "metadata": {"lod_member_role": "Distant level"},
+                }
+                for source_id, target_id, identifier in (
+                    ("source-b", "current-b", "slot-b"),
+                    ("source-c", "source-c", "slot-c"),
+                )
+            ],
+            "unresolved_member_ids": [],
+        }
+        window = TextureDatabaseApp.__new__(TextureDatabaseApp)
+        window.root = root
+        window._bind_copy_menu = Mock()
+        callback_errors = []
+
+        def drive_dialog():
+            try:
+                dialog = next(
+                    (
+                        child for child in root.winfo_children()
+                        if isinstance(child, tk.Toplevel)
+                        and child.title().startswith("Resolve LOD family:")
+                    ),
+                    None,
+                )
+                if dialog is None:
+                    root.after(10, drive_dialog)
+                    return
+                descendants = []
+
+                def collect(parent):
+                    for child in parent.winfo_children():
+                        descendants.append(child)
+                        collect(child)
+
+                collect(dialog)
+                table = next(
+                    widget for widget in descendants
+                    if isinstance(widget, ttk.Treeview)
+                )
+                order_list = next(
+                    widget for widget in descendants if isinstance(widget, tk.Listbox)
+                )
+                resolution = next(
+                    widget for widget in descendants
+                    if isinstance(widget, ttk.Combobox)
+                )
+                buttons = {
+                    widget.cget("text"): widget for widget in descendants
+                    if isinstance(widget, ttk.Button)
+                }
+                self.assertIn(
+                    "Visual comparison",
+                    [
+                        widget.cget("text") for widget in descendants
+                        if isinstance(widget, ttk.LabelFrame)
+                    ],
+                )
+                resolution.set("Manually assemble and order")
+                table.selection_set("current-b")
+                root.update()
+                buttons["Use incoming member"].invoke()
+                order_list.selection_clear(0, "end")
+                order_list.selection_set(2)
+                buttons["Move up"].invoke()
+                root.update()
+                buttons["Continue merge"].invoke()
+            except BaseException as error:
+                callback_errors.append(error)
+                for child in root.winfo_children():
+                    if isinstance(child, tk.Toplevel):
+                        child.destroy()
+
+        root.after(10, drive_dialog)
+        result = window._resolve_sqlite_lod_family_conflicts(
+            current, imported, [conflict],
+        )
+        self.assertEqual(callback_errors, [])
+        self.assertEqual(result, {
+            "incoming-family": {
+                "target_family_id": "current-family",
+                "action": "manual",
+                "members": [
+                    {"texture_id": "current-a", "source": "current"},
+                    {"texture_id": "source-c", "source": "incoming"},
+                    {"texture_id": "current-b", "source": "incoming"},
+                ],
+                "current_signature": "current-evidence",
+                "incoming_signature": "incoming-evidence",
             },
         })
 
