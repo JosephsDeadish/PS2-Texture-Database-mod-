@@ -5907,15 +5907,43 @@ class TextureDatabaseApp:
             overview_primary_actions, text="All textures",
             command=self._overview_open_textures,
         ).pack(side="left", padx=(0, 5))
-        ttk.Button(
-            overview_primary_actions, text="Encyclopedia",
-            command=self._overview_open_encyclopedia,
-        ).pack(side="left", padx=5)
-        self._game_overview_lod_families_button = ttk.Button(
-            overview_primary_actions, text="LOD families",
-            command=self._overview_open_lod_families,
+        self._game_overview_encyclopedia_button = ttk.Menubutton(
+            overview_primary_actions, text="Entities…",
         )
-        self._game_overview_lod_families_button.pack(side="left", padx=5)
+        self._game_overview_encyclopedia_menu = tk.Menu(
+            self.root, tearoff=False,
+        )
+        self._game_overview_encyclopedia_menu.add_command(
+            label="All entity types", command=self._overview_open_encyclopedia,
+        )
+        self._game_overview_encyclopedia_menu.add_separator()
+        self._game_overview_entity_menu_indices = {}
+        for entity_type in ("Character", "Creature", "Object", "Building", "Location"):
+            label = f"{entity_type}s"
+            self._game_overview_entity_menu_indices[entity_type] = (
+                self._game_overview_encyclopedia_menu.index("end") + 1
+            )
+            self._game_overview_encyclopedia_menu.add_command(
+                label=label,
+                command=lambda selected=entity_type: self._overview_open_entity_type(
+                    selected,
+                ),
+            )
+        self._game_overview_encyclopedia_menu.add_separator()
+        self._game_overview_lod_menu_index = (
+            self._game_overview_encyclopedia_menu.index("end") + 1
+        )
+        self._game_overview_encyclopedia_menu.add_command(
+            label="LOD families", command=self._overview_open_lod_families,
+        )
+        self._game_overview_encyclopedia_button.configure(
+            menu=self._game_overview_encyclopedia_menu,
+        )
+        self._game_overview_encyclopedia_button.pack(side="left", padx=5)
+        self._attach_tooltip(
+            self._game_overview_encyclopedia_button,
+            "Browse all entity types or jump to one for this exact release.",
+        )
         ttk.Button(
             overview_primary_actions, text="Coverage…",
             command=lambda: self.open_texture_coverage(
@@ -12970,6 +12998,23 @@ class TextureDatabaseApp:
         )
         if family_type is not None:
             self._encyclopedia_type_var.set(family_type)
+            self._encyclopedia_search(reset=True)
+
+    def _overview_open_entity_type(self, entity_type: str) -> None:
+        release_id = self._game_overview_release_id
+        if not release_id:
+            return
+        self.open_game_encyclopedia(release_id)
+        type_filter = getattr(self, "_encyclopedia_type_filter", None)
+        if type_filter is None:
+            return
+        matching_type = next(
+            (value for value in type_filter["values"]
+             if str(value).casefold() == entity_type.casefold()),
+            None,
+        )
+        if matching_type is not None:
+            self._encyclopedia_type_var.set(matching_type)
             self._encyclopedia_search(reset=True)
 
     def _overview_review_missing_descriptions(self) -> None:

@@ -234,7 +234,9 @@ class GameLibraryUXTests(unittest.TestCase):
         self.assertIn("Encyclopedia entries: 2", summary)
         self.assertIn("LOD families: 1", summary)
         self.assertIn("Local file versions: 1", summary)
-        self.window._game_overview_lod_families_button.invoke()
+        self.window._game_overview_encyclopedia_menu.invoke(
+            self.window._game_overview_lod_menu_index,
+        )
         self.assertEqual(self.window.workspace_title.get(), "Games")
         self.assertEqual(self.window._encyclopedia_type_var.get(), "LOD family")
         self.assertEqual(
@@ -248,6 +250,113 @@ class GameLibraryUXTests(unittest.TestCase):
         self.assertTrue(self.window._game_overview_frame.winfo_ismapped())
         self.window._workspace_forward()
         self.assertEqual(self.window._encyclopedia_type_var.get(), "LOD family")
+        self.assertEqual(
+            self.window._encyclopedia_release_filter_ids[
+                self.window._encyclopedia_release_filter.get()
+            ],
+            release_id,
+        )
+
+    def test_game_overview_entity_shortcuts_keep_release_and_navigation_context(self):
+        catalog = self.window.sqlite_catalog
+        catalog.import_records([{
+            "id": "entity-shortcuts-other-release",
+            "game": "Entity Shortcut Other Game",
+            "game_serial": "SLES-54321",
+            "file_name": "other.png",
+            "related": [],
+        }])
+        release_id = catalog.get_texture("library-ux-texture")["game_id"]
+        release = catalog.connection.execute(
+            "SELECT title,disc_serial FROM games WHERE id=?", (release_id,),
+        ).fetchone()
+        release_identity = ("serial", release["disc_serial"])
+        other_release_id = catalog.get_texture(
+            "entity-shortcuts-other-release",
+        )["game_id"]
+        other_release = catalog.connection.execute(
+            "SELECT title,disc_serial FROM games WHERE id=?", (other_release_id,),
+        ).fetchone()
+
+        entity_ids = {}
+        for entity_type in ("Character", "Creature", "Object", "Building", "Location"):
+            entity_ids[entity_type] = catalog.create_entity(
+                f"Shortcut {entity_type}", entity_type,
+                game_identity=release_identity,
+            )
+        nested_location = catalog.create_entity(
+            "Shortcut Nested Location", "Location",
+            game_identity=release_identity,
+        )
+        catalog.add_entity_relationship(
+            nested_location, entity_ids["Location"], "located within",
+        )
+        catalog.create_entity(
+            "Other Release Character", "Character",
+            game_identity=("serial", other_release["disc_serial"]),
+        )
+
+        self.window.open_game_overview(release_id)
+        for width, height in ((900, 650), (1280, 900)):
+            self.root.geometry(f"{width}x{height}+0+0")
+            for dark in (False, True):
+                self.window.dark_mode.set(dark)
+                self.window._apply_theme()
+                self.root.update()
+                button = self.window._game_overview_encyclopedia_button
+                self.assertTrue(button.winfo_ismapped())
+                self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth())
+                self.assertLessEqual(
+                    button.winfo_rootx() + button.winfo_width(),
+                    self.root.winfo_rootx() + width,
+                )
+                self.assertLessEqual(
+                    button.winfo_rooty() + button.winfo_height(),
+                    self.root.winfo_rooty() + height,
+                )
+                for entity_type, menu_index in (
+                    self.window._game_overview_entity_menu_indices.items()
+                ):
+                    with self.subTest(
+                        width=width, dark=dark, entity_type=entity_type,
+                    ):
+                        self.assertEqual(
+                            self.window._game_overview_encyclopedia_menu.entrycget(
+                                menu_index, "label",
+                            ),
+                            f"{entity_type}s",
+                        )
+        for index, (entity_type, menu_index) in enumerate(
+            self.window._game_overview_entity_menu_indices.items(),
+        ):
+            self.window._game_overview_encyclopedia_menu.invoke(menu_index)
+            self.assertEqual(self.window._encyclopedia_type_var.get(), entity_type)
+            self.assertEqual(
+                self.window._encyclopedia_release_filter_ids[
+                    self.window._encyclopedia_release_filter.get()
+                ],
+                release_id,
+            )
+            self.assertTrue(self.window._encyclopedia_entities)
+            self.assertTrue(all(
+                row["entity_type"] == entity_type
+                for row in self.window._encyclopedia_entities
+            ))
+            self.assertFalse(any(
+                row["name"] == "Other Release Character"
+                for row in self.window._encyclopedia_entities
+            ))
+            if index < len(self.window._game_overview_entity_menu_indices) - 1:
+                self.window.open_game_overview(release_id)
+        self.assertIn(
+            nested_location,
+            {row["id"] for row in self.window._encyclopedia_entities},
+        )
+        self.window._workspace_back()
+        self.root.update()
+        self.assertTrue(self.window._game_overview_frame.winfo_ismapped())
+        self.window._workspace_forward()
+        self.assertEqual(self.window._encyclopedia_type_var.get(), "Location")
         self.assertEqual(
             self.window._encyclopedia_release_filter_ids[
                 self.window._encyclopedia_release_filter.get()
