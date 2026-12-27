@@ -142,6 +142,40 @@ class ConflictReviewTests(unittest.TestCase):
         self.assertEqual(remaining_count, 1)
         self.assertEqual([row["representative_id"] for row in remaining], ["texture-two"])
 
+    def test_release_scoped_conflict_candidates_filter_before_grouping(self):
+        self.add_game("release-a", "Release A")
+        self.add_game("release-b", "Release B")
+        for release_id, count in (("release-a", 3), ("release-b", 2)):
+            for index in range(count):
+                self.add_target(
+                    release_id, f"target-{index}", f"{index:02}.png",
+                    hashes=("auto", "auto"),
+                    target_id=f"{release_id}-texture-{index}",
+                )
+        self.catalog.connection.commit()
+
+        statements = []
+        self.catalog.connection.set_trace_callback(statements.append)
+        rows, total = ConflictReviewStore.candidates_page(
+            self.catalog.connection, release_id="release-a", limit=1, offset=1,
+        )
+        self.catalog.connection.set_trace_callback(None)
+
+        self.assertEqual(total, 3)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["game_id"], "release-a")
+        self.assertEqual(rows[0]["target"], "target-1")
+        grouped_queries = [
+            sql for sql in statements
+            if "WITH grouped AS" in sql and "SELECT COUNT(*) FROM reviewed" in sql
+        ]
+        self.assertEqual(len(grouped_queries), 1)
+        grouped_query = grouped_queries[0]
+        self.assertLess(
+            grouped_query.index("AND g.id='release-a'"),
+            grouped_query.index("GROUP BY g.id"),
+        )
+
     def test_target_identity_includes_release_identifier_and_normalized_filename(self):
         self.add_game("release-upper", "Same game")
         self.add_game("release-lower", "same Game")

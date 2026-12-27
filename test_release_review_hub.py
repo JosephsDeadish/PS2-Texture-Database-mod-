@@ -1,4 +1,5 @@
 import gc
+import threading
 import time
 import unittest
 from contextlib import nullcontext
@@ -231,6 +232,110 @@ class ReleaseReviewNavigationTests(unittest.TestCase):
         self.assertTrue(all(
             row["id"].startswith("r1.01") for row in window._review_center_rows.values()
         ))
+
+    def test_large_catalog_overview_release_switch_and_scoped_conflict_review(self):
+        records = []
+        for revision, crc in (("1.00", "11111111"), ("1.01", "22222222")):
+            records.extend({
+                "id": f"large-{revision}-{index:05}",
+                "game": "Review Game",
+                "game_serial": "SLUS-12345",
+                "revision": revision,
+                "executable_crc": crc,
+                "file_name": f"texture-{index:05}.png",
+                "pcsx2_identifier": f"target-{index:05}",
+                "pcsx2_identifier_explicit": True,
+            } for index in range(5000))
+        self.catalog.import_records(records)
+        first_release, second_release = self.releases["1.00"], self.releases["1.01"]
+        for release_id, revision in (
+            (first_release, "1.00"), (second_release, "1.01"),
+        ):
+            texture_id = f"large-{revision}-00000"
+            self.catalog.connection.execute(
+                """INSERT INTO textures(
+                       id,game_id,pcsx2_filename,pcsx2_identifier,
+                       pcsx2_identifier_explicit
+                   ) VALUES(?,?,?,?,1)""",
+                (
+                    f"large-{revision}-duplicate", release_id,
+                    "texture-00000.png", "target-00000",
+                ),
+            )
+            for index in range(2):
+                self.catalog.connection.execute(
+                    """INSERT INTO texture_file_versions(
+                           id,texture_id,local_path,local_path_key,file_sha256,
+                           decoded_pixel_hash,source_kind,classification,available
+                       ) VALUES(?,?,?,?,?,?,'replacement','replacement',0)""",
+                    (
+                        f"large-{revision}-version-{index}", texture_id,
+                        f"missing/{revision}-{index}.png",
+                        f"missing/{revision}-{index}.png",
+                        str(index + 1) * 64, str(index + 3) * 64,
+                    ),
+                )
+        self.catalog.connection.commit()
+        self.assertEqual(len(records), 10000)
+
+        original_open_reader = SQLiteCatalog.open_reader
+        first_reader_started = threading.Event()
+        release_first_reader = threading.Event()
+        self.addCleanup(release_first_reader.set)
+        reader_calls = 0
+        ui_tick = threading.Event()
+
+        def delayed_first_reader(filename):
+            nonlocal reader_calls
+            reader_calls += 1
+            if reader_calls == 1:
+                first_reader_started.set()
+                release_first_reader.wait(5)
+            return original_open_reader(filename)
+
+        with patch.object(
+            app.SQLiteCatalog, "open_reader", side_effect=delayed_first_reader,
+        ):
+            self.window.open_game_overview(first_release)
+            self.assertTrue(first_reader_started.wait(3))
+            first_task = self.window._game_overview_count_task
+            self.root.after(0, ui_tick.set)
+            self.root.update()
+            self.assertTrue(ui_tick.is_set(), "the Tk event loop must stay responsive")
+
+            self.window.open_game_overview(second_release)
+            self.pump(
+                lambda: self.window._game_overview_count_task is None
+                and "5,004 known catalog textures" in
+                self.window._game_overview_summary.get()
+            )
+            self.assertTrue(first_task["closed"])
+            release_first_reader.set()
+            first_task["thread"].join(3)
+            self.assertFalse(first_task["thread"].is_alive())
+            self.assertIn(
+                "5,004 known catalog textures",
+                self.window._game_overview_summary.get(),
+            )
+
+            self.window.open_release_review(
+                second_release, queue_label="File-version conflicts",
+            )
+            self.window._refresh_review_center_counts()
+            self.pump(
+                lambda: self.window._review_center_count_task is None
+                and self.window._review_center_query_task is None
+            )
+
+        self.assertIn(
+            "File-version conflicts: 1",
+            self.window._review_center_aux_counts.get(),
+        )
+        self.assertEqual(self.window._review_center_total, 1)
+        rows = self.window._review_center_table.get_children()
+        self.assertEqual(len(rows), 1)
+        row = self.window._review_center_rows[rows[0]]
+        self.assertEqual(row["game_id"], second_release)
 
     def test_scope_changes_invalidate_counts_and_label_unsupported_sources(self):
         window = self.window

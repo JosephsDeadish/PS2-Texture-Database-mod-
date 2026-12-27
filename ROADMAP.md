@@ -37,8 +37,23 @@ separately.
   existing window and supports Escape to close it. Linux/Xvfb regressions passed
   for the connected workflows; native Windows/DPI, real-catalog journeys,
   broader workspace polish and Tk worker/finalizer validation remain open.
-  Overview aggregates remain synchronous and conflict queries can scan beyond
-  the selected release; performance on large catalogs needs measurement.
+  Game-overview aggregates now run through the existing cancellable background
+  SQLite reader and discard results after release or active-catalog changes.
+  Release-scoped conflict candidates filter inside the grouping query; duplicate
+  target pages already applied release filters before grouping. A synthetic
+  catalog test adds 10,000 records across two releases, holds and cancels a
+  pending overview query during release switching, confirms Tk event processing,
+  then checks the selected release's overview, count results and conflict page.
+  Real-user-catalog and native Windows responsiveness remain unverified.
+- The focused release/conflict/community/game-library run passed **73 tests**
+  under Linux/Xvfb. The new large-catalog case reports 5,004 textures for the
+  selected release and one exact-release file-version conflict; its previous
+  release's blocked result cannot replace the new overview. An additional
+  **11 targeted tests** passed for active-catalog/stale-count guards,
+  release-scoped review and file-version teardown. Four reproduced conflict
+  toolbar minimum-width failures are fixed by shortening the bulk-cancel
+  control. Community merge fixtures now include the current LOD conflict
+  resolver and assert its passed choices; merge assertions remain intact.
 - The existing LOD candidate review now compares path-free normalized samples at
   16×16, 8×8 and 4×4, including edge structure. It distinguishes review-only
   possible LODs, near-identical resized versions and structurally similar

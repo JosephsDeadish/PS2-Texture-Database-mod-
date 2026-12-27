@@ -142,10 +142,15 @@ class GameLibraryUXTests(unittest.TestCase):
         ])
         release_id = catalog.get_texture("missing-description")["game_id"]
         self.window.open_game_overview(release_id)
+        self._pump_until(
+            lambda: not self.window._game_overview_missing_descriptions.get().startswith(
+                "Loading"
+            ),
+        )
         button = self.window._game_overview_review_descriptions_button
-        self.assertEqual(
-            self.window._game_overview_missing_descriptions.get(),
+        self.assertIn(
             "Missing descriptions: 1",
+            self.window._game_overview_missing_descriptions.get(),
         )
         for dark in (False, True):
             self.root.geometry("900x650+0+0")
@@ -228,7 +233,9 @@ class GameLibraryUXTests(unittest.TestCase):
             ("lod-overview-near", "lod-overview-far"), "Hero LOD family",
         )
         self.window.open_game_overview(release_id)
-        self.root.update()
+        self._pump_until(
+            lambda: not self.window._game_overview_summary.get().startswith("Loading"),
+        )
 
         summary = self.window._game_overview_summary.get()
         self.assertIn("Encyclopedia entries: 2", summary)

@@ -28,10 +28,28 @@ passed across `test_file_version_review`, `test_inspector_ux` and the
 multi-game gallery-to-inspector journey. These synthetic tests do not replace
 native Windows or populated real-catalog acceptance.
 The release review, correction, application, conflict and conflict-entrypoint
-regressions passed 316 tests under Linux/Xvfb. Four minimum-width subtests in
-`test_conflict_review_ux` also failed against unchanged HEAD. Overview counts
-remain synchronous and conflict queries may scan globally, so large-catalog
-responsiveness remains unverified.
+regressions previously passed 316 tests under Linux/Xvfb. The four reproduced
+minimum-width failures in `test_conflict_review_ux` are now fixed by shortening
+the bulk-cancel label. The release overview aggregates now use the existing
+cancellable SQLite reader; stale results are rejected on release, catalog or
+generation changes. Conflict candidates apply exact release scope inside the
+grouping CTE, while duplicate-target queries already applied release scope
+before grouping.
+
+A focused final Linux/Xvfb run passed **73 tests** across
+`test_release_review_hub`, `test_conflict_review`, `test_conflict_review_ux`,
+`test_community_workflow_gui` and `test_game_library_ux`. The added synthetic
+catalog workflow inserted **10,000 textures across two releases**, blocked the
+first overview reader, verified the Tk loop remained responsive, switched
+releases and confirmed cancellation/stale-result rejection. It then checked
+the selected release's **5,004** overview textures, one conflict count and one
+filtered conflict row. A separate **11-test** targeted run passed the
+active-catalog selection guard, stale Review Center count handling,
+release-scoped duplicate/conflict counts and file-version dialog teardown.
+Outdated community merge doubles were updated to provide the existing LOD
+resolver, and assertions still verify the merge arguments. These are focused
+synthetic Linux/Xvfb checks; native Windows/DPI, real-catalog performance,
+and full-suite acceptance remain outstanding.
 
 The existing LOD review now compares path-free normalized samples at 16×16,
 8×8 and 4×4, including edge structure. It offers review-only possible-LOD,

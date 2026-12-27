@@ -395,7 +395,8 @@ class CommunityWorkflowGuiTests(unittest.TestCase):
         )
         self.assertIn("Unlisted fields keep their existing values.", completed.call_args.args[1])
         workflow._merge_sqlite_import.assert_called_once_with(
-            "incoming", texture_choices, entity_choices, lod_family_choices={},
+            "incoming", texture_choices, entity_choices,
+            contributor_mappings={}, lod_family_choices={},
         )
 
     def test_merge_passes_interactively_resolved_contributor_mapping(self):
@@ -453,7 +454,8 @@ class CommunityWorkflowGuiTests(unittest.TestCase):
 
         workflow._resolve_sqlite_contributor_conflicts.assert_called_once()
         workflow._merge_sqlite_import.assert_called_once_with(
-            "incoming", {}, {}, mapping, lod_family_choices={},
+            "incoming", {}, {}, contributor_mappings=mapping,
+            lod_family_choices={},
         )
 
     def test_canceled_contributor_mapping_starts_no_merge_or_backup(self):

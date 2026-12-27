@@ -3450,7 +3450,9 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             "SELECT id,title FROM games LIMIT 1"
         ).fetchone()
         self.window.open_game_overview(game["id"])
-        self.root.update()
+        self._pump_until(
+            lambda: not self.window._game_overview_summary.get().startswith("Loading"),
+        )
 
         self.assertTrue(self.window._game_overview_frame.winfo_ismapped())
         encyclopedia = getattr(self.window, "_encyclopedia_window", None)
@@ -6792,7 +6794,9 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.root.update()
         game_id = self.window._game_library_rows[0]["id"]
         self.window.open_game_overview(game_id)
-        self.root.update()
+        self._pump_until(
+            lambda: not self.window._game_overview_summary.get().startswith("Loading"),
+        )
         self._acceptance_screenshot("game-overview-light")
         self.window.toggle_theme()
         self.root.update()
