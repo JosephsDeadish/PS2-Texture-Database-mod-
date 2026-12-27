@@ -7,6 +7,17 @@ scope, not release readiness.
 
 ## Current checkpoint follow-up
 
+The game overview's lower review guidance was condensed to two lines, with
+description-review, missing-image, pending-evidence, and catalog-wide scan
+scope still visible. Outer padding was reduced to keep the summary and its
+action above the status bar in compact windows. Implementation and rendered
+checks are separate: `test_game_library_ux` passed all 17 tests, including
+visibility checks for the summary and action at 900×650, 1280×720, and
+1920×1080 in both themes. The populated synthetic cross-workspace journey also
+passed at each geometry; its screenshots were inspected, including both
+overview themes. This is Linux/Xvfb synthetic verification, not native
+Windows/DPI or real-catalog acceptance.
+
 The previously unverified overview-queue regression now passes with rendered
 Tk under Linux/Xvfb in light and dark themes at 900×650 and 1280×900.
 The separate release-review suite passed all 19 tests, including scoped queue
@@ -15,10 +26,11 @@ unverified.
 
 The populated synthetic game-to-entity/gallery/inspector journey also passed
 at 900×650 and 1600×1000 under Xvfb; screenshots included both themes.
-Before the current layout changes, at 900×650 the linked collection had almost no
-visible gallery space, and the game overview's lower explanation was clipped.
-The standalone inspector window exceeded the 900-pixel-wide test window.
-These captures are not a substitute for native Windows and DPI testing.
+Earlier 900×650 captures showed little linked-collection space and a clipped
+game-overview explanation; the overview clipping is addressed and rechecked in
+the current checkpoint above. The standalone inspector window exceeded the
+900-pixel-wide test window in that earlier run. These captures are not a
+substitute for native Windows and DPI testing.
 
 Reverse-image search now has scrollable long evidence and a horizontally
 scrollable results table, with a more compact populated layout. Seven rendered

@@ -710,6 +710,14 @@ real-catalog and application-wide acceptance remain open.
 - [x] Organization workspace: populated previews fit 900×650, 1280×720, and
   1920×1080 in both themes. Controls and action rows reflow; file and folder
   tables retain horizontal scrolling and the dry-run action remains usable.
+- [x] Game overview implementation: condensed review counts and scope guidance
+  into a two-line summary and reduced outer padding so the review summary and
+  its action remain visible in compact windows.
+- [x] Game overview visual verification: the populated synthetic journey passed
+  at 900×650, 1280×720, and 1920×1080 in light and dark themes. Captures were
+  inspected; the 900×650 summary and review action fit above the status bar.
+  `test_game_library_ux` passed all 17 rendered tests, including the overview
+  visibility assertions at all six size/theme combinations.
 - [x] Main SQLite GUI workflows: 128 Linux/Xvfb tests passed, including game
   overview, encyclopedia, gallery/inspector, Review Center, scan staging, and
   deferred staging/review cleanup.
@@ -719,6 +727,9 @@ real-catalog and application-wide acceptance remain open.
 - [ ] Run native Windows/DPI and real-catalog acceptance; inspect all
   secondary workspaces at each target geometry and rerun the complete suite.
   The historical Tk cross-thread/finalizer root cause remains unproven.
+- [ ] Continue the remaining workspace checkpoints individually; the synthetic
+  cross-workspace journey does not establish complete acceptance for every
+  workspace or dialog.
 
 - [ ] Establish consistent, accessible visual styles and light/dark themes
   across workspaces, dialogs and classic widgets.
