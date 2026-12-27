@@ -2372,6 +2372,7 @@ class TextureDatabaseApp:
             "descending": self.sort_descending,
             "page": self.current_page,
             "page_size": self.page_size,
+            "include_file_version_workflows": self.view_mode == "gallery",
             "debounce_ms": debounce_ms,
         }
         task = self._sqlite_query_task
@@ -2495,6 +2496,19 @@ class TextureDatabaseApp:
                         limit=page_size,
                         offset=(page_number - 1) * page_size,
                     )
+                if task["include_file_version_workflows"] and page:
+                    workflows = timed_stage(
+                        "file_version_workflows",
+                        reader.texture_file_workflow_summaries,
+                        [row["id"] for row in page],
+                    )
+                    page = [
+                        {
+                            **row,
+                            "local_version_workflows": workflows.get(row["id"], []),
+                        }
+                        for row in page
+                    ]
                 if not task["cancel"].is_set():
                     result = {
                         "choices": choices,
@@ -3550,7 +3564,10 @@ class TextureDatabaseApp:
                 ), anchor="center",
                 justify="center", wraplength=size + 32, style="Gallery.TLabel",
             )
-            if self.show_gallery_metadata or context == "entity-cards":
+            if (
+                self.show_gallery_metadata
+                or context in ("entity-cards", "main")
+            ):
                 file_label.pack(fill="x")
             width, height = row.get("width"), row.get("height")
             dimension_label = f"{width}×{height}" if width and height else "Unknown dimensions"
@@ -3594,6 +3611,40 @@ class TextureDatabaseApp:
                 wraplength=size + 32, style="GalleryHint.TLabel",
             )
             source.pack(fill="x")
+            workflow_groups = row.get("local_version_workflows") or ()
+            workflow_details = []
+            for group in workflow_groups:
+                classification = group.get("classification")
+                if classification == "original":
+                    detail = "Original dump"
+                    organization = group.get("dump_organization")
+                    if organization not in ("unknown", "unspecified", ""):
+                        detail += f" · {organization}"
+                elif classification == "replacement":
+                    detail = "Replacement"
+                    location = group.get("replacement_location")
+                    if location not in ("unknown", "unspecified", ""):
+                        detail += f" · {location}"
+                else:
+                    detail = "Unclassified local version"
+                count = int(group.get("version_count") or 0)
+                if count > 1:
+                    detail += f" ({count})"
+                workflow_status = group.get("workflow_status")
+                if workflow_status != "confirmed":
+                    detail += (
+                        " · suggested" if workflow_status == "suggested"
+                        else " · unverified"
+                    )
+                workflow_details.append(detail)
+            workflow_label = None
+            if workflow_details:
+                workflow_label = ttk.Label(
+                    frame, text="Local versions · " + " / ".join(workflow_details),
+                    anchor="center", justify="center", wraplength=size + 32,
+                    style="GalleryHint.TLabel",
+                )
+                workflow_label.pack(fill="x")
             info = ttk.Label(
                 frame, text=f"{dimension_label} · {alpha_label}",
                 anchor="center", justify="center", wraplength=size + 32,
@@ -3697,6 +3748,7 @@ class TextureDatabaseApp:
             card["role"] = role_label
             card["name"] = name_label
             card["source"] = source
+            card["workflow"] = workflow_label
             self._gallery_cards[(context, texture_id)] = card
             self._style_gallery_card(card, texture_id in chosen)
             if context == "main":

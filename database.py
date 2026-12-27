@@ -4002,6 +4002,35 @@ class SQLiteCatalog:
             versions.append(version)
         return versions
 
+    def texture_file_workflow_summaries(
+        self, texture_ids: Iterable[str],
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Return grouped local-version workflow evidence for a bounded texture page."""
+        identifiers = list(dict.fromkeys(
+            str(texture_id) for texture_id in texture_ids if texture_id
+        ))
+        summaries: dict[str, list[dict[str, Any]]] = {
+            texture_id: [] for texture_id in identifiers
+        }
+        for start in range(0, len(identifiers), 400):
+            batch = identifiers[start:start + 400]
+            placeholders = ",".join("?" for _ in batch)
+            rows = self.connection.execute(
+                f"""SELECT texture_id,classification,dump_organization,
+                           replacement_location,workflow_status,COUNT(*) AS version_count
+                    FROM texture_file_versions
+                    WHERE texture_id IN ({placeholders})
+                    GROUP BY texture_id,classification,dump_organization,
+                             replacement_location,workflow_status
+                    ORDER BY texture_id,classification,dump_organization,
+                             replacement_location,workflow_status""",
+                batch,
+            )
+            for row in rows:
+                item = dict(row)
+                summaries[item["texture_id"]].append(item)
+        return summaries
+
     @staticmethod
     def verify_file_version_for_classification(expected: dict[str, Any]) -> tuple | None:
         """Hash available evidence without holding a SQLite transaction."""

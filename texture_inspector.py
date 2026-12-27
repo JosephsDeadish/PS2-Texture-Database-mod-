@@ -1111,9 +1111,17 @@ class TextureComparisonWindow:
     def _draw_overlay(self) -> None:
         canvas = self._overlay_canvas
         left, right = self.images
-        if canvas.winfo_width() <= 1 or canvas.winfo_height() <= 1:
+        canvas_width, canvas_height = canvas.winfo_width(), canvas.winfo_height()
+        if canvas_width <= 1 or canvas_height <= 1:
             return
         scale = self.scale
+        if self.fit:
+            width = max(left.width, right.width)
+            height = max(left.height, right.height)
+            scale = min(
+                scale, max(1, canvas_width - 24) / width,
+                max(1, canvas_height - 24) / height,
+            )
         size = (
             max(1, round(max(left.width, right.width) * scale)),
             max(1, round(max(left.height, right.height) * scale)),
@@ -1139,8 +1147,8 @@ class TextureComparisonWindow:
         canvas.delete("all")
         self._draw_background(canvas)
         canvas.create_image(
-            (canvas.winfo_width() - size[0]) / 2 + self.offset[0],
-            (canvas.winfo_height() - size[1]) / 2 + self.offset[1],
+            (canvas_width - size[0]) / 2 + self.offset[0],
+            (canvas_height - size[1]) / 2 + self.offset[1],
             anchor="nw", image=self.photos[0],
         )
 
