@@ -6110,7 +6110,8 @@ class TextureDatabaseApp:
                 "Rejected image suggestions", "Missing game serials",
                 "Missing local images", "No available local versions",
                 "Alternate local versions", "LOD review ready",
-                "Duplicate replacement targets", "File-version conflicts",
+                "Scanned recognition", "Duplicate replacement targets",
+                "File-version conflicts",
             ),
             state="readonly", width=18,
         )
@@ -8906,6 +8907,7 @@ class TextureDatabaseApp:
             "No available local versions": "no_local_versions",
             "Alternate local versions": "alternate_versions",
             "LOD review ready": "lod_review",
+            "Scanned recognition": "scan_recognition",
             "Duplicate replacement targets": "duplicate_targets",
             "File-version conflicts": "conflicts",
         }.get(label, "all")
@@ -8925,6 +8927,10 @@ class TextureDatabaseApp:
                      review_source="image_content")
                 for row in rows
             ], result["count"]
+        if source == "scan_recognition":
+            return database.scan_recognition_review_page(
+                query=query, limit=limit, offset=offset,
+            )
         if source == "corrections":
             return database.catalog_correction_page(
                 query=query, correction_filter="all",
@@ -8994,6 +9000,7 @@ class TextureDatabaseApp:
             ("unconfirmed", "Unconfirmed classification"),
             ("corrections", "Catalog correction"),
             ("image_content", "Image-content suggestion"),
+            ("scan_recognition", "Scanned recognition evidence"),
             ("missing_serial", "Missing game serial"),
             ("no_local_versions", "No available local versions"),
             ("alternate_versions", "Alternate local versions"),
@@ -9008,6 +9015,7 @@ class TextureDatabaseApp:
             source_label = {
                 **dict(sources),
                 "image_rejected": "Rejected image suggestion",
+                "scan_recognition": "Scanned recognition evidence",
                 "missing_serial": "Missing game serial",
                 "missing_image": "Missing local image",
                 "no_local_versions": "No available local versions",
@@ -9225,6 +9233,15 @@ class TextureDatabaseApp:
                 hint = (
                     f"Suggest: {row.get('category_name') or row.get('category_id')}"
                     f" · {row.get('confidence', 0):.0%} heuristic"
+                )
+            elif row["review_source"] == "scan_recognition":
+                hint = (
+                    f"{str(row.get('status') or 'suggested').title()} scan evidence"
+                    + (" · stale" if row.get("stale") else "")
+                    + (
+                        f" · {row.get('integration_action')}"
+                        if row.get("integration_action") else ""
+                    )
                 )
             elif row["review_source"] == "missing_serial":
                 hint = "Game release has no recorded serial"
@@ -9501,6 +9518,21 @@ class TextureDatabaseApp:
                 detail += (
                     "\nThis persisted rejection is historical evidence. It cannot "
                     "be confirmed from this queue because the image may have changed."
+                )
+        elif row["review_source"] == "scan_recognition":
+            detail += (
+                f"\nScan decision: {row.get('status') or 'suggested'}"
+                f"\nEvidence validity: {'stale' if row.get('stale') else 'current'}"
+                f"\nIntegration: {row.get('integration_action') or 'not integrated'}"
+                f"\nIntegration note: {row.get('integration_reason') or '—'}"
+                f"\nObserved scan folder: {row.get('observed_folder') or '(root)'}"
+                "\n\nSaved suggestion evidence:\n"
+                + json.dumps(row.get("suggestion") or {}, ensure_ascii=False, indent=2)
+            )
+            if row.get("correction") is not None:
+                detail += (
+                    "\n\nSaved user correction:\n"
+                    + json.dumps(row["correction"], ensure_ascii=False, indent=2)
                 )
         elif row["review_source"] == "missing_serial":
             detail += (
@@ -28978,6 +29010,7 @@ class TextureDatabaseApp:
             else None
         )
         self._scan_staging_filename = None
+        self._scan_staging_scan_id = None
         if self._scan_use_sqlite:
             descriptor, staging_filename = tempfile.mkstemp(
                 prefix="ps2tdb-scan-staging-", suffix=".sqlite",
@@ -28993,6 +29026,7 @@ class TextureDatabaseApp:
                 )
                 return
             self._scan_staging_filename = staging_filename
+            self._scan_staging_scan_id = uuid.uuid4().hex
         self._scan_force_rescan = (
             self.force_rescan.get() if hasattr(self, "force_rescan") else False
         )
@@ -29698,13 +29732,41 @@ class TextureDatabaseApp:
             detail_frame, textvariable=image_var, style="Hint.TLabel",
             wraplength=250, justify="left",
         ).grid(row=8, column=0, sticky="ew", pady=(6, 0))
+        recognition_status_var = tk.StringVar(
+            value="Recognition review: no saved decision for this discovery."
+        )
+        ttk.Label(
+            detail_frame, textvariable=recognition_status_var,
+            style="Hint.TLabel", wraplength=250, justify="left",
+        ).grid(row=9, column=0, sticky="ew", pady=(6, 0))
+        recognition_buttons = ttk.Frame(detail_frame)
+        recognition_buttons.grid(row=10, column=0, sticky="ew", pady=(3, 0))
+        recognition_confirm_button = ttk.Button(
+            recognition_buttons, text="Confirm", state="disabled",
+            command=lambda: review_staged_recognition("confirm"),
+        )
+        recognition_correct_button = ttk.Button(
+            recognition_buttons, text="Correct…", state="disabled",
+            command=lambda: review_staged_recognition("correct"),
+        )
+        recognition_reject_button = ttk.Button(
+            recognition_buttons, text="Reject", state="disabled",
+            command=lambda: review_staged_recognition("reject"),
+        )
+        recognition_confirm_button.pack(side="left", expand=True, fill="x")
+        recognition_correct_button.pack(side="left", expand=True, fill="x", padx=3)
+        recognition_reject_button.pack(side="left", expand=True, fill="x")
+        dialog._scan_recognition_status = recognition_status_var
+        dialog._scan_recognition_confirm_button = recognition_confirm_button
+        dialog._scan_recognition_correct_button = recognition_correct_button
+        dialog._scan_recognition_reject_button = recognition_reject_button
         lod_var = tk.StringVar(value="LOD candidates: select a staged discovery.")
         ttk.Label(
             detail_frame, textvariable=lod_var, style="Hint.TLabel",
             wraplength=250, justify="left",
-        ).grid(row=9, column=0, sticky="ew", pady=(6, 0))
+        ).grid(row=11, column=0, sticky="ew", pady=(6, 0))
         lod_details = tk.Text(detail_frame, height=5, width=34, wrap="word", state="disabled")
-        lod_details.grid(row=10, column=0, sticky="ew")
+        lod_details.grid(row=12, column=0, sticky="ew")
         self._bind_copy_menu(lod_details)
         detail_frame.rowconfigure(3, weight=1)
         self._bind_copy_menu(details)
@@ -30301,6 +30363,139 @@ class TextureDatabaseApp:
             image_details.insert("1.0", "\n".join(lines))
             image_details.configure(state="disabled")
 
+        def review_staged_recognition(action: str) -> None:
+            sequence_text = str(state.get("selected") or "")
+            saved = state.get("saved_recognition", {}).get(sequence_text)
+            if not saved:
+                messagebox.showinfo(
+                    "No saved recognition", "Generate recognition evidence before reviewing it.",
+                    parent=dialog,
+                )
+                return
+            if saved.get("stale"):
+                messagebox.showwarning(
+                    "Stale recognition evidence",
+                    "The staged record or evidence changed. Refresh recognition before "
+                    "making a decision.",
+                    parent=dialog,
+                )
+                return
+            if saved.get("status") != "suggested":
+                messagebox.showinfo(
+                    "Already reviewed",
+                    "This evidence already has a saved decision; decisions are final.",
+                    parent=dialog,
+                )
+                return
+            try:
+                sequence = int(sequence_text)
+            except (TypeError, ValueError):
+                return
+            correction = None
+            if action == "correct":
+                suggestion = saved.get("suggestion", {})
+                source = suggestion.get("source_proposal")
+                category_ids = [
+                    str(item.get("category_id") or "")
+                    for item in suggestion.get("image_content_suggestions", [])
+                    if isinstance(item, dict) and item.get("category_id")
+                ]
+                initial = {
+                    "category_ids": category_ids,
+                    "associations": [],
+                    "relationships": [],
+                }
+                if isinstance(source, dict):
+                    initial["source"] = source
+                entered = simpledialog.askstring(
+                    "Correct recognition evidence",
+                    "Edit the JSON decision object. Use exact catalog IDs for "
+                    "category_ids, associations.entity_id, and "
+                    "relationships.target_texture_id. Supported fields are source, "
+                    "category_ids, associations, relationships.",
+                    initialvalue=json.dumps(initial, ensure_ascii=False, indent=2),
+                    parent=dialog,
+                )
+                if entered is None:
+                    return
+                try:
+                    correction = json.loads(entered)
+                except (TypeError, ValueError) as error:
+                    messagebox.showerror(
+                        "Invalid correction", f"Enter a valid JSON object: {error}",
+                        parent=dialog,
+                    )
+                    return
+                if not isinstance(correction, dict) or not correction:
+                    messagebox.showerror(
+                        "Invalid correction", "The correction must be a nonempty JSON object.",
+                        parent=dialog,
+                    )
+                    return
+            if action not in ("confirm", "correct", "reject"):
+                return
+            prompt = {
+                "confirm": "Confirm the displayed recognition suggestions?",
+                "correct": "Save this corrected recognition decision?",
+                "reject": "Reject this exact recognition evidence?",
+            }[action]
+            if not messagebox.askyesno("Review recognition", prompt, parent=dialog):
+                return
+            writer = None
+            try:
+                writer = ScanStagingStore(filename, create=True)
+                accepted = writer.decide_suggestion(
+                    sequence,
+                    record_signature=str(saved.get("record_signature") or ""),
+                    evidence_signature=str(saved.get("evidence_signature") or ""),
+                    action=action,
+                    correction=correction,
+                )
+            except (OSError, ValueError, sqlite3.Error) as error:
+                messagebox.showerror(
+                    "Could not save recognition decision", str(error), parent=dialog,
+                )
+                return
+            finally:
+                if writer is not None:
+                    writer.close()
+            if not accepted:
+                messagebox.showwarning(
+                    "Recognition evidence changed",
+                    "The evidence was changed or decided elsewhere. Refresh before reviewing.",
+                    parent=dialog,
+                )
+            else:
+                recognition_status_var.set(
+                    f"Recognition review: {action} saved. It will be retained in the catalog."
+                )
+            refresh_page()
+
+        def update_recognition_review_controls() -> None:
+            sequence = str(state.get("selected") or "")
+            saved = state.get("saved_recognition", {}).get(sequence)
+            status = dialog._scan_recognition_status
+            buttons = (
+                dialog._scan_recognition_confirm_button,
+                dialog._scan_recognition_correct_button,
+                dialog._scan_recognition_reject_button,
+            )
+            if not saved:
+                status.set("Recognition review: generate and save suggestions first.")
+                for button in buttons:
+                    button.configure(state="disabled")
+                return
+            saved_status = str(saved.get("status") or "suggested")
+            if saved.get("stale"):
+                status.set("Recognition review: stale evidence; regenerate before deciding.")
+            elif saved_status == "suggested":
+                status.set("Recognition review: unconfirmed evidence; choose a decision.")
+            else:
+                status.set(f"Recognition review: {saved_status} (decision retained).")
+            enabled = saved_status == "suggested" and not saved.get("stale")
+            for button in buttons:
+                button.configure(state="normal" if enabled else "disabled")
+
         def cancel_image_content() -> None:
             token = getattr(dialog, "_scan_image_content_cancel", None)
             if token is not None:
@@ -30318,6 +30513,7 @@ class TextureDatabaseApp:
             sequence = state["selected"]
             result = state.get("image_content_results", {}).get(sequence)
             saved = state.get("saved_recognition", {}).get(sequence)
+            update_recognition_review_controls()
             if saved is not None:
                 if saved.get("stale"):
                     set_image_content_text(
@@ -31128,6 +31324,7 @@ class TextureDatabaseApp:
                 "skipped": skipped,
                 "database_filename": database.filename,
                 "review_filename": review_path,
+                "staging_filename": getattr(self, "_scan_staging_filename", None),
                 "cancel_event": self._scan_cancel_event,
                 "shutdown_event": self._application_shutdown_event,
                 "results": self._scan_integration_results,
@@ -31157,13 +31354,14 @@ class TextureDatabaseApp:
 
     def _scan_integration_worker(
         self, spool: Any, skipped: int, database_filename: str,
-        review_filename: str,
+        review_filename: str, staging_filename: str | None = None,
     ) -> None:
         TextureDatabaseApp._scan_integration_worker_run(
             spool=spool,
             skipped=skipped,
             database_filename=database_filename,
             review_filename=review_filename,
+            staging_filename=staging_filename,
             cancel_event=self._scan_cancel_event,
             shutdown_event=self._application_shutdown_event,
             results=self._scan_integration_results,
@@ -31176,8 +31374,10 @@ class TextureDatabaseApp:
         review_filename: str, cancel_event: threading.Event,
         shutdown_event: threading.Event, results: queue.Queue,
         progress_queue: queue.Queue,
+        staging_filename: str | None = None,
     ) -> None:
         review_connection = None
+        staging_connection = None
         try:
             review_connection = sqlite3.connect(review_filename)
             review_connection.execute(
@@ -31199,6 +31399,82 @@ class TextureDatabaseApp:
             )
             review_connection.commit()
             spool.seek(0)
+
+            def read_staged_decision(record_number: int) -> dict[str, Any] | None:
+                if staging_connection is None:
+                    return None
+                row = staging_connection.execute(
+                    """SELECT r.record_json,s.record_signature,s.evidence_signature,
+                              s.suggestion_json,s.status,s.correction_json,
+                              r.observed_folder
+                       FROM staged_records r
+                       JOIN staged_recognition s USING(sequence)
+                       WHERE r.sequence=?""",
+                    (record_number,),
+                ).fetchone()
+                if row is None:
+                    return None
+                from scan_staging import ScanStagingStore
+
+                record = json.loads(row[0])
+                suggestion = json.loads(row[3])
+                signature = ScanStagingStore.record_signature(record_number, record)
+                if (
+                    signature != row[1]
+                    or ScanStagingStore.evidence_signature(signature, suggestion) != row[2]
+                ):
+                    return None
+                return {
+                    "sequence": record_number,
+                    "record": record,
+                    "record_signature": signature,
+                    "evidence_signature": row[2],
+                    "suggestion": suggestion,
+                    "status": row[4],
+                    "correction": json.loads(row[5]) if row[5] is not None else None,
+                    "observed_folder": row[6],
+                }
+
+            def classification_decision(record_number: int) -> dict[str, Any] | None:
+                staged = read_staged_decision(record_number)
+                if staged is None or staged["status"] not in ("confirmed", "corrected"):
+                    return None
+                suggestion = staged["suggestion"]
+                correction = staged.get("correction") or {}
+                source = (
+                    correction.get("source")
+                    if staged["status"] == "corrected"
+                    else suggestion.get("source_proposal")
+                )
+                if not isinstance(source, dict):
+                    return None
+                record = staged["record"]
+                evidence_fields = (
+                    "game_serial", "pcsx2_identifier", "file_name",
+                    "executable_crc", "region", "revision", "path", "file_sha256",
+                )
+                return {
+                    "status": "confirmed",
+                    "correction": {
+                        "texture_id": str(source.get("texture_id") or ""),
+                        "classification": source.get("classification"),
+                        "dump_organization": source.get("dump_organization", "unknown"),
+                        "replacement_location": source.get(
+                            "replacement_location", "unknown",
+                        ),
+                    },
+                    "evidence": {
+                        "record_number": record_number,
+                        **{field: record.get(field) for field in evidence_fields},
+                    },
+                }
+
+            if staging_filename:
+                staging_connection = sqlite3.connect(
+                    Path(staging_filename).resolve().as_uri() + "?mode=ro",
+                    uri=True, timeout=5.0,
+                )
+                staging_connection.row_factory = sqlite3.Row
 
             def save_review(decision: Any, record: dict[str, Any], evidence: list[dict[str, Any]]) -> None:
                 file_name = str(record.get("file_name") or "")
@@ -31244,23 +31520,172 @@ class TextureDatabaseApp:
                     cancel_check=cancel_event,
                     progress_callback=progress,
                     review_callback=save_review,
+                    classification_decision_callback=classification_decision,
                     before_commit_callback=review_connection.commit,
                 )
             review_connection.close()
             review_connection = None
+            if staging_connection is not None:
+                staging_connection.close()
+                staging_connection = None
             results.put((result, skipped, None, review_filename))
         except Exception as error:
             if review_connection is not None:
                 review_connection.close()
+            if staging_connection is not None:
+                staging_connection.close()
             TextureDatabaseApp._remove_scan_review_database(review_filename)
             results.put((None, skipped, error, None))
         finally:
             spool.close()
 
-    def _finish_scan_controls(self) -> None:
+    @staticmethod
+    def _archive_scan_staging_worker_run(
+        *, staging_filename: str, database_filename: str, scan_id: str,
+        review_filename: str | None, wait_for: tuple[threading.Thread, ...],
+        results: queue.Queue,
+    ) -> None:
+        review_connection = None
+        archived = 0
+        try:
+            from scan_staging import ScanStagingStore
+
+            for reader in wait_for:
+                if reader is not threading.current_thread():
+                    reader.join()
+            if review_filename and Path(review_filename).is_file():
+                try:
+                    review_connection = sqlite3.connect(
+                        Path(review_filename).resolve().as_uri() + "?mode=ro",
+                        uri=True, timeout=2.0,
+                    )
+                except sqlite3.Error:
+                    review_connection = None
+            with SQLiteCatalog(database_filename) as catalog:
+                cursor = 0
+                while True:
+                    page = ScanStagingStore.read_suggestions_keyset(
+                        staging_filename, after_sequence=cursor, limit=100,
+                    )
+                    if not page:
+                        break
+                    archived_rows = []
+                    for item in page:
+                        sequence = int(item["sequence"])
+                        integration = None
+                        if review_connection is not None:
+                            try:
+                                integration = review_connection.execute(
+                                    """SELECT action,reason,texture_id FROM review_items
+                                       WHERE record_number=?""",
+                                    (sequence,),
+                                ).fetchone()
+                            except sqlite3.Error:
+                                review_connection.close()
+                                review_connection = None
+                        archived_rows.append({
+                            "sequence": sequence,
+                            "record_number": sequence,
+                            "record_signature": item["record_signature"],
+                            "evidence_signature": item["evidence_signature"],
+                            "status": item["status"],
+                            "stale": bool(item.get("stale")),
+                            "record": item["record"],
+                            "suggestion": item["suggestion"],
+                            "correction": item.get("correction"),
+                            "observed_folder": item.get("observed_folder", ""),
+                            "integration_action": integration["action"] if integration else "",
+                            "integration_reason": integration["reason"] if integration else "",
+                            "texture_id": integration["texture_id"] if integration else "",
+                        })
+                    archived += catalog.archive_scan_recognition_reviews(
+                        scan_id, archived_rows,
+                    )
+                    cursor = int(page[-1]["sequence"])
+            results.put((archived, None))
+        except Exception as error:
+            results.put((archived, error))
+        finally:
+            if review_connection is not None:
+                review_connection.close()
+
+    def _poll_scan_staging_archive(self) -> None:
+        worker = getattr(self, "_scan_staging_archive_thread", None)
+        if isinstance(worker, threading.Thread) and worker.is_alive():
+            _schedule_owned_callback(self.root, 100, self._poll_scan_staging_archive)
+            return
+        result_queue = getattr(self, "_scan_staging_archive_results", None)
+        if result_queue is None:
+            return
+        try:
+            archived, error = result_queue.get_nowait()
+        except queue.Empty:
+            return
+        self._scan_staging_archive_thread = None
+        if error is not None:
+            self.status.set(f"Scan finished, but recognition evidence could not be retained: {error}")
+            messagebox.showerror(
+                "Recognition evidence was not retained",
+                "The scan staging data was kept only until cleanup. Re-scan and retry "
+                f"recognition review.\n\n{error}",
+                parent=self.root,
+            )
+        elif archived:
+            self.status.set(
+                f"Scan recognition evidence retained in the catalog ({archived:,} review items)."
+            )
+            if hasattr(self, "_review_center_queue_status"):
+                self._review_center_queue_status.set(
+                    f"Scan recognition evidence retained · {archived:,} item(s)."
+                )
+
+    def _finish_scan_controls(self, review_filename: str | None = None) -> None:
         self._scan_phase = ""
         self._scan_active = False
         self._set_scan_activity("")
+        staging_filename = getattr(self, "_scan_staging_filename", None)
+        scan_id = getattr(self, "_scan_staging_scan_id", None)
+        self._scan_staging_scan_id = None
+        database = self._active_sqlite_catalog()
+        if staging_filename and scan_id and database is not None:
+            self._close_scan_discoveries_dialog()
+            staging_readers = tuple(
+                worker for path, worker
+                in getattr(self, "_scan_staging_query_workers", ())
+                if path == staging_filename and worker.is_alive()
+            )
+            result_queue: queue.Queue = queue.Queue(maxsize=1)
+            worker = threading.Thread(
+                target=TextureDatabaseApp._archive_scan_staging_worker_run,
+                kwargs={
+                    "staging_filename": staging_filename,
+                    "database_filename": database.filename,
+                    "scan_id": scan_id,
+                    "review_filename": review_filename,
+                    "wait_for": staging_readers,
+                    "results": result_queue,
+                },
+                name="scan-recognition-archive",
+                daemon=True,
+            )
+            self._scan_staging_archive_results = result_queue
+            self._scan_staging_archive_thread = worker
+            try:
+                worker.start()
+            except RuntimeError:
+                TextureDatabaseApp._archive_scan_staging_worker_run(
+                    staging_filename=staging_filename,
+                    database_filename=database.filename,
+                    scan_id=scan_id,
+                    review_filename=review_filename,
+                    wait_for=staging_readers,
+                    results=result_queue,
+                )
+            self._scan_staging_query_workers = getattr(
+                self, "_scan_staging_query_workers", [],
+            )
+            self._scan_staging_query_workers.append((staging_filename, worker))
+            _schedule_owned_callback(self.root, 100, self._poll_scan_staging_archive)
         self._cleanup_scan_staging()
         discoveries = getattr(self, "_scan_discoveries_button", None)
         if discoveries is not None:
@@ -31545,7 +31970,7 @@ class TextureDatabaseApp:
             except queue.Empty:
                 _schedule_owned_callback(self.root, 100, self._poll_scan_result)
                 return
-            self._finish_scan_controls()
+            self._finish_scan_controls(review_filename)
             if error is not None:
                 if isinstance(error, InterruptedError):
                     self.status.set("Scan canceled. SQLite changes were rolled back.")

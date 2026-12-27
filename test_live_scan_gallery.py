@@ -1,6 +1,7 @@
 import time
 import threading
 import unittest
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -768,6 +769,74 @@ class LiveScanGalleryTests(unittest.TestCase):
         self.assertEqual(len(second), 1)
         self.assertFalse(last_more)
         self.assertNotEqual(first[-1]["id"], second[0]["id"])
+
+    def test_saved_recognition_supports_confirm_correct_and_reject(self):
+        rows = ScanStagingStore.read_records_keyset(
+            self.filename, after_sequence=0, limit=3,
+        )
+        writer = ScanStagingStore(self.filename, create=True)
+        writer.save_suggestions([
+            {
+                "sequence": row["sequence"],
+                "record_signature": row["record_signature"],
+                "expected_evidence_signature": None,
+                "suggestion": {
+                    "status": "known_target",
+                    "image_content_suggestions": [{
+                        "category_id": "builtin:objects",
+                        "confidence": 0.8,
+                        "evidence": ["folder label"],
+                    }],
+                    "semantic_suggestions": [{
+                        "entity_name": "Sly",
+                        "entity_type": "Character",
+                        "role": "Body",
+                    }],
+                },
+            }
+            for row in rows
+        ])
+        writer.close()
+        self.button("Refresh").invoke()
+        self.wait_for(
+            lambda: len(self.dialog._scan_discovery_state["saved_recognition"]) == 3
+        )
+        table = next(
+            widget for widget in self.widgets()
+            if isinstance(widget, app.ttk.Treeview)
+        )
+
+        def select(sequence):
+            table.selection_set(str(sequence))
+            table.event_generate("<<TreeviewSelect>>")
+            self.root.update()
+
+        with patch.object(app.messagebox, "askyesno", return_value=True):
+            select(1)
+            self.dialog._scan_recognition_confirm_button.invoke()
+            self.wait_for(lambda: self._staged_status(1) == "confirmed")
+
+            select(2)
+            with patch.object(
+                app.simpledialog, "askstring",
+                return_value=json.dumps({
+                    "category_ids": ["builtin:objects"],
+                    "associations": [],
+                    "relationships": [],
+                }),
+            ):
+                self.dialog._scan_recognition_correct_button.invoke()
+            self.wait_for(lambda: self._staged_status(2) == "corrected")
+
+            select(3)
+            self.dialog._scan_recognition_reject_button.invoke()
+            self.wait_for(lambda: self._staged_status(3) == "rejected")
+
+    def _staged_status(self, sequence):
+        rows = ScanStagingStore.read_suggestions_keyset(
+            self.filename, after_sequence=sequence - 1, limit=1,
+        )
+        return rows[0]["status"] if rows and rows[0]["sequence"] == sequence else None
 
 
 if __name__ == "__main__":

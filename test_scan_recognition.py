@@ -3,9 +3,11 @@ from pathlib import Path
 import tempfile
 import threading
 import hashlib
+import json
 from unittest.mock import patch
 
 from database import ScanCancelled, SQLiteCatalog
+from scan_staging import ScanStagingStore
 
 
 class SQLiteScanRecognitionTests(unittest.TestCase):
@@ -642,6 +644,89 @@ class SQLiteScanRecognitionTests(unittest.TestCase):
                 review_callback=cancel_after_decision,
             )
         self.assertEqual(self.catalog.table_count("textures"), 0)
+
+    def test_archived_scan_recognition_decisions_survive_catalog_reopen(self):
+        with tempfile.TemporaryDirectory(dir=".") as temporary:
+            root = Path(temporary)
+            staging_path = root / "staging.sqlite"
+            stage = ScanStagingStore(staging_path, create=True)
+            records = [
+                {
+                    **self.record(id=f"target-{index}", file_name=f"{index}.png"),
+                    "path": str(root / f"{index}.png"),
+                }
+                for index in (1, 2)
+            ]
+            stage.append_batch(records)
+            scanned = ScanStagingStore.read_records_keyset(
+                staging_path, after_sequence=0, limit=2,
+            )
+            suggestions = [
+                {"sequence": row["sequence"], "record_signature": row["record_signature"],
+                 "expected_evidence_signature": None,
+                 "suggestion": {
+                     "status": "known_target", "source_proposal": None,
+                     "image_content_suggestions": [{
+                         "category_id": "builtin:characters", "confidence": 0.75,
+                     }],
+                     "semantic_suggestions": [{
+                         "entity_name": "Sly", "entity_type": "Character",
+                         "role": "Body", "usage_context": "texture",
+                     }],
+                 }}
+                for row in scanned
+            ]
+            stage.save_suggestions(suggestions)
+            saved = ScanStagingStore.read_suggestions_keyset(
+                staging_path, after_sequence=0, limit=2,
+            )
+            self.assertTrue(stage.decide_suggestion(
+                1,
+                record_signature=saved[0]["record_signature"],
+                evidence_signature=saved[0]["evidence_signature"],
+                action="confirm",
+            ))
+            # Evidence changed after it was staged; archive it as stale history.
+            stage.connection.execute(
+                """UPDATE staged_records SET record_json=?
+                   WHERE sequence=2""",
+                (json.dumps(dict(records[1], file_name="changed.png")),),
+            )
+            stage.connection.commit()
+            stage.close()
+
+            database_path = root / "catalog.sqlite"
+            catalog = SQLiteCatalog(database_path)
+            current = ScanStagingStore.read_suggestions_keyset(
+                staging_path, after_sequence=0, limit=2,
+            )
+            self.assertEqual([row["stale"] for row in current], [False, True])
+            archived = []
+            for item in current:
+                archived.append({
+                    **item,
+                    "record_number": item["sequence"],
+                    "stale": bool(item["stale"]),
+                })
+            scan_id = "a" * 32
+            catalog.archive_scan_recognition_reviews(scan_id, archived)
+            catalog.close()
+
+            reopened = SQLiteCatalog(database_path)
+            self.addCleanup(reopened.close)
+            rows, total = reopened.scan_recognition_review_page(limit=10)
+            self.assertEqual(total, 2)
+            by_sequence = {row["sequence"]: row for row in rows}
+            self.assertEqual(by_sequence[1]["status"], "confirmed")
+            self.assertEqual(
+                by_sequence[1]["suggestion"]["semantic_suggestions"][0]["entity_name"],
+                "Sly",
+            )
+            self.assertTrue(by_sequence[2]["stale"])
+            self.assertEqual(by_sequence[2]["status"], "suggested")
+            self.assertEqual(
+                reopened.scan_recognition_review_page(query="1.png")[1], 1,
+            )
 
     def test_no_hash_only_recognition_and_distinct_targets_survive_same_hash(self):
         self.catalog.import_records([self.record()])

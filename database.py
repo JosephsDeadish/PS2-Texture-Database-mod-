@@ -164,7 +164,7 @@ def _reviewable_folder_suggestions(
     return suggestions
 
 
-SCHEMA_VERSION = 21
+SCHEMA_VERSION = 22
 MANIFEST_VERSION = 1
 FINGERPRINT_SEARCH_CACHE_MAX_BYTES = 512 * 1024 * 1024
 HASH_FIELDS = (
@@ -1450,6 +1450,9 @@ class SQLiteCatalog:
         if version == 20:
             self._migrate_v20_to_v21()
             version = 21
+        if version == 21:
+            self._migrate_v21_to_v22()
+            version = 22
         if version == SCHEMA_VERSION:
             self._validate_schema()
             self.fts5_available = self._enable_fts and self._has_fts()
@@ -1586,6 +1589,7 @@ class SQLiteCatalog:
         self._migrate_v18_to_v19()
         self._migrate_v19_to_v20()
         self._migrate_v20_to_v21()
+        self._migrate_v21_to_v22()
         self.fts5_available = self._create_fts() if self._enable_fts else False
 
     def _migrate_v1_to_v2(self) -> None:
@@ -2275,6 +2279,46 @@ class SQLiteCatalog:
                 "Could not migrate SQLite catalog schema version 20 to 21."
             ) from error
 
+    def _migrate_v21_to_v22(self) -> None:
+        try:
+            self._validate_schema(schema_version=21)
+            with self.transaction() as connection:
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS scan_recognition_reviews(
+                           scan_id TEXT NOT NULL,
+                           sequence INTEGER NOT NULL CHECK(sequence > 0),
+                           record_number INTEGER NOT NULL CHECK(record_number > 0),
+                           record_signature TEXT NOT NULL,
+                           evidence_signature TEXT NOT NULL,
+                           status TEXT NOT NULL
+                             CHECK(status IN ('suggested','confirmed','corrected','rejected')),
+                           stale INTEGER NOT NULL DEFAULT 0 CHECK(stale IN (0,1)),
+                           record_json TEXT NOT NULL,
+                           suggestion_json TEXT NOT NULL,
+                           correction_json TEXT,
+                           observed_folder TEXT NOT NULL DEFAULT '',
+                           search_text TEXT NOT NULL DEFAULT '',
+                           texture_id TEXT NOT NULL DEFAULT '',
+                           integration_action TEXT NOT NULL DEFAULT '',
+                           integration_reason TEXT NOT NULL DEFAULT '',
+                           created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                           PRIMARY KEY(scan_id,sequence)
+                       )"""
+                )
+                connection.execute(
+                    """CREATE INDEX IF NOT EXISTS scan_recognition_reviews_queue_idx
+                       ON scan_recognition_reviews(status,created_at DESC,scan_id,sequence)"""
+                )
+                connection.execute(
+                    """CREATE INDEX IF NOT EXISTS scan_recognition_reviews_search_idx
+                       ON scan_recognition_reviews(search_text,created_at DESC)"""
+                )
+                connection.execute("PRAGMA user_version=22")
+        except sqlite3.Error as error:
+            raise ValueError(
+                "Could not migrate SQLite catalog schema version 21 to 22."
+            ) from error
+
     def _set_catalog_identity(self, identity: str) -> None:
         if not isinstance(identity, str) or not re.fullmatch(
             r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-"
@@ -2599,6 +2643,24 @@ class SQLiteCatalog:
             expected["texture_file_versions"].update({
                 "notes", "confidence", "provenance_json",
             })
+        if schema_version >= 22:
+            expected["scan_recognition_reviews"] = {
+                "scan_id", "sequence", "record_number", "record_signature",
+                "evidence_signature", "status", "record_json", "suggestion_json",
+                "stale", "correction_json", "observed_folder", "search_text", "texture_id",
+                "integration_action", "integration_reason", "created_at",
+            }
+            for index_name in (
+                "scan_recognition_reviews_queue_idx",
+                "scan_recognition_reviews_search_idx",
+            ):
+                if not self.connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
+                    (index_name,),
+                ).fetchone():
+                    raise ValueError(
+                        f"SQLite catalog schema is missing the {index_name} index."
+                    )
         if schema_version == 1:
             expected["textures"].discard("local_path_key")
         if schema_version < 4:
@@ -2867,6 +2929,165 @@ class SQLiteCatalog:
             "SELECT 1 FROM game_titles WHERE game_id=? AND normalized_title=?",
             (game["id"], title.casefold()),
         ).fetchone() is None
+
+    def archive_scan_recognition_reviews(
+        self, scan_id: str, rows: Iterable[dict[str, Any]],
+    ) -> int:
+        """Persist a bounded page of staging evidence and its user decision locally."""
+        if not isinstance(scan_id, str) or re.fullmatch(r"[0-9a-f]{32}", scan_id) is None:
+            raise ValueError("A valid local scan identifier is required.")
+        batch = list(rows)
+        if len(batch) > 100:
+            raise ValueError("At most 100 scan-recognition reviews may be archived at once.")
+        if not batch:
+            return 0
+        from scan_staging import ScanStagingStore
+
+        prepared = []
+        seen: set[int] = set()
+        for item in batch:
+            if not isinstance(item, dict):
+                raise ValueError("Each archived recognition item must be an object.")
+            sequence = item.get("sequence")
+            record = item.get("record")
+            suggestion = item.get("suggestion")
+            status = item.get("status")
+            record_signature = item.get("record_signature")
+            evidence_signature = item.get("evidence_signature")
+            correction = item.get("correction")
+            stale = item.get("stale", False)
+            if (
+                type(sequence) is not int or sequence < 1 or sequence in seen
+                or not isinstance(record, dict) or not isinstance(suggestion, dict)
+                or status not in ("suggested", "confirmed", "corrected", "rejected")
+                or type(stale) is not bool
+                or not isinstance(record_signature, str)
+                or not isinstance(evidence_signature, str)
+                or (
+                    correction is not None and not isinstance(correction, dict)
+                )
+            ):
+                raise ValueError("The archived recognition evidence is malformed.")
+            if (
+                ScanStagingStore.record_signature(sequence, record) != record_signature
+                or (
+                    not stale
+                    and ScanStagingStore.evidence_signature(
+                        record_signature, suggestion,
+                    ) != evidence_signature
+                )
+            ):
+                raise ValueError("The archived scan-recognition record is stale.")
+            encoded_record = _json(record)
+            encoded_suggestion = _json(suggestion)
+            encoded_correction = _json(correction) if correction is not None else None
+            if (
+                len(encoded_record.encode("utf-8")) > 262144
+                or len(encoded_suggestion.encode("utf-8")) > 65536
+                or (
+                    encoded_correction is not None
+                    and len(encoded_correction.encode("utf-8")) > 65536
+                )
+            ):
+                raise ValueError("The archived recognition item exceeds its size limit.")
+            if type(item.get("record_number", sequence)) is not int or (
+                item.get("record_number", sequence) != sequence
+            ):
+                raise ValueError("Staging sequence does not match the scan record number.")
+            seen.add(sequence)
+            search_text = " ".join(
+                str(value or "") for value in (
+                    record.get("file_name"), record.get("game_serial"),
+                    record.get("game"), record.get("pcsx2_identifier"),
+                    item.get("observed_folder"), item.get("integration_action"),
+                    item.get("integration_reason"),
+                )
+            ).casefold()
+            prepared.append((
+                scan_id, sequence, sequence, record_signature, evidence_signature,
+                status, int(stale), encoded_record, encoded_suggestion, encoded_correction,
+                str(item.get("observed_folder") or ""), search_text,
+                str(item.get("texture_id") or ""),
+                str(item.get("integration_action") or ""),
+                str(item.get("integration_reason") or ""),
+            ))
+        with self.transaction() as connection:
+            for values in prepared:
+                cursor = connection.execute(
+                    """INSERT INTO scan_recognition_reviews(
+                           scan_id,sequence,record_number,record_signature,
+                           evidence_signature,status,stale,record_json,suggestion_json,
+                           correction_json,observed_folder,search_text,texture_id,
+                           integration_action,integration_reason
+                       ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                       ON CONFLICT(scan_id,sequence) DO UPDATE SET
+                         texture_id=excluded.texture_id,
+                         integration_action=excluded.integration_action,
+                         integration_reason=excluded.integration_reason
+                       WHERE scan_recognition_reviews.record_signature=excluded.record_signature
+                         AND scan_recognition_reviews.evidence_signature=excluded.evidence_signature
+                         AND scan_recognition_reviews.status=excluded.status
+                         AND scan_recognition_reviews.correction_json IS
+                             excluded.correction_json""",
+                    values,
+                )
+                if cursor.rowcount == 0:
+                    raise ValueError(
+                        "An existing archived recognition decision conflicts with this scan."
+                    )
+        return len(prepared)
+
+    def scan_recognition_review_page(
+        self, *, query: str = "", status: str = "all",
+        limit: int = 100, offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Read bounded, durable scan-recognition review history from SQLite."""
+        if not isinstance(query, str) or len(query) > 200:
+            raise ValueError("Recognition review search must be at most 200 characters.")
+        if status not in ("all", "suggested", "confirmed", "corrected", "rejected"):
+            raise ValueError("Unknown scan-recognition review status.")
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("Recognition review page size must be between 1 and 500.")
+        if type(offset) is not int or offset < 0:
+            raise ValueError("Recognition review offset must be non-negative.")
+        clauses: list[str] = []
+        parameters: list[Any] = []
+        if status != "all":
+            clauses.append("status=?")
+            parameters.append(status)
+        normalized_query = query.strip().casefold()
+        if normalized_query:
+            clauses.append("search_text LIKE ? ESCAPE '\\'")
+            escaped = normalized_query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            parameters.append(escaped + "%")
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        count = int(self.connection.execute(
+            "SELECT COUNT(*) FROM scan_recognition_reviews" + where, parameters,
+        ).fetchone()[0])
+        result = []
+        for row in self.connection.execute(
+            """SELECT * FROM scan_recognition_reviews"""
+            + where + " ORDER BY created_at DESC,scan_id,sequence LIMIT ? OFFSET ?",
+            (*parameters, limit, offset),
+        ):
+            record = json.loads(row["record_json"])
+            suggestion = json.loads(row["suggestion_json"])
+            result.append({
+                **dict(row),
+                "record": record,
+                "suggestion": suggestion,
+                "correction": (
+                    json.loads(row["correction_json"])
+                    if row["correction_json"] is not None else None
+                ),
+                "id": row["texture_id"] or str(record.get("id") or ""),
+                "game": str(record.get("game") or ""),
+                "game_serial": str(record.get("game_serial") or ""),
+                "file_name": str(record.get("file_name") or ""),
+                "folder": str(row["observed_folder"] or record.get("folder") or ""),
+                "pcsx2_identifier": str(record.get("pcsx2_identifier") or ""),
+            })
+        return result, count
 
     def integrate_scanned_records(
         self,
