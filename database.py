@@ -681,6 +681,53 @@ def _clean_image_fingerprints(value: Any) -> list[dict[str, Any]]:
     return fingerprints
 
 
+def _portable_fingerprint_characteristics(value: dict[str, Any]) -> dict[str, Any]:
+    """Keep bounded numeric characteristics, not downsampled pixels or image data."""
+    result = {}
+    for key in ("alpha_min", "alpha_max", "transparent_pixels",
+                "partial_alpha_pixels", "opaque_pixels"):
+        if type(value.get(key)) is int and 0 <= value[key] <= 2**63 - 1:
+            result[key] = value[key]
+    if type(value.get("alpha_phash64_informative")) is bool:
+        result["alpha_phash64_informative"] = value["alpha_phash64_informative"]
+    digest = value.get("alpha_phash64")
+    if isinstance(digest, str) and re.fullmatch(r"[a-fA-F0-9]{16}", digest):
+        result["alpha_phash64"] = digest
+    histogram = value.get("color_histogram_16")
+    if (isinstance(histogram, list) and len(histogram) == 48
+            and all(type(item) in (int, float) and 0 <= item <= 1
+                    and math.isfinite(item) for item in histogram)):
+        result["color_histogram_16"] = histogram
+    normalization = value.get("normalization")
+    if isinstance(normalization, str) and len(normalization) <= 128:
+        result["normalization"] = _portable(normalization)
+    return result
+
+
+def _portable_version_details(field: str, value: Any) -> Any:
+    """Keep scalar transparency/palette descriptors, not arbitrary image payloads."""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        return None
+    allowed = {
+        "transparency": {
+            "mode", "has_transparency", "transparent_pixels", "partial_alpha_pixels",
+            "opaque_pixels", "alpha_min", "alpha_max",
+        },
+        "palette": {"mode", "entries", "has_alpha"},
+    }[field]
+    return {
+        key: _portable(item)
+        for key, item in value.items()
+        if key in allowed and (
+            type(item) is bool
+            or (type(item) is int and 0 <= item <= 2**63 - 1)
+            or (key == "mode" and isinstance(item, str) and len(item) <= 64)
+        )
+    }
+
+
 def _clean_folder(value: Any) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError("Folder names must be non-empty strings.")
@@ -8273,6 +8320,7 @@ class SQLiteCatalog:
         confirmation_status: str = "unverified",
         contributor_id: str | None = None,
         metadata: dict[str, Any] | None = None,
+        field_provenance: dict[str, Any] | None = None,
     ) -> str:
         clean_name = str(name).strip()
         clean_type = str(entity_type).strip()
@@ -8314,6 +8362,10 @@ class SQLiteCatalog:
             "SELECT 1 FROM contributors WHERE id=?", (contributor_id,)
         ).fetchone():
             raise ValueError("Register the contributor before creating an entity.")
+        entity_metadata = _portable(metadata or {})
+        entity_metadata = self._update_entity_field_provenance(
+            entity_metadata, clean_name, str(description).strip(), field_provenance
+        )
         entity_id = uuid.uuid4().hex
         with self.transaction() as connection:
             connection.execute(
@@ -8323,7 +8375,7 @@ class SQLiteCatalog:
                    ) VALUES(?,?,?,?,?,?,?)""",
                 (
                     entity_id, type_id, clean_name, str(description).strip(),
-                    confirmation_status, _json(_portable(metadata or {})), contributor_id,
+                    confirmation_status, _json(entity_metadata), contributor_id,
                 ),
             )
             connection.executemany(
@@ -8359,12 +8411,115 @@ class SQLiteCatalog:
             (entity_id, contributor_id, revision, _json(_portable(payload)), confirmation_status),
         )
 
+    @staticmethod
+    def _update_entity_field_provenance(
+        metadata: dict[str, Any],
+        name: str,
+        description: str,
+        updates: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        """Apply explicit per-field status without deriving it from entity status."""
+        if updates is not None and not isinstance(updates, dict):
+            raise ValueError("Entity field provenance must be an object.")
+        result = dict(metadata)
+        existing = result.get("field_provenance")
+        if existing is None:
+            if "field_provenance" in result and updates is None:
+                return result
+            existing = {}
+        elif not isinstance(existing, dict):
+            if updates is None:
+                return result
+            raise ValueError("Entity field provenance must be an object.")
+        else:
+            existing = dict(existing)
+
+        tags = result.get("tags", [])
+        if "tags" in (updates or {}) and (
+            not isinstance(tags, list) or any(not isinstance(tag, str) for tag in tags)
+        ):
+            raise ValueError("Tag provenance requires a list of string tags.")
+        tag_values = set(tags) if isinstance(tags, list) else set()
+
+        # Provenance carrying a value is tied to that value, and cannot silently
+        # follow a later edit to a different name or description.
+        for field, value in (("name", name), ("description", description)):
+            entry = existing.get(field)
+            if isinstance(entry, dict) and "value" in entry and entry["value"] != value:
+                existing.pop(field)
+        tag_entries = existing.get("tags")
+        if isinstance(tag_entries, dict):
+            existing["tags"] = {
+                tag: entry for tag, entry in tag_entries.items() if tag in tag_values
+            }
+
+        def normalized_entry(value: Any, field_name: str, field_value: str) -> dict[str, Any]:
+            if not isinstance(value, dict):
+                raise ValueError(f"Provenance for {field_name} must be an object.")
+            entry = dict(value)
+            if entry.get("status") not in ("confirmed", "suggested", "unverified"):
+                raise ValueError(f"Invalid provenance status for {field_name}.")
+            confidence = entry.get("confidence")
+            if confidence is not None and (
+                isinstance(confidence, bool)
+                or not isinstance(confidence, (int, float))
+                or not math.isfinite(confidence)
+                or not 0 <= confidence <= 1
+            ):
+                raise ValueError(f"Invalid provenance confidence for {field_name}.")
+            if "source" in entry and not isinstance(entry["source"], str):
+                raise ValueError(f"Invalid provenance source for {field_name}.")
+            entry["value"] = field_value
+            return entry
+
+        if updates is not None:
+            unsupported = set(updates) - {"name", "description", "tags"}
+            if unsupported:
+                raise ValueError(
+                    "Unsupported entity field provenance field: "
+                    + ", ".join(sorted(map(str, unsupported)))
+                )
+            for field, field_value in (("name", name), ("description", description)):
+                if field not in updates:
+                    continue
+                value = updates[field]
+                if value is None:
+                    existing.pop(field, None)
+                else:
+                    existing[field] = normalized_entry(value, field, field_value)
+            if "tags" in updates:
+                supplied_tags = updates["tags"]
+                if not isinstance(supplied_tags, dict):
+                    raise ValueError("Tag provenance must map tag names to provenance.")
+                current_tags = existing.get("tags")
+                if current_tags is None:
+                    current_tags = {}
+                elif not isinstance(current_tags, dict):
+                    raise ValueError("Tag provenance must be an object.")
+                else:
+                    current_tags = dict(current_tags)
+                for tag, value in supplied_tags.items():
+                    if not isinstance(tag, str) or tag not in tag_values:
+                        raise ValueError("Tag provenance must refer to a current tag.")
+                    if value is None:
+                        current_tags.pop(tag, None)
+                    else:
+                        current_tags[tag] = normalized_entry(value, f"tag {tag}", tag)
+                existing["tags"] = current_tags
+
+        if existing:
+            result["field_provenance"] = existing
+        elif "field_provenance" in result:
+            result.pop("field_provenance")
+        return result
+
     def update_entity(
         self, entity_id: str, *, name: str | None = None,
         description: str | None = None, aliases: Iterable[str] | None = None,
         entity_type: str | None = None, confirmation_status: str | None = None,
         contributor_id: str | None = None,
         metadata: dict[str, Any] | None = None,
+        field_provenance: dict[str, Any] | None = None,
     ) -> bool:
         current = self.get_entity(entity_id)
         if current is None:
@@ -8391,8 +8546,13 @@ class SQLiteCatalog:
             raise ValueError("Register the contributor before editing an entity.")
         if metadata is not None and not isinstance(metadata, dict):
             raise ValueError("Entity metadata must be an object.")
-        updated_metadata = (
-            current["metadata"] if metadata is None else _portable(metadata)
+        if metadata is not None and not isinstance(metadata, dict):
+            raise ValueError("Entity metadata must be an object.")
+        updated_metadata = dict(current["metadata"])
+        if metadata is not None:
+            updated_metadata.update(_portable(metadata))
+        updated_metadata = self._update_entity_field_provenance(
+            updated_metadata, updated["name"], updated["description"], field_provenance
         )
         if not isinstance(updated_metadata, dict):
             raise ValueError("Entity metadata must be an object.")
@@ -11852,6 +12012,14 @@ class SQLiteCatalog:
     def import_manifest(
         self, filename: str | Path, *, source_identity_fallback: str | None = None,
     ) -> int:
+        """Import v1 metadata transactionally, including optional file versions.
+
+        Versions refer only to texture IDs and matching release/target fields in this
+        manifest. Imported versions have no local file; version-specific notes and
+        evidence beyond source_kind and classification_status cannot be represented
+        by the current schema. Older texture-level fingerprints cannot be assigned
+        to versions without evidence.
+        """
         encyclopedia_fields = (
             "entity_types", "roles", "categories", "entity_relation_types", "entities",
             "entity_aliases", "entity_games", "entity_relationships", "entity_categories",
@@ -11892,7 +12060,8 @@ class SQLiteCatalog:
                     for name, length in array_lengths.items()
                 }
                 for name in (
-                    "folders", "contributors", "revisions", *encyclopedia_fields,
+                    "folders", "contributors", "revisions", "texture_file_versions",
+                    *encyclopedia_fields,
                 ):
                     if name not in scalars:
                         arrays.setdefault(name, _ManifestJSONArray(spool, name, 0))
@@ -11908,7 +12077,10 @@ class SQLiteCatalog:
                         or data["manifest_version"] != MANIFEST_VERSION
                         or "textures" not in arrays):
                     raise ValueError("Unsupported or malformed contribution manifest.")
-                for name in ("folders", "contributors", "revisions", *encyclopedia_fields):
+                for name in (
+                    "folders", "contributors", "revisions", "texture_file_versions",
+                    *encyclopedia_fields,
+                ):
                     manifest_array(name)
                 for folder in arrays.get("folders", ()):
                     if not isinstance(folder, str):
@@ -12003,6 +12175,15 @@ class SQLiteCatalog:
                 def records() -> Iterator[dict[str, Any]]:
                     for raw in arrays["textures"]:
                         record = dict(raw)
+                        if "texture_file_versions" in array_lengths:
+                            fingerprints = _clean_image_fingerprints(record.get("fingerprints", []))
+                            for fingerprint in fingerprints:
+                                fingerprint["characteristics"] = (
+                                    _portable_fingerprint_characteristics(
+                                        fingerprint["characteristics"]
+                                    )
+                                )
+                            record["fingerprints"] = fingerprints
                         # A portable contribution cannot establish local file state.
                         # In particular, do not let local_path supply a missing filename.
                         for field in (
@@ -12016,8 +12197,30 @@ class SQLiteCatalog:
                             # while checking the rest of the record for an exact idempotent import.
                             cleaned = _clean_record(record)
                             cleaned["path"] = existing["path"]
+                            if "texture_file_versions" in array_lengths:
+                                existing["fingerprints"] = self.image_fingerprints(
+                                    str(record["id"]), texture_level_only=True
+                                )
+                            existing_cleaned = _clean_record(existing)
+                            if "texture_file_versions" in array_lengths:
+                                for fingerprint in existing_cleaned["fingerprints"]:
+                                    fingerprint["characteristics"] = (
+                                        _portable_fingerprint_characteristics(
+                                            fingerprint["characteristics"]
+                                        )
+                                    )
+                            # Fingerprints may appear both at texture and file-version
+                            # scope after import; their portable evidence is identical.
+                            for item in (cleaned, existing_cleaned):
+                                fingerprints = {
+                                    _json(_portable(fingerprint))
+                                    for fingerprint in item["fingerprints"]
+                                }
+                                item["fingerprints"] = [
+                                    json.loads(value) for value in sorted(fingerprints)
+                                ]
                             if self._import_fingerprint(_portable(cleaned)) != self._import_fingerprint(
-                                _portable(_clean_record(existing))
+                                _portable(existing_cleaned)
                             ):
                                 raise sqlite3.IntegrityError(
                                     "Texture record id conflicts with existing metadata: "
@@ -12032,6 +12235,9 @@ class SQLiteCatalog:
                             scalars.get("source_catalog_id") or source_identity_fallback
                         )
                     count = self.import_records(records(), arrays.get("folders", ()))
+                    self._import_manifest_file_versions(
+                        connection, arrays["texture_file_versions"], spool
+                    )
                     for contributor in arrays.get("contributors", ()):
                         connection.execute(
                             "INSERT OR IGNORE INTO contributors(id,display_name) VALUES (?,?)",
@@ -12063,6 +12269,131 @@ class SQLiteCatalog:
                 return count
             finally:
                 spool.close()
+
+    def _import_manifest_file_versions(
+        self, connection: sqlite3.Connection, versions: Sequence, spool: sqlite3.Connection,
+    ) -> None:
+        """Store shareable versions as unavailable, without matching on hashes or paths."""
+        spool.execute("CREATE TABLE manifest_version_ids(id TEXT PRIMARY KEY)")
+        columns = (
+            "texture_id", *HASH_FIELDS, "width", "height", "image_format", "alpha",
+            "transparency_json", "palette_json", "mipmap_count", "source_kind",
+            "classification", "classification_status", "file_size",
+        )
+        for item in versions:
+            if not isinstance(item, dict):
+                raise ValueError("Malformed texture file version.")
+            version_id, texture_id = item.get("id"), item.get("texture_id")
+            if (not isinstance(version_id, str) or not version_id.strip()
+                    or not isinstance(texture_id, str) or not texture_id.strip()
+                    or spool.execute(
+                        "SELECT 1 FROM manifest_texture_ids WHERE id=?", (texture_id,)
+                    ).fetchone() is None):
+                raise ValueError("Texture file version requires an exact manifest texture.")
+            texture = connection.execute(
+                """SELECT g.title AS game,g.disc_serial AS game_serial,g.executable_crc,
+                          g.region,g.revision,t.pcsx2_identifier,t.pcsx2_identifier_explicit
+                   FROM textures t JOIN games g ON g.id=t.game_id WHERE t.id=?""",
+                (texture_id,),
+            ).fetchone()
+            target_fields = (
+                "game", "game_serial", "executable_crc", "region", "revision",
+                "pcsx2_identifier", "pcsx2_identifier_explicit",
+            )
+            target = item.get("target")
+            if (not isinstance(target, dict) or texture is None
+                    or any(field not in target for field in target_fields)
+                    or type(target.get("pcsx2_identifier_explicit")) is not bool
+                    or any(
+                        target[field] != _portable(
+                            bool(texture[field]) if field == "pcsx2_identifier_explicit"
+                            else texture[field]
+                        ) for field in target_fields
+                    )):
+                raise ValueError("Texture file version target conflicts with its exact release.")
+            try:
+                spool.execute("INSERT INTO manifest_version_ids VALUES (?)", (version_id,))
+            except sqlite3.IntegrityError as error:
+                raise ValueError("Duplicate texture file version id.") from error
+            classification = item.get("classification", "unknown")
+            status = item.get("classification_status", "unverified")
+            if (classification not in ("unknown", "original", "replacement")
+                    or status not in ("unverified", "suggested", "confirmed")
+                    or not isinstance(item.get("image_format", ""), str)
+                    or not isinstance(item.get("source_kind", ""), str)):
+                raise ValueError("Malformed texture file version classification.")
+            cleaned = _clean_record({
+                **{field: item.get(field) for field in HASH_FIELDS},
+                "file_name": "version", "width": item.get("width"),
+                "height": item.get("height"), "alpha": item.get("alpha"),
+                "mipmap_count": item.get("mipmap_count"), "file_size": item.get("file_size"),
+            })
+            values = (
+                texture_id, *(cleaned[field] for field in HASH_FIELDS),
+                cleaned["width"], cleaned["height"], item.get("image_format", ""),
+                None if cleaned["alpha"] is None else int(cleaned["alpha"]),
+                *(
+                    _json(_portable_version_details(field, item[field]))
+                    if _portable_version_details(field, item.get(field)) is not None else None
+                    for field in ("transparency", "palette")
+                ),
+                cleaned["mipmap_count"], _portable(item.get("source_kind", "")),
+                classification, status, cleaned["file_size"],
+            )
+            previous = connection.execute(
+                "SELECT " + ",".join(columns) + " FROM texture_file_versions WHERE id=?",
+                (version_id,),
+            ).fetchone()
+            if previous:
+                previous_values = list(previous)
+                for field in ("transparency_json", "palette_json"):
+                    index = columns.index(field)
+                    if previous_values[index] is not None:
+                        details = _portable_version_details(
+                            field.removesuffix("_json"), json.loads(previous_values[index])
+                        )
+                        previous_values[index] = _json(details) if details is not None else None
+                previous_values[columns.index("source_kind")] = _portable(
+                    previous_values[columns.index("source_kind")]
+                )
+                if tuple(previous_values) != values:
+                    raise ValueError("Texture file version identity conflicts with existing metadata.")
+            else:
+                connection.execute(
+                    "INSERT INTO texture_file_versions(id,local_path,local_path_key,available,"
+                    + ",".join(columns) + ") VALUES (?,?,?,0,"
+                    + ",".join("?" for _ in columns) + ")",
+                    (version_id, "", "portable:" + version_id, *values),
+                )
+            fingerprints = _clean_image_fingerprints(item.get("fingerprints", []))
+            seen = set()
+            for fingerprint in fingerprints:
+                fingerprint["characteristics"] = _portable_fingerprint_characteristics(
+                    fingerprint["characteristics"]
+                )
+                fingerprint_id = self._image_fingerprint_id(
+                    texture_id, version_id, fingerprint["image_role"],
+                    fingerprint["algorithm"], fingerprint["version"], fingerprint["digest"],
+                    fingerprint["source_file_sha256"],
+                )
+                if fingerprint_id in seen:
+                    raise ValueError("Duplicate file-version fingerprint.")
+                seen.add(fingerprint_id)
+                previous_fp = connection.execute(
+                    "SELECT width,height,characteristics_json FROM image_fingerprints WHERE id=?",
+                    (fingerprint_id,),
+                ).fetchone()
+                if previous_fp and (
+                    previous_fp["width"], previous_fp["height"],
+                    _json(_portable_fingerprint_characteristics(
+                        json.loads(previous_fp["characteristics_json"])
+                    )),
+                ) != (fingerprint["width"], fingerprint["height"],
+                      _json(fingerprint["characteristics"])):
+                    raise ValueError("File-version fingerprint conflicts with existing metadata.")
+                self._insert_image_fingerprint(
+                    connection, texture_id, fingerprint, file_version_id=version_id
+                )
 
     def _import_entity_metadata(self, data: dict[str, Any]) -> None:
         """Validate and idempotently import portable entity and classification metadata."""
@@ -13851,7 +14182,7 @@ class SQLiteCatalog:
         result["alpha"] = None if result["alpha"] is None else bool(result["alpha"])
         return result
 
-    def _export_rows(self) -> Iterator[dict[str, Any]]:
+    def _export_rows(self, *, texture_level_fingerprints_only: bool = False) -> Iterator[dict[str, Any]]:
         rows = self.connection.execute(
             """SELECT t.*, g.title AS game, g.disc_serial AS game_serial,
                       g.executable_crc, g.region, g.revision
@@ -13866,8 +14197,9 @@ class SQLiteCatalog:
         fingerprints = iter(self.connection.execute(
             """SELECT texture_id,algorithm,algorithm_version,digest,source_file_sha256,
                       image_role,width,height,characteristics_json
-               FROM image_fingerprints WHERE algorithm_version>0
-               ORDER BY texture_id,image_role,algorithm,algorithm_version,digest"""
+               FROM image_fingerprints WHERE algorithm_version>0"""
+            + (" AND file_version_id IS NULL" if texture_level_fingerprints_only else "")
+            + " ORDER BY texture_id,image_role,algorithm,algorithm_version,digest"
         ))
         next_fingerprint = next(fingerprints, None)
         for row in rows:
@@ -14486,7 +14818,9 @@ class SQLiteCatalog:
         record["fingerprints"] = self.image_fingerprints(texture_id)
         return record
 
-    def image_fingerprints(self, texture_id: str) -> list[dict[str, Any]]:
+    def image_fingerprints(
+        self, texture_id: str, *, texture_level_only: bool = False,
+    ) -> list[dict[str, Any]]:
         """Return portable image fingerprints without exposing local file paths."""
         return [
             {
@@ -14502,8 +14836,9 @@ class SQLiteCatalog:
             for row in self.connection.execute(
                 """SELECT algorithm,algorithm_version,digest,source_file_sha256,image_role,
                           width,height,characteristics_json
-                   FROM image_fingerprints WHERE texture_id=? AND algorithm_version>0
-                   ORDER BY image_role,algorithm,algorithm_version,digest""",
+                   FROM image_fingerprints WHERE texture_id=? AND algorithm_version>0"""
+                + (" AND file_version_id IS NULL" if texture_level_only else "")
+                + " ORDER BY image_role,algorithm,algorithm_version,digest",
                 (texture_id,),
             )
         ]
@@ -16827,6 +17162,13 @@ class SQLiteCatalog:
         progress_callback: Any = None,
         cancel_event: Any = None,
     ) -> int:
+        """Export v1, optionally including metadata-only texture file versions.
+
+        Each version's texture_id identifies its exact release and target through
+        textures; IDs do not assert content equivalence. Local paths, availability,
+        workflow/install state and image bytes are never included. The current
+        version model has no independent notes or detailed provenance/evidence.
+        """
         destination = Path(filename)
         self._require_separate_export_destination(destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -16889,7 +17231,7 @@ class SQLiteCatalog:
                     json.dump(_portable(row["name"]), stream, ensure_ascii=False)
                     self._report_export_progress(progress_callback, "folders", index + 1)
                 stream.write('], "textures": [')
-                for full_record in self._export_rows():
+                for full_record in self._export_rows(texture_level_fingerprints_only=True):
                     self._check_export_cancelled(cancel_event)
                     if count:
                         stream.write(",")
@@ -16905,9 +17247,68 @@ class SQLiteCatalog:
                             "fingerprints",
                         )
                     }
+                    for fingerprint in record["fingerprints"]:
+                        fingerprint["characteristics"] = _portable_fingerprint_characteristics(
+                            fingerprint["characteristics"]
+                        )
                     json.dump(_portable(record), stream, ensure_ascii=False, separators=(",", ":"))
                     count += 1
                     self._report_export_progress(progress_callback, "textures", count)
+                stream.write('], "texture_file_versions": [')
+                versions = self.connection.execute(
+                    """SELECT v.id,v.texture_id,v.file_sha256,v.decoded_pixel_hash,v.rgb_hash,
+                              v.alpha_hash,v.perceptual_hash,v.width,v.height,v.image_format,v.alpha,
+                              v.transparency_json,v.palette_json,v.mipmap_count,v.source_kind,
+                              v.classification,v.classification_status,v.file_size,
+                              g.title AS target_game,g.disc_serial AS target_game_serial,
+                              g.executable_crc AS target_executable_crc,g.region AS target_region,
+                              g.revision AS target_revision,
+                              t.pcsx2_identifier AS target_pcsx2_identifier,
+                              t.pcsx2_identifier_explicit AS target_pcsx2_identifier_explicit
+                       FROM texture_file_versions v JOIN textures t ON t.id=v.texture_id
+                       JOIN games g ON g.id=t.game_id ORDER BY v.texture_id,v.id"""
+                )
+                for index, row in enumerate(versions):
+                    self._check_export_cancelled(cancel_event)
+                    if index:
+                        stream.write(",")
+                    item = dict(row)
+                    item["target"] = {
+                        field: item.pop("target_" + field)
+                        for field in (
+                            "game", "game_serial", "executable_crc", "region", "revision",
+                            "pcsx2_identifier", "pcsx2_identifier_explicit",
+                        )
+                    }
+                    item["target"]["pcsx2_identifier_explicit"] = bool(
+                        item["target"]["pcsx2_identifier_explicit"]
+                    )
+                    for field in ("transparency", "palette"):
+                        value = item.pop(field + "_json")
+                        item[field] = _portable_version_details(
+                            field, json.loads(value) if value is not None else None
+                        )
+                    item["fingerprints"] = [
+                        {
+                            "algorithm": fp["algorithm"], "version": fp["algorithm_version"],
+                            "digest": fp["digest"], "source_file_sha256": fp["source_file_sha256"],
+                            "image_role": fp["image_role"], "width": fp["width"],
+                            "height": fp["height"],
+                            "characteristics": _portable_fingerprint_characteristics(
+                                json.loads(fp["characteristics_json"])
+                            ),
+                        }
+                        for fp in self.connection.execute(
+                            """SELECT algorithm,algorithm_version,digest,source_file_sha256,
+                                      image_role,width,height,characteristics_json
+                               FROM image_fingerprints WHERE file_version_id=?
+                                 AND algorithm_version>0
+                               ORDER BY image_role,algorithm,algorithm_version,digest,id""",
+                            (row["id"],),
+                        )
+                    ]
+                    json.dump(_portable(item), stream, ensure_ascii=False, separators=(",", ":"))
+                    self._report_export_progress(progress_callback, "texture_file_versions", index + 1)
                 stream.write('], "contributors": [')
                 contributors = self.connection.execute(
                     """SELECT id,display_name FROM contributors

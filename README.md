@@ -117,9 +117,10 @@ Manager. The manifest schema version (`manifest_version: 1`) is independent of
 the SQLite catalog schema version. `examples/portable-manifest-v1.json` is a
 small importable compatibility fixture. The top-level JSON object contains a
 `textures` array and optional metadata arrays for contributors, texture
-revisions, categories, roles, entities and their relationships/associations,
-and atlas regions. Missing optional arrays are empty; consumers must ignore
-unknown fields so optional metadata can be added without changing v1.
+revisions, texture file versions, categories, roles, entities and their
+relationships/associations, and atlas regions. Missing optional arrays are
+empty; consumers must ignore unknown fields so optional metadata can be added
+without changing v1.
 Consumers must reject missing, malformed, or unsupported manifest versions
 rather than guessing a schema. This release writes v1 and does not silently
 upgrade unknown future versions.
@@ -138,8 +139,27 @@ through confirmed associations.
 Manifests contain documentation metadata, identifiers, hashes, dimensions,
 transparency and any available fingerprints, but no image/thumbnail bytes or
 local filesystem paths. `folder` is a catalog classification label, not a
-local path. The exporter redacts paths in free-form metadata and revision
-payloads as well. Scoped `export_manifest(...)` exports can select exact
+local path. The optional `texture_file_versions` array carries metadata for
+each known local version: its manifest ID and texture ID, complete release and
+replacement-target identity, source kind, original/replacement classification
+and status, format, hashes, dimensions, alpha/transparency, palette, mipmap
+count, file size, and version-scoped fingerprints. The target identity is
+repeated on each version for validation; a version ID or matching hash does not
+identify a texture independently. Imported versions are unavailable metadata
+placeholders and do not point to local files. Availability, private local paths,
+backup/WIP/active installation state, image bytes, and thumbnails are not
+shared. Importing a manifest never locates, installs, moves, deletes, or edits
+user files. The current version model does not preserve independent per-version
+notes or detailed evidence provenance.
+
+Entity metadata can also carry optional `field_provenance` for individual
+names, descriptions, and tags, with explicit suggested/confirmed/unverified
+status, confidence, and source. Existing entity-level status does not imply
+that every field is confirmed; old manifests without field provenance remain
+valid and do not receive inferred field-level confirmations.
+
+The exporter redacts paths in free-form metadata and revision payloads as well.
+Scoped `export_manifest(...)` exports can select exact
 `game_identities`, catalog-local `game_ids`, `entity_ids`, `texture_ids`, or
 folders; `include_nested_entities` and `include_related_entities` control
 additional entity context. When both an exact release ID and folders are

@@ -302,12 +302,12 @@ class TextureInspectorWindow:
         ttk.Label(status, textvariable=self.image_info, anchor="w", padding=(8, 2)).pack(fill="x")
         ttk.Label(status, textvariable=self.status, anchor="w", padding=(8, 2)).pack(fill="x")
         self.advanced_section = CollapsibleSection(
-            status, "Advanced identifiers and image fingerprints",
+            status, "Advanced identifiers and image fingerprints (wheel / ↑↓ / PgUp/PgDn)",
         )
         self.advanced_section.pack(fill="x", padx=8, pady=(0, 6))
         advanced_view = tk.Canvas(
-            self.advanced_section.content, height=60, highlightthickness=0,
-            borderwidth=0, takefocus=0,
+            self.advanced_section.content, height=60, highlightthickness=1,
+            borderwidth=0, takefocus=1,
         )
         advanced_scrollbar = ttk.Scrollbar(
             self.advanced_section.content, orient="vertical", command=advanced_view.yview,
@@ -327,6 +327,28 @@ class TextureInspectorWindow:
             "<Configure>",
             lambda event: advanced_view.itemconfigure(advanced_item, width=event.width),
         )
+        for key, command in (
+            ("Up", ("scroll", -1, "units")), ("Down", ("scroll", 1, "units")),
+            ("Prior", ("scroll", -1, "pages")), ("Next", ("scroll", 1, "pages")),
+            ("Home", ("moveto", 0)), ("End", ("moveto", 1)),
+        ):
+            def scroll_with_key(_event: Any, command: tuple = command) -> str:
+                advanced_view.yview(*command)
+                return "break"
+
+            advanced_view.bind(
+                f"<KeyPress-{key}>", scroll_with_key,
+            )
+
+        def bind_scroll(widget: tk.Widget) -> None:
+            for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                widget.bind(
+                    sequence,
+                    lambda event: self._scroll_advanced(advanced_view, event),
+                )
+
+        bind_scroll(advanced_view)
+        bind_scroll(self.advanced_panel)
         for row, label in enumerate((
             "Texture ID", "Game / release identity", "Replacement target", "Local version ID",
             "File SHA-256", "Decoded RGBA fingerprint", "RGB hash",
@@ -334,7 +356,8 @@ class TextureInspectorWindow:
         )):
             value = tk.StringVar(value="unavailable")
             self._advanced_values[label] = value
-            ttk.Label(self.advanced_panel, text=label).grid(
+            name_label = ttk.Label(self.advanced_panel, text=label)
+            name_label.grid(
                 row=row, column=0, sticky="w", padx=(0, 6), pady=1,
             )
             entry = ttk.Entry(
@@ -346,12 +369,27 @@ class TextureInspectorWindow:
                 command=lambda variable=value: self._copy_identifier(variable.get()),
             )
             button.grid(row=row, column=2, padx=(6, 0), pady=1)
+            for widget in (name_label, entry, button):
+                bind_scroll(widget)
             for widget in (entry, button):
                 widget.bind(
                     "<FocusIn>",
                     lambda event, view=advanced_view: self._reveal_advanced(view, event.widget),
                 )
         self.advanced_panel.columnconfigure(1, weight=1)
+
+    def _scroll_advanced(self, view: tk.Canvas, event: Any) -> str:
+        if event.num == 4:
+            units = -1
+        elif event.num == 5:
+            units = 1
+        else:
+            delta = event.delta
+            units = -max(1, abs(delta) // 120) if delta > 0 else max(1, abs(delta) // 120)
+            if not delta:
+                return "break"
+        view.yview_scroll(units, "units")
+        return "break"
 
     def _layout_controls(self, event: Any = None) -> None:
         controls = self._control_widgets[0].master
@@ -380,11 +418,14 @@ class TextureInspectorWindow:
         view.update_idletasks()
         height = self.advanced_panel.winfo_height()
         top = view.canvasy(0)
+        inset = int(view.cget("highlightthickness")) + int(view.cget("borderwidth"))
+        bottom = top + view.winfo_height() - 2 * inset
         if widget.winfo_y() < top:
             view.yview_moveto(widget.winfo_y() / height)
-        elif widget.winfo_y() + widget.winfo_height() > top + view.winfo_height():
+        elif widget.winfo_y() + widget.winfo_height() > bottom:
             view.yview_moveto(
-                (widget.winfo_y() + widget.winfo_height() - view.winfo_height()) / height
+                (widget.winfo_y() + widget.winfo_height()
+                 - view.winfo_height() + 2 * inset) / height
             )
 
     def _version_label(self, index: int) -> str:

@@ -133,8 +133,8 @@ def generate_fixture(destination):
                 catalog.import_manifest(SEED_MANIFEST)
                 catalog._set_catalog_identity(FIXTURE_CATALOG_ID)
 
-                # The seed's two files are intentionally absent. A separate, deliberately
-                # unavailable PNG and DDS pair exercises local-version exclusion in v1.
+                # The seed's two files are intentionally absent. A separate PNG and DDS
+                # pair exercises portable version metadata without sharing file state.
                 exterior = catalog.get_texture("example-exterior")
                 local_versions = [
                     (
@@ -948,7 +948,15 @@ class PortableManifestV1FixtureTests(unittest.TestCase):
                 3,
             )
             self.assertTrue(all(item["path"] == "" for item in imported))
-            self.assertEqual(catalog.file_versions("example-exterior"), [])
+            imported_versions = catalog.file_versions("example-exterior")
+            self.assertEqual(
+                {version["image_format"] for version in imported_versions},
+                {"png", "dds"},
+            )
+            self.assertTrue(all(
+                not version["local_path"] and not version["available"]
+                for version in imported_versions
+            ))
             self.assertEqual(
                 catalog.revision_history("fixture-lod-01")[0]["contributor_id"],
                 "fixture-curator",
@@ -976,7 +984,7 @@ class PortableManifestV1FixtureTests(unittest.TestCase):
                 [],
             )
 
-    def test_v1_omits_multiple_local_png_dds_versions_and_unknown_version_fields(self):
+    def test_v1_shares_version_metadata_without_local_state_or_unknown_fields(self):
         evidence = generate_fixture(self.root / "source-versions.json")
         self.assertEqual(evidence["source_local_version_count"], 2)
         self.assertEqual(evidence["source_local_version_formats"], ["dds", "png"])
@@ -984,27 +992,38 @@ class PortableManifestV1FixtureTests(unittest.TestCase):
         manifest = json.loads(
             (self.root / "source-versions.json").read_text(encoding="utf-8")
         )
-        exported = next(
-            item for item in manifest["textures"]
-            if item["id"] == evidence["local_version_texture_id"]
-        )
-        self.assertEqual(exported["image_format"], "png")
-        self.assertNotIn("versions", exported)
-        self.assertNotIn("file_versions", exported)
-        self.assertNotIn("local_path", exported)
+        versions = [
+            item for item in manifest["texture_file_versions"]
+            if item["texture_id"] == evidence["local_version_texture_id"]
+        ]
+        self.assertEqual({item["image_format"] for item in versions}, {"png", "dds"})
+        self.assertTrue(all(
+            item["target"]["pcsx2_identifier"] == "F00D0001"
+            and item["target"]["game_serial"] == "SLUS-12345"
+            for item in versions
+        ))
+        self.assertTrue(all(
+            {"local_path", "local_path_key", "available", "workflow_status",
+             "replacement_location"}.isdisjoint(item)
+            for item in manifest["texture_file_versions"]
+        ))
+        self.assertNotIn("/private/fixture", json.dumps(manifest))
 
-        # "versions" is not a Portable Manifest v1 import field. Unknown extension
-        # data is ignored, and cannot restore local state on the receiving catalog.
+        # Unknown extension data is ignored and cannot restore local file state.
         extended = _json_copy(manifest)
-        extended["textures"][0]["versions"] = [{
-            "image_format": "dds",
+        extended["texture_file_versions"][0].update({
             "local_path": "/private/fixture/source/exterior-local.dds",
-        }]
-        extension_path = self.root / "with-unsupported-versions.json"
+            "available": True,
+            "future_version_field": {"image_bytes": "not shared"},
+        })
+        extended["future_optional_array"] = [{"private_path": "/private/fixture"}]
+        extension_path = self.root / "with-unknown-version-fields.json"
         extension_path.write_text(json.dumps(extended), encoding="utf-8")
         with SQLiteCatalog(self.root / "versions-recipient.sqlite") as catalog:
             self.assertEqual(catalog.import_manifest(extension_path), len(manifest["textures"]))
-            self.assertEqual(catalog.file_versions("example-exterior"), [])
+            imported = catalog.file_versions("example-exterior")
+            self.assertEqual(len(imported), 2)
+            self.assertTrue(all(not item["available"] and not item["local_path"] for item in imported))
 
     def test_unsupported_version_and_malformed_manifest_are_rejected_atomically(self):
         unsupported = _json_copy(self.read_fixture())

@@ -13,27 +13,31 @@ registered pack entries by filename and content hash, and its
 `LoadOrderManager` stores priorities by serial; these do not by themselves
 establish release-aware manifest matching. `README.md` now describes the
 exported v1 fields, LOD association metadata, consumer safety requirements,
-and acceptance cases. The production exporter does not export a list of
-local PNG/DDS versions; file availability and installed-pack data remain local
-to the manager. `python -m unittest test_database -k manifest` passed **26
-tests** in this repository; three additional scoped release/folder/entity
-tests and one matching-hash round-trip test passed. No manager consumer was
-run, and cross-application compatibility remains unverified.
+and acceptance cases. The production exporter now supports optional metadata-only
+`texture_file_versions`: exact release/target identity, classification and
+confidence status, format, hashes, dimensions, alpha/palette/mipmap
+characteristics and version-scoped fingerprints. Local paths, availability,
+installation/workflow state and image bytes remain private and local. Import
+creates unavailable metadata placeholders and is independent of the producer
+application running. Version-specific notes and detailed provenance are not
+represented by the current model. The focused implementation-agent validation
+reported **28 manifest tests passed**; the two synthetic-fixture expectations
+were then updated for portable versions and the fixture regenerated, but the
+fixture suite was not rerun after that extension. No manager consumer was run,
+and cross-application compatibility remains unverified.
 
 `examples/portable-manifest-v1-synthetic.json` is generated from the existing
 seed via the production exporter and exercises synthetic release and target
 identities, shared hashes, documentation/classification associations, and
-ordered and unordered LOD families. Its source catalog also has PNG and DDS
-local versions of one target; v1 omits those local version records and paths,
-so the portable fixture does not establish version-list interoperability.
-Confidence is carried on entities, categories and associations where present;
-uniform per-field name and tag confidence is not a v1 guarantee. Imported
-metadata update behavior and preservation of manager-owned settings must still
-be verified against the actual separate manager.
-The fixture author reported **5 passing fixture tests** and a successful
-syntax check before the test scratch directories were moved outside the
-checkout. Those tests were not rerun after the scratch-directory adjustment;
-the separate manager was not tested.
+ordered and unordered LOD families. The synthetic manifest now also carries
+multiple local PNG/DDS version descriptions for one exact target without
+including local paths or image data. The producer's model supports optional
+field-level provenance and confidence for entity names, descriptions and tags;
+legacy fields are not automatically upgraded to confirmed. Imported metadata
+update behavior and preservation of manager-owned settings must still be
+verified against the actual separate manager. The earlier **5-test fixture
+run** predated portable version metadata; its updated assertions have not yet
+been rerun. The separate manager was not tested.
 
 Interactive LOD-order conflict review remains open. Safe resolution must
 compare and revalidate the entire family using the merge transaction's actual

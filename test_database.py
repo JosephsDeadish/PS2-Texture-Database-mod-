@@ -239,7 +239,7 @@ class SQLiteCatalogTests(unittest.TestCase):
                 1,
             )
 
-    def test_local_file_versions_are_not_exported_with_community_metadata(self):
+    def test_local_file_versions_export_without_local_files(self):
         source = Path(self.temporary.name) / "private-version.png"
         source.write_bytes(b"texture data")
         destination = Path(self.temporary.name) / "metadata-only.ps2tdb.json"
@@ -249,8 +249,162 @@ class SQLiteCatalogTests(unittest.TestCase):
 
         payload = destination.read_text(encoding="utf-8")
         self.assertNotIn(str(source), payload)
-        self.assertNotIn("texture_file_versions", payload)
+        self.assertEqual(len(json.loads(payload)["texture_file_versions"]), 1)
         self.assertNotIn("texture data", payload)
+
+    def test_manifest_file_versions_round_trip_and_old_v1(self):
+        manifest = Path(self.temporary.name) / "versions.json"
+        old_manifest = Path(self.temporary.name) / "old.json"
+        private_path = str(Path(self.temporary.name) / "private" / "alternate.dds")
+        with SQLiteCatalog(self.path) as source:
+            source.import_records([
+                self.record(source_kind="dump"),
+                self.record(id="other-release", revision="1.02", source_kind="dump"),
+                self.record(id="other-target", file_name="other.png",
+                            pcsx2_identifier="other", source_kind="dump"),
+            ])
+            with source.transaction() as connection:
+                version_id, _ = source._insert_file_version(
+                    connection,
+                    _clean_record(self.record(
+                        path=private_path, source_kind="replacement", image_format="dds",
+                        file_sha256="f" * 64,
+                        transparency={"mode": "rgba", "notes": private_path,
+                                      "image_bytes": "deadbeef"},
+                    )),
+                    "texture-a",
+                )
+                source._insert_image_fingerprint(
+                    connection, "texture-a",
+                    {"algorithm": "phash64", "version": 1, "digest": "1" * 16,
+                     "image_role": "replacement", "source_file_sha256": "f" * 64,
+                     "characteristics": {
+                         "source": private_path, "alpha_min": 0,
+                         "normalized_rgb_16": "deadbeef", "image_bytes": "deadbeef",
+                     }},
+                    file_version_id=version_id,
+                )
+            source.export_manifest(manifest)
+            payload = json.loads(manifest.read_text(encoding="utf-8"))
+            self.assertEqual(source.import_manifest(manifest), 0)
+            self.assertEqual(
+                source.connection.execute(
+                    "SELECT local_path FROM texture_file_versions WHERE id=?", (version_id,)
+                ).fetchone()["local_path"], private_path,
+            )
+            self.assertNotIn(private_path, json.dumps(payload))
+            self.assertNotIn("deadbeef", json.dumps(payload))
+            versions = payload["texture_file_versions"]
+            self.assertEqual(len(versions), 4)
+            self.assertFalse(any(
+                {"local_path", "local_path_key", "available", "replacement_location",
+                 "workflow_status"} & version.keys() for version in versions
+            ))
+            alternate = next(item for item in versions if item["id"] == version_id)
+            self.assertEqual((alternate["classification"], alternate["image_format"]),
+                             ("replacement", "dds"))
+            self.assertEqual(alternate["target"]["game_serial"], "SLUS-12345")
+            self.assertEqual(alternate["target"]["revision"], "1.01")
+            self.assertEqual(alternate["target"]["pcsx2_identifier"], "000000000000ABCD")
+            self.assertEqual(alternate["fingerprints"][0]["digest"], "1" * 16)
+            self.assertEqual(alternate["fingerprints"][0]["characteristics"], {"alpha_min": 0})
+            self.assertEqual(alternate["transparency"], {"mode": "rgba"})
+            self.assertFalse(any(
+                fp["digest"] == "1" * 16
+                for texture in payload["textures"] for fp in texture["fingerprints"]
+            ))
+            scoped = Path(self.temporary.name) / "scoped.json"
+            source.export_manifest(scoped, texture_ids=["other-release"])
+            scoped_payload = json.loads(scoped.read_text(encoding="utf-8"))
+            self.assertEqual(
+                {item["id"] for item in scoped_payload["texture_file_versions"]},
+                {item["id"] for item in versions if item["texture_id"] == "other-release"},
+            )
+            foreign_payload = dict(payload)
+            foreign_payload["texture_file_versions"] = [
+                dict(alternate, texture_id="other-release")
+            ]
+            foreign_file = Path(self.temporary.name) / "foreign-release.json"
+            foreign_file.write_text(json.dumps(foreign_payload), encoding="utf-8")
+            with SQLiteCatalog(Path(self.temporary.name) / "foreign-release.sqlite") as other:
+                with self.assertRaisesRegex(ValueError, "exact release"):
+                    other.import_manifest(foreign_file)
+                self.assertIsNone(other.get_texture("texture-a"))
+                self.assertIsNone(other.get_texture("other-release"))
+            old_payload = dict(payload)
+            del old_payload["texture_file_versions"]
+            old_payload["future_member"] = {"ignored": True}
+            old_manifest.write_text(json.dumps(old_payload), encoding="utf-8")
+            alternate.update({"local_path": private_path, "available": 1,
+                              "future_field": "ignored"})
+            manifest.write_text(json.dumps(payload), encoding="utf-8")
+
+        with SQLiteCatalog(Path(self.temporary.name) / "old.sqlite") as old:
+            self.assertEqual(old.import_manifest(old_manifest), 3)
+            self.assertEqual(old.file_versions("texture-a"), [])
+        with SQLiteCatalog(Path(self.temporary.name) / "recipient.sqlite") as recipient:
+            self.assertEqual(recipient.import_manifest(manifest), 3)
+            self.assertEqual(recipient.import_manifest(manifest), 0)
+            imported = recipient.file_versions("texture-a")
+            self.assertEqual({item["image_format"] for item in imported}, {"png", "dds"})
+            self.assertTrue(all(not item["local_path"] and not item["available"]
+                                for item in imported))
+            self.assertEqual(len(recipient.file_versions("other-release")), 1)
+            self.assertEqual(len(recipient.file_versions("other-target")), 1)
+            fingerprint = recipient.connection.execute(
+                "SELECT digest FROM image_fingerprints WHERE file_version_id=? "
+                "AND algorithm_version=1", (version_id,)
+            ).fetchone()
+            self.assertEqual(fingerprint["digest"], "1" * 16)
+            self.assertIsNone(recipient.connection.execute(
+                "SELECT 1 FROM image_fingerprints WHERE file_version_id IS NULL AND digest=?",
+                ("1" * 16,),
+            ).fetchone())
+
+    def test_manifest_file_version_duplicates_and_collisions_roll_back(self):
+        manifest = Path(self.temporary.name) / "versions.json"
+        with SQLiteCatalog(self.path) as source:
+            source.import_records([self.record()])
+            source.export_manifest(manifest)
+        payload = json.loads(manifest.read_text(encoding="utf-8"))
+        version = payload["texture_file_versions"][0]
+        with SQLiteCatalog(Path(self.temporary.name) / "recipient.sqlite") as recipient:
+            duplicate = dict(payload)
+            duplicate["texture_file_versions"] = [version, dict(version)]
+            manifest.write_text(json.dumps(duplicate), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Duplicate texture file version"):
+                recipient.import_manifest(manifest)
+            self.assertIsNone(recipient.get_texture("texture-a"))
+            missing = dict(payload)
+            missing["texture_file_versions"] = [dict(version, texture_id="not-in-manifest")]
+            manifest.write_text(json.dumps(missing), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "exact manifest texture"):
+                recipient.import_manifest(manifest)
+            self.assertIsNone(recipient.get_texture("texture-a"))
+            manifest.write_text(json.dumps(payload), encoding="utf-8")
+            recipient.import_manifest(manifest)
+            before = recipient.file_versions("texture-a")
+            collision = dict(version, image_format="dds")
+            payload["texture_file_versions"] = [collision]
+            manifest.write_text(json.dumps(payload), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "identity conflicts"):
+                recipient.import_manifest(manifest)
+            self.assertEqual(recipient.file_versions("texture-a"), before)
+
+            payload["texture_file_versions"] = [dict(version, texture_id="other-release")]
+            manifest.write_text(json.dumps(payload), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "exact manifest texture"):
+                recipient.import_manifest(manifest)
+            self.assertEqual(recipient.file_versions("texture-a"), before)
+
+            payload["texture_file_versions"] = [dict(version, target=dict(
+                version["target"], revision="1.02"
+            ))]
+            manifest.write_text(json.dumps(payload), encoding="utf-8")
+            with SQLiteCatalog(Path(self.temporary.name) / "foreign.sqlite") as foreign:
+                with self.assertRaisesRegex(ValueError, "exact release"):
+                    foreign.import_manifest(manifest)
+                self.assertIsNone(foreign.get_texture("texture-a"))
 
     def test_portable_manifest_scope_preview_matches_release_folder_and_selection(self):
         with SQLiteCatalog(self.path) as catalog:

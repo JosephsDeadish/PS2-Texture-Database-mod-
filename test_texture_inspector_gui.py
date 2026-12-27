@@ -363,6 +363,53 @@ class TextureInspectorGuiTests(unittest.TestCase):
         inspector.on_review_lod()
         self.assertEqual(actions, ["edit", "lod"])
 
+    def test_advanced_identifiers_scroll_with_wheel_and_keyboard(self):
+        identifier = "target-" + "long-identifier-" * 30
+        inspector = self._track_window(TextureInspectorWindow(
+            self.root, self.versions, texture={"id": identifier},
+        ))
+        self._pump_until(lambda: inspector.image is not None)
+        inspector.window.geometry("680x480")
+        inspector.advanced_section.set_expanded(True)
+        self.root.update()
+        panel = inspector.advanced_panel
+        view = panel.master
+        entry = panel.grid_slaves(row=0, column=1)[0]
+        self.assertEqual(entry.get(), identifier)
+        self.assertLess(view.yview()[1], 1)
+        initial_top = view.yview()[0]
+
+        entry.event_generate("<MouseWheel>", delta=-120)
+        self.root.update()
+        self.assertGreater(view.yview()[0], 0)
+        entry.event_generate("<Button-4>")
+        self.root.update()
+        self.assertEqual(view.yview()[0], initial_top)
+
+        view.focus_force()
+        self.root.update()
+        view.event_generate("<KeyPress-End>")
+        self.root.update()
+        self.assertEqual(view.yview()[1], 1)
+        view.event_generate("<KeyPress-Home>")
+        self.root.update()
+        self.assertLessEqual(view.yview()[0], initial_top)
+        view.event_generate("<KeyPress-Next>")
+        self.root.update()
+        self.assertGreater(view.yview()[0], 0)
+
+        entry.focus_force()
+        self.root.update()
+        self.assertGreaterEqual(entry.winfo_rooty(), view.winfo_rooty())
+        self.assertLessEqual(
+            entry.winfo_rooty() + entry.winfo_height(),
+            view.winfo_rooty() + view.winfo_height(),
+        )
+        copy = panel.grid_slaves(row=0, column=2)[0]
+        copy.invoke()
+        self.assertEqual(inspector.window.clipboard_get(), identifier)
+        self.assertEqual(inspector.texture["id"], identifier)
+
     def test_comparison_requires_two_available_versions(self):
         for versions in ([], self.versions[:1]):
             inspector = self._track_window(TextureInspectorWindow(self.root, versions))
