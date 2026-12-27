@@ -1966,6 +1966,9 @@ class ReviewCenterQueueTests(unittest.TestCase):
             def query_image_content_suggestions(self, **_kwargs):
                 return {"rows": [], "count": 0}
 
+            def scan_recognition_review_page(self, **_kwargs):
+                return [], 0
+
             def catalog_correction_page(self, **_kwargs):
                 return [], 0
 
@@ -2429,6 +2432,9 @@ class ReviewCenterQueueTests(unittest.TestCase):
 
         def query_image_content_suggestions(self, *, status, query, offset, limit):
             return {"rows": [], "count": 0}
+
+        def scan_recognition_review_page(self, **_kwargs):
+            return [], 0
 
         def duplicate_target_page(self, *, query, limit, offset):
             self.calls.append(("duplicate_targets", query, limit, offset))

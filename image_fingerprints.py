@@ -410,6 +410,51 @@ def _content_features(fingerprint: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+def _orientation_match(
+    left_pixels: bytes, right_pixels: bytes,
+) -> tuple[float, int, str] | None:
+    """Compare small normalized samples under the eight square symmetries."""
+    if len(left_pixels) != 16 * 16 * 3 or len(right_pixels) != 16 * 16 * 3:
+        return None
+    reference = Image.frombytes("RGB", (16, 16), left_pixels)
+    candidate = Image.frombytes("RGB", (16, 16), right_pixels)
+    orientations = (
+        (Image.Transpose.ROTATE_90, "rotated 90°"),
+        (Image.Transpose.ROTATE_180, "rotated 180°"),
+        (Image.Transpose.ROTATE_270, "rotated 270°"),
+        (Image.Transpose.FLIP_LEFT_RIGHT, "mirrored horizontally"),
+        (Image.Transpose.FLIP_TOP_BOTTOM, "mirrored vertically"),
+        (Image.Transpose.TRANSPOSE, "mirrored across the main diagonal"),
+        (Image.Transpose.TRANSVERSE, "mirrored across the anti-diagonal"),
+    )
+    reference_gray = reference.convert("L")
+    reference_gray_hash = _dct_hash(reference_gray)
+    reference_gray.close()
+    best = None
+    try:
+        for operation, description in orientations:
+            aligned = candidate.transpose(operation)
+            difference = sum(
+                abs(a - b) for a, b in zip(left_pixels, aligned.tobytes())
+            ) / (len(left_pixels) * 255)
+            if difference > 0.10:
+                aligned.close()
+                continue
+            gray = aligned.convert("L")
+            perceptual_distance = hamming_distance(reference_gray_hash, _dct_hash(gray))
+            gray.close()
+            aligned.close()
+            if perceptual_distance > 8:
+                continue
+            match = (difference, perceptual_distance, description)
+            if best is None or match[:2] < best[:2]:
+                best = match
+    finally:
+        reference.close()
+        candidate.close()
+    return best
+
+
 def suggest_image_content(
     fingerprint: dict[str, Any], *, folder_components=(), confirmed_examples=(),
     release_id: str = "",
@@ -495,11 +540,25 @@ def suggest_image_content(
                     features["histogram_bins"] < 6 or other["histogram_bins"] < 6
                 ):
                     continue
-                if abs(math.log((features["width"] / features["height"]) /
-                                (other["width"] / other["height"]))) > 0.3:
+                ratio_difference = math.log(
+                    (features["width"] / features["height"])
+                    / (other["width"] / other["height"])
+                )
+                ratio_matches = abs(ratio_difference) <= 0.3
+                rotated_ratio_matches = (
+                    features["pixels"] is not None and other["pixels"] is not None
+                    and abs(math.log(
+                        (features["width"] / features["height"])
+                        * (other["width"] / other["height"])
+                    )) <= 0.3
+                )
+                if not ratio_matches and not rotated_ratio_matches:
                     continue
                 left, right = features["fingerprints"], other["fingerprints"]
                 distance = color_difference = histogram_distance = None
+                orientation = None
+                orientation_difference = None
+                orientation_phash_distance = None
                 if left.get("rgba_sha256") and left["rgba_sha256"] == right.get("rgba_sha256"):
                     score, reason = 0.72, "Exact decoded pixels match a confirmed example in this release."
                 elif left.get("phash64") and right.get("phash64"):
@@ -514,9 +573,10 @@ def suggest_image_content(
                         histogram_distance = sum(abs(a - b) for a, b in zip(
                             features["color_histogram"], other["color_histogram"],
                         )) / 6
-                    if distance > (8 if descriptor_only else 12) or alpha_difference > 0.2:
-                        continue
-                    if color_difference is not None and color_difference <= 0.16:
+                    direct_geometry = not (rotated_ratio_matches and not ratio_matches)
+                    if direct_geometry and distance <= (8 if descriptor_only else 12) \
+                            and alpha_difference <= 0.2 \
+                            and color_difference is not None and color_difference <= 0.16:
                         score = 0.55 - distance * 0.01 - color_difference * 0.3
                         reason = (
                             "Similar structure, color and alpha to a confirmed example "
@@ -524,7 +584,10 @@ def suggest_image_content(
                             f"normalized RGB difference {color_difference:.3f}/1.000)."
                         )
                     elif (
-                        histogram_distance is not None
+                        direct_geometry
+                        and distance <= (8 if descriptor_only else 12)
+                        and alpha_difference <= 0.2
+                        and histogram_distance is not None
                         and histogram_distance <= (0.06 if descriptor_only else 0.08)
                     ):
                         score = (
@@ -543,7 +606,27 @@ def suggest_image_content(
                             f"RGB difference {rgb_measure})."
                         )
                     else:
-                        continue
+                        if (
+                            features["pixels"] is None or other["pixels"] is None
+                            or alpha_difference > 0.1
+                        ):
+                            continue
+                        aligned = _orientation_match(
+                            features["pixels"], other["pixels"],
+                        )
+                        if aligned is None:
+                            continue
+                        orientation_difference, orientation_phash_distance, orientation = aligned
+                        score = (
+                            0.49 - orientation_difference * 0.3
+                            - orientation_phash_distance * 0.003
+                        )
+                        reason = (
+                            "Strong visual similarity under "
+                            f"{orientation}; review only (normalized RGB difference "
+                            f"{orientation_difference:.3f}/1.000; perceptual distance "
+                            f"{orientation_phash_distance}/64)."
+                        )
                 else:
                     continue
                 if category not in best or score > best[category][0]:
@@ -569,6 +652,14 @@ def suggest_image_content(
                             match["color_histogram_distance"] = round(
                                 histogram_distance, 3,
                             )
+                    if orientation is not None:
+                        match["orientation"] = orientation
+                        match["orientation_rgb_difference"] = round(
+                            orientation_difference, 3,
+                        )
+                        match["orientation_perceptual_distance"] = (
+                            orientation_phash_distance
+                        )
                     best[category] = (score, reason, match)
             for category, (score, reason, match) in best.items():
                 add(category, score, reason)

@@ -83,6 +83,124 @@ class SQLiteCatalogTests(unittest.TestCase):
             self.assertEqual(len(identity), 36)
             self.assertTrue(migrated.get_texture("texture-a"))
 
+    def test_scan_redo_preserves_import_identity_relationships_and_search(self):
+        with SQLiteCatalog(self.path) as catalog:
+            records = [
+                self.record(
+                    id="scan-a", path=str(Path(__file__).resolve()),
+                    related=[{"id": "scan-b", "relation": "same_scene"}],
+                ),
+                self.record(
+                    id="scan-b", path=str(Path(__file__).resolve()),
+                    file_name="another-target.png", pcsx2_identifier="another-target",
+                ),
+            ]
+            result = catalog.integrate_scanned_records(records)
+            self.assertEqual(result.imported, 2)
+            from scan_staging import ScanStagingStore
+
+            signature = ScanStagingStore.record_signature(1, records[0])
+            catalog.archive_scan_recognition_reviews(uuid.uuid4().hex, [{
+                "sequence": 1, "record": records[0], "suggestion": {},
+                "status": "rejected", "record_signature": signature,
+                "evidence_signature": ScanStagingStore.evidence_signature(signature, {}),
+                "texture_id": "scan-a",
+            }])
+            archive = [
+                dict(row) for row in catalog.connection.execute(
+                    "SELECT * FROM scan_recognition_reviews"
+                )
+            ]
+            before = [catalog.get_texture(record["id"]) for record in records]
+            versions = [
+                dict(row) for row in catalog.connection.execute(
+                    "SELECT * FROM texture_file_versions ORDER BY id"
+                )
+            ]
+            for _ in range(2):
+                self.assertEqual(catalog.undo_scanned_import(result.undo_token), 2)
+                self.assertIsNone(catalog.get_texture("scan-a"))
+                with self.assertRaisesRegex(ValueError, "already undone"):
+                    catalog.undo_scanned_import(result.undo_token)
+                self.assertEqual(catalog.redo_scanned_import(result.undo_token), 2)
+                self.assertEqual(
+                    [catalog.get_texture(record["id"]) for record in records], before
+                )
+                self.assertEqual([
+                    dict(row) for row in catalog.connection.execute(
+                        "SELECT * FROM texture_file_versions ORDER BY id"
+                    )
+                ], versions)
+                self.assertEqual(len(catalog.search(query="tree")), 2)
+                self.assertEqual([
+                    dict(row) for row in catalog.connection.execute(
+                        "SELECT * FROM scan_recognition_reviews"
+                    )
+                ], archive)
+            catalog.discard_scanned_import_undo(result.undo_token)
+            with self.assertRaisesRegex(ValueError, "no remaining redo"):
+                catalog.redo_scanned_import(result.undo_token)
+            with self.assertRaisesRegex(ValueError, "no remaining changes"):
+                catalog.undo_scanned_import(result.undo_token)
+
+    def test_scan_redo_rejects_intervening_edits_and_retains_capture(self):
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([self.record(path="")])
+            result = catalog.integrate_scanned_records([
+                self.record(id="scanner-id", path=str(Path(__file__).resolve()))
+            ])
+            after = catalog.get_texture("texture-a")
+            self.assertEqual(catalog.undo_scanned_import(result.undo_token), 1)
+            with catalog.transaction() as connection:
+                connection.execute(
+                    "UPDATE textures SET description='Later edit' WHERE id='texture-a'"
+                )
+            with self.assertRaisesRegex(ValueError, "changed after undo"):
+                catalog.redo_scanned_import(result.undo_token)
+            self.assertEqual(catalog.get_texture("texture-a")["path"], "")
+            self.assertEqual(catalog.get_texture("texture-a")["description"], "Later edit")
+            with catalog.transaction() as connection:
+                connection.execute(
+                    "UPDATE textures SET description=? WHERE id='texture-a'",
+                    (after["description"],),
+                )
+            self.assertEqual(catalog.redo_scanned_import(result.undo_token), 1)
+            self.assertEqual(catalog.get_texture("texture-a"), after)
+
+    def test_scan_redo_rejects_recreated_identity_without_partial_replay(self):
+        with SQLiteCatalog(self.path) as catalog:
+            result = catalog.integrate_scanned_records([
+                self.record(id="scan-a"),
+                self.record(
+                    id="scan-b", file_name="another-target.png",
+                    pcsx2_identifier="another-target",
+                ),
+            ])
+            catalog.undo_scanned_import(result.undo_token)
+            catalog.import_records([self.record(id="scan-b", description="Later import")])
+            with self.assertRaises(ValueError):
+                catalog.redo_scanned_import(result.undo_token)
+            self.assertIsNone(catalog.get_texture("scan-a"))
+            self.assertEqual(catalog.get_texture("scan-b")["description"], "Later import")
+
+    def test_scan_redo_rejects_new_replacement_collision_and_release_changes(self):
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([self.record(
+                id="existing", file_name="existing.png", pcsx2_identifier="existing",
+            )])
+            result = catalog.integrate_scanned_records([self.record(id="scan-a")])
+            catalog.undo_scanned_import(result.undo_token)
+            catalog.import_records([self.record(id="different-id")])
+            with self.assertRaisesRegex(ValueError, "changed after undo"):
+                catalog.redo_scanned_import(result.undo_token)
+            self.assertIsNone(catalog.get_texture("scan-a"))
+            catalog.delete_texture("different-id")
+            with catalog.transaction() as connection:
+                connection.execute("UPDATE games SET revision='Different revision'")
+            with self.assertRaisesRegex(ValueError, "changed after undo"):
+                catalog.redo_scanned_import(result.undo_token)
+            self.assertIsNone(catalog.get_texture("scan-a"))
+
     def test_schema_v7_migration_preserves_local_file_associations(self):
         source = Path(self.temporary.name) / "legacy-local.png"
         source.write_bytes(b"local original texture")

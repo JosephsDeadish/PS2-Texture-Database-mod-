@@ -23,33 +23,57 @@ separately.
 
 ## Current checkpoint follow-up
 
+- Review-only visual category matches now check the eight square rotations and
+  mirror symmetries when direct normalized samples fail, and report the
+  orientation and comparison distances. Exact-release confirmed-example
+  filtering remains mandatory; visual similarity does not assign identity.
+  Synthetic regression cases cover all seven non-identity symmetries and a
+  same-histogram, spatially rearranged negative. Resolution-normalized
+  fingerprints already compare differing sizes; explicit tiling, atlas-region,
+  multiscale LOD, recolor and related-texture suggestions remain open.
+- Scan undo now retains its reversible row deltas; redo replays the captured
+  inverse transaction only if target state still matches, maintaining exact
+  texture identity, versions, relationships and search. Repeated undo/redo,
+  edits after undo, conflicting recreated identities and a rendered scan
+  relink journey are covered. `test_database test_scan_recognition
+  test_scan_evidence` passed 196 tests, and the rendered relink/undo/redo
+  integration test passed.
+- The two Review Center failures were stale test doubles missing
+  `scan_recognition_review_page`; both now supply the empty paged result. The
+  Tk-enabled `test_app` suite passed all 235 tests under Linux/Xvfb. This is
+  synthetic Linux acceptance, not native Windows/DPI testing.
+- Shutdown investigation confirmed cancellation and deferred working-directory
+  cleanup for active SQLite workers; however, timed joins and direct widget
+  timers still warrant blocked-worker/root-destroy and child-dialog lifecycle
+  tests. One quiet scan-suite run emitted four Tk `Variable`/`Image` finalizer
+  exceptions; its verbose 17-test rerun and the five GUI cases run individually
+  were clean, so the intermittent warning is not considered resolved. No
+  application-wide Tk finalizer or worker-shutdown resolution is claimed.
+- Connected game-hub expansion, game-scope/filter preservation across
+  encyclopedia/gallery/inspector/scan handoffs, and broader gallery/inspector
+  presentation improvements remain open; this increment reused Review Center
+  queues rather than introducing new review tools.
 - Existing same-release visual category suggestions now compare color
   distributions alongside perceptual, alpha and local RGB evidence, with
   measured distances in review evidence. Imported confirmed examples can use
   the existing portable histogram and perceptual hash without sharing a pixel
   grid on either side; old descriptors without histograms cannot use that comparison.
-  Manifest v1 is unchanged. Sixty-three focused synthetic image, scan-evidence
+  Manifest v1 is unchanged. Sixty-four focused synthetic image, scan-evidence
   and recognition-queue tests passed, including portable import and reopen.
   Grid-free matching needs histogram, perceptual hash, dimensions and alpha
   counts; similarity is review evidence, not proof of identity. Broader
-  rotation/mirror, tiling, atlas-region and variant evidence, and material,
+  tiling, atlas-region, multiscale LOD and variant evidence, and material,
   entity, role and LOD suggestions remain future work.
 - Review Center count cards now open the existing corresponding queues, clear
   their prior search, and use the same documentation-gap criteria for the count
   and queue. A populated Linux/Xvfb check exercised both themes. A focused
-  39-test workspace run passed at 900×650 and 1280×900 in both themes; a
-  broader 235-test `test_app` run reported two
-  errors involving test doubles lacking `scan_recognition_review_page`.
-  The CodeQL checker timed out without a result. Native Windows and
-  real-catalog acceptance remain outstanding.
+  39-test workspace run passed at 900×650 and 1280×900 in both themes.
+  Native Windows and real-catalog acceptance remain outstanding.
 - Scoped recognition now displays separate counts for already-decided,
   changed-record, changed-evidence and missing-record save outcomes instead of
   treating every skipped result alike, with retry guidance for stale results.
   Eleven focused queue and Tk checks passed. A regression verifies that a newer
   suggestion is preserved when a concurrent recognition result becomes stale.
-  Scan redo remains unimplemented: scan undo discards its capture, so safe redo
-  requires retained reversible state and divergence checks, not just another
-  history action.
 - Scoped scan recognition now processes a snapshot of the selected release and
   observed folder in bounded keyset batches, with progress, cancellation and
   staged evidence retained across page changes. Exact documented targets can
@@ -68,7 +92,7 @@ separately.
   actual folder scanner, confirmed/corrected/rejected selected items, integrated
   the scan, removed staging, reopened the catalog, and verified all four
   outcomes persisted. A separate worker regression confirmed exact-target
-  source classification. Scan import remains undoable; redo is still open.
+  source classification. Scan import supports stale-safe undo and redo.
 - Synthetic queue coverage includes 5,000 staged records in bounded batches.
   Focused scoped-navigation checks ran under Linux/Xvfb, including a populated
   light/dark theme check. An investigation traced scan-browser Tk `StringVar`

@@ -24551,11 +24551,13 @@ class TextureDatabaseApp:
             if _action == "recognition scan":
                 try:
                     database.undo_scanned_import(before["token"])
-                    database.discard_scanned_import_undo(before["token"])
                 except (ValueError, sqlite3.Error) as error:
                     history.append((_action, texture_id, before, after))
                     messagebox.showerror("Could not undo scan", str(error), parent=self.root)
                     return
+                self._sqlite_redo_history.append(
+                    (_action, texture_id, before, after)
+                )
                 self._sqlite_dirty = True
                 self.clear_details()
                 self.refresh()
@@ -24723,6 +24725,12 @@ class TextureDatabaseApp:
         self.refresh()
 
     def redo_catalog_change(self) -> None:
+        if getattr(self, "_scan_active", False):
+            messagebox.showinfo(
+                "Scan in progress", "Wait for the scan to finish before redoing changes.",
+                parent=self.root,
+            )
+            return
         database = self._active_sqlite_catalog()
         if database is None:
             messagebox.showinfo(
@@ -24737,7 +24745,9 @@ class TextureDatabaseApp:
             return
         action = history.pop()
         try:
-            if action[0] == "atlas region":
+            if action[0] == "recognition scan":
+                database.redo_scanned_import(action[2]["token"])
+            elif action[0] == "atlas region":
                 database.restore_atlas_region_state(
                     action[2]["region_id"],
                     action[3]["state"],

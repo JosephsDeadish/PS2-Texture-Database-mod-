@@ -7,11 +7,45 @@ scope, not release readiness.
 
 ## Current checkpoint follow-up
 
+Rotation and mirror-aware review matches now compare normalized samples under
+the eight square symmetries when direct comparisons do not match. Evidence
+reports the candidate orientation and numeric distance; the synthetic negative
+rearranges same-histogram colored regions and is not suggested. This remains
+same-release category evidence, not texture identity. Resolution-normalized
+fingerprints already support differing source sizes; explicit tiling,
+atlas-region, multiscale LOD, recolor and related-variant suggestions are not
+implemented yet.
+
+Scan redo now replays the inverse of scan undo's captured row changes, with
+target-state checks before mutation. Tests cover repeated undo/redo, later edits,
+recreated identity conflicts and search/version/relationship restoration. The
+196-test database, scan-recognition and scan-evidence run passed, as did one
+rendered scan relink/undo/redo workflow.
+
+The two prior Review Center errors were test doubles missing the new paginated
+scan-recognition method. Adding empty paged results to those doubles restored
+the full Tk-enabled `test_app` run: **235 tests passed** under Linux/Xvfb.
+Native Windows/DPI and real-catalog testing remain open.
+
+Shutdown review found that scan workers are canceled and working-directory
+cleanup is deferred until active readers exit. Timed joins still allow workers
+to outlive root teardown, so blocked-worker/root-destroy and child-dialog timer
+coverage remains necessary. This is an investigation, not a resolution of
+application-wide Tk finalizer or worker-shutdown issues. One quiet scan-suite
+run emitted four Tk `Variable`/`Image` finalizer exceptions; the verbose 17-test
+rerun and all five GUI integration cases run individually completed without
+warnings. This intermittent behavior remains open.
+
+Game overview consolidation and preserving game scope, filters and selections
+across encyclopedia/gallery/inspector/scan navigation remain open. This update
+adds scan redo and evidence to existing Review Center flows rather than adding
+another interface.
+
 Same-release visual category evidence now compares color histograms along with
 existing image evidence and reports measured distances. Imported confirmed
 examples and candidates can use the existing portable histogram and perceptual
 hash without a pixel grid; older descriptors lacking histograms cannot use that comparison.
-No manifest format change was needed. A 63-test focused synthetic run covered
+No manifest format change was needed. A 64-test focused synthetic run covered
 image fingerprints, scan evidence and the recognition queue, including
 portable import and catalog reopen. These comparisons remain uncertain and
 require review; global histograms lose spatial detail and real-catalog
@@ -24,18 +58,15 @@ Review Center count cards link directly to the existing global queues, clearing
 the current search. The documentation count and queue now use the same fields.
 A focused Linux/Xvfb workspace run passed 39 tests; a populated summary-routing
 test exercised light and dark themes at 900×650 and 1280×900. A broader `test_app` run had 235 tests
-and two errors involving test doubles without `scan_recognition_review_page`;
-no finalizer warnings were reported in that run. It is not a full-suite or
-native-Windows acceptance result. The CodeQL checker timed out without a result.
+and passed after fixing the two test doubles. This is not a full-suite or
+native-Windows acceptance result.
 
 Scoped recognition now shows why save attempts were skipped, including
 previously reviewed decisions and evidence changed concurrently, and suggests
 retrying stale results. Eleven focused queue and rendered Tk checks passed. The focused
 `test_scan_recognition_queue` run passed six tests using Pillow 13.0.0 on Linux,
 including preservation of a concurrently updated suggestion. This synthetic
-test does not establish real-catalog recognition accuracy. Scan undo currently
-discards its capture; safe redo requires reversible post-undo state and
-divergence checks and has not been implemented.
+test does not establish real-catalog recognition accuracy.
 
 Scoped recognition can now process a snapshot of the selected release and
 observed folder in bounded batches without navigating every page. Progress,

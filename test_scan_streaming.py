@@ -631,6 +631,12 @@ class ScanGuiIntegrationTests(unittest.TestCase):
                 self.assertEqual(database.table_count("textures"), 1)
                 window.undo_catalog_change()
                 self.assertEqual(database.get_texture("documented")["path"], "")
+                window.redo_catalog_change()
+                self.assertTrue(
+                    Path(database.get_texture("documented")["path"]).samefile(image)
+                )
+                window.undo_catalog_change()
+                self.assertEqual(database.get_texture("documented")["path"], "")
             for filename in review_files:
                 window._remove_scan_review_database(filename)
 

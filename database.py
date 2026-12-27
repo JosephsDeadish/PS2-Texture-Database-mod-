@@ -4274,6 +4274,166 @@ class SQLiteCatalog:
         return result
 
     def undo_scanned_import(self, token: str) -> int:
+        """Undo safely and retain row deltas for an identity-preserving redo."""
+        self._ensure_scan_redo_capture()
+        previous = self.connection.execute(
+            "SELECT * FROM temp.scan_import_redo WHERE action_id=?", (token,)
+        ).fetchone()
+        if previous is not None and previous["undone"]:
+            raise ValueError("The scan import is already undone.")
+        if self.connection.execute(
+            "SELECT 1 FROM temp.gui_catalog_undo_active WHERE token!=''"
+        ).fetchone():
+            raise ValueError("Another catalog undo capture is active.")
+        capture = self.create_catalog_undo_capture()
+        try:
+            with self.transaction() as connection:
+                count = self._undo_scanned_import(token)
+                self.finalize_catalog_undo_capture(capture, _prepared=True)
+                connection.execute(
+                    """INSERT OR REPLACE INTO temp.scan_import_redo(
+                           action_id,capture_token,undone,changed_count
+                       ) VALUES(?,?,1,?)""",
+                    (token, capture, count),
+                )
+                connection.execute(
+                    "DELETE FROM temp.scan_import_redo_targets WHERE action_id=?", (token,)
+                )
+                for row in connection.execute(
+                    """SELECT texture_id FROM scan_undo_added WHERE action_id=?
+                       UNION SELECT texture_id FROM scan_undo_paths WHERE action_id=?
+                       UNION SELECT texture_id FROM scan_undo_versions WHERE action_id=?
+                       UNION SELECT texture_id FROM scan_undo_version_states WHERE action_id=?
+                       UNION SELECT texture_id FROM scan_undo_version_evidence WHERE action_id=?""",
+                    (token,) * 5,
+                ):
+                    connection.execute(
+                        """INSERT INTO temp.scan_import_redo_targets(
+                               action_id,texture_id,state_json
+                           ) VALUES(?,?,?)""",
+                        (token, row["texture_id"], _json(
+                            self._scan_redo_target_state(row["texture_id"], token)
+                        )),
+                    )
+        except BaseException:
+            self.connection.execute("UPDATE temp.gui_catalog_undo_active SET token=''")
+            self.discard_catalog_undo_capture(capture)
+            raise
+        if previous is not None:
+            self.discard_catalog_undo_capture(previous["capture_token"])
+        return count
+
+    def _ensure_scan_redo_capture(self) -> None:
+        self._ensure_catalog_undo_capture()
+        self.connection.execute(
+            """CREATE TEMP TABLE IF NOT EXISTS scan_import_redo(
+                   action_id TEXT PRIMARY KEY,capture_token TEXT NOT NULL,
+                   undone INTEGER NOT NULL,changed_count INTEGER NOT NULL
+               )"""
+        )
+        self.connection.execute(
+            """CREATE TEMP TABLE IF NOT EXISTS scan_import_redo_targets(
+                   action_id TEXT NOT NULL,texture_id TEXT NOT NULL,state_json TEXT NOT NULL,
+                   PRIMARY KEY(action_id,texture_id)
+               )"""
+        )
+        self.connection.commit()
+
+    def _scan_redo_target_state(self, texture_id: str, token: str) -> dict[str, Any]:
+        texture = self.get_texture(texture_id)
+        target = self.connection.execute(
+            "SELECT game_id FROM textures WHERE id=?", (texture_id,)
+        ).fetchone()
+        if target is None:
+            target = self.connection.execute(
+                """SELECT game_id,after_json FROM scan_undo_added
+                   WHERE action_id=? AND texture_id=?""", (token, texture_id),
+            ).fetchone()
+            identity = json.loads(target["after_json"]) if target is not None else None
+        else:
+            identity = texture
+        game = None
+        peers = []
+        if target is not None:
+            game_row = self.connection.execute(
+                "SELECT * FROM games WHERE id=?", (target["game_id"],)
+            ).fetchone()
+            game = dict(game_row) if game_row is not None else None
+            peers = [
+                dict(row) for row in self.connection.execute(
+                    """SELECT id FROM textures WHERE game_id=?
+                       AND pcsx2_identifier=? COLLATE NOCASE
+                       AND pcsx2_filename=? COLLATE NOCASE ORDER BY id""",
+                    (target["game_id"], identity["pcsx2_identifier"], identity["file_name"]),
+                )
+            ]
+        return {
+            "texture": texture,
+            "game": game,
+            "replacement_peers": peers,
+            "documentation": self._documentation_state(texture_id),
+            "versions": [
+                dict(row) for row in self.connection.execute(
+                    "SELECT * FROM texture_file_versions WHERE texture_id=? ORDER BY id",
+                    (texture_id,),
+                )
+            ],
+            "relationships": [
+                dict(row) for row in self.connection.execute(
+                    """SELECT * FROM texture_relationships
+                       WHERE source_texture_id=? OR target_texture_id=?
+                       ORDER BY source_texture_id,target_texture_id,relation_type""",
+                    (texture_id, texture_id),
+                )
+            ],
+        }
+
+    def redo_scanned_import(self, token: str) -> int:
+        """Restore an undone scan without rescanning files or replacing later edits."""
+        self._ensure_scan_redo_capture()
+        action = self.connection.execute(
+            "SELECT * FROM temp.scan_import_redo WHERE action_id=?", (token,)
+        ).fetchone()
+        if action is None or not action["undone"]:
+            raise ValueError("The scan import has no remaining redo changes.")
+        if self.connection.execute(
+            "SELECT 1 FROM temp.gui_catalog_undo_active WHERE token!=''"
+        ).fetchone():
+            raise ValueError("Another catalog undo capture is active.")
+        # Prepare replay before the transaction: catalog capture setup commits.
+        self._ensure_catalog_undo_capture()
+        with self.transaction() as connection:
+            for row in connection.execute(
+                """SELECT texture_id,state_json FROM temp.scan_import_redo_targets
+                   WHERE action_id=? ORDER BY texture_id""", (token,)
+            ):
+                if _json(
+                    self._scan_redo_target_state(row["texture_id"], token)
+                ) != row["state_json"]:
+                    raise ValueError(
+                        "A scan target changed after undo; redo was cancelled."
+                    )
+            self.apply_catalog_undo_capture(
+                action["capture_token"], undo=True, _prepared=True,
+            )
+            if self.fts5_available:
+                for row in connection.execute(
+                    "SELECT texture_id FROM scan_undo_added WHERE action_id=?", (token,)
+                ):
+                    texture_id = row["texture_id"]
+                    connection.execute(
+                        "DELETE FROM texture_search WHERE texture_id=?", (texture_id,)
+                    )
+                    connection.execute(
+                        "INSERT INTO texture_search(texture_id,content) VALUES(?,?)",
+                        (texture_id, self._searchable(self.get_texture(texture_id))),
+                    )
+            connection.execute(
+                "UPDATE temp.scan_import_redo SET undone=0 WHERE action_id=?", (token,)
+            )
+        return int(action["changed_count"])
+
+    def _undo_scanned_import(self, token: str) -> int:
         """Undo one scan action only when its imported rows and relinks have not diverged."""
         added_count = self.connection.execute(
             "SELECT COUNT(*) FROM scan_undo_added WHERE action_id=?", (token,)
@@ -4518,20 +4678,24 @@ class SQLiteCatalog:
                    )""",
                 (token, token),
             )
-            for table in (
-                "scan_undo_added", "scan_undo_paths", "scan_undo_games",
-                "scan_undo_folders", "scan_undo_relationships", "scan_undo_assets",
-                "scan_undo_versions", "scan_undo_version_states",
-                "scan_undo_version_reviews", "scan_undo_version_evidence",
-                "scan_undo_recognition_documents",
-            ):
-                connection.execute(f"DELETE FROM {table} WHERE action_id=?", (token,))
         return added_count + changed_target_count
 
     def discard_scanned_import_undo(self, token: str) -> int:
         """Forget one scan undo action after its history entry is evicted or cleared."""
+        self._ensure_scan_redo_capture()
+        action = self.connection.execute(
+            "SELECT capture_token FROM temp.scan_import_redo WHERE action_id=?", (token,)
+        ).fetchone()
+        if action is not None:
+            self.discard_catalog_undo_capture(action["capture_token"])
         deleted = 0
         with self.transaction() as connection:
+            connection.execute(
+                "DELETE FROM temp.scan_import_redo WHERE action_id=?", (token,)
+            )
+            connection.execute(
+                "DELETE FROM temp.scan_import_redo_targets WHERE action_id=?", (token,)
+            )
             for table in (
                 "scan_undo_added", "scan_undo_paths", "scan_undo_games",
                 "scan_undo_folders", "scan_undo_relationships", "scan_undo_assets",
@@ -14657,8 +14821,9 @@ class SQLiteCatalog:
         self.connection.commit()
         return token
 
-    def finalize_catalog_undo_capture(self, token: str) -> int:
-        self._ensure_catalog_undo_capture()
+    def finalize_catalog_undo_capture(self, token: str, *, _prepared: bool = False) -> int:
+        if not _prepared:
+            self._ensure_catalog_undo_capture()
         active = self.connection.execute(
             "SELECT token FROM temp.gui_catalog_undo_active LIMIT 1"
         ).fetchone()
@@ -14673,14 +14838,18 @@ class SQLiteCatalog:
         count = int(self.connection.execute(
             "SELECT COUNT(*) FROM temp.gui_catalog_undo_rows WHERE token=?", (token,)
         ).fetchone()[0])
-        self.connection.commit()
+        if not _prepared:
+            self.connection.commit()
         return count
 
-    def apply_catalog_undo_capture(self, token: str, *, undo: bool) -> int:
+    def apply_catalog_undo_capture(
+        self, token: str, *, undo: bool, _prepared: bool = False,
+    ) -> int:
         """Replay row deltas atomically, rejecting intervening changes."""
-        self._ensure_catalog_undo_capture()
-        self.connection.execute("UPDATE temp.gui_catalog_undo_active SET token=''")
-        self.connection.commit()
+        if not _prepared:
+            self._ensure_catalog_undo_capture()
+            self.connection.execute("UPDATE temp.gui_catalog_undo_active SET token=''")
+            self.connection.commit()
         if not self.connection.execute(
             "SELECT 1 FROM temp.gui_catalog_undo_rows WHERE token=? LIMIT 1", (token,)
         ).fetchone():

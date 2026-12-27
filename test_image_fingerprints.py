@@ -179,6 +179,83 @@ class ImageFingerprintTests(unittest.TestCase):
         self.assertEqual(suggest_image_content(flat, confirmed_examples=[flat_example],
                                                release_id="release-1"), [])
 
+    def test_confirmed_examples_match_rotated_and_mirrored_images_for_review_only(self):
+        image = Image.new("RGB", (96, 64))
+        draw = ImageDraw.Draw(image)
+        colors = [
+            (230, 35, 40), (20, 190, 90), (40, 75, 230),
+            (235, 205, 25), (170, 50, 200), (20, 190, 210),
+        ]
+        for y in range(4):
+            for x in range(6):
+                color = colors[(x * 3 + y * 5 + x * y) % len(colors)]
+                draw.rectangle((x * 16, y * 16, x * 16 + 15, y * 16 + 15), fill=color)
+                if (x + y) % 2:
+                    draw.ellipse(
+                        (x * 16 + 3, y * 16 + 3, x * 16 + 8, y * 16 + 9),
+                        fill=tuple(255 - channel for channel in color),
+                    )
+        original = fingerprint_bytes(image_bytes(image))
+        example = {
+            "release_id": "release-1", "classification_status": "confirmed",
+            "category_id": "characters", "fingerprint": original,
+            "texture_id": "confirmed-texture", "pcsx2_identifier": "known-target",
+            "file_name": "known.png",
+        }
+        transforms = (
+            Image.Transpose.ROTATE_90,
+            Image.Transpose.ROTATE_180,
+            Image.Transpose.ROTATE_270,
+            Image.Transpose.FLIP_LEFT_RIGHT,
+            Image.Transpose.FLIP_TOP_BOTTOM,
+            Image.Transpose.TRANSPOSE,
+            Image.Transpose.TRANSVERSE,
+        )
+
+        for transform in transforms:
+            with self.subTest(transform=transform):
+                result = suggest_image_content(
+                    fingerprint_bytes(image_bytes(image.transpose(transform))),
+                    confirmed_examples=[example], release_id="release-1",
+                )
+                suggestion = next(
+                    item for item in result if item["category_id"] == "characters"
+                )
+                match = suggestion["visual_matches"][0]
+                self.assertEqual(suggestion["status"], "suggested")
+                self.assertLess(suggestion["confidence"], 0.72)
+                self.assertIn("under", match["evidence"])
+                self.assertIn("review only", match["evidence"])
+                self.assertLessEqual(match["orientation_rgb_difference"], 0.1)
+                self.assertLessEqual(match["orientation_perceptual_distance"], 8)
+
+        shuffled = Image.new("RGB", image.size)
+        shuffled_draw = ImageDraw.Draw(shuffled)
+        layout = [(x * 3 + y * 5 + x * y) % len(colors)
+                  for y in range(4) for x in range(6)]
+        for y in range(4):
+            for x in range(6):
+                color = colors[layout[-(y * 6 + x + 1)]]
+                shuffled_draw.rectangle(
+                    (x * 16, y * 16, x * 16 + 15, y * 16 + 15), fill=color,
+                )
+                if (x + y) % 2:
+                    shuffled_draw.ellipse(
+                        (x * 16 + 3, y * 16 + 3, x * 16 + 8, y * 16 + 9),
+                        fill=tuple(255 - channel for channel in color),
+                    )
+        unrelated = fingerprint_bytes(image_bytes(shuffled))
+        self.assertEqual(
+            original["characteristics"]["color_histogram_16"],
+            unrelated["characteristics"]["color_histogram_16"],
+        )
+        unrelated_suggestions = suggest_image_content(
+            unrelated, confirmed_examples=[example], release_id="release-1",
+        )
+        self.assertNotIn(
+            "characters", [item["category_id"] for item in unrelated_suggestions],
+        )
+
     def test_color_histogram_recovers_spatial_color_variants_as_review_only_evidence(self):
         original = Image.new("RGB", (96, 96))
         draw = ImageDraw.Draw(original)
@@ -337,7 +414,13 @@ class ImageFingerprintTests(unittest.TestCase):
             for x in range(2):
                 color = colors[y * 2 + x]
                 draw.rectangle((x * 48, y * 48, x * 48 + 47, y * 48 + 47), fill=color)
-        unrelated = original.rotate(180)
+        unrelated = Image.new("RGB", original.size)
+        unrelated_draw = ImageDraw.Draw(unrelated)
+        for (x, y), color in zip(
+            ((0, 0), (48, 0), (0, 48), (48, 48)),
+            (colors[1], colors[2], colors[0], colors[3]),
+        ):
+            unrelated_draw.rectangle((x, y, x + 47, y + 47), fill=color)
         reference = fingerprint_bytes(image_bytes(original))
         candidate = fingerprint_bytes(image_bytes(unrelated))
         example = {
