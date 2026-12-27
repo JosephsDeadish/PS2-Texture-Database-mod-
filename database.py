@@ -4900,6 +4900,16 @@ class SQLiteCatalog:
             after = dict(before)
             after["source_kind"] = source_kind
             if (
+                source_kind
+                and previous["source_kind"]
+                and source_kind != previous["source_kind"]
+                and (
+                    previous["classification_status"] == "confirmed"
+                    or previous["workflow_status"] == "confirmed"
+                )
+            ):
+                after["source_kind"] = previous["source_kind"]
+            if (
                 previous["classification_status"] != "confirmed"
                 and previous["workflow_status"] != "confirmed"
             ):

@@ -58,9 +58,12 @@ separately.
   tests, 156 migration and backup tests, 53 staging/integration tests, and two
   rendered folder-rule creation/apply/undo/redo tests. The two previously
   reproduced folder-role and confirmed-rescan failures have since been
-  addressed; current focused results are recorded in
-  `docs/REAL-WORLD-TESTING.md`. Native Windows, real-catalog acceptance, and
-  the full suite remain unverified.
+  addressed. Current synthetic checks include 86 scan/file-version regressions,
+  38 coverage/file-version regressions, two rendered folder-rule tests, three
+  targeted gallery/identity tests, and 243 passing Tk-enabled `test_app` tests.
+  These are focused modules rather than the full suite; native Windows and
+  populated real-catalog acceptance remain unverified. Details are recorded in
+  `docs/REAL-WORLD-TESTING.md`.
 - Gallery actions connect selected textures directly to the existing inspector,
   quick documentation, local-version review and LOD workflows. The inspector
   exposes version classification and review actions while retaining exact
