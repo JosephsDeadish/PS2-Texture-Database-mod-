@@ -547,6 +547,12 @@ class GameLibraryUXTests(unittest.TestCase):
                 self.root.update()
                 for key, label in queues:
                     with self.subTest(width=width, dark=dark, queue=key):
+                        if not self.window._review_center_count_content.winfo_manager():
+                            self.window._review_center_counts_toggle.invoke()
+                            self.root.update()
+                        self.assertTrue(
+                            self.window._review_center_count_content.winfo_viewable(),
+                        )
                         button = self.window._review_center_count_queue_buttons[key]
                         self.assertTrue(button.winfo_ismapped())
                         self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth())
@@ -562,6 +568,10 @@ class GameLibraryUXTests(unittest.TestCase):
                         self.window._review_center_search.set("no matching search")
                         self.window._review_center_offset = 50
                         button.invoke()
+                        self.root.update_idletasks()
+                        self.assertFalse(
+                            self.window._review_center_count_content.winfo_viewable(),
+                        )
                         self.assertEqual(self.window._review_center_filter.get(), label)
                         self.assertEqual(self.window._review_center_search.get(), "")
                         self.assertEqual(self.window._review_center_offset, 0)

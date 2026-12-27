@@ -8033,6 +8033,62 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         lazy.assert_not_called()
         parent.destroy()
 
+    def test_coverage_gallery_pages_large_version_sets_without_full_materialization(self):
+        database = self.window.sqlite_catalog
+        texture_id = "large-version-coverage"
+        live_path = Path(self.temporary.name) / "large-version-live.png"
+        write_test_png(live_path)
+        database.import_records([self.record(
+            id=texture_id,
+            path="",
+            file_name="large-version-coverage.png",
+            pcsx2_identifier="large-version-coverage",
+            related=[],
+        )])
+        with database.transaction() as connection:
+            connection.executemany(
+                """INSERT INTO texture_file_versions(
+                       id,texture_id,local_path,local_path_key,classification,available
+                   ) VALUES(?,?,?,?,?,1)""",
+                (
+                    (
+                        f"version-{index:04d}", texture_id,
+                        str(Path(self.temporary.name) / f"missing-{index:04d}.png"),
+                        f"missing-{index:04d}", "replacement",
+                    )
+                    for index in range(1100)
+                ),
+            )
+            connection.execute(
+                """INSERT INTO texture_file_versions(
+                       id,texture_id,local_path,local_path_key,classification,available
+                   ) VALUES(?,?,?,?,?,1)""",
+                (
+                    "version-zzzz", texture_id, str(live_path), "zzzz-live",
+                    "original",
+                ),
+            )
+
+        with (
+            patch.object(
+                database, "file_versions",
+                side_effect=AssertionError("whole version list must not be loaded"),
+            ),
+            patch.object(database, "file_versions_page", wraps=database.file_versions_page) as page,
+            patch.object(self.window, "_render_gallery") as render,
+        ):
+            self.window._open_missing_replacement_gallery(database, {}, self.root)
+
+        selected = next(
+            row for row in render.call_args.args[2] if row["id"] == texture_id
+        )
+        self.assertEqual(selected["path"], str(live_path))
+        self.assertGreater(page.call_count, 8)
+        self.assertTrue(all(call.kwargs["limit"] <= 128 for call in page.call_args_list))
+        for child in self.root.winfo_children():
+            if isinstance(child, app.tk.Toplevel) and child.title() == "Missing replacement gallery":
+                child.destroy()
+
     def test_gallery_handles_missing_corrupt_and_unsupported_local_images(self):
         self._import_gallery_records(4, png_ids={0}, corrupt_ids={1}, unsupported_ids={3})
         self.window._toggle_gallery_view()

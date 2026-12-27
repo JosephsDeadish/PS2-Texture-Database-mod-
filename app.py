@@ -19879,18 +19879,32 @@ class TextureDatabaseApp:
                 texture = database.get_texture(target["texture_id"])
                 if texture is None:
                     continue
-                versions = database.file_versions(target["texture_id"])
-                local_versions = [
-                    version for version in versions if version["available"]
-                ]
-                preferred = next(
-                    (
-                        version for version in local_versions
-                        if version["classification"] == "original"
-                    ),
-                    local_versions[0] if local_versions else None,
-                )
-                texture["path"] = preferred["local_path"] if preferred else ""
+                first_available = ""
+                preferred_original = ""
+                after_id = None
+                while True:
+                    versions, _ = database.file_versions_page(
+                        target["texture_id"],
+                        limit=128,
+                        available_only=True,
+                        after_id=after_id,
+                        count_total=False,
+                    )
+                    if not versions:
+                        break
+                    for version in versions:
+                        local_path = version["local_path"]
+                        if not version["available"] or not Path(local_path).is_file():
+                            continue
+                        if not first_available:
+                            first_available = local_path
+                        if version["classification"] == "original":
+                            preferred_original = local_path
+                            break
+                    if preferred_original or len(versions) < 128:
+                        break
+                    after_id = str(versions[-1]["id"])
+                texture["path"] = preferred_original or first_available
                 texture_rows.append(texture)
             self._render_gallery("coverage", cards, texture_rows)
             start = page_number["value"] * page_size + 1 if total else 0
@@ -21519,13 +21533,27 @@ class TextureDatabaseApp:
         ]
         reference_path = reference.get("path", "")
         if not reference_path or not Path(reference_path).is_file():
-            reference_path = next(
-                (
-                    version["local_path"] for version in database.file_versions(texture_id)
-                    if version["available"] and Path(version["local_path"]).is_file()
-                ),
-                "",
-            )
+            reference_path = ""
+            after_id = None
+            while True:
+                versions, _ = database.file_versions_page(
+                    texture_id,
+                    limit=128,
+                    available_only=True,
+                    after_id=after_id,
+                    count_total=False,
+                )
+                reference_path = next(
+                    (
+                        version["local_path"] for version in versions
+                        if version["available"]
+                        and Path(version["local_path"]).is_file()
+                    ),
+                    "",
+                )
+                if reference_path or len(versions) < 128:
+                    break
+                after_id = str(versions[-1]["id"])
 
         dialog = tk.Toplevel(self.root)
         dialog.title(f"LOD family review · {reference['file_name']}")
@@ -22366,11 +22394,32 @@ class TextureDatabaseApp:
             if record is None:
                 return None, None
             candidates = [record.get("path", "")]
-            candidates.extend(
-                item["local_path"] for item in database.file_versions(ids[0])
-                if item["available"]
+            path = next(
+                (
+                    candidate for candidate in candidates
+                    if candidate and Path(candidate).is_file()
+                ),
+                "",
             )
-            path = next((candidate for candidate in candidates if candidate and Path(candidate).is_file()), "")
+            after_id = None
+            while not path:
+                versions, _ = database.file_versions_page(
+                    ids[0],
+                    limit=128,
+                    available_only=True,
+                    after_id=after_id,
+                    count_total=False,
+                )
+                path = next(
+                    (
+                        item["local_path"] for item in versions
+                        if item["available"] and Path(item["local_path"]).is_file()
+                    ),
+                    "",
+                )
+                if path or len(versions) < 128:
+                    break
+                after_id = str(versions[-1]["id"])
             return ids[0], path
 
         def use_selected_reference() -> None:

@@ -1483,8 +1483,9 @@ class FileVersionReviewWindow:
                  "selected versions. Large filtered selections freeze evidence on disk; "
                  "changing filters or explicit selection clears Select all. "
                  "Private-path review files require a writable catalog directory and "
-                 "are removed on completion/cancel/close. After a crash, leftover "
-                 ".local-version-review-*.sqlite files may be deleted when no review is running.",
+                 "are removed on completion/cancel/close. On catalog open, old abandoned "
+                 "review files with a recognized lease are cleaned up when safe. Older "
+                 "files without a lease must be removed manually when no review is running.",
             wraplength=1050,
         ).pack(fill="x")
         self.documentation_frame.pack(fill="x")

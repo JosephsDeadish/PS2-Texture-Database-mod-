@@ -521,6 +521,72 @@ class ReverseImageSearchGuiTests(unittest.TestCase):
                 open_texture.assert_called_once_with("candidate")
                 self.assertEqual(window._detail_id, "candidate")
 
+    def test_lod_reference_pages_large_version_sets_without_full_materialization(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            live_path = Path(temporary) / "live-reference.png"
+            Image.new("RGBA", (16, 16), (70, 110, 180, 255)).save(live_path)
+            try:
+                root = app.tk.Tk()
+            except app.tk.TclError as error:
+                self.skipTest(f"Tk display is unavailable: {error}")
+            root.withdraw()
+            window = app.TextureDatabaseApp(root)
+            self.addCleanup(root.destroy)
+            self.addCleanup(window._stop_thumbnail_workers)
+            self.addCleanup(window._sqlite_working_directory.cleanup)
+            self.addCleanup(window.sqlite_catalog.close)
+            catalog = window.sqlite_catalog
+            catalog.import_records([{
+                "id": "many-lod-versions", "game": "Example",
+                "game_serial": "SLUS-12345", "file_name": "many-versions.png",
+                "pcsx2_identifier": "many-versions-target",
+                "pcsx2_identifier_explicit": True, "path": "",
+                "source_kind": "dump",
+            }])
+            with catalog.transaction() as connection:
+                connection.executemany(
+                    """INSERT INTO texture_file_versions(
+                           id,texture_id,local_path,local_path_key,classification,available
+                       ) VALUES(?,?,?,?,?,1)""",
+                    (
+                        (
+                            f"version-{index:04d}", "many-lod-versions",
+                            str(Path(temporary) / f"missing-{index:04d}.png"),
+                            f"missing-{index:04d}", "replacement",
+                        )
+                        for index in range(1100)
+                    ),
+                )
+                connection.execute(
+                    """INSERT INTO texture_file_versions(
+                           id,texture_id,local_path,local_path_key,classification,available
+                       ) VALUES(?,?,?,?,?,1)""",
+                    (
+                        "version-zzzz", "many-lod-versions", str(live_path),
+                        "zzzz-live", "original",
+                    ),
+                )
+            with (
+                patch.object(
+                    catalog, "file_versions",
+                    side_effect=AssertionError("whole version list must not be loaded"),
+                ),
+                patch.object(
+                    catalog, "file_versions_page", wraps=catalog.file_versions_page,
+                ) as page,
+            ):
+                window.open_lod_review("many-lod-versions")
+                dialog = next(
+                    child for child in root.winfo_children()
+                    if isinstance(child, app.tk.Toplevel)
+                    and child.title().startswith("LOD family review")
+                )
+                self.assertGreater(page.call_count, 8)
+                self.assertTrue(all(
+                    call.kwargs["limit"] <= 128 for call in page.call_args_list
+                ))
+                dialog.destroy()
+
     def test_reverse_search_generates_missing_fingerprints_then_refreshes(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "shared.png"
@@ -620,6 +686,89 @@ class ReverseImageSearchGuiTests(unittest.TestCase):
                 "candidate-target",
             )
             self.assertEqual(len(window.sqlite_catalog.image_fingerprints("candidate")), 6)
+
+    def test_reverse_reference_pages_large_version_sets_without_full_materialization(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            live_path = Path(temporary) / "live-reference.png"
+            Image.new("RGBA", (16, 16), (70, 110, 180, 255)).save(live_path)
+            try:
+                root = app.tk.Tk()
+            except app.tk.TclError as error:
+                self.skipTest(f"Tk display is unavailable: {error}")
+            root.withdraw()
+            window = app.TextureDatabaseApp(root)
+            self.addCleanup(root.destroy)
+            self.addCleanup(window._stop_thumbnail_workers)
+            self.addCleanup(window._sqlite_working_directory.cleanup)
+            self.addCleanup(window.sqlite_catalog.close)
+            catalog = window.sqlite_catalog
+            catalog.import_records([{
+                "id": "many-versions", "game": "Example",
+                "game_serial": "SLUS-12345", "file_name": "many-versions.png",
+                "pcsx2_identifier": "many-versions-target",
+                "pcsx2_identifier_explicit": True, "path": "",
+                "source_kind": "dump",
+            }])
+            with catalog.transaction() as connection:
+                connection.executemany(
+                    """INSERT INTO texture_file_versions(
+                           id,texture_id,local_path,local_path_key,classification,available
+                       ) VALUES(?,?,?,?,?,1)""",
+                    (
+                        (
+                            f"version-{index:04d}", "many-versions",
+                            str(Path(temporary) / f"missing-{index:04d}.png"),
+                            f"missing-{index:04d}", "replacement",
+                        )
+                        for index in range(1100)
+                    ),
+                )
+                connection.execute(
+                    """INSERT INTO texture_file_versions(
+                           id,texture_id,local_path,local_path_key,classification,available
+                       ) VALUES(?,?,?,?,?,1)""",
+                    (
+                        "version-zzzz", "many-versions", str(live_path),
+                        "zzzz-live", "original",
+                    ),
+                )
+            window._selected_texture_ids = {"many-versions"}
+            with (
+                patch.object(
+                    catalog, "file_versions",
+                    side_effect=AssertionError("whole version list must not be loaded"),
+                ),
+                patch.object(
+                    catalog, "file_versions_page", wraps=catalog.file_versions_page,
+                ) as page,
+            ):
+                window.open_reverse_image_search()
+                dialog = next(
+                    child for child in root.winfo_children()
+                    if isinstance(child, app.tk.Toplevel)
+                    and child.title() == "Local reverse image search"
+                )
+
+                def widgets(parent):
+                    for child in parent.winfo_children():
+                        yield child
+                        yield from widgets(child)
+
+                controls = list(widgets(dialog))
+                next(
+                    item for item in controls
+                    if isinstance(item, app.ttk.Button)
+                    and item.cget("text") == "Use selected texture"
+                ).invoke()
+                path_entry = next(
+                    item for item in controls if isinstance(item, app.ttk.Entry)
+                )
+                self.assertEqual(path_entry.get(), str(live_path))
+                self.assertGreater(page.call_count, 8)
+                self.assertTrue(all(
+                    call.kwargs["limit"] <= 128 for call in page.call_args_list
+                ))
+                dialog.destroy()
 
     def test_selected_fingerprint_generation_runs_off_the_tk_thread(self):
         with tempfile.TemporaryDirectory() as temporary:

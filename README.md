@@ -461,6 +461,11 @@ These decisions support catalog undo/redo. For file-backed catalogs, verificatio
 and the atomic database update run in the background. Cancellation before commit
 rolls back the entire decision.
 
+Large selections use temporary review databases beside the catalog. On catalog
+open, the app conservatively removes recognized, unlocked review files older
+than one day. Files from older versions without a lease, or files with SQLite
+sidecars, are left for manual removal when no review is running.
+
 Use **Review local file conflicts…** in the File menu or texture workspace
 to browse paginated groups of file versions with the same exact release and
 replacement target. Filter by evidence and review state, select versions for

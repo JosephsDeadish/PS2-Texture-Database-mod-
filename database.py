@@ -28,6 +28,7 @@ from game_identity import (
     normalize_folder_component, suggest_semantic_folder_categories,
 )
 from documentation_status import DOCUMENTATION_STATUSES, documentation_status_sql
+from review_temp_cleanup import APPLICATION_ID, cleanup_on_catalog_open, create_lease
 
 
 class FileVersionSelection:
@@ -38,13 +39,22 @@ class FileVersionSelection:
         self.count = 0
         self.verified = False
         self.values: dict[str, Any] = {}
-        descriptor = os.open(self.filename, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        os.close(descriptor)
+        self._lease = create_lease(self.filename)
+        created = False
         try:
+            descriptor = os.open(self.filename, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            created = True
+            os.close(descriptor)
             with self.connect() as connection:
+                connection.execute(f"PRAGMA application_id = {APPLICATION_ID}")
                 connection.execute("CREATE TABLE entries(id TEXT PRIMARY KEY, item TEXT NOT NULL)")
         except BaseException:
-            self.close()
+            if created:
+                self.close()
+            else:
+                self._lease.close()
+                self._lease = None
+                self.filename.with_name(self.filename.name + ".lock").unlink(missing_ok=True)
             raise
 
     @contextmanager
@@ -66,6 +76,10 @@ class FileVersionSelection:
 
     def close(self) -> None:
         self.filename.unlink(missing_ok=True)
+        if self._lease is not None:
+            self._lease.close()
+            self._lease = None
+            self.filename.with_name(self.filename.name + ".lock").unlink(missing_ok=True)
 
     def visible_ids(self, identifiers: Iterable[str]) -> list[str]:
         identifiers = list(identifiers)
@@ -848,6 +862,7 @@ class SQLiteCatalog:
         except BaseException:
             self.connection.close()
             raise
+        cleanup_on_catalog_open(self.filename)
 
     @classmethod
     def open_reader(cls, filename: str | Path) -> "SQLiteCatalog":
