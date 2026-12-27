@@ -772,7 +772,7 @@ class LiveScanGalleryTests(unittest.TestCase):
 
     def test_saved_recognition_supports_confirm_correct_and_reject(self):
         rows = ScanStagingStore.read_records_keyset(
-            self.filename, after_sequence=0, limit=3,
+            self.filename, after_sequence=0, limit=4,
         )
         writer = ScanStagingStore(self.filename, create=True)
         writer.save_suggestions([
@@ -799,7 +799,7 @@ class LiveScanGalleryTests(unittest.TestCase):
         writer.close()
         self.button("Refresh").invoke()
         self.wait_for(
-            lambda: len(self.dialog._scan_discovery_state["saved_recognition"]) == 3
+            lambda: len(self.dialog._scan_discovery_state["saved_recognition"]) == 4
         )
         table = next(
             widget for widget in self.widgets()
@@ -832,6 +832,30 @@ class LiveScanGalleryTests(unittest.TestCase):
             self.dialog._scan_recognition_reject_button.invoke()
             self.wait_for(lambda: self._staged_status(3) == "rejected")
 
+        self.window._scan_staging_scan_id = "b" * 32
+        database_filename = self.window.sqlite_catalog.filename
+        self.window._finish_scan_controls()
+        self.wait_for(
+            lambda: self.window._scan_staging_archive_thread is None
+        )
+        self.wait_for(lambda: not Path(self.filename).exists())
+        self.window.sqlite_catalog.close()
+        self.window.sqlite_catalog = app.SQLiteCatalog(database_filename)
+        archived, total = self.window.sqlite_catalog.scan_recognition_review_page(
+            limit=10,
+        )
+        self.assertEqual(total, 4)
+        self.assertEqual(
+            {row["sequence"]: row["status"] for row in archived},
+            {1: "confirmed", 2: "corrected", 3: "rejected", 4: "suggested"},
+        )
+        review_rows, review_total = self.window._review_center_page(
+            self.window.sqlite_catalog, "scan_recognition", "", 10, 0,
+        )
+        self.assertEqual(review_total, 4)
+        self.assertTrue(all(
+            row["review_source"] == "scan_recognition" for row in review_rows
+        ))
     def _staged_status(self, sequence):
         rows = ScanStagingStore.read_suggestions_keyset(
             self.filename, after_sequence=sequence - 1, limit=1,

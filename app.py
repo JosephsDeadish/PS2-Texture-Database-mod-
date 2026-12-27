@@ -30315,6 +30315,7 @@ class TextureDatabaseApp:
         def set_image_content_text(
             message: str, suggestions: Iterable[dict[str, Any]] = (),
             semantic: Iterable[dict[str, Any]] = (),
+            folder_hints: Iterable[dict[str, Any]] = (),
         ) -> None:
             image_var.set(message)
             lines = []
@@ -30356,6 +30357,21 @@ class TextureDatabaseApp:
                     f"{str(item.get('kind') or 'metadata').replace('_', ' ').title()}: "
                     f"{item.get('value') or 'unknown'} (suggestion; review only)"
                 )
+                if item.get("evidence"):
+                    lines.append(f"  {item['evidence']}")
+            for item in folder_hints:
+                confidence = str(item.get("confidence") or "unrated").title()
+                details = " · ".join(
+                    str(item[key]) for key in (
+                        "entity_type", "entity_name", "role", "usage_context",
+                    ) if item.get(key)
+                )
+                lines.append(
+                    f"Folder hierarchy: {item.get('category_id', 'Category')} "
+                    f"· {confidence} confidence (suggestion; review only)"
+                )
+                if details:
+                    lines.append(f"  {details}")
                 if item.get("evidence"):
                     lines.append(f"  {item['evidence']}")
             image_details.configure(state="normal")
@@ -30524,12 +30540,14 @@ class TextureDatabaseApp:
             if result is not None:
                 status = result.get("image_content_status")
                 semantic = result.get("semantic_suggestions", [])
-                if status == "candidates" or semantic:
+                folder_hints = result.get("folder_suggestions", [])
+                if status == "candidates" or semantic or folder_hints:
                     set_image_content_text(
                         "Possible image and semantic hints — unconfirmed; review before documenting."
                         + (f" Staged review state: {saved['status']}." if saved else ""),
                         result.get("image_content_suggestions", []),
                         semantic,
+                        folder_hints,
                     )
                 elif status == "no_candidates":
                     set_image_content_text(
@@ -31406,7 +31424,7 @@ class TextureDatabaseApp:
                 row = staging_connection.execute(
                     """SELECT r.record_json,s.record_signature,s.evidence_signature,
                               s.suggestion_json,s.status,s.correction_json,
-                              r.observed_folder
+                              r.observed_folder,r.folder_suggestions_json
                        FROM staged_records r
                        JOIN staged_recognition s USING(sequence)
                        WHERE r.sequence=?""",
@@ -31433,6 +31451,8 @@ class TextureDatabaseApp:
                     "status": row[4],
                     "correction": json.loads(row[5]) if row[5] is not None else None,
                     "observed_folder": row[6],
+                    "folder_suggestions": json.loads(row[7]),
+                    "stale": False,
                 }
 
             def classification_decision(record_number: int) -> dict[str, Any] | None:
@@ -31515,12 +31535,31 @@ class TextureDatabaseApp:
                         pass
 
             with SQLiteCatalog(database_filename) as worker_catalog:
+                def apply_recognition(
+                    number: int, decision: Any, record: dict[str, Any],
+                    scan_action_id: str,
+                ) -> str:
+                    if (
+                        decision.action != "imported"
+                        or not decision.texture_id
+                        or not staging_filename
+                    ):
+                        return ""
+                    staged = read_staged_decision(number)
+                    if staged is None:
+                        return " Saved recognition evidence was unavailable or stale."
+                    return worker_catalog.apply_scan_recognition_decision(
+                        decision.texture_id, record, staged,
+                        scan_action_id=scan_action_id,
+                    )
+
                 result = worker_catalog.integrate_scanned_records(
                     (json.loads(line) for line in spool),
                     cancel_check=cancel_event,
                     progress_callback=progress,
                     review_callback=save_review,
                     classification_decision_callback=classification_decision,
+                    recognition_decision_callback=apply_recognition,
                     before_commit_callback=review_connection.commit,
                 )
             review_connection.close()

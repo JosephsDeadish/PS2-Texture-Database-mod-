@@ -2313,6 +2313,14 @@ class SQLiteCatalog:
                     """CREATE INDEX IF NOT EXISTS scan_recognition_reviews_search_idx
                        ON scan_recognition_reviews(search_text,created_at DESC)"""
                 )
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS scan_undo_recognition_documents(
+                           action_id TEXT NOT NULL,
+                           texture_id TEXT NOT NULL,
+                           after_json TEXT NOT NULL,
+                           PRIMARY KEY(action_id,texture_id)
+                       )"""
+                )
                 connection.execute("PRAGMA user_version=22")
         except sqlite3.Error as error:
             raise ValueError(
@@ -2649,6 +2657,9 @@ class SQLiteCatalog:
                 "evidence_signature", "status", "record_json", "suggestion_json",
                 "stale", "correction_json", "observed_folder", "search_text", "texture_id",
                 "integration_action", "integration_reason", "created_at",
+            }
+            expected["scan_undo_recognition_documents"] = {
+                "action_id", "texture_id", "after_json",
             }
             for index_name in (
                 "scan_recognition_reviews_queue_idx",
@@ -3089,6 +3100,257 @@ class SQLiteCatalog:
             })
         return result, count
 
+    def apply_scan_recognition_decision(
+        self, texture_id: str, record: dict[str, Any], staged: dict[str, Any],
+        *, scan_action_id: str,
+    ) -> str:
+        """Apply explicitly reviewed metadata only to a newly imported exact target."""
+        if (
+            not isinstance(texture_id, str) or not texture_id
+            or not isinstance(record, dict) or not isinstance(staged, dict)
+            or staged.get("status") not in ("confirmed", "corrected")
+            or staged.get("stale")
+        ):
+            return ""
+        from scan_staging import ScanStagingStore
+
+        sequence = staged.get("sequence")
+        staged_record = staged.get("record")
+        suggestion = staged.get("suggestion")
+        correction = staged.get("correction") or {}
+        if (
+            type(sequence) is not int or sequence < 1
+            or not isinstance(staged_record, dict)
+            or not isinstance(suggestion, dict)
+            or not isinstance(correction, dict)
+            or ScanStagingStore.record_signature(sequence, staged_record)
+                != staged.get("record_signature")
+            or ScanStagingStore.evidence_signature(
+                str(staged.get("record_signature") or ""), suggestion,
+            ) != staged.get("evidence_signature")
+        ):
+            return " Recognition evidence was stale or invalid; no documentation was applied."
+        identity_fields = (
+            "game_serial", "executable_crc", "region", "revision",
+            "pcsx2_identifier", "file_name", "path", "file_sha256",
+        )
+        if any(staged_record.get(field) != record.get(field) for field in identity_fields):
+            return " Staged and imported identities differ; no documentation was applied."
+        if not record.get("pcsx2_identifier_explicit"):
+            return " The imported target identity is inferred; no documentation was applied."
+        release_values = tuple(str(record.get(field) or "") for field in (
+            "game_serial", "executable_crc", "region", "revision",
+        ))
+        if (
+            not all(release_values)
+            or re.fullmatch(r"[A-Fa-f0-9]{8}", release_values[1]) is None
+        ):
+            return " Release identity is incomplete; documentation remains available for review."
+        release_ids = [
+            str(row["id"]) for row in self.connection.execute(
+                """SELECT id FROM games WHERE disc_serial=? AND executable_crc=?
+                     AND region=? COLLATE NOCASE AND revision=? COLLATE NOCASE
+                   ORDER BY id LIMIT 2""",
+                (release_values[0], release_values[1], release_values[2], release_values[3]),
+            )
+        ]
+        target = self.connection.execute(
+            """SELECT id,game_id,pcsx2_identifier,pcsx2_identifier_explicit,
+                      pcsx2_filename FROM textures WHERE id=?""",
+            (texture_id,),
+        ).fetchone()
+        imported_by_scan = self.connection.execute(
+            """SELECT 1 FROM scan_undo_added
+               WHERE action_id=? AND texture_id=? LIMIT 1""",
+            (scan_action_id, texture_id),
+        ).fetchone()
+        if (
+            len(release_ids) != 1 or target is None
+            or imported_by_scan is None
+            or target["game_id"] != release_ids[0]
+            or not target["pcsx2_identifier_explicit"]
+            or target["pcsx2_identifier"].casefold()
+                != str(record.get("pcsx2_identifier") or "").casefold()
+            or _pcsx2_filename_key(target["pcsx2_filename"])
+                != _pcsx2_filename_key(str(record.get("file_name") or ""))
+        ):
+            return " Exact release or replacement target could not be revalidated; no documentation was applied."
+
+        if staged["status"] == "corrected":
+            raw_categories = correction.get("category_ids", [])
+            raw_associations = correction.get("associations", [])
+            raw_relationships = correction.get("relationships", [])
+        else:
+            raw_categories = [
+                item.get("category_id")
+                for item in (
+                    list(staged.get("folder_suggestions") or [])
+                    + list(suggestion.get("image_content_suggestions") or [])
+                )
+                if isinstance(item, dict)
+            ]
+            raw_associations = []
+            raw_relationships = []
+            for item in (
+                list(staged.get("folder_suggestions") or [])
+                + list(suggestion.get("image_content_suggestions") or [])
+            ):
+                if isinstance(item, dict) and item.get("entity_name"):
+                    raw_associations.append({
+                        key: item[key] for key in (
+                            "entity_id", "entity_name", "entity_type", "role",
+                            "usage_context",
+                        ) if key in item
+                    })
+        if (
+            not isinstance(raw_categories, list)
+            or not isinstance(raw_associations, list)
+            or not isinstance(raw_relationships, list)
+            or len(raw_categories) > 64 or len(raw_associations) > 64
+            or len(raw_relationships) > 64
+        ):
+            raise ValueError("The reviewed recognition correction has invalid collections.")
+
+        category_ids = list(dict.fromkeys(
+            value for value in raw_categories
+            if isinstance(value, str) and value
+        ))
+        if any(not isinstance(value, str) or not value for value in raw_categories):
+            raise ValueError("Recognition category corrections require exact category IDs.")
+        associations: list[tuple[str, str, str]] = []
+        for item in raw_associations:
+            if not isinstance(item, dict):
+                raise ValueError("Each semantic correction must be an object.")
+            entity_id = item.get("entity_id")
+            entity_name = str(item.get("entity_name") or "").strip()
+            entity_type = str(item.get("entity_type") or "").strip()
+            if not entity_id and entity_name and entity_type:
+                candidates = [
+                    row["id"] for row in self.connection.execute(
+                        """SELECT e.id FROM entities e
+                           JOIN entity_types et ON et.id=e.entity_type_id
+                           JOIN entity_games eg ON eg.entity_id=e.id
+                           WHERE eg.game_id=? AND e.name=? COLLATE NOCASE
+                             AND et.name=? COLLATE NOCASE
+                           ORDER BY e.id LIMIT 2""",
+                        (release_ids[0], entity_name, entity_type),
+                    )
+                ]
+                entity_id = candidates[0] if len(candidates) == 1 else ""
+            if not isinstance(entity_id, str) or not entity_id:
+                continue
+            role = str(item.get("role") or "Unspecified").strip()
+            usage = str(item.get("usage_context") or "").strip()
+            if not role or len(role) > 100 or len(usage) > 500 or "\x00" in usage:
+                raise ValueError("Recognition role or usage context is invalid.")
+            entity = self.connection.execute(
+                """SELECT e.id,et.name AS entity_type,e.metadata_json
+                   FROM entities e JOIN entity_types et ON et.id=e.entity_type_id
+                   JOIN entity_games eg ON eg.entity_id=e.id
+                   WHERE e.id=? AND eg.game_id=?""",
+                (entity_id, release_ids[0]),
+            ).fetchone()
+            if entity is None:
+                if staged["status"] == "corrected":
+                    raise ValueError(
+                        "The corrected entity is not associated with the exact game release."
+                    )
+                continue
+            if entity["entity_type"].casefold() == "lod family":
+                metadata = json.loads(entity["metadata_json"])
+                if metadata.get("lod_release_game_id") != release_ids[0]:
+                    if staged["status"] == "corrected":
+                        raise ValueError("The LOD family belongs to another release.")
+                    continue
+            role_row = self.connection.execute(
+                "SELECT id FROM texture_roles WHERE name=? COLLATE NOCASE", (role,),
+            ).fetchone()
+            if role_row is None:
+                if staged["status"] == "corrected":
+                    raise ValueError("The corrected texture role is not in the catalog.")
+                continue
+            associations.append((entity_id, role_row["id"], usage))
+
+        relationships: list[tuple[str, str]] = []
+        for item in raw_relationships:
+            if not isinstance(item, dict):
+                raise ValueError("Each texture relationship correction must be an object.")
+            target_id = item.get("target_texture_id")
+            relation = str(item.get("relation_type") or "").strip()
+            if (
+                not isinstance(target_id, str) or not target_id or target_id == texture_id
+                or relation not in ("variant_of", "same_scene", "related")
+            ):
+                raise ValueError("Use an exact target and supported relationship type.")
+            candidate = self.connection.execute(
+                "SELECT game_id FROM textures WHERE id=?", (target_id,),
+            ).fetchone()
+            if candidate is None or candidate["game_id"] != release_ids[0]:
+                raise ValueError("The related texture is not in the exact game release.")
+            allowed_lod_targets = {
+                str(item.get("texture_id"))
+                for item in suggestion.get("lod_candidates", ())
+                if isinstance(item, dict) and item.get("texture_id")
+            }
+            if (
+                relation == "related" and allowed_lod_targets
+                and target_id not in allowed_lod_targets
+            ):
+                raise ValueError("The selected LOD target is not in the saved candidate evidence.")
+            relationships.append((target_id, relation))
+
+        applied_categories = 0
+        applied_associations = 0
+        applied_relationships = 0
+        with self.transaction() as connection:
+            for category_id in category_ids:
+                if not connection.execute(
+                    "SELECT 1 FROM categories WHERE id=?", (category_id,),
+                ).fetchone():
+                    if staged["status"] == "corrected":
+                        raise ValueError("A corrected category no longer exists.")
+                    continue
+                applied_categories += connection.execute(
+                    """INSERT INTO texture_categories(
+                           texture_id,category_id,confirmation_status,contributor_id
+                       ) VALUES(?,?,'confirmed',NULL)
+                       ON CONFLICT(texture_id,category_id) DO UPDATE SET
+                         confirmation_status='confirmed'
+                       WHERE texture_categories.confirmation_status!='confirmed'""",
+                    (texture_id, category_id),
+                ).rowcount
+            for entity_id, role_id, usage in associations:
+                applied_associations += connection.execute(
+                    """INSERT OR IGNORE INTO texture_entity_associations(
+                           id,texture_id,entity_id,role_id,usage_context,
+                           confirmation_status,metadata_json,contributor_id
+                       ) VALUES(?,?,?,?,?,'confirmed','{}',NULL)""",
+                    (uuid.uuid4().hex, texture_id, entity_id, role_id, usage),
+                ).rowcount
+            for target_id, relation in relationships:
+                applied_relationships += connection.execute(
+                    """INSERT OR IGNORE INTO texture_relationships(
+                           source_texture_id,target_texture_id,relation_type
+                       ) VALUES(?,?,?)""",
+                    (texture_id, target_id, relation),
+                ).rowcount
+            if applied_categories or applied_associations or applied_relationships:
+                state = self._documentation_state(texture_id)
+                if state is not None:
+                    connection.execute(
+                        """INSERT OR REPLACE INTO scan_undo_recognition_documents(
+                               action_id,texture_id,after_json
+                           ) VALUES(?,?,?)""",
+                        (scan_action_id, texture_id, _json(state)),
+                    )
+        if not (applied_categories or applied_associations or applied_relationships):
+            return ""
+        return (
+            f" Applied {applied_categories} confirmed category, "
+            f"{applied_associations} confirmed entity/role, and "
+            f"{applied_relationships} exact relationship decision(s)."
+        )
+
     def integrate_scanned_records(
         self,
         records: Iterable[dict[str, Any]],
@@ -3097,6 +3359,7 @@ class SQLiteCatalog:
         progress_callback: Any = None,
         review_callback: Any = None,
         classification_decision_callback: Any = None,
+        recognition_decision_callback: Any = None,
         before_commit_callback: Any = None,
     ) -> ScanImportResult:
         """Recognize or add local scan entries using serial and explicit replacement identity.
@@ -3129,18 +3392,6 @@ class SQLiteCatalog:
         def decide(number: int, action: str, reason: str, texture_id: str | None = None) -> None:
             decision = ScanDecision(number, action, reason, texture_id)
             result.total_scanned += 1
-            heap_item = (
-                SCAN_DECISION_PRIORITY[action], -number, number, decision,
-            )
-            if len(decision_heap) < SCAN_DECISION_LIMIT:
-                heapq.heappush(decision_heap, heap_item)
-                retained_decisions[number] = decision
-            else:
-                if heap_item[:2] > decision_heap[0][:2]:
-                    removed = heapq.heapreplace(decision_heap, heap_item)
-                    retained_decisions.pop(removed[2], None)
-                    retained_decisions[number] = decision
-                result.decisions_omitted += 1
             if action == "imported":
                 result.imported += 1
             elif action == "recognized":
@@ -3151,8 +3402,28 @@ class SQLiteCatalog:
                 result.conflicts += 1
             else:
                 result.skipped += 1
+            if recognition_decision_callback is not None:
+                note = recognition_decision_callback(
+                    number, decision, current_record or {}, token,
+                )
+                if isinstance(note, str):
+                    decision = ScanDecision(
+                        number, action, reason + note, texture_id,
+                    )
             if review_callback is not None:
                 review_callback(decision, current_record or {}, list(current_evidence))
+            heap_item = (
+                SCAN_DECISION_PRIORITY[action], -number, number, decision,
+            )
+            if len(decision_heap) < SCAN_DECISION_LIMIT:
+                heapq.heappush(decision_heap, heap_item)
+                retained_decisions[number] = decision
+            else:
+                if heap_item[:2] > decision_heap[0][0:2]:
+                    removed = heapq.heapreplace(decision_heap, heap_item)
+                    retained_decisions.pop(removed[2], None)
+                    retained_decisions[number] = decision
+                result.decisions_omitted += 1
             if progress_callback is not None and (
                 result.total_scanned % 100 == 0 or action in ("ambiguous", "conflict")
             ):
@@ -4070,17 +4341,32 @@ class SQLiteCatalog:
                         raise ValueError(
                             "An imported texture changed after scanning; undo was cancelled."
                         )
-                    for table in (
-                        "texture_categories", "texture_entity_associations",
-                        "record_revisions",
-                    ):
-                        if connection.execute(
+                    documentation = connection.execute(
+                        """SELECT after_json FROM scan_undo_recognition_documents
+                           WHERE action_id=? AND texture_id=?""",
+                        (token, row["texture_id"]),
+                    ).fetchone()
+                    for table in ("texture_categories", "texture_entity_associations"):
+                        if not connection.execute(
                             f"SELECT 1 FROM {table} WHERE texture_id=? LIMIT 1",
                             (row["texture_id"],),
                         ).fetchone():
+                            continue
+                        current_documentation = self._documentation_state(row["texture_id"])
+                        if (
+                            documentation is None or current_documentation is None
+                            or current_documentation != json.loads(documentation["after_json"])
+                        ):
                             raise ValueError(
                                 "An imported texture has later documentation; undo was cancelled."
                             )
+                    if connection.execute(
+                        "SELECT 1 FROM record_revisions WHERE texture_id=? LIMIT 1",
+                        (row["texture_id"],),
+                    ).fetchone():
+                        raise ValueError(
+                            "An imported texture has later documentation; undo was cancelled."
+                        )
                     if self._scan_relationships_diverged(token, row["texture_id"]):
                         raise ValueError(
                             "Relationships changed after scanning; undo was cancelled."
@@ -4237,6 +4523,7 @@ class SQLiteCatalog:
                 "scan_undo_folders", "scan_undo_relationships", "scan_undo_assets",
                 "scan_undo_versions", "scan_undo_version_states",
                 "scan_undo_version_reviews", "scan_undo_version_evidence",
+                "scan_undo_recognition_documents",
             ):
                 connection.execute(f"DELETE FROM {table} WHERE action_id=?", (token,))
         return added_count + changed_target_count
@@ -4249,7 +4536,7 @@ class SQLiteCatalog:
                 "scan_undo_added", "scan_undo_paths", "scan_undo_games",
                 "scan_undo_folders", "scan_undo_relationships", "scan_undo_assets",
                 "scan_undo_versions", "scan_undo_version_states",
-                "scan_undo_version_reviews", "scan_undo_version_evidence",
+                "scan_undo_version_reviews",                 "scan_undo_version_evidence", "scan_undo_recognition_documents",
             ):
                 deleted += connection.execute(
                     f"DELETE FROM {table} WHERE action_id=?", (token,)

@@ -98,6 +98,28 @@ class ScanRecognitionQueueTests(unittest.TestCase):
             self.filename, limit=100,
         )), 10)
 
+    def test_folder_hierarchy_hints_are_retained_with_recognition(self):
+        record = self.records(0, 1)[0]
+        record["folder"] = "Characters/Sly/Portraits/Head"
+        self.writer.append_batch([record], folder_root=self.root)
+        staged = ScanStagingStore.read_records_keyset(self.filename, limit=1)[0]
+        self.assertTrue(staged["folder_suggestions"])
+
+        def inspect(_catalog, rows, **_kwargs):
+            return [{
+                "sequence": row["sequence"], "status": "new_target",
+                "image_content_status": "no_candidates",
+            } for row in rows]
+
+        with patch("scan_recognition_queue.inspect_catalog_evidence", side_effect=inspect):
+            result = recognize_staged_scope(self.filename, "catalog.sqlite")
+
+        saved = ScanStagingStore.read_suggestions_keyset(self.filename, limit=1)[0]
+        self.assertEqual(result["stored"], 1)
+        self.assertEqual(
+            saved["suggestion"]["folder_suggestions"], staged["folder_suggestions"],
+        )
+
     def test_large_scope_stays_in_bounded_batches(self):
         self.writer.append_batch(self.records(0, 5000), folder_root=self.root)
         sizes = []

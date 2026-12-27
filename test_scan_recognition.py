@@ -728,6 +728,90 @@ class SQLiteScanRecognitionTests(unittest.TestCase):
                 reopened.scan_recognition_review_page(query="1.png")[1], 1,
             )
 
+    def test_confirmed_staged_documentation_applies_to_new_exact_release_and_undoes(self):
+        scanned = self._scan_record_with_file(
+            Path(__file__).resolve(), id="new-recognition-target",
+        )
+        game_id = self.catalog._game_id(scanned)
+        self.catalog.connection.execute(
+            """INSERT INTO games(
+                   id,title,disc_serial,executable_crc,region,revision
+               ) VALUES(?,?,?,?,?,?)""",
+            (
+                game_id, scanned["game"], scanned["game_serial"],
+                scanned["executable_crc"], scanned["region"], scanned["revision"],
+            ),
+        )
+        entity_id = self.catalog.create_entity(
+            "Sly", "Character", game_id=game_id, confirmation_status="confirmed",
+        )
+        role_id = self.catalog.add_texture_role("Body")
+        folder_suggestions = [{
+            "category_id": "builtin:characters",
+            "entity_name": "Sly",
+            "entity_type": "Character",
+            "role": "Body",
+            "usage_context": "Interior",
+        }]
+        suggestion = {
+            "image_content_suggestions": [{
+                "category_id": "builtin:objects", "confidence": 0.81,
+            }],
+            "semantic_suggestions": [],
+        }
+        record_signature = ScanStagingStore.record_signature(1, scanned)
+        staged = {
+            "sequence": 1,
+            "record": scanned,
+            "record_signature": record_signature,
+            "evidence_signature": ScanStagingStore.evidence_signature(
+                record_signature, suggestion,
+            ),
+            "suggestion": suggestion,
+            "status": "confirmed",
+            "correction": None,
+            "folder_suggestions": folder_suggestions,
+            "stale": False,
+        }
+
+        def apply(number, decision, record, scan_action_id):
+            self.assertEqual(number, 1)
+            if decision.action != "imported":
+                return ""
+            return self.catalog.apply_scan_recognition_decision(
+                decision.texture_id, record, staged,
+                scan_action_id=scan_action_id,
+            )
+
+        result = self.catalog.integrate_scanned_records(
+            [scanned], recognition_decision_callback=apply,
+        )
+        self.assertEqual(result.imported, 1)
+        categories = {
+            row["category_id"]: row["confirmation_status"]
+            for row in self.catalog.connection.execute(
+                "SELECT category_id,confirmation_status FROM texture_categories "
+                "WHERE texture_id=?",
+                ("new-recognition-target",),
+            )
+        }
+        self.assertEqual(categories, {
+            "builtin:characters": "confirmed",
+            "builtin:objects": "confirmed",
+        })
+        association = self.catalog.connection.execute(
+            """SELECT entity_id,role_id,usage_context,confirmation_status
+               FROM texture_entity_associations WHERE texture_id=?""",
+            ("new-recognition-target",),
+        ).fetchone()
+        self.assertEqual(
+            tuple(association),
+            (entity_id, role_id, "Interior", "confirmed"),
+        )
+        self.assertIn("Applied 2 confirmed category", result.decisions[0].reason)
+        self.assertEqual(self.catalog.undo_scanned_import(result.undo_token), 1)
+        self.assertIsNone(self.catalog.get_texture("new-recognition-target"))
+
     def test_no_hash_only_recognition_and_distinct_targets_survive_same_hash(self):
         self.catalog.import_records([self.record()])
         implicit = self.record(

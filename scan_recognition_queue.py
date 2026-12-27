@@ -65,6 +65,9 @@ def recognize_staged_scope(
             by_sequence = {row["sequence"]: row for row in rows}
             for item in evidence:
                 record = by_sequence[item["sequence"]]["record"]
+                item["folder_suggestions"] = by_sequence[item["sequence"]].get(
+                    "folder_suggestions", [],
+                )
                 targets = item.get("textures", ())
                 source_kind = record.get("source_kind")
                 if (

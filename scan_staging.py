@@ -499,6 +499,7 @@ class ScanStagingStore:
             join = " JOIN staged_recognition s ON s.sequence=r.sequence" if suggestions else ""
             rows = connection.execute(
                 "SELECT r.sequence,r.record_json,r.observed_folder,r.game_identity"
+                ",r.folder_suggestions_json"
                 + columns + " FROM staged_records r" + join + " WHERE "
                 + " AND ".join(clauses) + " ORDER BY r.sequence LIMIT ?",
                 (*params, limit),
@@ -513,6 +514,7 @@ class ScanStagingStore:
                     "record_signature": signature,
                     "observed_folder": row["observed_folder"],
                     "game_identity": row["game_identity"],
+                    "folder_suggestions": json.loads(row["folder_suggestions_json"]),
                 }
                 if suggestions:
                     suggestion = json.loads(row["suggestion_json"])
