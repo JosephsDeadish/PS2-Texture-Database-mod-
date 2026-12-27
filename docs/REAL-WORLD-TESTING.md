@@ -15,15 +15,33 @@ establish release-aware manifest matching. `README.md` now describes the
 exported v1 fields, LOD association metadata, consumer safety requirements,
 and acceptance cases. The production exporter does not export a list of
 local PNG/DDS versions; file availability and installed-pack data remain local
-to the manager. Four existing manifest fixture, matching-hash, rollback, and
-LOD round-trip tests passed in this repository. No manager consumer was run,
-and cross-application compatibility remains unverified.
+to the manager. `python -m unittest test_database -k manifest` passed **26
+tests** in this repository; three additional scoped release/folder/entity
+tests and one matching-hash round-trip test passed. No manager consumer was
+run, and cross-application compatibility remains unverified.
+
+`examples/portable-manifest-v1-synthetic.json` is generated from the existing
+seed via the production exporter and exercises synthetic release and target
+identities, shared hashes, documentation/classification associations, and
+ordered and unordered LOD families. Its source catalog also has PNG and DDS
+local versions of one target; v1 omits those local version records and paths,
+so the portable fixture does not establish version-list interoperability.
+Confidence is carried on entities, categories and associations where present;
+uniform per-field name and tag confidence is not a v1 guarantee. Imported
+metadata update behavior and preservation of manager-owned settings must still
+be verified against the actual separate manager.
+The fixture author reported **5 passing fixture tests** and a successful
+syntax check before the test scratch directories were moved outside the
+checkout. Those tests were not rerun after the scratch-directory adjustment;
+the separate manager was not tested.
 
 Interactive LOD-order conflict review remains open. Safe resolution must
 compare and revalidate the entire family using the merge transaction's actual
 texture/entity mappings; choosing per-association values can produce duplicate
 ranks or overwrite different documentation. Existing divergent metadata
-continues to be rejected rather than silently replaced.
+continues to be rejected rather than silently replaced. The existing
+`python -m unittest test_database.SQLiteCatalogTests -k merge` regression
+selection passed **23 tests**; it does not test the separate manager.
 
 LOD-family editing now allows annotations for each selected member's role and
 usage context in that family. These are stored on its family association,

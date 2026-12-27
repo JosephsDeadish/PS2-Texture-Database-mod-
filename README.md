@@ -217,6 +217,23 @@ representative synthetic fixture, including these cases:
    partial update. Verify no import installs, moves, deletes or modifies any
    texture, and no private paths or image/thumbnail bytes enter shared data.
 
+For a reproducible baseline, the checked-in
+`examples/portable-manifest-v1.json` contains two records in release
+`SLUS-12345`, CRC `AB12CD34`, region `NTSC-U`, revision `1.00`: targets
+`F00D0001` and `F00D0002` share hashes but have different identifiers,
+filenames and descriptions. Both must remain independently addressable.
+When release details are unavailable or conflicting, the consumer must not
+silently assume this release just because a filename, stem, serial, or hash
+matches. Synthetic IDs and hashes are test data, not game identification.
+
+`examples/portable-manifest-v1-synthetic.json` extends that seed through the
+production exporter. It exercises repeated targets across releases, matching
+hashes, nested entities, body parts, interior/exterior contexts, and both
+ordered and unordered LOD associations. The accompanying
+`test_portable_manifest_v1_fixture.py` regenerates the data in a temporary
+catalog and checks producer/importer behavior; it does not exercise the
+separate manager. All identities and evidence are synthetic.
+
 These are acceptance requirements, not a claim that the separate manager has
 implemented or passed them. At manager commit `64be86df70728f4212b516ffe82d61cdeab74957`,
 `src/core/texture_hash_db.py` indexes registered pack entries by filename and
