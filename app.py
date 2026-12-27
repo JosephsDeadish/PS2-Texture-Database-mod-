@@ -31497,6 +31497,7 @@ class TextureDatabaseApp:
             prefix="ps2tdb-scan-review-", suffix=".sqlite"
         )
         os.close(descriptor)
+        self._scan_review_filename = review_path
         if not quiet:
             self._show_scan_integration_progress()
         worker = threading.Thread(
@@ -31520,6 +31521,7 @@ class TextureDatabaseApp:
             worker.start()
         except RuntimeError as error:
             self._scan_integration_thread = None
+            self._scan_review_filename = None
             spool.close()
             self._remove_scan_review_database(review_path)
             self._scan_integration_results.put((None, skipped, error, None))

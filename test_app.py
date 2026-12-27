@@ -4324,6 +4324,16 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             time.sleep(0.01)
         self.assertFalse(review.exists())
 
+    def test_scan_integration_registers_review_database_before_worker_starts(self):
+        with patch.object(threading.Thread, "start"):
+            self.window._start_scan_integration(Mock(), 0, quiet=True)
+
+        review = self.window._scan_review_filename
+        self.assertTrue(review)
+        self.assertTrue(Path(review).exists())
+        self.window._cleanup_working_database()
+        self.assertFalse(Path(review).exists())
+
     def test_root_destroy_cancels_blocked_monitor_without_retaining_ui(self):
         started = threading.Event()
         release = threading.Event()

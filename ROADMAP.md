@@ -28,9 +28,14 @@ separately.
   orientation and comparison distances. Exact-release confirmed-example
   filtering remains mandatory; visual similarity does not assign identity.
   Synthetic regression cases cover all seven non-identity symmetries and a
-  same-histogram, spatially rearranged negative. Resolution-normalized
-  fingerprints already compare differing sizes; explicit tiling, atlas-region,
-  multiscale LOD, recolor and related-texture suggestions remain open.
+  same-histogram, spatially rearranged negative. Bounded repeated-quadrant
+  comparisons now add review-only possible shared atlas/tiling evidence when
+  informative regions repeat; thresholds were tightened after review to reduce
+  broad color-background matches. They reuse normalized local samples and
+  existing durable evidence, and never establish identity. Resolution-normalized
+  fingerprints compare differing sizes; explicit multiscale LOD and recolor/
+  related-texture suggestions remain open. `test_image_fingerprints` passed 40
+  focused tests under Linux with the pinned Pillow 13.0.0.
 - Scan undo now retains its reversible row deltas; redo replays the captured
   inverse transaction only if target state still matches, maintaining exact
   texture identity, versions, relationships and search. Repeated undo/redo,
@@ -42,17 +47,22 @@ separately.
   `scan_recognition_review_page`; both now supply the empty paged result. The
   Tk-enabled `test_app` suite passed all 235 tests under Linux/Xvfb. This is
   synthetic Linux acceptance, not native Windows/DPI testing.
-- Shutdown investigation confirmed cancellation and deferred working-directory
-  cleanup for active SQLite workers; however, timed joins and direct widget
-  timers still warrant blocked-worker/root-destroy and child-dialog lifecycle
-  tests. One quiet scan-suite run emitted four Tk `Variable`/`Image` finalizer
-  exceptions; its verbose 17-test rerun and the five GUI cases run individually
-  were clean, so the intermittent warning is not considered resolved. No
-  application-wide Tk finalizer or worker-shutdown resolution is claimed.
-- Connected game-hub expansion, game-scope/filter preservation across
-  encyclopedia/gallery/inspector/scan handoffs, and broader gallery/inspector
-  presentation improvements remain open; this increment reused Review Center
-  queues rather than introducing new review tools.
+- Shutdown handling now ties scheduled Tk callbacks to their owning widget,
+  waits for active integrity/restore workers before delivering results, and
+  defers working-directory, scan-staging, and scan-review database cleanup
+  until active readers exit. Blocked-worker/root-destroy, child-dialog timer,
+  and cleanup regressions passed; four lifecycle cases passed five repeated
+  runs. The full Tk-enabled `test_app` module passed 241 tests, and a separate
+  teardown-focused run passed 91 tests across six GUI modules. The historical
+  intermittent Tk `Variable`/`Image` finalizer issue is not claimed resolved:
+  other worker paths and native Windows teardown still need broader validation.
+- The existing game overview now reports its release's missing-description
+  count and opens the existing description-review queue with exact release
+  scope. Back/Forward restores applicable search, filters and selection, while
+  stale filter values absent from current choices fall back safely. A populated
+  light/dark rendered regression passed at 900×650; `test_game_library_ux`
+  passed 11 tests. Broader gallery/inspector presentation and other contextual
+  handoffs remain open; no duplicate review workspace was added.
 - Existing same-release visual category suggestions now compare color
   distributions alongside perceptual, alpha and local RGB evidence, with
   measured distances in review evidence. Imported confirmed examples can use
@@ -61,9 +71,10 @@ separately.
   Manifest v1 is unchanged. Sixty-four focused synthetic image, scan-evidence
   and recognition-queue tests passed, including portable import and reopen.
   Grid-free matching needs histogram, perceptual hash, dimensions and alpha
-  counts; similarity is review evidence, not proof of identity. Broader
-  tiling, atlas-region, multiscale LOD and variant evidence, and material,
-  entity, role and LOD suggestions remain future work.
+  counts; similarity is review evidence, not proof of identity. Repeated-region
+  evidence now covers possible shared atlas/tiling content; multiscale LOD,
+  recolor/related variants, and broader material/entity/role/LOD suggestions
+  remain future work.
 - Review Center count cards now open the existing corresponding queues, clear
   their prior search, and use the same documentation-gap criteria for the count
   and queue. A populated Linux/Xvfb check exercised both themes. A focused

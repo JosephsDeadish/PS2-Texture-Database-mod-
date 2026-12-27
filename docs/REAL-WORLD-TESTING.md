@@ -12,9 +12,13 @@ the eight square symmetries when direct comparisons do not match. Evidence
 reports the candidate orientation and numeric distance; the synthetic negative
 rearranges same-histogram colored regions and is not suggested. This remains
 same-release category evidence, not texture identity. Resolution-normalized
-fingerprints already support differing source sizes; explicit tiling,
-atlas-region, multiscale LOD, recolor and related-variant suggestions are not
-implemented yet.
+fingerprints already support differing source sizes. Bounded repeated-quadrant
+matching now suggests possible shared atlas/tiling content when informative
+regions repeat; after code review the RGB and perceptual-distance thresholds
+were tightened to reduce matches from broad similar backgrounds. This is
+review-only evidence, still scoped to confirmed examples in one exact release.
+`test_image_fingerprints` passed **40 tests** with Pillow 13.0.0 on Linux.
+Multiscale LOD and recolor/related-variant suggestions remain unimplemented.
 
 Scan redo now replays the inverse of scan undo's captured row changes, with
 target-state checks before mutation. Tests cover repeated undo/redo, later edits,
@@ -27,19 +31,23 @@ scan-recognition method. Adding empty paged results to those doubles restored
 the full Tk-enabled `test_app` run: **235 tests passed** under Linux/Xvfb.
 Native Windows/DPI and real-catalog testing remain open.
 
-Shutdown review found that scan workers are canceled and working-directory
-cleanup is deferred until active readers exit. Timed joins still allow workers
-to outlive root teardown, so blocked-worker/root-destroy and child-dialog timer
-coverage remains necessary. This is an investigation, not a resolution of
-application-wide Tk finalizer or worker-shutdown issues. One quiet scan-suite
-run emitted four Tk `Variable`/`Image` finalizer exceptions; the verbose 17-test
-rerun and all five GUI integration cases run individually completed without
-warnings. This intermittent behavior remains open.
+Shutdown handling now binds scheduled Tk callbacks to their owning widget,
+waits for integrity/restore workers before delivering results, and defers
+working-directory, scan-staging, and scan-review database removal until active
+readers exit. Blocked worker/root destruction, child-dialog timer release, and
+deferred scan cleanup are covered; four lifecycle cases passed five repeated
+runs. The complete Tk-enabled `test_app` module passed **241 tests**.
+Teardown-focused suites passed **91 tests** across six GUI modules. The
+historical intermittent Tk `Variable`/`Image` finalizer warning is not claimed
+resolved: this is synthetic Linux/Xvfb coverage, not exhaustive worker-path or
+native-Windows teardown validation.
 
-Game overview consolidation and preserving game scope, filters and selections
-across encyclopedia/gallery/inspector/scan navigation remain open. This update
-adds scan redo and evidence to existing Review Center flows rather than adding
-another interface.
+The existing game overview now reports missing descriptions for its exact
+release and links to the existing filtered review queue. Back/Forward restores
+the query, release scope and selected row, and rejects filter values no longer
+present in current choices. `test_game_library_ux` passed **11 rendered tests**;
+the populated overview was checked in light and dark themes at 900×650.
+Broader contextual navigation and gallery/inspector presentation work remain.
 
 Same-release visual category evidence now compares color histograms along with
 existing image evidence and reports measured distances. Imported confirmed
@@ -50,9 +58,10 @@ image fingerprints, scan evidence and the recognition queue, including
 portable import and catalog reopen. These comparisons remain uncertain and
 require review; global histograms lose spatial detail and real-catalog
 recognition accuracy has not been established. Grid-free comparisons require
-histogram, perceptual hash, dimensions and alpha counts. Expanded rotation,
-mirror, tiling, atlas and variant evidence and material/entity/role/LOD
-recognition remain open.
+histogram, perceptual hash, dimensions and alpha counts. Repeated-region
+evidence now covers possible shared atlas/tiling content; explicit multiscale
+LOD, recolor/related variants and broader material/entity/role/LOD recognition
+remain open.
 
 Review Center count cards link directly to the existing global queues, clearing
 the current search. The documentation count and queue now use the same fields.
