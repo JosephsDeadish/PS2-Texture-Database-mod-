@@ -112,6 +112,13 @@ class SQLiteCatalogTests(unittest.TestCase):
                 )
             ]
             before = [catalog.get_texture(record["id"]) for record in records]
+            relationships = [
+                tuple(row) for row in catalog.connection.execute(
+                    """SELECT source_texture_id,target_texture_id,relation_type
+                       FROM texture_relationships
+                       ORDER BY source_texture_id,target_texture_id,relation_type"""
+                )
+            ]
             versions = [
                 dict(row) for row in catalog.connection.execute(
                     "SELECT * FROM texture_file_versions ORDER BY id"
@@ -120,12 +127,22 @@ class SQLiteCatalogTests(unittest.TestCase):
             for _ in range(2):
                 self.assertEqual(catalog.undo_scanned_import(result.undo_token), 2)
                 self.assertIsNone(catalog.get_texture("scan-a"))
+                self.assertEqual(catalog.connection.execute(
+                    "SELECT COUNT(*) FROM texture_relationships"
+                ).fetchone()[0], 0)
                 with self.assertRaisesRegex(ValueError, "already undone"):
                     catalog.undo_scanned_import(result.undo_token)
                 self.assertEqual(catalog.redo_scanned_import(result.undo_token), 2)
                 self.assertEqual(
                     [catalog.get_texture(record["id"]) for record in records], before
                 )
+                self.assertEqual([
+                    tuple(row) for row in catalog.connection.execute(
+                        """SELECT source_texture_id,target_texture_id,relation_type
+                           FROM texture_relationships
+                           ORDER BY source_texture_id,target_texture_id,relation_type"""
+                    )
+                ], relationships)
                 self.assertEqual([
                     dict(row) for row in catalog.connection.execute(
                         "SELECT * FROM texture_file_versions ORDER BY id"
