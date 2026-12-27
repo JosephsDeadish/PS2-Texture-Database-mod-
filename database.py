@@ -7673,6 +7673,31 @@ class SQLiteCatalog:
             alpha_fingerprint_is_informative, hamming_distance,
         )
 
+        def confirmed_context(target_id: str) -> dict[str, Any]:
+            categories = {
+                row["id"]: row["name"] for row in self.connection.execute(
+                    """SELECT c.id,c.name FROM texture_categories tc
+                       JOIN categories c ON c.id=tc.category_id
+                       WHERE tc.texture_id=? AND tc.confirmation_status='confirmed'""",
+                    (target_id,),
+                )
+            }
+            associations = {
+                (row["entity_id"], row["role_id"], row["usage_context"]):
+                    (row["entity_name"], row["role_name"], row["usage_context"])
+                for row in self.connection.execute(
+                    """SELECT a.entity_id,a.role_id,a.usage_context,e.name AS entity_name,
+                              r.name AS role_name
+                       FROM texture_entity_associations a
+                       JOIN entities e ON e.id=a.entity_id
+                       JOIN texture_roles r ON r.id=a.role_id
+                       WHERE a.texture_id=? AND a.confirmation_status='confirmed'""",
+                    (target_id,),
+                )
+            }
+            return {"categories": categories, "associations": associations}
+
+        reference_context = confirmed_context(texture_id)
         candidates = []
         for item in results["results"]:
             record = item["record"]
@@ -7695,8 +7720,6 @@ class SQLiteCatalog:
                 height / reference_height, reference_height / height,
             )
             area_scale = (width * height) / (reference_width * reference_height)
-            if scale < 1.4 or scale > 8 or not (area_scale >= 1.8 or area_scale <= 1 / 1.8):
-                continue
             perceptual_distances = [
                 int(match.group(1))
                 for evidence in item["evidence"]
@@ -7768,6 +7791,66 @@ class SQLiteCatalog:
                         bytes.fromhex(reference_samples), bytes.fromhex(candidate_samples),
                     )
                 ) / (768 * 255)
+            from image_fingerprints import compare_normalized_samples
+
+            multiscale = compare_normalized_samples(
+                reference_samples, candidate_samples,
+            )
+            structure_differences = (
+                [
+                multiscale[f"structure_difference_{size}"]
+                for size in (16, 8, 4)
+                ]
+                if multiscale is not None else []
+            )
+            structure_delta = (
+                sum(structure_differences) / len(structure_differences)
+                if structure_differences else None
+            )
+            scale_candidate = (
+                1.4 <= scale <= 8
+                and (area_scale >= 1.8 or area_scale <= 1 / 1.8)
+            )
+            recolor_candidate = (
+                0.85 <= scale <= 1.2
+                and perceptual_distance <= min(max_hamming, 10)
+                and structure_delta is not None and structure_delta <= 0.12
+                and multiscale is not None
+                and min(
+                    multiscale.get("edge_activity_16_left", 0),
+                    multiscale.get("edge_activity_16_right", 0),
+                ) >= 0.02
+                and color_delta is not None and color_delta >= 0.10
+                and normalized_pixel_delta is not None
+                and normalized_pixel_delta >= 0.12
+            )
+            if not scale_candidate and not recolor_candidate:
+                continue
+            candidate_context = confirmed_context(item["texture_id"])
+            shared_categories = sorted(
+                reference_context["categories"].keys()
+                & candidate_context["categories"].keys(),
+                key=lambda category_id: reference_context["categories"][category_id].casefold(),
+            )
+            shared_associations = sorted(
+                reference_context["associations"].keys()
+                & candidate_context["associations"].keys(),
+                key=lambda association: tuple(
+                    value.casefold() for value in reference_context["associations"][association]
+                ),
+            )
+            resized_replacement = (
+                scale_candidate and perceptual_distance <= 1
+                and raw_alpha_distance is not None and raw_alpha_distance <= 1
+                and normalized_pixel_delta is not None
+                and normalized_pixel_delta <= 0.015
+            )
+            if resized_replacement:
+                relationship_hint = "possible_resized_version"
+            elif recolor_candidate:
+                relationship_hint = "possible_recolor_or_variant"
+            else:
+                relationship_hint = "possible_multiscale_lod"
             same_folder = bool(
                 reference.get("folder")
                 and reference["folder"].casefold() == record.get("folder", "").casefold()
@@ -7779,15 +7862,21 @@ class SQLiteCatalog:
                 + (10 if same_folder else 0)
                 + (10 if alpha_distance is not None and alpha_distance <= 12 else 0)
                 + (5 if color_delta is not None and color_delta <= 0.25 else 0)
+                + min(8, len(shared_categories) * 4)
+                + min(8, len(shared_associations) * 4)
             )
             warnings = []
-            if (
-                perceptual_distance <= 1 and raw_alpha_distance is not None
-                and raw_alpha_distance <= 1 and normalized_pixel_delta is not None
-                and normalized_pixel_delta <= 0.015
-            ):
+            if resized_replacement:
                 score -= 25
                 warnings.append("near-identical normalized pixels suggest a resized replacement")
+            if recolor_candidate:
+                score = min(score - 12, 54)
+                warnings.append(
+                    "similar multiscale structure but different color evidence suggests "
+                    "a possible recolor or related variant, not an established LOD"
+                )
+            elif structure_differences and max(structure_differences) <= 0.12:
+                score += 5
             if (
                 reference.get("mipmap_count", 0) or record.get("mipmap_count", 0)
             ) and scale in (2, 4, 8):
@@ -7814,11 +7903,36 @@ class SQLiteCatalog:
                 explanations.append(
                     f"normalized RGB comparison differs by {normalized_pixel_delta:.3f}"
                 )
+            if multiscale is not None:
+                explanations.append(
+                    "normalized structure difference at 16/8/4 samples: "
+                    + "/".join(
+                        f"{multiscale[f'structure_difference_{size}']:.3f}"
+                        for size in (16, 8, 4)
+                    )
+                )
+            if shared_categories:
+                explanations.append(
+                    "shared confirmed categories: "
+                    + ", ".join(
+                        reference_context["categories"][category_id]
+                        for category_id in shared_categories[:3]
+                    )
+                )
+            if shared_associations:
+                explanations.append(
+                    "shared confirmed entity/role documentation: "
+                    + "; ".join(
+                        " / ".join(reference_context["associations"][association])
+                        for association in shared_associations[:3]
+                    )
+                )
             explanations.extend(warnings)
             candidates.append({
                 **item, "confidence": confidence, "confidence_score": max(0, min(100, round(score))),
                 "lod_explanation": explanations, "resolution_scale": round(scale, 2),
                 "review_warning": bool(warnings),
+                "relationship_hint": relationship_hint,
             })
         candidates.sort(
             key=lambda item: (-item["confidence_score"], -item["similarity"],

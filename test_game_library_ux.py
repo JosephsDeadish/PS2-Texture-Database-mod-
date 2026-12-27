@@ -198,6 +198,62 @@ class GameLibraryUXTests(unittest.TestCase):
         )
         self.assertEqual(set(self.window.table.get_children()), {"missing-description"})
 
+    def test_overview_surfaces_release_entities_and_opens_lod_families_in_context(self):
+        catalog = self.window.sqlite_catalog
+        catalog.import_records([
+            {
+                "id": "lod-overview-near",
+                "game": "Navigation Test Game",
+                "game_serial": "SLUS-12345",
+                "file_name": "near.png",
+                "related": [],
+            },
+            {
+                "id": "lod-overview-far",
+                "game": "Navigation Test Game",
+                "game_serial": "SLUS-12345",
+                "file_name": "far.png",
+                "related": [],
+            },
+        ])
+        release_id = catalog.get_texture("lod-overview-near")["game_id"]
+        release = catalog.connection.execute(
+            "SELECT disc_serial,title FROM games WHERE id=?", (release_id,),
+        ).fetchone()
+        identity = ("serial", release["disc_serial"]) if release["disc_serial"] else (
+            "name", release["title"],
+        )
+        catalog.create_entity("Hero", "Character", game_identity=identity)
+        catalog.save_lod_family(
+            ("lod-overview-near", "lod-overview-far"), "Hero LOD family",
+        )
+        self.window.open_game_overview(release_id)
+        self.root.update()
+
+        summary = self.window._game_overview_summary.get()
+        self.assertIn("Encyclopedia entries: 2", summary)
+        self.assertIn("LOD families: 1", summary)
+        self.assertIn("Local file versions: 1", summary)
+        self.window._game_overview_lod_families_button.invoke()
+        self.assertEqual(self.window.workspace_title.get(), "Games")
+        self.assertEqual(self.window._encyclopedia_type_var.get(), "LOD family")
+        self.assertEqual(
+            self.window._encyclopedia_release_filter_ids[
+                self.window._encyclopedia_release_filter.get()
+            ],
+            release_id,
+        )
+        self.window._workspace_back()
+        self.assertTrue(self.window._game_overview_frame.winfo_ismapped())
+        self.window._workspace_forward()
+        self.assertEqual(self.window._encyclopedia_type_var.get(), "LOD family")
+        self.assertEqual(
+            self.window._encyclopedia_release_filter_ids[
+                self.window._encyclopedia_release_filter.get()
+            ],
+            release_id,
+        )
+
     def test_workspace_restore_discards_filter_values_missing_from_current_choices(self):
         filters = (
             (self.window.game_filter, "All games", "removed game"),

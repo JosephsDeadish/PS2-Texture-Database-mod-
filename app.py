@@ -5911,6 +5911,11 @@ class TextureDatabaseApp:
             overview_primary_actions, text="Encyclopedia",
             command=self._overview_open_encyclopedia,
         ).pack(side="left", padx=5)
+        self._game_overview_lod_families_button = ttk.Button(
+            overview_primary_actions, text="LOD families",
+            command=self._overview_open_lod_families,
+        )
+        self._game_overview_lod_families_button.pack(side="left", padx=5)
         ttk.Button(
             overview_primary_actions, text="Coverage…",
             command=lambda: self.open_texture_coverage(
@@ -12866,6 +12871,24 @@ class TextureDatabaseApp:
                FROM textures WHERE game_id=?""",
             (release_id,),
         ).fetchone()
+        entity_count = database.connection.execute(
+            """SELECT COUNT(DISTINCT e.id)
+               FROM entities e JOIN entity_games eg ON eg.entity_id=e.id
+               WHERE eg.game_id=?""",
+            (release_id,),
+        ).fetchone()[0]
+        lod_family_count = database.connection.execute(
+            """SELECT COUNT(*) FROM entities e
+               JOIN entity_types et ON et.id=e.entity_type_id
+               WHERE et.name='LOD family' COLLATE NOCASE
+                 AND json_extract(e.metadata_json,'$.lod_release_game_id')=?""",
+            (release_id,),
+        ).fetchone()[0]
+        version_count = database.connection.execute(
+            """SELECT COUNT(*) FROM texture_file_versions v
+               JOIN textures t ON t.id=v.texture_id WHERE t.game_id=?""",
+            (release_id,),
+        ).fetchone()[0]
         known = counts["known"] or 0
         documented = counts["documented"] or 0
         self._game_overview_missing_descriptions.set(
@@ -12876,7 +12899,9 @@ class TextureDatabaseApp:
             f"{known - documented:,} undocumented\n"
             f"Local originals: {counts['local_originals'] or 0:,} · "
             f"Local replacements: {counts['local_replacements'] or 0:,} · "
-            f"Known replacement records: {counts['known_replacements'] or 0:,}"
+            f"Known replacement records: {counts['known_replacements'] or 0:,}\n"
+            f"Encyclopedia entries: {entity_count:,} · "
+            f"LOD families: {lod_family_count:,} · Local file versions: {version_count:,}"
         )
         self._recent_games = [
             item for item in self._recent_games if item.get("id") != release_id
@@ -12930,6 +12955,22 @@ class TextureDatabaseApp:
     def _overview_open_encyclopedia(self) -> None:
         if self._game_overview_release_id:
             self.open_game_encyclopedia(self._game_overview_release_id)
+
+    def _overview_open_lod_families(self) -> None:
+        if not self._game_overview_release_id:
+            return
+        self.open_game_encyclopedia(self._game_overview_release_id)
+        type_filter = getattr(self, "_encyclopedia_type_filter", None)
+        if type_filter is None:
+            return
+        family_type = next(
+            (value for value in type_filter["values"]
+             if str(value).casefold() == "lod family"),
+            None,
+        )
+        if family_type is not None:
+            self._encyclopedia_type_var.set(family_type)
+            self._encyclopedia_search(reset=True)
 
     def _overview_review_missing_descriptions(self) -> None:
         release_id = self._game_overview_release_id
@@ -19681,12 +19722,13 @@ class TextureDatabaseApp:
         candidate_frame.grid(row=2, column=0, sticky="nsew")
         candidate_frame.columnconfigure(0, weight=1)
         candidate_frame.rowconfigure(0, weight=1)
-        columns = ("confidence", "resolution", "scale", "target", "explanation")
+        columns = ("relationship", "resolution", "scale", "target", "explanation")
         candidate_table = ttk.Treeview(
             candidate_frame, columns=columns, show="headings", selectmode="extended", height=4,
         )
         for column, title, width in (
-            ("confidence", "Confidence", 120), ("resolution", "Resolution", 115),
+            ("relationship", "Likely relationship · confidence", 230),
+            ("resolution", "Resolution", 115),
             ("scale", "Scale", 65), ("target", "Replacement target / file", 250),
             ("explanation", "Evidence and cautions", 480),
         ):
@@ -20178,7 +20220,15 @@ class TextureDatabaseApp:
         )}
 
         def candidate_details(candidate: dict[str, Any]) -> str:
+            relationship_labels = {
+                "possible_multiscale_lod": "Possible multiscale LOD",
+                "possible_resized_version": "Possible resized version",
+                "possible_recolor_or_variant": "Possible recolor / related variant",
+            }
             lines = [
+                relationship_labels.get(
+                    candidate.get("relationship_hint"), "Ambiguous related texture",
+                ),
                 f"{candidate['confidence'].title()} confidence ({candidate['confidence_score']}%)",
                 *candidate["lod_explanation"],
                 "Review carefully: mipmaps, resized replacements, animation frames and "
@@ -20317,14 +20367,23 @@ class TextureDatabaseApp:
                 elif kind == "error":
                     status_var.set(str(payload))
                 else:
+                    relationship_labels = {
+                        "possible_multiscale_lod": "Possible LOD",
+                        "possible_resized_version": "Resized version?",
+                        "possible_recolor_or_variant": "Recolor / variant?",
+                    }
                     for index, candidate in enumerate(payload):
                         record = candidate["record"]
                         width = candidate["image_info"].get("width", "?")
                         height = candidate["image_info"].get("height", "?")
+                        relationship = relationship_labels.get(
+                            candidate.get("relationship_hint"), "Related?",
+                        )
                         candidate_table.insert(
                             "", "end", iid=candidate["texture_id"],
                             values=(
-                                f"{candidate['confidence']} · {candidate['confidence_score']}%",
+                                f"{relationship} · "
+                                f"{candidate['confidence']} ({candidate['confidence_score']}%)",
                                 f"{width} × {height}", f"{candidate['resolution_scale']}×",
                                 f"{record['pcsx2_identifier']} · {record['file_name']}",
                                 "; ".join(candidate["lod_explanation"]),

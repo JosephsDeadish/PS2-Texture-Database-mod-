@@ -6,7 +6,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageOps
 
 from database import SQLiteCatalog
 from image_fingerprints import (
@@ -1028,11 +1028,18 @@ class SQLiteImageFingerprintTests(unittest.TestCase):
         reduced_path = self.root / "surface-low.png"
         resized_path = self.root / "surface-resized.png"
         mipmap_path = self.root / "surface-mipmap.png"
+        lod_path = self.root / "surface-lod.png"
         regional_path = self.root / "surface-regional.png"
         detailed.save(detailed_path)
         detailed.resize((32, 32), Image.Resampling.LANCZOS).save(reduced_path)
         detailed.resize((64, 64), Image.Resampling.LANCZOS).save(resized_path)
         detailed.resize((64, 64), Image.Resampling.LANCZOS).save(mipmap_path)
+        reduced_detail = Image.new("RGBA", (32, 32), (40, 60, 90, 255))
+        reduced_draw = ImageDraw.Draw(reduced_detail)
+        reduced_draw.rectangle((4, 4, 27, 27), fill=(160, 110, 45, 255))
+        reduced_draw.ellipse((9, 8, 23, 23), fill=(30, 140, 130, 255))
+        reduced_draw.rectangle((12, 21, 20, 27), fill=(235, 210, 120, 255))
+        reduced_detail.save(lod_path)
         detailed.resize((32, 32), Image.Resampling.LANCZOS).save(regional_path)
         unrelated_path = self.root / "unrelated.png"
         unrelated = Image.new("RGBA", (32, 32), (20, 20, 230, 255))
@@ -1042,6 +1049,7 @@ class SQLiteImageFingerprintTests(unittest.TestCase):
         self.add_texture("surface-low", reduced_path, target="surface-low")
         self.add_texture("surface-resized", resized_path, target="surface-resized")
         self.add_texture("surface-mipmap", mipmap_path, target="surface-mipmap")
+        self.add_texture("surface-lod", lod_path, target="surface-lod")
         self.catalog.update_texture_fields("surface-mipmap", {"mipmap_count": 4})
         self.add_texture(
             "surface-regional", regional_path, target="surface-regional", region="EU",
@@ -1053,13 +1061,21 @@ class SQLiteImageFingerprintTests(unittest.TestCase):
         self.assertIn("surface-low", [item["texture_id"] for item in candidates])
         suggested = next(item for item in candidates if item["texture_id"] == "surface-low")
         self.assertIn(suggested["confidence"], ("medium", "high"))
+        self.assertEqual(suggested["relationship_hint"], "possible_resized_version")
         self.assertTrue(any("normalized perceptual distance" in text
                             for text in suggested["lod_explanation"]))
+        self.assertTrue(any(
+            "structure difference at 16/8/4" in text
+            for text in suggested["lod_explanation"]
+        ))
+        lod_candidate = next(item for item in candidates if item["texture_id"] == "surface-lod")
+        self.assertEqual(lod_candidate["relationship_hint"], "possible_multiscale_lod")
         self.assertEqual(suggested["record"]["pcsx2_identifier"], "surface-low")
         self.assertNotIn("unrelated", [item["texture_id"] for item in candidates])
         self.assertNotIn("surface-regional", [item["texture_id"] for item in candidates])
         resized = next(item for item in candidates if item["texture_id"] == "surface-resized")
         self.assertTrue(resized["review_warning"])
+        self.assertEqual(resized["relationship_hint"], "possible_resized_version")
         self.assertIn("resized replacement", " ".join(resized["lod_explanation"]))
         mipmap = next(item for item in candidates if item["texture_id"] == "surface-mipmap")
         self.assertIn("mipmap metadata", " ".join(mipmap["lod_explanation"]))
@@ -1179,6 +1195,44 @@ class SQLiteImageFingerprintTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(ValueError, "association conflict"):
                 merged.merge_from(self.catalog)
+
+    def test_lod_review_distinguishes_same_scale_recolor_from_lod(self):
+        gray = Image.new("L", (64, 64), 18)
+        draw = ImageDraw.Draw(gray)
+        draw.rectangle((7, 8, 56, 55), fill=170)
+        draw.ellipse((18, 17, 48, 47), fill=80)
+        for y in range(12, 54, 5):
+            for x in range(12, 54, 5):
+                if (x + y) % 3:
+                    draw.point((x, y), fill=235)
+        reference_path = self.root / "gray-surface.png"
+        recolor_path = self.root / "red-surface.png"
+        gray.convert("RGB").save(reference_path)
+        ImageOps.colorize(gray, black=(0, 0, 0), white=(255, 0, 0)).save(recolor_path)
+        self.add_texture("gray-surface", reference_path, target="gray-surface")
+        self.add_texture("red-surface", recolor_path, target="red-surface")
+        material_category = self.catalog.add_category("Stone material")
+        self.catalog.set_texture_category("gray-surface", material_category)
+        self.catalog.set_texture_category("red-surface", material_category)
+        self.catalog.generate_missing_fingerprints()
+
+        candidates = self.catalog.suggest_lod_candidates("gray-surface")
+
+        recolor = next(item for item in candidates if item["texture_id"] == "red-surface")
+        self.assertEqual(recolor["relationship_hint"], "possible_recolor_or_variant")
+        self.assertTrue(recolor["review_warning"])
+        self.assertTrue(any(
+            "possible recolor or related variant" in item
+            for item in recolor["lod_explanation"]
+        ))
+        self.assertTrue(any(
+            "structure difference at 16/8/4" in item
+            for item in recolor["lod_explanation"]
+        ))
+        self.assertTrue(any(
+            "shared confirmed categories: Stone material" in item
+            for item in recolor["lod_explanation"]
+        ))
 
     def test_lod_member_annotations_preserve_metadata_and_round_trip(self):
         path = self.root / "member.png"

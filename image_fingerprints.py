@@ -7,11 +7,12 @@ import io
 import itertools
 import math
 import os
+import re
 import struct
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageChops, ImageFilter, ImageOps
 
 from game_identity import normalize_folder_component, suggest_semantic_folder_categories
 
@@ -518,6 +519,56 @@ def _repeated_region_match(
                     if distance <= 4:
                         best = (delta, distance, "candidate" if repeated_side == 0 else "example")
     return best
+
+
+def compare_normalized_samples(left: str, right: str) -> dict[str, float] | None:
+    """Compare portable 16×16 samples at bounded scales and by edge structure."""
+    if (
+        not isinstance(left, str) or not isinstance(right, str)
+        or len(left) != 1536 or len(right) != 1536
+        or not re.fullmatch(r"[a-fA-F0-9]{1536}", left)
+        or not re.fullmatch(r"[a-fA-F0-9]{1536}", right)
+    ):
+        return None
+    left_image = Image.frombytes("RGB", (16, 16), bytes.fromhex(left))
+    right_image = Image.frombytes("RGB", (16, 16), bytes.fromhex(right))
+    metrics: dict[str, float] = {}
+    try:
+        for size in (16, 8, 4):
+            dimensions = (size, size)
+            left_scaled = left_image.resize(dimensions, Image.Resampling.LANCZOS)
+            right_scaled = right_image.resize(dimensions, Image.Resampling.LANCZOS)
+            rgb_delta = ImageChops.difference(left_scaled, right_scaled)
+            gray_delta = rgb_delta.convert("L")
+            metrics[f"rgb_difference_{size}"] = (
+                sum(gray_delta.tobytes()) / (size * size * 255)
+            )
+            left_gray = left_scaled.convert("L")
+            right_gray = right_scaled.convert("L")
+            left_edge_raw = left_gray.filter(ImageFilter.FIND_EDGES)
+            right_edge_raw = right_gray.filter(ImageFilter.FIND_EDGES)
+            metrics[f"edge_activity_{size}_left"] = (
+                sum(left_edge_raw.tobytes()) / (size * size * 255)
+            )
+            metrics[f"edge_activity_{size}_right"] = (
+                sum(right_edge_raw.tobytes()) / (size * size * 255)
+            )
+            left_edges = ImageOps.autocontrast(left_edge_raw)
+            right_edges = ImageOps.autocontrast(right_edge_raw)
+            edge_delta = ImageChops.difference(left_edges, right_edges)
+            metrics[f"structure_difference_{size}"] = (
+                sum(edge_delta.tobytes()) / (size * size * 255)
+            )
+            for image in (
+                left_scaled, right_scaled, rgb_delta, gray_delta, left_gray, right_gray,
+                left_edge_raw, right_edge_raw, left_edges, right_edges,
+                edge_delta,
+            ):
+                image.close()
+    finally:
+        left_image.close()
+        right_image.close()
+    return metrics
 
 
 def suggest_image_content(
