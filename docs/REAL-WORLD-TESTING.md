@@ -11,23 +11,30 @@ Filtered local-version Select All now exceeds 10,000 using disk-backed frozen
 evidence and asynchronous transactional decisions with cancellation and
 undo/redo. Eighty-seven version-review, classification and inspector tests
 passed, including stale evidence and rollback. Large filtered selection requires
-a file-backed catalog and writable catalog directory. A crash can leave
-`.local-version-review-*.sqlite` files containing private paths; cancellation
-waits for the current hash and undo replay remains synchronous.
+a file-backed catalog and writable catalog directory. Catalog open now
+conservatively removes old app-owned review databases only when a valid lease
+is unlocked, the SQLite application identity is verified, and no sidecars are
+present. Older unleased files and files with sidecars remain for manual cleanup.
+Cancellation waits for the current hash and undo replay remains synchronous
+because captures are connection-local.
 
 Review Center missing-image and alternate-version details now count local
 availability in bounded SQLite batches on a cancellable background reader.
 Seventy-two focused GUI regressions passed. Exact counts still check every
 stored-available path; a stalled filesystem can delay cancellation. Coverage,
-LOD and reverse-image views still have unbounded version reads.
+LOD and reverse-image workflows now locate local files through SQLite pages of
+at most 128 version rows. Large-version regressions cover those paths; broader
+populated-catalog responsiveness remains unverified.
 
 Game encyclopedia headers wrap release details and reflow their actions;
 entity paging handles result boundaries and shrinking result sets. Overview
 shortcuts preserve navigation and canceled drafts. Ten focused rendered checks
 passed at two sizes in both themes; native Windows/DPI and populated real
-catalogs still need acceptance testing. A broader library run had 15 failing
-subtests in one overview-queue test after the first action collapsed the
-overview; the baseline was not independently rerun.
+catalogs still need acceptance testing. The 15 overview-queue subtest failures
+were fixture state carryover: selecting a queue intentionally collapses its
+overview. The test now reopens the overview before each case and asserts that
+selection collapses it, preserving the queue and visibility checks. It compiled,
+but the rendered run remains unverified in this headless environment.
 
 Automatic and pre-merge backup failures retain the latest bounded chained
 traceback locally in `backup-failure.log` beside backup settings. This file may

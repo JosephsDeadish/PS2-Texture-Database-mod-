@@ -27,21 +27,27 @@ separately.
   disk-backed frozen evidence and asynchronous transactional decisions with
   cancellation and undo/redo. Eighty-seven version-review, classification and
   inspector tests passed, including stale evidence and rollback. Large filtered
-  selections require a file-backed catalog and writable catalog directory;
-  crashes can leave private-path `.local-version-review-*.sqlite` files.
-  Cancellation waits for current file hashing, and undo remains synchronous.
+  selections require a file-backed catalog and writable catalog directory.
+  Catalog open now removes old, app-owned review databases only when a valid
+  lease is unlocked, the database identity is verified, and no SQLite sidecars
+  are present. Older unleased files and databases with sidecars remain for
+  manual cleanup. Cancellation waits for current file hashing, and undo remains
+  synchronous because its capture is connection-local.
 - Review Center missing-image and alternate-version details now count local
   availability in bounded SQLite batches on a cancellable background reader.
   Seventy-two focused GUI regressions passed. Exact counts still check each
-  stored-available path, and a stalled filesystem can delay cancellation;
-  coverage, LOD and reverse-image views still have unbounded version reads.
+  stored-available path, and a stalled filesystem can delay cancellation.
+  Coverage, LOD and reverse-image workflows now read at most 128 version rows
+  per SQLite page while locating usable local files. Large-version regressions
+  cover these paths; broader real-catalog responsiveness remains unverified.
 - Game encyclopedia headers wrap long release details and reflow actions.
   Entity page controls disable at the ends and recover after results shrink;
   overview shortcuts preserve navigation and canceled drafts. Ten focused
   rendered checks passed at two sizes in both themes. Wider workspace, native
-  Windows/DPI and real-catalog acceptance remain open. A broader library run
-  had 15 failing subtests in one overview-queue test after its first action
-  collapsed the overview; the baseline was not independently rerun.
+  Windows/DPI and real-catalog acceptance remain open. The 15 overview-queue
+  subtest failures were fixture state carryover: selecting a queue intentionally
+  collapses the overview. The regression now reopens it for each action and
+  verifies both visibility transitions; rendered execution remains pending.
 - Automatic and pre-merge backup failures now retain the latest bounded chained
   traceback in a local `backup-failure.log` beside backup settings. It may
   contain private paths and should be reviewed before sharing. The original
