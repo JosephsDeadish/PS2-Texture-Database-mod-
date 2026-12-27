@@ -187,6 +187,16 @@ class LiveScanGalleryTests(unittest.TestCase):
         picker.event_generate("<<ComboboxSelected>>")
         self.wait_for(lambda: state["total"] == 5)
         self.assertEqual(state["folder_path"], "Locations/Hub")
+        for dark in (False, True):
+            self.window.dark_mode.set(dark)
+            self.window._apply_theme()
+            self.root.update()
+            self.assertTrue(picker.winfo_viewable())
+            self.assertEqual(state["folder_path"], "Locations/Hub")
+            self.assertEqual(
+                {row["observed_folder"] for row in state["rows"].values()},
+                {"Locations/Hub"},
+            )
 
     def test_evidence_worker_cancels_stale_page(self):
         self.window._close_scan_discoveries_dialog()
