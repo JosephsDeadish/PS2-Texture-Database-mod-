@@ -45,6 +45,27 @@ class GuidedSetupUxTests(unittest.TestCase):
         wizard.window.update()
         self.assertGreater(float(wizard.canvas.yview()[0]), first)
 
+    def test_action_rows_fit_at_narrow_and_wide_sizes(self):
+        wizard = self.make_wizard()
+        self.addCleanup(wizard.window.destroy)
+        errors = []
+        wizard.window.report_callback_exception = lambda *error: errors.append(error)
+        for geometry in ("610x470", "900x690", "1200x900"):
+            wizard.window.geometry(geometry)
+            wizard.window.update()
+            for frame in wizard._action_rows:
+                for child in frame.winfo_children():
+                    self.assertEqual(child.winfo_manager(), "grid")
+                    self.assertGreaterEqual(child.winfo_x(), 0)
+                    self.assertLessEqual(
+                        child.winfo_x() + child.winfo_width(), frame.winfo_width(),
+                    )
+            for label in wizard._wrapping_labels:
+                self.assertLessEqual(
+                    int(label.cget("wraplength")), label.master.winfo_width(),
+                )
+        self.assertEqual(errors, [])
+
     def test_path_validation_is_selectable_copyable_and_explains_manual_paths(self):
         missing_path = Path(self.temporary.name) / "detached-drive" / "covers"
         wizard = self.make_wizard()

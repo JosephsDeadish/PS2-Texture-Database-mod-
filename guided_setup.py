@@ -52,6 +52,7 @@ class GuidedSetupWizard:
         self.force_rescan = tk.BooleanVar(value=False)
         self.diagnostics = tk.StringVar(value="")
         self._wrapping_labels: list[ttk.Label] = []
+        self._action_rows: list[ttk.Frame] = []
         self._build()
         self._refresh_profiles()
         self.window.protocol("WM_DELETE_WINDOW", self.window.destroy)
@@ -68,6 +69,7 @@ class GuidedSetupWizard:
         container.pack(fill="both", expand=True)
         self.canvas = tk.Canvas(
             container, highlightthickness=0, borderwidth=0, takefocus=True,
+            background=ttk.Style(self.window).lookup("TFrame", "background") or "#f0f0f0",
         )
         scrollbar = ttk.Scrollbar(
             container, orient="vertical", command=self.canvas.yview,
@@ -101,19 +103,22 @@ class GuidedSetupWizard:
         self.profile_picker = ttk.Combobox(
             profile_row, textvariable=self.profile, state="readonly",
         )
-        self.profile_picker.pack(side="left", fill="x", expand=True)
+        self.profile_picker.pack(fill="x")
         self.profile_picker.bind("<<ComboboxSelected>>", self._select_profile)
-        ttk.Button(profile_row, text="Re-detect", command=self._redetect).pack(
+        profile_actions = ttk.Frame(profile_frame)
+        profile_actions.pack(fill="x", pady=(6, 0))
+        ttk.Button(profile_actions, text="Re-detect", command=self._redetect).pack(
             side="left", padx=(6, 0),
         )
         ttk.Button(
-            profile_row, text="Add PCSX2.ini…",
+            profile_actions, text="Add PCSX2.ini…",
             command=lambda: self._add_config(directory=False),
         ).pack(side="left", padx=(6, 0))
         ttk.Button(
-            profile_row, text="Add config folder…",
+            profile_actions, text="Add config folder…",
             command=lambda: self._add_config(directory=True),
         ).pack(side="left", padx=(6, 0))
+        self._responsive_actions(profile_actions)
         self.profile_diagnostic = tk.StringVar()
         self.profile_diagnostic_label = self._help_label(
             profile_frame, textvariable=self.profile_diagnostic,
@@ -168,8 +173,8 @@ class GuidedSetupWizard:
             ).pack(anchor="w", pady=(2, 0))
         game_row = ttk.Frame(scan_frame)
         game_row.pack(fill="x", pady=(4, 0))
-        ttk.Label(game_row, text="Game / serial", width=18, anchor="w").pack(side="left")
-        ttk.Entry(game_row, textvariable=self.game).pack(side="left", fill="x", expand=True)
+        ttk.Label(game_row, text="Game / serial", anchor="w").pack(anchor="w")
+        ttk.Entry(game_row, textvariable=self.game).pack(fill="x", expand=True)
         options = ttk.Frame(scan_frame)
         options.pack(fill="x", pady=(8, 0))
         ttk.Checkbutton(
@@ -182,6 +187,7 @@ class GuidedSetupWizard:
         ttk.Checkbutton(options, text="Force rescan", variable=self.force_rescan).pack(
             side="left",
         )
+        self._responsive_actions(options)
         self._help_label(
             scan_frame,
             text="Include replacement folders scans PCSX2 replacement textures; "
@@ -233,6 +239,24 @@ class GuidedSetupWizard:
             buttons, text="Save and start first scan",
             command=self._start_scan,
         ).pack(side="right", padx=(0, 6))
+        self._responsive_actions(buttons)
+
+    def _responsive_actions(self, frame: ttk.Frame) -> None:
+        self._action_rows.append(frame)
+        frame.bind("<Configure>", lambda event: self._reflow_actions(frame, event.width))
+
+    @staticmethod
+    def _reflow_actions(frame: ttk.Frame, width: int) -> None:
+        children = frame.winfo_children()
+        cell_width = max((child.winfo_reqwidth() + 12 for child in children), default=1)
+        columns = max(1, min(len(children), width // cell_width))
+        for column in range(len(children)):
+            frame.columnconfigure(column, weight=1 if column < columns else 0)
+        for child in children:
+            if child.winfo_manager() == "pack":
+                child.pack_forget()
+        for index, child in enumerate(children):
+            child.grid(row=index // columns, column=index % columns, sticky="ew", padx=3, pady=3)
 
     def _help_label(self, parent: ttk.Widget, **options: Any) -> ttk.Label:
         label = ttk.Label(parent, wraplength=820, **options)
@@ -245,7 +269,7 @@ class GuidedSetupWizard:
     def _resize_content(self, event: Any) -> None:
         width = max(1, event.width)
         self.canvas.itemconfigure(self._body_window, width=width)
-        wraplength = max(180, width - 42)
+        wraplength = max(1, width - 80)
         for label in self._wrapping_labels:
             label.configure(wraplength=wraplength)
 
@@ -279,10 +303,12 @@ class GuidedSetupWizard:
     ) -> None:
         row = ttk.Frame(parent)
         row.pack(fill="x", pady=2)
-        ttk.Label(row, text=label, width=18, anchor="w").pack(side="left")
-        ttk.Entry(row, textvariable=variable).pack(side="left", fill="x", expand=True)
+        ttk.Label(row, text=label, anchor="w").pack(anchor="w")
+        controls = ttk.Frame(row)
+        controls.pack(fill="x")
+        ttk.Entry(controls, textvariable=variable).pack(side="left", fill="x", expand=True)
         ttk.Button(
-            row, text="Browse…",
+            controls, text="Browse…",
             command=lambda: self._browse_directory(variable, kind),
         ).pack(side="left", padx=(6, 0))
 

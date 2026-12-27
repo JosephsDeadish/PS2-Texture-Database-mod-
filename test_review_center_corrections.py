@@ -592,6 +592,31 @@ class ReviewCenterCorrectionGuiTests(unittest.TestCase):
                 with patch.object(window, "open_texture_by_id") as open_texture:
                     window._review_center_example_button.invoke()
                 open_texture.assert_called_once_with("confirmed-example")
+                root.deiconify()
+                window._open_review_center()
+                for theme in ("light", "dark"):
+                    window.dark_mode.set(theme == "dark")
+                    window._apply_theme()
+                    for geometry in ("900x650", "1280x720", "1920x1080"):
+                        root.geometry(geometry)
+                        root.update()
+                        outer = window._review_center_details_canvas.master
+                        body = outer.master
+                        expected_row = 1 if body.winfo_width() < 1000 else 0
+                        self.assertEqual(int(outer.grid_info()["row"]), expected_row)
+                        self.assertLessEqual(
+                            outer.winfo_x() + outer.winfo_width(), body.winfo_width(),
+                            (geometry, outer.grid_info(), outer.winfo_reqwidth(),
+                             body.winfo_reqwidth(), [(str(child), child.winfo_reqwidth())
+                                                    for child in outer.winfo_children()]),
+                        )
+                window._review_center_table.selection_remove(
+                    window._review_center_table.get_children(),
+                )
+                window._review_center_selection_changed()
+                self.assertEqual(
+                    str(window._review_center_example_button["state"]), "disabled",
+                )
             finally:
                 if window is not None:
                     window._cleanup_working_database()

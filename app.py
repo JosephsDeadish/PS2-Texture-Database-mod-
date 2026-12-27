@@ -6091,7 +6091,8 @@ class TextureDatabaseApp:
         queue_body.columnconfigure(0, weight=3, uniform="review-body")
         queue_body.columnconfigure(1, weight=2, uniform="review-body")
         queue_body.rowconfigure(0, weight=1)
-        queue_tree_frame = ttk.Frame(queue_body)
+        queue_tree_frame = ttk.Frame(queue_body, width=320, height=180)
+        queue_tree_frame.grid_propagate(False)
         queue_tree_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
         queue_tree_frame.columnconfigure(0, weight=1)
         queue_tree_frame.rowconfigure(0, weight=1)
@@ -6130,6 +6131,23 @@ class TextureDatabaseApp:
         queue_details_outer.grid(row=0, column=1, sticky="nsew")
         queue_details_outer.columnconfigure(0, weight=1)
         queue_details_outer.rowconfigure(0, weight=1)
+        def reflow_review_body(event: Any) -> None:
+            stacked = event.width < 1000
+            queue_body.columnconfigure(0, weight=1 if stacked else 3, uniform="")
+            queue_body.columnconfigure(1, weight=0 if stacked else 2, uniform="")
+            review_detail_label.configure(
+                wraplength=max(1, event.width - 40 if stacked else event.width * 2 // 5 - 40),
+            )
+            queue_body.rowconfigure(1, weight=1 if stacked else 0)
+            queue_tree_frame.grid_configure(
+                padx=(0, 0 if stacked else 10),
+            )
+            queue_details_outer.grid_configure(
+                row=1 if stacked else 0, column=0 if stacked else 1,
+                pady=(8, 0) if stacked else 0,
+            )
+
+        queue_body.bind("<Configure>", reflow_review_body)
         details_canvas = tk.Canvas(
             queue_details_outer, highlightthickness=0, borderwidth=0,
             width=260, height=120,
@@ -6165,7 +6183,7 @@ class TextureDatabaseApp:
         review_details_heading.grid(row=0, column=0, sticky="w")
         self._attach_tooltip(review_details_heading, "Scroll down to inspect evidence and review actions.")
         self._review_center_preview = tk.Canvas(
-            queue_details, height=135, highlightthickness=0, borderwidth=0,
+            queue_details, height=180, highlightthickness=0, borderwidth=0,
         )
         self._review_center_preview.grid(row=1, column=0, sticky="ew", pady=(5, 5))
         self._review_center_preview.bind(
@@ -6176,10 +6194,15 @@ class TextureDatabaseApp:
         self._review_center_detail = tk.StringVar(
             value="Select an item to inspect its evidence and local preview."
         )
-        ttk.Label(
+        review_detail_label = ttk.Label(
             queue_details, textvariable=self._review_center_detail,
             style="CardHint.TLabel", wraplength=360, justify="left",
-        ).grid(row=2, column=0, sticky="ew", pady=(0, 6))
+        )
+        review_detail_label.grid(row=2, column=0, sticky="ew", pady=(0, 6))
+        review_detail_label.bind(
+            "<Configure>",
+            lambda event: review_detail_label.configure(wraplength=max(1, event.width - 8)),
+        )
         queue_item_actions = ttk.Frame(queue_details)
         queue_item_actions.grid(row=3, column=0, sticky="ew")
         self._review_center_open_button = ttk.Button(
@@ -9013,6 +9036,9 @@ class TextureDatabaseApp:
         self._review_center_confirm_button.configure(state="disabled")
         self._review_center_reject_button.configure(state="disabled")
         self._review_center_open_button.configure(state="disabled")
+        example_button = getattr(self, "_review_center_example_button", None)
+        if example_button is not None:
+            example_button.configure(state="disabled")
         self._review_center_versions_button.configure(state="disabled")
         self._review_center_document_selected_button.configure(state="disabled")
         self._review_center_item_lod_button.configure(state="disabled")
@@ -9296,6 +9322,12 @@ class TextureDatabaseApp:
     def _review_center_selection_changed(self, _event: Any = None) -> None:
         selected_rows = self._review_center_selected_rows()
         row = self._review_center_selected_row()
+        example_button = getattr(self, "_review_center_example_button", None)
+        if example_button is not None:
+            example_button.configure(state="disabled")
+        details_canvas = getattr(self, "_review_center_details_canvas", None)
+        if details_canvas is not None:
+            details_canvas.yview_moveto(0)
         semantic_batch = (
             bool(selected_rows)
             and len({item["review_source"] for item in selected_rows}) == 1
@@ -13856,21 +13888,45 @@ class TextureDatabaseApp:
         self._encyclopedia_category_cards_scope = None
         self._encyclopedia_category_cards_offset = 0
         self._encyclopedia_hierarchy_preview = tk.Canvas(
-            hierarchy_preview_frame, width=96, height=80, highlightthickness=0,
+            hierarchy_preview_frame, width=180, height=160, highlightthickness=0,
+            takefocus=True,
         )
-        self._encyclopedia_hierarchy_preview.pack(side="left", padx=4, pady=4)
+        self._encyclopedia_hierarchy_preview.pack(fill="x", padx=4, pady=4)
         self._encyclopedia_hierarchy_preview_note = tk.StringVar(
             value="Select a category or entity in a release."
         )
-        ttk.Label(
+        hierarchy_note = ttk.Label(
             hierarchy_preview_frame, textvariable=self._encyclopedia_hierarchy_preview_note,
-            wraplength=170, style="Hint.TLabel",
-        ).pack(side="left", fill="x", expand=True, padx=4)
+            wraplength=300, style="Hint.TLabel",
+        )
+        hierarchy_note.pack(fill="x", padx=4)
+        hierarchy_note.bind(
+            "<Configure>",
+            lambda event: hierarchy_note.configure(wraplength=max(1, event.width - 8)),
+        )
+        hierarchy_actions = ttk.Frame(hierarchy_preview_frame)
+        hierarchy_actions.pack(fill="x", padx=4, pady=4)
+        self._encyclopedia_example_open_button = ttk.Button(
+            hierarchy_actions, text="Open example texture",
+            state="disabled", command=self._encyclopedia_open_hierarchy_example,
+        )
+        self._encyclopedia_example_open_button.pack(side="left")
+        self._encyclopedia_hierarchy_preview.bind(
+            "<Return>", lambda _event: self._encyclopedia_open_hierarchy_example(),
+        )
+        self._encyclopedia_hierarchy_preview.bind(
+            "<Double-Button-1>", lambda _event: self._encyclopedia_open_hierarchy_example(),
+        )
+        self._attach_tooltip(
+            self._encyclopedia_example_open_button,
+            "Open this exact representative texture; documentation and release identities stay separate.",
+        )
         self._encyclopedia_category_cards_button = ttk.Button(
-            hierarchy_preview_frame, text="Category cards…",
+            hierarchy_actions, text="Category cards…",
             command=self._encyclopedia_show_category_cards,
         )
         self._encyclopedia_category_cards_button.pack(side="right", padx=4)
+        self._bind_responsive_toolbar(hierarchy_actions, minimum_cell_width=150)
         self._attach_tooltip(
             self._encyclopedia_category_cards_button,
             "Browse representative cards for categories in the selected release or nested collection.",
@@ -15808,6 +15864,7 @@ class TextureDatabaseApp:
         self._cancel_thumbnail_requests("hierarchy-detail")
         self._encyclopedia_hierarchy_preview_id = None
         self._encyclopedia_hierarchy_preview_image = None
+        self._encyclopedia_example_open_button.configure(state="disabled")
         canvas = self._encyclopedia_hierarchy_preview
         kind = node.get("kind")
         if kind not in ("category", "entity"):
@@ -15863,9 +15920,29 @@ class TextureDatabaseApp:
                 "not an identity decision."
             )
         self._encyclopedia_hierarchy_preview_id = example["id"]
+        record = database.get_texture(example["id"])
+        if record:
+            self._encyclopedia_hierarchy_preview_note.set(
+                self._encyclopedia_hierarchy_preview_note.get()
+                + f"\n{record.get('display_name') or record.get('file_name') or 'Texture'}"
+                + f" · {record.get('width') or '?'} × {record.get('height') or '?'}"
+                + f" · {record.get('source_kind') or 'unknown source'}"
+                + f"\nTarget: {record.get('pcsx2_identifier') or 'unknown'}"
+            )
+        self._encyclopedia_example_open_button.configure(state="normal")
         self._queue_local_preview(
-            "hierarchy-detail", example["id"], Path(example["local_path"]), 80,
+            "hierarchy-detail", example["id"], Path(example["local_path"]), 160,
         )
+
+    def _encyclopedia_open_hierarchy_example(self) -> None:
+        texture_id = getattr(self, "_encyclopedia_hierarchy_preview_id", None)
+        database = self._active_sqlite_catalog()
+        if (
+            texture_id and database is not None
+            and database is getattr(self, "_encyclopedia_database", None)
+            and database.get_texture(texture_id) is not None
+        ):
+            self.open_texture_by_id(texture_id)
 
     def _encyclopedia_select_browse_game(
         self, identity: tuple[str, str],

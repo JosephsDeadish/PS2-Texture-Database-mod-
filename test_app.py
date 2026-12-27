@@ -6002,6 +6002,23 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.window._encyclopedia_hierarchy_select()
         self._pump_until(lambda: self.window._encyclopedia_hierarchy_preview_image is not None)
         self.assertEqual(self.window._encyclopedia_hierarchy_preview_id, "local-example")
+        self.assertGreaterEqual(
+            int(self.window._encyclopedia_hierarchy_preview.cget("height")), 160,
+        )
+        with patch.object(self.window, "open_texture_by_id") as open_texture:
+            self.window._encyclopedia_example_open_button.invoke()
+        open_texture.assert_called_once_with("local-example")
+        for dark in (False, True):
+            self.window.dark_mode.set(dark)
+            self.window._apply_theme()
+            for geometry in ("900x650", "1280x720", "1920x1080"):
+                self.root.geometry(geometry)
+                self.root.update()
+                preview = self.window._encyclopedia_hierarchy_preview
+                self.assertLessEqual(
+                    preview.winfo_x() + preview.winfo_width(), preview.master.winfo_width(),
+                )
+                self.assertTrue(preview.bind("<Return>"))
         self.assertIn(
             "Representative local example; not an identity decision",
             self.window._encyclopedia_hierarchy_preview_note.get(),
@@ -6018,6 +6035,9 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.window._encyclopedia_hierarchy_select()
         self.root.update()
         self.assertIsNone(self.window._encyclopedia_hierarchy_preview_id)
+        self.assertEqual(
+            str(self.window._encyclopedia_example_open_button["state"]), "disabled",
+        )
         self.assertIsNone(self.window._encyclopedia_hierarchy_preview_image)
         tree.selection_set(category_item)
         self.window._encyclopedia_hierarchy_select()
