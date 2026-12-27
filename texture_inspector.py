@@ -1469,13 +1469,14 @@ class FileVersionReviewWindow:
             self.status.set(self._classification_result_message)
         elif len(selected) > 500:
             self.status.set(
-                "Bulk confirmation is limited to 500 versions; comparison requires exactly two."
+                f"{len(selected):,} versions selected. Confirmation uses bounded, "
+                "transactional batches; comparison requires exactly two."
             )
         elif len(selected) > 2:
             self.status.set("Comparison requires exactly two records.")
         elif len(selected) == 1:
             self.status.set(
-                "One version selected. Review its classification or select up to 500 "
+                "One version selected. Review its classification or select multiple "
                 "versions for a shared role/workflow decision."
             )
         elif selected:
@@ -1529,9 +1530,6 @@ class FileVersionReviewWindow:
         selected = self._selected_ids()
         if not selected:
             self.status.set("Select one or more versions to confirm their classification.")
-            return
-        if len(selected) > 500:
-            self.status.set("Select at most 500 versions for one review.")
             return
         values: dict[str, Any] = {
             "classification": self.review_role.get(),

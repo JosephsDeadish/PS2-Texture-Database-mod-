@@ -664,13 +664,13 @@ class SemanticFolderReviewTests(unittest.TestCase):
         portable = manifest.read_text(encoding="utf-8")
         self.assertNotIn(str(self.root), portable)
         self.assertNotIn("semantic_folder_rejections", portable)
-        self.assertEqual(persistent.apply_catalog_undo_capture(token, undo=True), 1)
+        self.assertEqual(persistent.apply_catalog_undo_capture(token, undo=True), 2)
         page, _ = persistent.semantic_folder_suggestions_page(self.root)
         self.assertIn(
             (texture_id, "builtin:characters"),
             {(item["texture_id"], item["category_id"]) for item in page},
         )
-        self.assertEqual(persistent.apply_catalog_undo_capture(token, undo=False), 1)
+        self.assertEqual(persistent.apply_catalog_undo_capture(token, undo=False), 2)
         persistent.close()
         reopened = SQLiteCatalog(filename)
         self.addCleanup(reopened.close)
@@ -679,6 +679,82 @@ class SemanticFolderReviewTests(unittest.TestCase):
             (texture_id, "builtin:characters"),
             {(item["texture_id"], item["category_id"]) for item in page},
         )
+        rejected, _ = reopened.semantic_folder_suggestions_page(self.root, rejected=True)
+        self.assertEqual(reopened.reconsider_semantic_folder_suggestions(rejected), 1)
+        self.assertEqual(len(reopened.semantic_folder_suggestions_page(self.root)[0]), 1)
+
+    def test_reconsider_snapshots_undo_and_confirmed_documentation(self):
+        texture_id = self.scan("characters/a.png", "red")
+        original, _ = self.catalog.semantic_folder_suggestions_page(self.root)
+        original = original[0]
+        self.catalog.reject_semantic_folder_suggestions([original])
+        rejected, _ = self.catalog.semantic_folder_suggestions_page(self.root, rejected=True)
+        self.assertEqual(len(rejected), 1)
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.catalog.reject_semantic_folder_suggestions([original])
+
+        self.catalog.set_texture_category(
+            texture_id, "builtin:characters", confirmation_status="confirmed",
+        )
+        token = self.catalog.create_catalog_undo_capture()
+        self.assertEqual(self.catalog.reconsider_semantic_folder_suggestions(rejected), 1)
+        self.catalog.finalize_catalog_undo_capture(token)
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.catalog.reconsider_semantic_folder_suggestions(rejected)
+        self.assertEqual(self.catalog.apply_catalog_undo_capture(token, undo=True), 2)
+        self.assertEqual(self.catalog.apply_catalog_undo_capture(token, undo=False), 2)
+        self.assertEqual(self.catalog.connection.execute(
+            "SELECT confirmation_status FROM texture_categories WHERE texture_id=? AND category_id=?",
+            (texture_id, "builtin:characters"),
+        ).fetchone()[0], "confirmed")
+        self.assertEqual(self.catalog.semantic_folder_suggestions_page(self.root)[0], [])
+
+    def test_filtered_rejection_large_set_cancellation_reconsideration_and_undo(self):
+        texture_id = self.scan("characters/original.png", "red")
+        source = (self.root / "characters/original.png").read_bytes()
+        rows = []
+        for index in range(605):
+            path = self.root / "characters" / f"bulk-{index:04}.png"
+            rows.append((f"v-{index:04}", texture_id, str(path), _path_key(str(path))))
+        self.catalog.connection.executemany(
+            """INSERT INTO texture_file_versions(id,texture_id,local_path,local_path_key)
+               VALUES(?,?,?,?)""", rows,
+        )
+        self.catalog.connection.commit()
+        cancellation = threading.Event()
+        def cancel_after_page(count):
+            if count == 201:
+                cancellation.set()
+        with self.assertRaises(InterruptedError):
+            self.catalog.review_filtered_semantic_folder_suggestions(
+                self.root, query="bulk-", cancel_event=cancellation,
+                progress_callback=cancel_after_page,
+            )
+        self.assertEqual(self.catalog.semantic_folder_suggestion_count(
+            self.root, query="bulk-", rejected=True), 0)
+        token = self.catalog.create_catalog_undo_capture()
+        self.assertEqual(self.catalog.review_filtered_semantic_folder_suggestions(
+            self.root, query="bulk-"), 605)
+        self.catalog.finalize_catalog_undo_capture(token)
+        self.assertEqual(self.catalog.semantic_folder_suggestion_count(
+            self.root, query="bulk-", rejected=True), 605)
+        self.assertEqual(self.catalog.semantic_folder_suggestion_count(
+            self.root, query="original"), 1)
+        self.assertEqual(self.catalog.apply_catalog_undo_capture(token, undo=True), 1210)
+        self.assertEqual(self.catalog.apply_catalog_undo_capture(token, undo=False), 1210)
+        cancellation.clear()
+        with self.assertRaises(InterruptedError):
+            self.catalog.review_filtered_semantic_folder_suggestions(
+                self.root, query="bulk-", reconsider=True, cancel_event=cancellation,
+                progress_callback=cancel_after_page,
+            )
+        self.assertEqual(self.catalog.semantic_folder_suggestion_count(
+            self.root, query="bulk-", rejected=True), 605)
+        self.assertEqual(self.catalog.review_filtered_semantic_folder_suggestions(
+            self.root, query="bulk-", reconsider=True), 605)
+        self.assertEqual(self.catalog.semantic_folder_suggestion_count(
+            self.root, query="bulk-"), 605)
+        self.assertEqual((self.root / "characters/original.png").read_bytes(), source)
 
     def scan_with_catalog(self, catalog, relative, color):
         previous = self.catalog

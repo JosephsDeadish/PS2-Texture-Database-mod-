@@ -36,27 +36,41 @@ separately.
   provides progress and cancellation; one transaction makes cancellation
   rollback-safe and captures undo/redo. Matching includes the selected root
   itself, with deeper rules taking precedence. A local-version review can now
-  confirm or correct the role/workflow fields for up to 500 selected versions:
-  file fingerprints are checked in a cancellable background worker, catalog
-  snapshots are revalidated, and one atomic catalog capture supports undo/redo.
-  Per-version notes, confidence, and provenance remain independent. Dedicated
-  bulk rejection/reconsideration of local-version decisions and reviewable
-  bulk decisions for folder-rule suggestions remain open.
+  confirm or correct role/workflow fields for large selections: file
+  fingerprints are checked in a cancellable background worker, catalog
+  snapshots are revalidated, and application proceeds in 500-version batches
+  inside one atomic catalog capture for undo/redo. Per-version notes,
+  confidence, and provenance remain independent. The Review Center now supports
+  rejecting and reconsidering every filtered folder-category suggestion across
+  pages, with persistent per-texture/version rejection evidence, release/root
+  scope guards, cancellation rollback, and undo/redo. A separate rejection
+  state and reconsideration action for local file-version role suggestions
+  remain open.
 - A shared Python/SQLite documentation-status model now distinguishes
   Confirmed, Suggested, Partially documented, and Undocumented. The game
   library exposes matching per-release counts and status filters; the overview
   shows the same counts; gallery, inspector, Review Center, encyclopedia
   texture collections, and staged scan-discovery details display the shared
   per-texture status. Generated descriptions and unconfirmed categories or
-  associations remain suggestions, not confirmed documentation. Broad
-  per-workspace status filters/aggregates and committed scan-result reporting
-  remain open; native Windows and real-catalog acceptance are unverified.
+  associations remain suggestions, not confirmed documentation. Replacement-
+  target coverage now uses the same four-state model for aggregates, table
+  rows, filters, and metadata exports. The committed scan-review dialog
+  summarizes recognition outcomes, rule-driven local-version classifications,
+  folder suggestions, and skip reasons, with direct links to the existing
+  recognition and folder-suggestion queues. Other workspace aggregates and a
+  separately persisted/exportable scan-summary history remain open; native
+  Windows and real-catalog acceptance are unverified.
 - Focused current-snapshot checks passed for rendered game-library/overview,
   gallery, Review Center, inspector, and local-version review behavior, plus
   SQLite status, encyclopedia-query, bulk rollback, and undo/redo coverage.
   The detailed test counts and temporary Linux/Xvfb command context are in
-  `docs/REAL-WORLD-TESTING.md`; these checks do not constitute a full-suite or
-  native Windows acceptance run.
+  `docs/REAL-WORLD-TESTING.md`; the full Linux/Xvfb suite ran 1,160 tests but
+  has one failure remaining in portable-manifest fixture regeneration. The
+  responsive community-hub and background-job cancellation regressions pass
+  in focused reruns. The latest
+  focused update passed 76 local-
+  version/semantic-folder GUI regressions and 34 coverage/status/scan-result
+  regressions under Linux/Xvfb, including a 1,005-version atomic review.
 - The game overview links to the existing Review Center with the exact release
   selected. Its queues and optional counts cover documentation, classification
   and image suggestions, missing preferred images, duplicates and file-version

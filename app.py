@@ -5756,6 +5756,7 @@ class TextureDatabaseApp:
         )
         self._scan_activity_selected_key: object | None = None
         self._scan_activity_picker_keys: dict[str, object] = {}
+        self._scan_activity_cancel_requested: set[object] = set()
         self._scan_activity_cancel = ttk.Button(
             self._scan_activity_frame, text="Cancel scan", command=self.cancel_scan,
         )
@@ -6680,6 +6681,18 @@ class TextureDatabaseApp:
             state="disabled",
         )
         self._review_center_reject_button.pack(side="left", padx=4)
+        self._review_center_reject_filtered_button = ttk.Button(
+            self._review_center_semantic_buttons, text="Reject all filtered…",
+            command=lambda: self._review_center_review_filtered_semantic(False),
+            state="disabled",
+        )
+        self._review_center_reject_filtered_button.pack(side="left", padx=4)
+        self._review_center_reconsider_filtered_button = ttk.Button(
+            self._review_center_semantic_buttons, text="Reconsider all filtered…",
+            command=lambda: self._review_center_review_filtered_semantic(True),
+            state="disabled",
+        )
+        self._review_center_reconsider_filtered_button.pack(side="left", padx=4)
         self._bind_responsive_toolbar(
             self._review_center_decision_buttons, minimum_cell_width=165,
         )
@@ -9702,6 +9715,11 @@ class TextureDatabaseApp:
         self._review_center_choose_root_button.configure(
             state="normal" if source == "semantic" else "disabled",
         )
+        for name in ("_review_center_reject_filtered_button",
+                     "_review_center_reconsider_filtered_button"):
+            button = getattr(self, name, None)
+            if button is not None:
+                button.configure(state="normal" if source == "semantic" else "disabled")
         self._review_center_reset_page()
 
     def _review_center_open_count_queue(self, label: str) -> None:
@@ -9719,6 +9737,16 @@ class TextureDatabaseApp:
     def _review_center_load_page(self) -> None:
         self._review_center_cancel_task("_review_center_query_task")
         database = self._active_sqlite_catalog()
+        filter_variable = getattr(self, "_review_center_filter", None)
+        semantic_filter = bool(
+            filter_variable is not None
+            and self._review_center_source_key(filter_variable.get()) == "semantic"
+        )
+        for name in ("_review_center_reject_filtered_button",
+                     "_review_center_reconsider_filtered_button"):
+            button = getattr(self, name, None)
+            if button is not None:
+                button.configure(state="normal" if semantic_filter else "disabled")
         if not hasattr(self, "_review_center_retained_selection"):
             self._review_center_retained_selection = self._review_center_selection_keys()
         self._review_center_rows.clear()
@@ -10353,6 +10381,28 @@ class TextureDatabaseApp:
                         cancel_event=cancellation, progress_callback=report,
                     )
                     changed = operation_result["updated"]
+                elif source == "semantic_filtered":
+                    count = writer.semantic_folder_suggestion_count(
+                        semantic_scope["root"], rules=semantic_scope["rules"],
+                        query=semantic_scope["query"],
+                        release_id=semantic_scope["release_id"],
+                        rejected=decision == "reconsider", cancel_event=cancellation,
+                    )
+                    if count != semantic_scope["count"]:
+                        raise ValueError(
+                            "The matching suggestion count changed; refresh and review again."
+                        )
+                    changed = writer.review_filtered_semantic_folder_suggestions(
+                        semantic_scope["root"], rules=semantic_scope["rules"],
+                        query=semantic_scope["query"],
+                        release_id=semantic_scope["release_id"],
+                        reconsider=decision == "reconsider",
+                        cancel_event=cancellation, progress_callback=report,
+                    )
+                    if changed != count:
+                        raise ValueError(
+                            "The matching suggestions changed; refresh and review again."
+                        )
                 elif source == "semantic":
                     current_rows, _ = writer.semantic_folder_suggestions_page(
                         semantic_scope["root"],
@@ -10485,6 +10535,7 @@ class TextureDatabaseApp:
         self._bulk_edit_active = True
         label = {
             "semantic": "folder",
+            "semantic_filtered": "folder",
             "image_content": "image",
             "workflow_rules": "linked folder workflow",
         }.get(source, "image")
@@ -10493,7 +10544,7 @@ class TextureDatabaseApp:
             (
                 f"Applying folder rules · 0 versions processed…"
                 if source == "workflow_rules"
-                else f"Reviewing 0 of {len(rows):,} {label} suggestions…"
+                else f"Reviewing 0 of {semantic_scope.get('count', len(rows)):,} {label} suggestions…"
             ),
             cancellation.set, cancel_label="Cancel review",
         )
@@ -10512,10 +10563,20 @@ class TextureDatabaseApp:
             return
         import_error: Exception | None = None
         latest = 0
+        imported_rows = 0
         total: int | None = None
 
+        def filtered_marker_current() -> bool:
+            try:
+                return self._review_center_catalog_marker(database) == (
+                    semantic_scope["marker"][0] + imported_rows,
+                    semantic_scope["marker"][1],
+                )
+            except sqlite3.Error:
+                return False
+
         def poll() -> None:
-            nonlocal import_error, latest, total
+            nonlocal import_error, latest, total, imported_rows
             while True:
                 try:
                     progress_value = progress.get_nowait()
@@ -10537,7 +10598,7 @@ class TextureDatabaseApp:
                         if source == "workflow_rules"
                         else
                         f"{'Canceling' if cancellation.is_set() else 'Reviewing'} "
-                        f"{latest:,} of {len(rows):,} {label} suggestions…"
+                        f"{latest:,} of {semantic_scope.get('count', len(rows)):,} {label} suggestions…"
                     )
                 ),
                 None if cancellation.is_set() else cancellation.set,
@@ -10559,8 +10620,12 @@ class TextureDatabaseApp:
                             ((token, *row) for row in message[2]),
                         )
                         database.connection.commit()
+                        imported_rows += len(message[2])
                     except (ValueError, sqlite3.Error) as error:
-                        database.connection.rollback()
+                        try:
+                            database.connection.rollback()
+                        except sqlite3.Error:
+                            pass
                         import_error = error
                         cancellation.set()
             elif kind == "prepared":
@@ -10568,6 +10633,7 @@ class TextureDatabaseApp:
                 if (
                     self._active_sqlite_catalog() is not database
                     or (scope_is_current is not None and not scope_is_current())
+                    or (source == "semantic_filtered" and not filtered_marker_current())
                     or (scope_is_current is None and source == "semantic" and (
                         current_rules != semantic_scope["rules"]
                         or self._review_center_semantic_root.get().strip()
@@ -10593,13 +10659,17 @@ class TextureDatabaseApp:
                     if error is None and changed:
                         self._register_sqlite_catalog_capture(
                             database,
-                            ("Confirm" if decision == "confirm" else "Reject")
-                            + (" folder category suggestions" if source == "semantic"
+                            ("Confirm" if decision == "confirm" else
+                             "Reconsider" if decision == "reconsider" else "Reject")
+                            + (" folder category suggestions" if source in ("semantic", "semantic_filtered")
                                else " image-content suggestions"),
                             token,
                         )
                     elif token:
-                        database.discard_catalog_undo_capture(token)
+                        try:
+                            database.discard_catalog_undo_capture(token)
+                        except sqlite3.Error:
+                            pass
                     on_complete(changed, error)
                     return
                 if source == "workflow_rules":
@@ -10667,6 +10737,124 @@ class TextureDatabaseApp:
             self.root.after(35, poll)
 
         self.root.after(35, poll)
+
+    def _review_center_review_filtered_semantic(self, reconsider: bool) -> None:
+        database = self._active_sqlite_catalog()
+        root = self._review_center_semantic_root.get().strip()
+        if (
+            database is None or database is not self._review_center_database
+            or not root
+            or self._review_center_source_key(self._review_center_filter.get()) != "semantic"
+            or getattr(self, "_bulk_edit_active", False)
+        ):
+            return
+        scope = {
+            "root": root,
+            "query": self._review_center_search.get().strip(),
+            "release_id": getattr(self, "_review_center_release_id", None),
+            "rules": tuple(dict(rule) for rule in getattr(self, "_semantic_folder_rules", ())),
+            "filter": self._review_center_filter.get(),
+        }
+
+        def current() -> bool:
+            return (
+                self._active_sqlite_catalog() is database
+                and self._review_center_database is database
+                and self._review_center_filter.get() == scope["filter"]
+                and self._review_center_semantic_root.get().strip() == scope["root"]
+                and self._review_center_search.get().strip() == scope["query"]
+                and getattr(self, "_review_center_release_id", None) == scope["release_id"]
+                and tuple(getattr(self, "_semantic_folder_rules", ())) == scope["rules"]
+            )
+
+        try:
+            database._ensure_catalog_undo_capture()
+            scope["marker"] = self._review_center_catalog_marker(database)
+        except (ValueError, sqlite3.Error) as error:
+            messagebox.showerror("Folder review unavailable", str(error), parent=self.root)
+            return
+
+        def marker_current() -> bool:
+            try:
+                return self._review_center_catalog_marker(database) == scope["marker"]
+            except sqlite3.Error:
+                return False
+
+        cancel = threading.Event()
+        self._bulk_edit_active = True
+        self._set_fingerprint_activity(
+            "review-classification", "Counting all matching folder suggestions…",
+            cancel.set, cancel_label="Cancel review",
+        )
+
+        def count(reader: SQLiteCatalog) -> int:
+            return reader.semantic_folder_suggestion_count(
+                scope["root"], rules=scope["rules"], query=scope["query"],
+                release_id=scope["release_id"], rejected=reconsider,
+                cancel_event=cancel,
+            )
+
+        def counted(result: Any, error: Exception | None) -> None:
+            self._bulk_edit_active = False
+            self._set_fingerprint_activity("review-classification", "", None)
+            if cancel.is_set():
+                self._review_center_queue_status.set("Folder review canceled; no decisions were saved.")
+                return
+            if error is not None:
+                messagebox.showerror("Folder review unavailable", str(error), parent=self.root)
+                return
+            if not current() or not marker_current():
+                self._review_center_queue_status.set("Review scope or catalog changed; refresh and try again.")
+                return
+            if not result:
+                self._review_center_queue_status.set("No matching folder suggestions to review.")
+                return
+            scope["count"] = result
+            verb = "Reconsider" if reconsider else "Reject"
+            state = "rejected" if reconsider else "pending"
+            release = scope["release_id"] or "entire catalog"
+            if not messagebox.askyesno(
+                f"{verb} all filtered folder suggestions",
+                f"{verb} all {result:,} matching {state} folder suggestion(s), "
+                f"across every page, not just selected rows?\n\n"
+                f"Folder: {root}\nRelease: {release}\n"
+                f"Search: {scope['query'] or '(all)'}\n\n"
+                "The operation can be canceled and undone.",
+                parent=self.root,
+            ):
+                return
+            if not current() or not marker_current():
+                self._review_center_queue_status.set("Review scope or catalog changed; refresh and try again.")
+                return
+
+            def complete(changed: int, failure: Exception | None) -> None:
+                if failure is not None and not isinstance(failure, InterruptedError):
+                    messagebox.showerror("Folder review not applied", str(failure), parent=self.root)
+                if current():
+                    self._review_center_semantic_cursor_stack = [None]
+                    self._review_center_semantic_next_cursor = None
+                    self._review_center_load_page()
+                    self._review_center_queue_status.set(
+                        f"{verb}ed {changed:,} matching folder suggestion(s). Use Undo or Redo."
+                        if failure is None else
+                        "Folder review canceled; no decisions were saved."
+                        if isinstance(failure, InterruptedError) else
+                        "Folder review failed; no decisions were saved."
+                    )
+                if failure is None and changed:
+                    self.refresh()
+                    self._review_center_refresh_history_buttons()
+
+            self._start_review_classification_worker(
+                database, "semantic_filtered", "reconsider" if reconsider else "reject",
+                [], scope, scope_is_current=current, on_complete=complete,
+            )
+
+        self._review_center_run_reader(
+            "review_center_filtered_count", database, count, counted,
+            cancel_event=cancel, task_attribute="_review_center_filtered_count_task",
+            check_review_scope=False,
+        )
 
     def _review_center_apply_semantic_decision(self, decision: str) -> None:
         if decision not in ("confirm", "reject"):
@@ -12404,7 +12592,7 @@ class TextureDatabaseApp:
         columns = max(1, min(6, width // card_width))
         database = self._active_sqlite_catalog()
         if database is not None and any(
-            "documented_count" not in game for game in games
+            "confirmed_count" not in game for game in games
         ):
             counts: dict[str, Any] = {}
             game_ids = [str(game["id"]) for game in games]
@@ -14662,20 +14850,21 @@ class TextureDatabaseApp:
         window.bind("<Escape>", lambda _event: window.destroy())
         body = ttk.Frame(window, padding=16)
         body.pack(fill="both", expand=True)
+        body.columnconfigure(0, weight=1)
         ttk.Label(
             body, text="Import, compare, and share",
             font=("TkDefaultFont", 14, "bold"),
-        ).pack(anchor="w", pady=(0, 8))
+        ).grid(row=0, column=0, sticky="ew", pady=(0, 8))
         ttk.Label(
             body,
             text="Community files are handled locally. Portable contributions use the "
                  "existing manifest format and never include source images or private "
                  "local file paths.",
             wraplength=470, justify="left",
-        ).pack(anchor="w", pady=(0, 10))
+        ).grid(row=1, column=0, sticky="ew", pady=(0, 10))
 
         formats = ttk.LabelFrame(body, text="Choose the right file", padding=8)
-        formats.pack(fill="x", pady=(0, 10))
+        formats.grid(row=2, column=0, sticky="ew", pady=(0, 10))
         ttk.Label(
             formats,
             text="Portable contribution (.ps2tdb.json): metadata for sharing. Texture "
@@ -14707,10 +14896,10 @@ class TextureDatabaseApp:
                  "Contributor attribution and revision history travel with supported "
                  "metadata; unresolved conflicts are not silently overwritten.",
             wraplength=470, justify="left",
-        ).pack(anchor="w", pady=(0, 12))
+        ).grid(row=3, column=0, sticky="ew", pady=(0, 12))
 
         actions = ttk.Frame(body)
-        actions.pack(fill="x")
+        actions.grid(row=4, column=0, sticky="ew")
         ttk.Button(
             actions, text="Compare database…", command=self.compare_database,
         ).pack(side="left", fill="x", expand=True)
@@ -14721,7 +14910,9 @@ class TextureDatabaseApp:
             actions, text="Export portable contribution…", command=self.export_contribution,
         ).pack(side="left", fill="x", expand=True)
         self._bind_responsive_toolbar(actions, minimum_cell_width=180)
-        ttk.Button(body, text="Close", command=window.destroy).pack(anchor="e", pady=(16, 0))
+        ttk.Button(body, text="Close", command=window.destroy).grid(
+            row=5, column=0, sticky="e", pady=(16, 0),
+        )
 
     def open_encyclopedia(self) -> None:
         database = self._active_sqlite_catalog()
@@ -18538,8 +18729,8 @@ class TextureDatabaseApp:
         filter_picker = ttk.Combobox(
             header, textvariable=filter_kind, state="readonly", width=21,
             values=(
-                "All classifications", "Entity", "Category", "Role",
-                "Usage context", "Virtual folder", "Tag",
+                "All classifications", "Documentation status", "Entity",
+                "Category", "Role", "Usage context", "Virtual folder", "Tag",
             ),
         )
         filter_picker.grid(row=0, column=4, padx=6)
@@ -18572,7 +18763,8 @@ class TextureDatabaseApp:
         for column, title, width in (
             ("game", "Game / release", 250), ("target", "Replacement target", 260),
             ("original", "Originals", 90), ("replacement", "Replacements", 105),
-            ("versions", "Missing versions", 110), ("documentation", "Documentation", 130),
+            ("versions", "Missing versions", 110),
+            ("documentation", "Documentation status", 170),
             ("associations", "Entity usage associations", 260),
         ):
             table.heading(column, text=title)
@@ -18580,8 +18772,14 @@ class TextureDatabaseApp:
         table.grid(row=0, column=0, sticky="nsew")
         self._bind_copy_menu(table)
         table_scroll = ttk.Scrollbar(table_frame, orient="vertical", command=table.yview)
-        table.configure(yscrollcommand=table_scroll.set)
+        table_scroll_x = ttk.Scrollbar(
+            table_frame, orient="horizontal", command=table.xview,
+        )
+        table.configure(
+            yscrollcommand=table_scroll.set, xscrollcommand=table_scroll_x.set,
+        )
         table_scroll.grid(row=0, column=1, sticky="ns")
+        table_scroll_x.grid(row=1, column=0, sticky="ew")
         footer = ttk.Frame(dialog, padding=(10, 0, 10, 10))
         footer.grid(row=3, column=0, sticky="ew")
         footer.columnconfigure(1, weight=1)
@@ -18601,6 +18799,8 @@ class TextureDatabaseApp:
             value = value_var.get()
             if kind == "Entity" and value:
                 filters["entity_id"] = value_map.get(value, "")
+            elif kind == "Documentation status" and value:
+                filters["documentation_status"] = value
             elif kind == "Category" and value:
                 filters["category_id"] = value_map.get(value, "")
             elif kind == "Role" and value:
@@ -18625,7 +18825,9 @@ class TextureDatabaseApp:
             kind = filter_kind.get()
             values: list[str] = []
             value_map.clear()
-            if kind == "Entity":
+            if kind == "Documentation status":
+                values = list(DOCUMENTATION_STATUSES)
+            elif kind == "Entity":
                 rows, _count = database.search_entities("", limit=250)
                 for row in rows:
                     label = f"{row['name']} [{row['id'][:8]}]"
@@ -18674,7 +18876,10 @@ class TextureDatabaseApp:
                 f"{metrics['replacements_without_original_target']} replacement targets lack "
                 f"a recognized original · {metrics['targets_with_multiple_replacements']} "
                 f"have multiple replacement versions · {metrics['documented_targets']} "
-                f"documented / {metrics['undocumented_targets']} undocumented. "
+                f"confirmed or partially documented / {metrics['suggested_targets']} "
+                f"suggested / {metrics['undocumented_targets']} undocumented "
+                f"({metrics['confirmed_targets']} confirmed, "
+                f"{metrics['partially_documented_targets']} partial). "
                 "These counts cover known catalog targets, not every texture in a game; "
                 "a file existing here does not prove PCSX2 loaded it."
             )
@@ -18713,7 +18918,7 @@ class TextureDatabaseApp:
                             f"{record['available_replacement_version_count']} available / "
                             f"{record['replacement_version_count']} known",
                             record["missing_version_count"],
-                            "Documented" if record["documented"] else "Needs review",
+                            record["documentation_status"],
                             record.get("usage_associations") or "",
                         ),
                     )
@@ -18969,10 +19174,21 @@ class TextureDatabaseApp:
             if not selected_records:
                 raise ValueError("Select one or more target rows to export.")
             records = selected_records
+            status_counts = {
+                status: sum(
+                    row.get("documentation_status") == status for row in records
+                )
+                for status in DOCUMENTATION_STATUSES
+            }
             metrics = {
                 "target_count": len(records),
-                "documented_targets": sum(bool(row["documented"]) for row in records),
-                "undocumented_targets": sum(not bool(row["documented"]) for row in records),
+                "documented_targets": (
+                    status_counts["Confirmed"] + status_counts["Partially documented"]
+                ),
+                "undocumented_targets": status_counts["Undocumented"],
+                "confirmed_targets": status_counts["Confirmed"],
+                "suggested_targets": status_counts["Suggested"],
+                "partially_documented_targets": status_counts["Partially documented"],
                 "known_original_targets": sum(
                     row["original_version_count"] > 0 for row in records
                 ),
@@ -30346,6 +30562,15 @@ class TextureDatabaseApp:
         _schedule_owned_callback(self.root, 100, self._poll_scan_result)
 
     def _set_scan_activity(self, text: str, *, cancel_enabled: bool = True) -> None:
+        cancel_requested = getattr(self, "_scan_activity_cancel_requested", None)
+        if cancel_requested is None:
+            cancel_requested = self._scan_activity_cancel_requested = set()
+        previous_text = getattr(self, "_scan_activity_state", ("", True))[0]
+        if text and not previous_text:
+            self._scan_activity_selected_key = "scan"
+            cancel_requested.discard("scan")
+        elif not text:
+            cancel_requested.discard("scan")
         self._scan_activity_state = (text, cancel_enabled)
         self._render_scan_activity()
 
@@ -30356,12 +30581,16 @@ class TextureDatabaseApp:
         activities = getattr(self, "_fingerprint_activities", None)
         if activities is None:
             activities = self._fingerprint_activities = {}
+        cancel_requested = getattr(self, "_scan_activity_cancel_requested", None)
+        if cancel_requested is None:
+            cancel_requested = self._scan_activity_cancel_requested = set()
         if text:
             activities[key] = {
                 "text": text, "cancel": cancel, "cancel_label": cancel_label,
             }
         else:
             activities.pop(key, None)
+            cancel_requested.discard(key)
         self._render_scan_activity()
 
     def _select_scan_activity(self) -> None:
@@ -30375,13 +30604,18 @@ class TextureDatabaseApp:
             return
         scan_text, scan_cancel = getattr(self, "_scan_activity_state", ("", True))
         activities = getattr(self, "_fingerprint_activities", {})
+        cancel_requested = getattr(self, "_scan_activity_cancel_requested", None)
+        if cancel_requested is None:
+            cancel_requested = self._scan_activity_cancel_requested = set()
         jobs = []
         if scan_text:
             jobs.append((
-                "scan", scan_text, self.cancel_scan if scan_cancel else None, "Cancel scan",
+                "scan", scan_text,
+                self.cancel_scan if scan_cancel and "scan" not in cancel_requested else None,
+                "Cancel scan",
             ))
         jobs.extend(
-            (key, item["text"], item["cancel"],
+            (key, item["text"], None if key in cancel_requested else item["cancel"],
              item.get("cancel_label", "Cancel fingerprinting"))
             for key, item in activities.items()
         )
@@ -30412,6 +30646,17 @@ class TextureDatabaseApp:
             ))
         cancel = selected_job[2] if selected_job is not None else None
         cancel_label = selected_job[3] if selected_job is not None else "Cancel scan"
+        if cancel is not None and selected_key is not None:
+            job_key = selected_key
+            cancel_callback = cancel
+
+            def cancel_selected() -> None:
+                cancel_callback()
+                cancel_requested.add(job_key)
+                self._scan_activity_selected_key = None
+                self._render_scan_activity()
+
+            cancel = cancel_selected
         self._scan_activity_text.set("  |  ".join(texts))
         self._scan_activity_cancel.configure(
             text=cancel_label, command=cancel or (lambda: None),
@@ -33120,11 +33365,19 @@ class TextureDatabaseApp:
                 parent=self.root,
             )
         if review_filename and result.total_scanned and not quiet:
-            self._show_scan_review_dialog(review_filename)
-        if not quiet:
-            _schedule_owned_callback(
-                self.root, 500, self._review_folder_classification_suggestions
+            self._show_scan_review_dialog(
+                review_filename,
+                folder_suggestions=tuple(
+                    getattr(self, "_scan_folder_suggestions", ())
+                ),
+                skipped_reasons=getattr(self, "_scan_skipped_reasons", None),
+                classifications_confirmed=result.classifications_confirmed,
             )
+        if not quiet:
+            if not review_filename and getattr(self, "_scan_folder_suggestions", ()):
+                _schedule_owned_callback(
+                    self.root, 500, self._review_folder_classification_suggestions
+                )
             self._maybe_start_automatic_fingerprinting(
                 path_root=getattr(self, "_scan_root", None),
             )
@@ -33575,6 +33828,9 @@ class TextureDatabaseApp:
 
     def _show_scan_review_dialog(
         self, filename: str, *, selected_record_number: int | None = None,
+        folder_suggestions: tuple[dict[str, Any], ...] = (),
+        skipped_reasons: dict[str, int] | Counter[str] | None = None,
+        classifications_confirmed: int | None = None,
     ) -> None:
         connection = sqlite3.connect(filename)
         connection.row_factory = sqlite3.Row
@@ -33605,6 +33861,45 @@ class TextureDatabaseApp:
                  "signals require human review and never change a texture's target identity.",
             wraplength=600, justify="left",
         ).pack(fill="x", pady=(0, 5))
+        outcome_counts = {
+            str(row["action"]): int(row["count"])
+            for row in connection.execute(
+                "SELECT action,COUNT(*) AS count FROM review_items GROUP BY action"
+            )
+        }
+        outcome_labels = (
+            ("recognized", "matched existing"),
+            ("imported", "new undocumented"),
+            ("manually_linked", "manually linked"),
+            ("ambiguous", "unresolved ambiguous"),
+            ("conflict", "release conflicts"),
+            ("skipped", "skipped"),
+        )
+        outcome_summary = " · ".join(
+            f"{outcome_counts[action]:,} {label}"
+            for action, label in outcome_labels if outcome_counts.get(action)
+        ) or "No scan decisions were retained."
+        details = [
+            f"Discovery outcomes: {outcome_summary}",
+        ]
+        if classifications_confirmed is not None:
+            details.append(
+                f"Saved folder rules applied: {classifications_confirmed:,} "
+                "local-version classifications"
+            )
+        if folder_suggestions:
+            details.append(
+                f"Folder source suggestions: {len(folder_suggestions):,} "
+                "(review required)"
+            )
+        if skipped_reasons:
+            skipped_summary = _scan_skip_summary(skipped_reasons)
+            if skipped_summary != "none":
+                details.append(f"Discovery exclusions: {skipped_summary}")
+        ttk.Label(
+            container, text="\n".join(details), style="Hint.TLabel",
+            justify="left", wraplength=1000,
+        ).pack(fill="x", pady=(0, 7))
         panes = ttk.Panedwindow(container, orient="vertical")
         panes.pack(fill="both", expand=True)
         results_frame = ttk.Frame(panes, width=500, height=170)
@@ -33672,6 +33967,7 @@ class TextureDatabaseApp:
         self._bind_copy_menu(candidate_picker)
         attach = ttk.Button(candidate_row, text="Attach selected file(s) to target")
         attach.pack(side="right")
+        review_catalog = self._active_sqlite_catalog()
         navigation = ttk.Frame(container)
         navigation.pack(fill="x", pady=(6, 0))
         open_texture = ttk.Button(navigation, text="Open committed texture", state="disabled")
@@ -33680,6 +33976,20 @@ class TextureDatabaseApp:
         open_game.pack(side="left", padx=6)
         open_encyclopedia = ttk.Button(navigation, text="Open game encyclopedia", state="disabled")
         open_encyclopedia.pack(side="left")
+        review_center = ttk.Button(
+            navigation, text="Open Review Center",
+            command=lambda: self.open_release_review(
+                None, queue_label="Scanned recognition",
+            ),
+            state="normal" if review_catalog is not None else "disabled",
+        )
+        review_center.pack(side="right")
+        if folder_suggestions:
+            review_folders = ttk.Button(
+                navigation, text="Review source-folder suggestions…",
+                command=lambda: self._review_folder_classification_suggestions(),
+            )
+            review_folders.pack(side="right", padx=(0, 6))
         self._bind_responsive_toolbar(navigation, minimum_cell_width=210)
         review_actions = ttk.Frame(container)
         review_actions.pack(fill="x", pady=(6, 0))
@@ -33711,7 +34021,6 @@ class TextureDatabaseApp:
         self._attach_tooltip(
             lod_review, "Compare LOD candidates for this committed texture; no relationship is confirmed automatically.",
         )
-        review_catalog = self._active_sqlite_catalog()
         self._attach_tooltip(
             attach,
             "Explicitly link selected scan files only when the chosen target is a candidate "

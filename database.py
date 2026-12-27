@@ -5140,22 +5140,26 @@ class SQLiteCatalog:
         self, texture_id: str, classifications: Iterable[dict[str, Any]], *,
         cancel_event: Any | None = None,
     ) -> int:
-        """Confirm a bounded set of version states atomically after evidence checks."""
-        entries = []
-        for item in classifications:
-            if len(entries) == 500:
-                raise ValueError("Select between 1 and 500 local versions.")
-            if not isinstance(item, dict):
-                raise ValueError("Each local-version review must be a record.")
-            entries.append(item)
+        """Confirm version states atomically, applying large sequences in batches."""
+        if isinstance(classifications, Sequence):
+            entries = classifications
+        else:
+            entries = []
+            for item in classifications:
+                if len(entries) == 500:
+                    raise ValueError(
+                        "One-shot local-version iterables are limited to 500 records."
+                    )
+                entries.append(item)
         if not entries:
-            raise ValueError("Select between 1 and 500 local versions.")
+            raise ValueError("Select one or more local versions.")
+        if any(not isinstance(item, dict) for item in entries):
+            raise ValueError("Each local-version review must be a record.")
         version_ids = [str(item.get("version_id") or "") for item in entries]
         if any(not version_id for version_id in version_ids) or (
             len(set(version_ids)) != len(version_ids)
         ):
             raise ValueError("Each selected local version must be unique.")
-        prepared = []
         for item in entries:
             if cancel_event is not None and cancel_event.is_set():
                 raise ValueError("Local-version review was cancelled.")
@@ -5165,27 +5169,29 @@ class SQLiteCatalog:
             signature = item.get("verified_signature")
             if expected.get("available") and signature is None:
                 signature = self.verify_file_version_for_classification(expected)
-            prepared.append((item, signature))
+            item["verified_signature"] = signature
 
         with self.transaction():
-            for item, signature in prepared:
-                if cancel_event is not None and cancel_event.is_set():
-                    raise ValueError("Local-version review was cancelled.")
-                fields = {
-                    key: item[key]
-                    for key in (
-                        "classification", "dump_organization", "replacement_location",
-                        "notes", "confidence", "provenance",
+            for start in range(0, len(entries), 500):
+                batch = entries[start:start + 500]
+                for item in batch:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise ValueError("Local-version review was cancelled.")
+                    self.set_file_version_classification(
+                        texture_id, str(item["version_id"]),
+                        expected=item["expected"],
+                        verified_signature=item.get("verified_signature"),
+                        **{
+                            key: item[key]
+                            for key in (
+                                "classification", "dump_organization",
+                                "replacement_location", "notes", "confidence",
+                                "provenance",
+                            )
+                            if key in item
+                        },
                     )
-                    if key in item
-                }
-                self.set_file_version_classification(
-                    texture_id, str(item["version_id"]),
-                    expected=item["expected"],
-                    verified_signature=signature,
-                    **fields,
-                )
-        return len(prepared)
+        return len(entries)
 
     def apply_folder_workflow_rules(
         self, root: str | Path, rules: Iterable[dict[str, Any]], *,
@@ -5939,7 +5945,8 @@ class SQLiteCatalog:
 
     @staticmethod
     def _coverage_cte() -> str:
-        return """WITH target_coverage AS (
+        status_sql = documentation_status_sql("t")
+        return f"""WITH target_coverage AS (
             SELECT MIN(t.id) AS texture_id,t.game_id,g.title AS game,
                    g.disc_serial AS game_serial,g.executable_crc,g.region,g.revision,
                    MIN(t.pcsx2_identifier) AS pcsx2_identifier,
@@ -5960,22 +5967,31 @@ class SQLiteCatalog:
                        WHEN v.id IS NOT NULL AND (v.available=0
                          OR catalog_file_available(v.local_path)=0) THEN v.id END)
                        AS missing_version_count,
-                   MAX(CASE WHEN (TRIM(t.description)!=''
-                         AND COALESCE(json_extract(
-                             t.metadata_json,'$.description_origin'),'')
-                             !='folder_filename_suggestion')
-                         OR json_array_length(t.tags_json)>0
-                         OR COALESCE(json_extract(
-                             t.metadata_json,'$.display_name'),'')!=''
-                         OR EXISTS(SELECT 1 FROM texture_categories tc
-                                   WHERE tc.texture_id=t.id)
-                         OR EXISTS(SELECT 1 FROM texture_entity_associations ea
-                                   WHERE ea.texture_id=t.id)
-                       THEN 1 ELSE 0 END) AS documented
+                   MAX(CASE WHEN ({status_sql})='Confirmed' THEN 1 ELSE 0 END)
+                       AS has_confirmed_documentation,
+                   MAX(CASE WHEN ({status_sql})='Suggested' THEN 1 ELSE 0 END)
+                       AS has_suggested_documentation,
+                   MAX(CASE WHEN ({status_sql})='Partially documented' THEN 1 ELSE 0 END)
+                       AS has_partial_documentation
             FROM textures t JOIN games g ON g.id=t.game_id
             LEFT JOIN texture_file_versions v ON v.texture_id=t.id
             GROUP BY t.game_id,t.pcsx2_identifier COLLATE NOCASE,
                      t.pcsx2_filename COLLATE NOCASE
+        ), classified_coverage AS (
+            SELECT target_coverage.*,
+                   CASE
+                     WHEN has_confirmed_documentation=1 THEN 'Confirmed'
+                     WHEN has_suggested_documentation=1 THEN 'Suggested'
+                     WHEN has_partial_documentation=1 THEN 'Partially documented'
+                     ELSE 'Undocumented'
+                   END AS documentation_status,
+                   CASE
+                     WHEN has_confirmed_documentation=1
+                       OR (has_suggested_documentation=0
+                           AND has_partial_documentation=1) THEN 1
+                     ELSE 0
+                   END AS documented
+            FROM target_coverage
         )"""
 
     def _coverage_where(
@@ -5991,6 +6007,7 @@ class SQLiteCatalog:
         virtual_folder: str | None = None,
         tag: str | None = None,
         missing_replacement: bool = False,
+        documentation_status: str | None = None,
     ) -> tuple[str, list[Any]]:
         clauses: list[str] = []
         parameters: list[Any] = []
@@ -6008,6 +6025,11 @@ class SQLiteCatalog:
             parameters.append(release_id)
         if missing_replacement:
             clauses.append("c.available_replacement_version_count=0")
+        if documentation_status:
+            if documentation_status not in DOCUMENTATION_STATUSES:
+                raise ValueError("Invalid documentation status.")
+            clauses.append("c.documentation_status=?")
+            parameters.append(documentation_status)
 
         def target_exists(condition: str, values: Iterable[Any]) -> None:
             clauses.append(
@@ -6087,9 +6109,18 @@ class SQLiteCatalog:
         row = self.connection.execute(
             self._coverage_cte() + """ SELECT
                 COUNT(*) AS target_count,
-                COALESCE(SUM(documented),0) AS documented_targets,
-                COALESCE(SUM(CASE WHEN documented=0 THEN 1 ELSE 0 END),0)
+                COALESCE(SUM(CASE WHEN documentation_status IN
+                    ('Confirmed','Partially documented') THEN 1 ELSE 0 END),0)
+                    AS documented_targets,
+                COALESCE(SUM(CASE WHEN documentation_status='Undocumented'
+                                  THEN 1 ELSE 0 END),0)
                     AS undocumented_targets,
+                COALESCE(SUM(CASE WHEN documentation_status='Confirmed'
+                                  THEN 1 ELSE 0 END),0) AS confirmed_targets,
+                COALESCE(SUM(CASE WHEN documentation_status='Suggested'
+                                  THEN 1 ELSE 0 END),0) AS suggested_targets,
+                COALESCE(SUM(CASE WHEN documentation_status='Partially documented'
+                                  THEN 1 ELSE 0 END),0) AS partially_documented_targets,
                 COALESCE(SUM(CASE WHEN original_version_count>0 THEN 1 ELSE 0 END),0)
                     AS known_original_targets,
                 COALESCE(SUM(CASE WHEN available_original_version_count>0 THEN 1 ELSE 0 END),0)
@@ -6106,7 +6137,7 @@ class SQLiteCatalog:
                 COALESCE(SUM(CASE WHEN available_replacement_version_count>1
                                   THEN 1 ELSE 0 END),0)
                     AS targets_with_multiple_replacements
-                FROM target_coverage c""" + where,
+                FROM classified_coverage c""" + where,
             parameters,
         ).fetchone()
         return {key: int(row[key]) for key in row.keys()}
@@ -6123,7 +6154,7 @@ class SQLiteCatalog:
             raise ValueError("Coverage pages must contain 1–500 rows.")
         where, parameters = self._coverage_where(**filters)
         count = int(self.connection.execute(
-            self._coverage_cte() + " SELECT COUNT(*) FROM target_coverage c" + where,
+            self._coverage_cte() + " SELECT COUNT(*) FROM classified_coverage c" + where,
             parameters,
         ).fetchone()[0])
         rows = self.connection.execute(
@@ -6141,7 +6172,7 @@ class SQLiteCatalog:
                       AND ut.pcsx2_filename=c.pcsx2_filename COLLATE NOCASE
                     ORDER BY usage_label COLLATE NOCASE LIMIT 100
                 )) AS usage_associations
-                FROM target_coverage c""" + where +
+                FROM classified_coverage c""" + where +
             """ ORDER BY c.game COLLATE NOCASE,c.game_serial COLLATE NOCASE,
                         c.pcsx2_identifier COLLATE NOCASE,c.pcsx2_filename COLLATE NOCASE,
                         c.texture_id LIMIT ? OFFSET ?""",
@@ -6348,6 +6379,8 @@ class SQLiteCatalog:
         The cursor is local-only; evidence contains only the matched component.
         Search is applied within each bounded version page, so a page can be
         empty even when matching suggestions remain later in the catalog.
+        ``rejected=True`` returns rejected evidence still generated by the
+        supplied rules, including evidence whose category was later confirmed.
         """
         if not 1 <= limit <= 200:
             raise ValueError("Folder review pages must contain 1–200 versions.")
@@ -6941,9 +6974,9 @@ class SQLiteCatalog:
                     )
                 else:
                     connection.execute(
-                    """INSERT INTO semantic_folder_rejections(
-                           texture_id,version_id,category_id,folder_component,path_key
-                       ) VALUES(?,?,?,?,?)""",
+                        """INSERT INTO semantic_folder_rejections(
+                               texture_id,version_id,category_id,folder_component,path_key
+                           ) VALUES(?,?,?,?,?)""",
                         identity,
                     )
                 if seen is None:
@@ -6970,7 +7003,11 @@ class SQLiteCatalog:
         release_id: str | None = None, cancel_event: Any | None = None,
         progress_callback: Any = None,
     ) -> int:
-        """Review the current filtered set atomically using keyset pages."""
+        """Review the current filtered set atomically using keyset pages.
+
+        For undo/redo, wrap the call in the catalog undo-capture API. Rejected
+        evidence is reconsiderable only while the same rules still generate it.
+        """
         if type(reconsider) is not bool:
             raise ValueError("Reconsider must be a boolean.")
         rules = tuple(rules)

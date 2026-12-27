@@ -3309,10 +3309,19 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
                 for child in cards[0].winfo_children()
             )
         )
-        self.assertTrue(any("Documented 1 / 1 · 0 local" in text for text in [
-            child.cget("text") for child in cards[0].winfo_children()
-            if child.winfo_class() == "TLabel"
-        ]))
+        self.assertTrue(any(
+            "Confirmed 1 · Suggested 0 · Partial 0 · Undocumented 0" in text
+            for text in [
+                child.cget("text") for child in cards[0].winfo_children()
+                if child.winfo_class() == "TLabel"
+            ]
+        ))
+        self.assertTrue(any(
+            "0 local" in text for text in [
+                child.cget("text") for child in cards[0].winfo_children()
+                if child.winfo_class() == "TLabel"
+            ]
+        ))
 
     def test_game_library_filters_apply_before_pagination(self):
         records = [

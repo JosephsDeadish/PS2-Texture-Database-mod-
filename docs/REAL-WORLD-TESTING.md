@@ -39,11 +39,36 @@ The earlier 1,000-version/no-cancellation limitation has been superseded:
 folder-rule application now pages through indexed version paths in batches of
 500, runs in the existing background review worker, reports progress, supports
 cancellation with transaction rollback, and participates in undo/redo. The
-gallery also labels documentation as Confirmed, Suggested, Partially documented,
-or Undocumented. This status model is currently gallery-specific; other
-workspaces, filters, and statistics still need to converge on the same
-definitions.
-Latest focused verification: `test_file_version_classification` and
+shared four-state documentation model also drives replacement-target coverage
+aggregates, rows, status filters, and selected-record exports. The committed
+scan-review dialog summarizes recognition outcomes, saved folder-rule
+classifications, source-folder suggestions, and skip reasons, and links to the
+existing recognition and folder-suggestion review queues. Filtered folder
+suggestions can be rejected or reconsidered across all pages; stale-scope
+guards, persistent rejection evidence, cancellation rollback, and undo/redo
+protect those operations. Local-version confirmation supports selections
+larger than 500 by applying bounded batches atomically after cancellable
+background fingerprint checks. A separate local-version role-suggestion
+rejection state and review action remain unimplemented.
+Latest focused verification on the updated snapshot, using temporary
+Tk/Pillow libraries and Linux/Xvfb: `test_file_version_classification`,
+`test_semantic_folder_review`, and `test_review_center_filtered_semantic`
+passed **76 tests**, including 1,005-version atomic classification/undo,
+filtered all-page folder rejection/reconsideration, cancellation and stale
+scope guards. `test_texture_coverage`, `test_documentation_status`, and
+`test_scan_streaming` passed **34 tests**, including rendered scan-result
+summary/navigation and four-state coverage filtering. Four additional targeted
+tests passed for the Review Center fixture guard, game-library status card, and
+packaged scan success/error smoke paths. Follow-up focused runs passed **36
+background-scan/activity tests** and **130 review, community-hub, package-smoke,
+coverage, documentation, and scan tests**. The previously failing compact
+community toolbar and concurrent cancellation checks pass in these reruns.
+Python compile and `git diff --check` passed. The full Linux/Xvfb suite ran
+**1,160 tests** with one remaining failure in deterministic portable-manifest
+fixture regeneration. Investigate that fixture separately. Native Windows/DPI
+and populated real-catalog acceptance remain unverified.
+
+Earlier focused verification: `test_file_version_classification` and
 `test_texture_coverage` passed **38 tests**; `test_scan_recognition`,
 `test_scan_evidence`, and `test_file_version_classification` passed **86
 tests** with the temporary Pillow environment; `test_folder_workflow_gui`

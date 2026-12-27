@@ -128,11 +128,14 @@ class PackagedWindowsSmokeTests(unittest.TestCase):
                 root = app.tk.Tk()
                 window = app.TextureDatabaseApp(root)
 
-                def fail_scan(*_args):
+                def fail_scan(*_args, **_kwargs):
                     window._scan_results.put((None, 0, RuntimeError("scan failed")))
 
                 try:
-                    with patch.object(window, "_scan_folder_worker", side_effect=fail_scan):
+                    with patch.object(
+                        app.TextureDatabaseApp, "_scan_folder_worker_run",
+                        side_effect=fail_scan,
+                    ):
                         with self.assertRaisesRegex(AssertionError, "scan failed"):
                             run_packaged_smoke(root, window)
                 finally:

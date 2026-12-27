@@ -168,6 +168,53 @@ class FileVersionClassificationTests(unittest.TestCase):
             for item in self.catalog.file_versions("target")
         ))
 
+    def test_bulk_classification_exceeds_one_batch_atomically_and_is_undoable(self):
+        records = []
+        for index in range(1004):
+            path = self.root / "large-review" / f"version-{index:04}.png"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            content = f"version-{index}".encode()
+            path.write_bytes(content)
+            records.append(("target", self.record(
+                path=path, file_sha256=hashlib.sha256(content).hexdigest(),
+            )))
+        self.catalog.attach_file_versions(records)
+        snapshots = self.catalog.file_versions("target")
+        self.assertEqual(len(snapshots), 1005)
+        entries = [
+            {
+                "version_id": item["id"],
+                "expected": dict(item),
+                "verified_signature": self.catalog.verify_file_version_for_classification(
+                    item,
+                ),
+                "classification": "replacement",
+                "replacement_location": "inactive",
+            }
+            for item in snapshots
+        ]
+
+        token = self.catalog.create_catalog_undo_capture()
+        self.assertEqual(
+            self.catalog.set_file_version_classifications("target", entries), 1005,
+        )
+        self.assertGreater(self.catalog.finalize_catalog_undo_capture(token), 0)
+        self.assertTrue(all(
+            item["classification_status"] == "confirmed"
+            and item["replacement_location"] == "inactive"
+            for item in self.catalog.file_versions("target")
+        ))
+        self.assertEqual(
+            self.catalog.apply_catalog_undo_capture(token, undo=True), 1005,
+        )
+        self.assertTrue(all(
+            item["classification_status"] != "confirmed"
+            for item in self.catalog.file_versions("target")
+        ))
+        self.assertEqual(
+            self.catalog.apply_catalog_undo_capture(token, undo=False), 1005,
+        )
+
     def test_bulk_classification_bounds_iterable_consumption(self):
         consumed = []
 
@@ -176,7 +223,7 @@ class FileVersionClassificationTests(unittest.TestCase):
                 consumed.append(index)
                 yield {}
 
-        with self.assertRaisesRegex(ValueError, "1 and 500"):
+        with self.assertRaisesRegex(ValueError, "iterables are limited to 500"):
             self.catalog.set_file_version_classifications("target", entries())
         self.assertEqual(len(consumed), 501)
 

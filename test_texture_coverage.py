@@ -127,6 +127,47 @@ class TextureCoverageTests(unittest.TestCase):
         self.assertEqual(replacement1.read_bytes(), b"replacement one")
         self.assertEqual(replacement2.read_bytes(), b"replacement two")
 
+    def test_documentation_status_counts_and_filters_use_shared_four_state_model(self):
+        self.catalog.import_records([
+            self.record(
+                "confirmed", filename="confirmed.png",
+                description="Authored description",
+            ),
+            self.record(
+                "suggested", filename="suggested.png",
+                description="Folder suggestion",
+                metadata={"description_origin": "folder_filename_suggestion"},
+            ),
+            self.record(
+                "partial", filename="partial.png",
+                metadata={"display_name": "Named texture"},
+            ),
+            self.record("undocumented", filename="undocumented.png"),
+        ])
+
+        summary = self.catalog.coverage_summary()
+        self.assertEqual(summary["confirmed_targets"], 1)
+        self.assertEqual(summary["suggested_targets"], 1)
+        self.assertEqual(summary["partially_documented_targets"], 1)
+        self.assertEqual(summary["undocumented_targets"], 1)
+        self.assertEqual(summary["documented_targets"], 2)
+
+        for status, texture_id in (
+            ("Confirmed", "confirmed"),
+            ("Suggested", "suggested"),
+            ("Partially documented", "partial"),
+            ("Undocumented", "undocumented"),
+        ):
+            rows, total = self.catalog.coverage_page(
+                documentation_status=status,
+            )
+            self.assertEqual(total, 1)
+            self.assertEqual(rows[0]["texture_id"], texture_id)
+            self.assertEqual(rows[0]["documentation_status"], status)
+
+        with self.assertRaisesRegex(ValueError, "Invalid documentation status"):
+            self.catalog.coverage_summary(documentation_status="Unknown")
+
     def test_same_filename_in_different_games_remains_two_targets(self):
         self.catalog.import_records([
             self.record("target-one", path="", serial="SLUS-11111", game="Game One"),
@@ -730,8 +771,10 @@ class TextureCoverageTests(unittest.TestCase):
             ),
         ])
 
-        self.assertEqual(self.catalog.coverage_summary()["documented_targets"], 0)
-        self.assertEqual(self.catalog.coverage_summary()["undocumented_targets"], 1)
+        coverage = self.catalog.coverage_summary()
+        self.assertEqual(coverage["documented_targets"], 0)
+        self.assertEqual(coverage["suggested_targets"], 1)
+        self.assertEqual(coverage["undocumented_targets"], 0)
         rows, total = self.catalog.game_library_page(
             documentation_filter="No documentation",
         )

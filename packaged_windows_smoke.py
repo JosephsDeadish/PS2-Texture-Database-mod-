@@ -85,7 +85,7 @@ def run_packaged_smoke(root, application) -> None:
         _log(f"INFO: accepted expected confirmation: {title}")
         return True
 
-    def inspect_review(filename):
+    def inspect_review(filename, **_kwargs):
         try:
             with closing(sqlite3.connect(filename)) as connection:
                 count = connection.execute("SELECT COUNT(*) FROM review_items").fetchone()[0]

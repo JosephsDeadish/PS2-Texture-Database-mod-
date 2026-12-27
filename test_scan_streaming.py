@@ -601,7 +601,7 @@ class ScanGuiIntegrationTests(unittest.TestCase):
             window._scan_active = True
             review_files = []
 
-            def keep_review_file(filename):
+            def keep_review_file(filename, **_kwargs):
                 review_files.append(filename)
 
             def finish_integration():
@@ -768,6 +768,21 @@ class ScanGuiIntegrationTests(unittest.TestCase):
                 and child.title() == "Scan recognition review"
             )
             window_root.update()
+            summary = next(
+                widget for widget in all_widgets(review_dialog)
+                if isinstance(widget, app.ttk.Label)
+                and "Discovery outcomes:" in str(widget.cget("text"))
+            )
+            self.assertTrue(any(
+                isinstance(widget, app.ttk.Button)
+                and widget.cget("text") == "Open Review Center"
+                for widget in all_widgets(review_dialog)
+            ))
+            self.assertIn("60 skipped", str(summary.cget("text")))
+            self.assertIn(
+                "Saved folder rules applied: 0 local-version classifications",
+                str(summary.cget("text")),
+            )
             table = next(
                 widget for widget in all_widgets(review_dialog)
                 if isinstance(widget, app.ttk.Treeview)
