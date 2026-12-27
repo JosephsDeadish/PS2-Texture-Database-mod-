@@ -18,7 +18,8 @@ inspector toggle. Five focused GUI tests passed. Populated screenshots were
 inspected in both themes at 860×700, 1280×800 and 1600×1000; at the narrowest
 size the texture table remains cramped even after hiding side panels. A broader
 run had 18 passes and one `Backup failed catalog schema validation` error
-during concurrent database changes; it is not claimed as passing.
+during concurrent database changes. The affected merge/save/reopen test passed
+on the stable snapshot; the broader run is not claimed as passing.
 
 Review Center cards now distinguish documentation/classification from
 evidence/file health, and counts, search controls, and details reflow. The

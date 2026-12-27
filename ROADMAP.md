@@ -32,7 +32,8 @@ separately.
   and exposes an inspector toggle. Five focused rendered tests passed in both
   themes; at 860×700 the texture table remains cramped even with side panels
   hidden. A broader run encountered a schema-validation error during concurrent
-  database changes, so it is not claimed as passing.
+  database changes; the affected integration test passed on a stable snapshot,
+  but the broader run is not claimed as passing.
 - Review Center cards separate documentation/classification from evidence/file
   health; counts, search controls, and queue details reflow at narrower widths.
   At 860×700 the overview can collapse, leaving populated rows and evidence
