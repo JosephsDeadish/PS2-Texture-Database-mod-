@@ -23,6 +23,16 @@ separately.
 
 ## Current checkpoint follow-up
 
+- The home overview now loads four-state documentation totals and recent game
+  identity checks through the existing cancellable SQLite reader rather than on
+  the Tk thread. Leaving the overview cancels its reader; changed-catalog
+  results are discarded. Three rendered Linux/Xvfb regressions cover counts,
+  recent-game identity, responsive navigation and stale-result handling.
+  Windows and populated real-catalog acceptance remain open.
+- Reverse-image search now opens the selected catalog texture directly and
+  keeps the dialog open when navigation is cancelled or the catalog has
+  changed. Two focused rendered Linux/Xvfb tests passed; native Windows and
+  real-catalog usability remain open.
 - Encyclopedia hierarchy root counts now use the shared documentation model
   for directly associated textures in the selected release; descendant textures
   remain separate. Thirteen focused status tests passed, including rendered
@@ -52,16 +62,24 @@ separately.
   pages, with persistent per-texture/version rejection evidence, release/root
   scope guards, cancellation rollback, and undo/redo. Local-version review now
   supports persistent role/workflow suggestion rejection and reconsideration,
-  bulk decisions, stale snapshot checks, and undo/redo. GUI decisions are
-  limited to 500 versions; verification can be cancelled, but the subsequent
-  atomic update runs on the UI thread and cannot be cancelled there. One
-  rejection per version is retained until reconsidered. A focused 120-test
-  version-review run passed, including rendered GUI and schema migration tests.
+  bulk decisions, stale snapshot checks, and undo/redo. Rejection and
+  reconsideration no longer have a 500-version ceiling: verification and
+  bounded transactional updates run in cancellable background work, rolling
+  back together. One rejection per version is retained until reconsidered.
+  Seventy focused catalog and rendered GUI tests passed, including shutdown and
+  catalog-switch cancellation. In-memory catalogs still update synchronously
+  and the review window materializes its version list. Native Windows and
+  real-catalog acceptance remain open.
 - Completed SQLite scans now store paginated summary history and historical
   outcomes, with identity-checked record navigation and path-free metadata
   export. Cancellation and failed integration roll back history. Canceled
-  scans, monitoring imports, and older scans have no summaries; large exports
-  currently run synchronously. A focused 87-test scan/history run passed.
+  scans, monitoring imports, and older scans have no summaries. History exports
+  now run in a cancellable background worker and publish atomically. Twenty-eight
+  focused scan/history tests passed, including rendered Linux/Xvfb coverage;
+  switching catalogs closes the old history dialog and cancels its export.
+  newest completion timestamps sort first, with insertion ID breaking ties.
+  Worker options match the current scan-worker signature. Native Windows and
+  real-catalog acceptance remain open.
 - Schema v25 adds local-version rejection and scan-summary storage; older
   application versions may not open upgraded catalogs. Back up before opening
   an existing catalog with this version.

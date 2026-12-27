@@ -1266,12 +1266,14 @@ class FileVersionReviewWindow:
         classification_callback: Callable[..., None] | None = None,
         bulk_classification_callback: Callable[..., int] | None = None,
         suggestion_decision_callback: Callable[..., int] | None = None,
+        suggestion_decision_async_callback: Callable[..., None] | None = None,
     ) -> None:
         self.database = database
         self.texture_id = texture_id
         self.classification_callback = classification_callback
         self.bulk_classification_callback = bulk_classification_callback
         self.suggestion_decision_callback = suggestion_decision_callback
+        self.suggestion_decision_async_callback = suggestion_decision_async_callback
         self.window = tk.Toplevel(parent)
         self.window.title("Local file-version review")
         self.window.geometry("1100x700")
@@ -1585,9 +1587,6 @@ class FileVersionReviewWindow:
         if not selected:
             self.status.set("Select one or more local versions.")
             return
-        if len(selected) > 500:
-            self.status.set("Select at most 500 versions per suggestion decision.")
-            return
         items = [
             {"version_id": version_id, "expected": dict(self.versions[version_id])}
             for version_id in selected
@@ -1623,6 +1622,28 @@ class FileVersionReviewWindow:
             except (OSError, ValueError) as error:
                 results.put((None, str(error)))
 
+        def complete(error: Exception | str | None = None) -> None:
+            if self._closed:
+                return
+            self._classification_pending = False
+            self._classification_cancel_event = None
+            self.cancel_classification_button.configure(state="disabled")
+            if error is not None:
+                text = str(error)
+                self.status.set(
+                    text if "cancelled" in text.casefold()
+                    else f"Could not {action_name}: {text}"
+                )
+                return
+            self.refresh()
+            self._classification_result_selection = tuple(selected)
+            action = {"reject": "Suggestions rejected", "reconsider": "Rejections reconsidered"}.get(
+                decision, "Classification confirmed",
+            )
+            self._classification_result_message = f"{action} for {len(selected):,} local version(s)."
+            self.table.selection_set(*selected)
+            self._selection_changed()
+
         def finish() -> None:
             self._classification_after_id = None
             if self._closed:
@@ -1632,19 +1653,20 @@ class FileVersionReviewWindow:
             except queue.Empty:
                 self._classification_after_id = self.window.after(50, finish)
                 return
-            self._classification_pending = False
-            self._classification_cancel_event = None
-            self.cancel_classification_button.configure(state="disabled")
             if cancel_event.is_set() and error is None:
-                self.status.set("Local-version review was cancelled.")
+                complete("Local-version review was cancelled.")
                 return
             if error is not None:
-                self.status.set(
-                    str(error) if "cancelled" in error.casefold()
-                    else f"Could not {action_name}: {error}"
-                )
+                complete(error)
                 return
             try:
+                if decision is not None and self.suggestion_decision_async_callback:
+                    self.status.set(f"Applying decision to {len(items):,} version(s)…")
+                    self.suggestion_decision_async_callback(
+                        self.texture_id, items, decision,
+                        cancel_event=cancel_event, on_done=complete,
+                    )
+                    return
                 if decision is not None:
                     apply = (self.suggestion_decision_callback
                              or self.database.decide_file_version_suggestions)
@@ -1666,17 +1688,10 @@ class FileVersionReviewWindow:
                         or self.database.set_file_version_classifications
                     )
                     apply(self.texture_id, items)
-            except (sqlite3.Error, OSError, ValueError) as error:
-                self.status.set(f"Could not {action_name}: {error}")
+            except (sqlite3.Error, OSError, ValueError, RuntimeError) as error:
+                complete(error)
                 return
-            self.refresh()
-            self._classification_result_selection = tuple(selected)
-            action = {"reject": "Suggestions rejected", "reconsider": "Rejections reconsidered"}.get(
-                decision, "Classification confirmed",
-            )
-            self._classification_result_message = f"{action} for {len(selected):,} local version(s)."
-            self.table.selection_set(*selected)
-            self._selection_changed()
+            complete()
 
         threading.Thread(target=verify, daemon=True).start()
         self._classification_after_id = self.window.after(50, finish)
@@ -1715,6 +1730,8 @@ class FileVersionReviewWindow:
         if event.widget is not self.window:
             return
         self._closed = True
+        if self._classification_cancel_event is not None:
+            self._classification_cancel_event.set()
         if self._classification_after_id is not None:
             try:
                 self.window.after_cancel(self._classification_after_id)

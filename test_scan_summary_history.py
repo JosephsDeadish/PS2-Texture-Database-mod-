@@ -1,4 +1,6 @@
+import gc
 import io
+import inspect
 import json
 import queue
 import sqlite3
@@ -132,6 +134,49 @@ class ScanSummaryHistoryTests(unittest.TestCase):
             self.assertEqual(rows[0]["scan_id"], "a" * 32)
             rows, _ = catalog.scan_summary_page(limit=1, offset=1)
             self.assertEqual(rows[0]["scan_id"], "f" * 32)
+            catalog.save_scan_summary("b" * 32, summary, [])
+            catalog.connection.execute(
+                "UPDATE scan_summaries SET created_at='2025-01-01 00:00:00' WHERE scan_id=?",
+                ("b" * 32,),
+            )
+            rows, _ = catalog.scan_summary_page()
+            self.assertEqual([row["scan_id"] for row in rows], [
+                "a" * 32, "f" * 32, "b" * 32,
+            ])
+
+    def test_scan_worker_options_match_worker_signature(self):
+        window = app.TextureDatabaseApp.__new__(app.TextureDatabaseApp)
+        window._scan_results = queue.Queue()
+        window._scan_progress = queue.Queue(maxsize=1)
+        window._semantic_folder_rules = ({"name": "rule"},)
+        options = window._scan_folder_worker_options("folder", "game")
+        inspect.signature(window._scan_folder_worker_run).bind(**options)
+        self.assertEqual(options["semantic_folder_rules"], ({"name": "rule"},))
+
+    def test_export_cancellation_and_write_failure_leave_destination_unchanged(self):
+        with SQLiteCatalog(self.database_path):
+            pass
+        _, _, error, _ = self.run_scan([self.record(n) for n in range(5)])
+        self.assertIsNone(error)
+        output = Path(self.directory.name) / "report.json"
+        output.write_text("existing", encoding="utf-8")
+
+        class CancelDuringExport:
+            calls = 0
+
+            def is_set(self):
+                self.calls += 1
+                return self.calls >= 4
+
+        with SQLiteCatalog(self.database_path) as catalog:
+            with self.assertRaises(InterruptedError):
+                catalog.export_scan_summary(self.scan_id, output, cancel_event=CancelDuringExport())
+            self.assertEqual(output.read_text(encoding="utf-8"), "existing")
+            with patch("database.os.replace", side_effect=OSError("replace failed")):
+                with self.assertRaisesRegex(OSError, "replace failed"):
+                    catalog.export_scan_summary(self.scan_id, output)
+            self.assertEqual(output.read_text(encoding="utf-8"), "existing")
+        self.assertEqual(list(output.parent.glob(".report.json.*.tmp")), [])
 
     def test_reused_id_with_different_target_is_not_navigable(self):
         with SQLiteCatalog(self.database_path):
@@ -169,6 +214,91 @@ class ScanSummaryHistoryTests(unittest.TestCase):
             with self.assertRaises(sqlite3.IntegrityError):
                 catalog.save_scan_summary(self.scan_id, summary, items)
             self.assertEqual(catalog.scan_summary_item_page(self.scan_id)[1], 1)
+
+    def test_catalog_replacement_closes_history_and_cancels_active_export(self):
+        self.addCleanup(gc.collect)
+        try:
+            root = app.tk.Tk()
+        except app.tk.TclError as error:
+            self.skipTest(f"Tk display is unavailable: {error}")
+        root.withdraw()
+        window = app.TextureDatabaseApp(root)
+        errors = []
+        root.report_callback_exception = lambda *args: errors.append(args)
+        entered = threading.Event()
+        release = threading.Event()
+        task = None
+        output = Path(self.directory.name) / "report.json"
+        output.write_text("existing", encoding="utf-8")
+        try:
+            summary = dict.fromkeys((
+                "total_scanned", "recognized", "imported", "linked", "ambiguous",
+                "conflicts", "skipped", "discovery_skipped", "versions_added",
+                "classifications_confirmed", "replacement_excluded", "dumps_only",
+                "unreadable", "invalid", "duplicate",
+            ), 0)
+            window.sqlite_catalog.save_scan_summary(self.scan_id, summary, [{
+                "record_number": 1, "action": "skipped", "reason": "",
+                "texture_id": "", "file_name": "example.png",
+                "game_serial": "", "pcsx2_identifier": "",
+            }])
+            window.open_scan_summary_history()
+            window.open_scan_summary_history()
+            dialogs = list(window._scan_history_dialogs)
+            self.assertEqual(len(dialogs), 2)
+            dialog = dialogs[0]
+            scans = dialog._scan_history_scans
+            scans.selection_set(self.scan_id)
+            scans.event_generate("<<TreeviewSelect>>")
+            root.update()
+
+            def descendants(widget):
+                for child in widget.winfo_children():
+                    yield child
+                    yield from descendants(child)
+
+            export = next(
+                child for child in descendants(dialog)
+                if isinstance(child, app.ttk.Button)
+                and child.cget("text") == "Export selected scan…"
+            )
+            original_export = SQLiteCatalog.export_scan_summary
+
+            def slow_export(catalog, *args, **kwargs):
+                entered.set()
+                if not release.wait(5):
+                    raise TimeoutError("test did not release export")
+                return original_export(catalog, *args, **kwargs)
+
+            with patch.object(app.filedialog, "asksaveasfilename", return_value=str(output)), \
+                    patch.object(SQLiteCatalog, "export_scan_summary", slow_export):
+                export.invoke()
+                self.assertTrue(entered.wait(5))
+                task = dialog._scan_history_state["export"]
+                window._install_working_database()
+                self.assertTrue(task["cancel_event"].is_set())
+                self.assertTrue(all(not dialog.winfo_exists() for dialog in dialogs))
+                self.assertEqual(window._scan_history_dialogs, {})
+                release.set()
+                task["thread"].join(5)
+                self.assertFalse(task["thread"].is_alive())
+                root.update()
+                self.assertEqual(output.read_text(encoding="utf-8"), "existing")
+                self.assertEqual(list(output.parent.glob(".report.json.*.tmp")), [])
+                self.assertEqual(errors, [])
+                window.open_scan_summary_history()
+                new_dialog = next(iter(window._scan_history_dialogs))
+                self.assertEqual(new_dialog._scan_history_scans.get_children(), ())
+                new_dialog.destroy()
+        finally:
+            release.set()
+            if task is not None:
+                task["thread"].join(5)
+            window._stop_sqlite_background_tasks(wait=True)
+            window._stop_thumbnail_workers()
+            window.sqlite_catalog.close()
+            window._sqlite_working_directory.cleanup()
+            root.destroy()
 
     def test_real_scan_reaches_history_and_browsable_record(self):
         try:
@@ -226,7 +356,72 @@ class ScanSummaryHistoryTests(unittest.TestCase):
                 open_texture.assert_called_once_with(rows[0]["texture_id"])
                 self.assertTrue(items.bind("<Return>"))
                 self.assertTrue(items.bind("<Double-1>"))
-                dialog.destroy()
+
+                export = next(
+                    child for child in descendants(dialog)
+                    if isinstance(child, app.ttk.Button)
+                    and child.cget("text") == "Export selected scan…"
+                )
+                cancel = next(
+                    child for child in descendants(dialog)
+                    if isinstance(child, app.ttk.Button)
+                    and child.cget("text") == "Cancel export"
+                )
+                output = Path(self.directory.name) / "gui-report.json"
+                output.write_text("existing", encoding="utf-8")
+                entered = threading.Event()
+                release = threading.Event()
+                original_export = SQLiteCatalog.export_scan_summary
+                worker_threads = []
+
+                def slow_export(catalog, *args, **kwargs):
+                    worker_threads.append(threading.current_thread())
+                    entered.set()
+                    if not release.wait(5):
+                        raise TimeoutError("test did not release export")
+                    return original_export(catalog, *args, **kwargs)
+
+                with patch.object(app.filedialog, "asksaveasfilename", return_value=str(output)), \
+                        patch.object(SQLiteCatalog, "export_scan_summary", slow_export):
+                    export.invoke()
+                    self.assertTrue(entered.wait(5))
+                    self.assertIsNot(worker_threads[0], threading.current_thread())
+                    self.assertEqual(str(export.cget("state")), "disabled")
+                    tick = []
+                    root.after(0, lambda: tick.append(True))
+                    root.update()
+                    self.assertEqual(tick, [True])
+                    cancel.invoke()
+                    release.set()
+                    deadline = time.monotonic() + 5
+                    while dialog._scan_history_state["export"] is not None and time.monotonic() < deadline:
+                        root.update()
+                        time.sleep(0.01)
+                    self.assertIsNone(dialog._scan_history_state["export"])
+                    self.assertEqual(output.read_text(encoding="utf-8"), "existing")
+
+                with patch.object(app.filedialog, "asksaveasfilename", return_value=str(output)):
+                    export.invoke()
+                    deadline = time.monotonic() + 5
+                    while dialog._scan_history_state["export"] is not None and time.monotonic() < deadline:
+                        root.update()
+                        time.sleep(0.01)
+                    self.assertIsNone(dialog._scan_history_state["export"])
+                    self.assertEqual(len(json.loads(output.read_text(encoding="utf-8"))["outcomes"]), 1)
+                before_close = output.read_text(encoding="utf-8")
+                entered.clear()
+                release.clear()
+                with patch.object(app.filedialog, "asksaveasfilename", return_value=str(output)), \
+                        patch.object(SQLiteCatalog, "export_scan_summary", slow_export):
+                    export.invoke()
+                    self.assertTrue(entered.wait(5))
+                    task = dialog._scan_history_state["export"]
+                    dialog.destroy()
+                    self.assertTrue(task["cancel_event"].is_set())
+                    release.set()
+                    task["thread"].join(5)
+                    self.assertFalse(task["thread"].is_alive())
+                    self.assertEqual(output.read_text(encoding="utf-8"), before_close)
         finally:
             worker = getattr(window, "_scan_staging_archive_thread", None)
             if worker is not None:

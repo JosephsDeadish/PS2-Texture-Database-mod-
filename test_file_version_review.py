@@ -331,6 +331,265 @@ class FileVersionReviewTests(unittest.TestCase):
         self.wait_for(lambda: not self.review._classification_pending)
         self.assertIn("Could not reconsider rejections", self.review.status.get())
 
+    def test_large_suggestion_decisions_run_in_background_with_undo(self):
+        records = []
+        for index in range(498):
+            path = Path(self.directory.name) / "more" / f"{index:04}.png"
+            path.parent.mkdir(exist_ok=True)
+            content = f"version-{index}".encode()
+            path.write_bytes(content)
+            record = self.record(self.paths[0], "replacement")
+            record.update(path=path, file_sha256=hashlib.sha256(content).hexdigest())
+            records.append(("target", record))
+        self.catalog.attach_file_versions(records)
+        self.review.refresh()
+        owner = object.__new__(TextureDatabaseApp)
+        owner.root = self.root
+        owner._active_sqlite_catalog = lambda: self.catalog
+        owner._review_center_refresh_history_buttons = lambda: None
+        owner.refresh = lambda: None
+        owner._sqlite_undo_history = []
+        owner._sqlite_redo_history = []
+        self.review.suggestion_decision_async_callback = (
+            lambda target, items, decision, **options:
+                owner._start_local_version_suggestion_decision(
+                    self.catalog, target, items, decision, **options,
+                )
+        )
+        selected = list(self.review.versions)
+        self.assertEqual(len(selected), 501)
+        self.review.table.selection_set(selected)
+        for decision in ("reject", "reconsider"):
+            self.review.decide_suggestions(decision)
+            self.wait_for(lambda: not self.review._classification_pending)
+            self.assertIn("rejected" if decision == "reject" else "reconsidered",
+                          self.review.status.get().casefold())
+            token = owner._sqlite_undo_history[-1][2]["token"]
+            self.catalog.apply_catalog_undo_capture(token, undo=True)
+            self.assertTrue(all(
+                bool(v["rejections"]) == (decision != "reject")
+                for v in self.catalog.file_versions("target")
+            ))
+            self.catalog.apply_catalog_undo_capture(token, undo=False)
+            self.assertTrue(all(
+                bool(v["rejections"]) == (decision == "reject")
+                for v in self.catalog.file_versions("target")
+            ))
+            self.review.refresh()
+            self.review.table.selection_set(selected)
+
+    def test_suggestion_transaction_can_be_cancelled_without_blocking_tk(self):
+        owner = object.__new__(TextureDatabaseApp)
+        owner.root = self.root
+        owner._active_sqlite_catalog = lambda: self.catalog
+        owner._review_center_refresh_history_buttons = lambda: None
+        owner.refresh = lambda: None
+        self.review.suggestion_decision_async_callback = (
+            lambda target, items, decision, **options:
+                owner._start_local_version_suggestion_decision(
+                    self.catalog, target, items, decision, **options,
+                )
+        )
+        self.review.table.selection_set(list(self.review.versions))
+        started = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        original = SQLiteCatalog.decide_file_version_suggestions
+
+        def delayed(catalog, *args, **kwargs):
+            result = original(catalog, *args, **kwargs)
+            started.set()
+            release.wait(5)
+            return result
+
+        with patch.object(SQLiteCatalog, "decide_file_version_suggestions", delayed):
+            self.review.decide_suggestions("reject")
+            self.wait_for(started.is_set)
+            self.root.update()
+            self.review.cancel_classification()
+            release.set()
+            self.wait_for(lambda: not self.review._classification_pending)
+        self.assertIn("cancelled", self.review.status.get().casefold())
+        self.assertFalse(owner._bulk_edit_active)
+        self.assertTrue(all(not v["rejections"] for v in self.catalog.file_versions("target")))
+
+    def test_closing_review_rolls_back_pending_suggestion_transaction(self):
+        owner = object.__new__(TextureDatabaseApp)
+        owner.root = self.root
+        owner._active_sqlite_catalog = lambda: self.catalog
+        owner._review_center_refresh_history_buttons = lambda: None
+        owner.refresh = lambda: None
+        self.review.suggestion_decision_async_callback = (
+            lambda target, items, decision, **options:
+                owner._start_local_version_suggestion_decision(
+                    self.catalog, target, items, decision, **options,
+                )
+        )
+        self.review.table.selection_set(list(self.review.versions))
+        started = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        original = SQLiteCatalog.decide_file_version_suggestions
+
+        def delayed(catalog, *args, **kwargs):
+            result = original(catalog, *args, **kwargs)
+            started.set()
+            release.wait(5)
+            return result
+
+        with patch.object(SQLiteCatalog, "decide_file_version_suggestions", delayed):
+            self.review.decide_suggestions("reject")
+            self.wait_for(started.is_set)
+            self.review.close()
+            release.set()
+            self.wait_for(lambda: not owner._bulk_edit_active)
+        self.assertTrue(all(not v["rejections"] for v in self.catalog.file_versions("target")))
+        self.assertFalse(getattr(owner, "_sqlite_undo_history", []))
+
+    def test_suggestion_worker_stops_with_full_queue_on_teardown_or_catalog_switch(self):
+        records = []
+        for index in range(201):
+            path = Path(self.directory.name) / "teardown" / f"{index:04}.png"
+            path.parent.mkdir(exist_ok=True)
+            content = f"teardown-{index}".encode()
+            path.write_bytes(content)
+            record = self.record(self.paths[0], "replacement")
+            record.update(path=path, file_sha256=hashlib.sha256(content).hexdigest())
+            records.append(("target", record))
+        self.catalog.attach_file_versions(records)
+        versions = self.catalog.file_versions("target")
+        items = [
+            {"version_id": version["id"], "expected": version,
+             "verified_signature": self.catalog.verify_file_version_for_classification(version)}
+            for version in versions
+        ]
+        for teardown in ("destroy", "switch"):
+            with self.subTest(teardown=teardown):
+                owner = object.__new__(TextureDatabaseApp)
+                owner.root = tk.Toplevel(self.root)
+                owner._active_sqlite_catalog = lambda: self.catalog
+                owner._review_center_refresh_history_buttons = lambda: None
+                owner.refresh = lambda: None
+                finished = []
+                owner._start_local_version_suggestion_decision(
+                    self.catalog, "target", items, "reject",
+                    cancel_event=threading.Event(), on_done=finished.append,
+                )
+                task = owner._sqlite_background_tasks[0]
+                binding = task["destroy_binding"]
+                self.assertIn(binding, owner.root.bind("<Destroy>"))
+                deadline = time.monotonic() + 5
+                while task["messages"].qsize() < 3 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(task["messages"].qsize(), 3)
+                if teardown == "destroy":
+                    owner.root.destroy()
+                else:
+                    owner._stop_sqlite_background_tasks(self.catalog.filename, wait=True)
+                    owner._stop_sqlite_background_tasks(self.catalog.filename, wait=True)
+                    self.assertNotIn(binding, owner.root.bind("<Destroy>"))
+                task["thread"].join(timeout=5)
+                self.assertFalse(task["thread"].is_alive())
+                deadline = time.monotonic() + 5
+                while task in owner._sqlite_background_tasks and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertNotIn(task, owner._sqlite_background_tasks)
+                self.assertTrue(task["cancel_event"].is_set())
+                self.assertFalse(owner._bulk_edit_active)
+                self.root.update()
+                self.assertEqual(finished, [])
+                self.assertTrue(all(
+                    not version["rejections"]
+                    for version in self.catalog.file_versions("target")
+                ))
+                if teardown == "switch":
+                    owner.root.destroy()
+
+    def test_suggestion_cancellation_after_commit_keeps_success_and_undo(self):
+        owner = object.__new__(TextureDatabaseApp)
+        owner.root = self.root
+        owner._active_sqlite_catalog = lambda: self.catalog
+        owner._review_center_refresh_history_buttons = lambda: None
+        owner.refresh = lambda: None
+        owner._sqlite_undo_history = []
+        owner._sqlite_redo_history = []
+        self.review.suggestion_decision_async_callback = (
+            lambda target, items, decision, **options:
+                owner._start_local_version_suggestion_decision(
+                    self.catalog, target, items, decision, **options,
+                )
+        )
+        self.review.table.selection_set(list(self.review.versions))
+        committed = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        original_close = SQLiteCatalog.close
+
+        def delayed_close(catalog):
+            if threading.current_thread().name == "local-version-review":
+                committed.set()
+                release.wait(5)
+            return original_close(catalog)
+
+        with patch.object(SQLiteCatalog, "close", delayed_close):
+            self.review.decide_suggestions("reject")
+            self.wait_for(committed.is_set)
+            self.review.cancel_classification()
+            release.set()
+            self.wait_for(lambda: not self.review._classification_pending)
+        self.assertIn("rejected", self.review.status.get().casefold())
+        self.assertTrue(all(v["rejections"] for v in self.catalog.file_versions("target")))
+        token = owner._sqlite_undo_history[-1][2]["token"]
+        self.catalog.apply_catalog_undo_capture(token, undo=True)
+        self.assertTrue(all(not v["rejections"] for v in self.catalog.file_versions("target")))
+
+    def test_catalog_switch_keeps_live_worker_tracked_until_exit(self):
+        owner = object.__new__(TextureDatabaseApp)
+        owner.root = tk.Toplevel(self.root)
+        owner._active_sqlite_catalog = lambda: self.catalog
+        items = [
+            {"version_id": version["id"], "expected": version,
+             "verified_signature": self.catalog.verify_file_version_for_classification(version)}
+            for version in self.catalog.file_versions("target")
+        ]
+        started = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        original = SQLiteCatalog.decide_file_version_suggestions
+
+        def delayed(catalog, *args, **kwargs):
+            result = original(catalog, *args, **kwargs)
+            started.set()
+            release.wait(5)
+            return result
+
+        finished = []
+        with patch.object(SQLiteCatalog, "decide_file_version_suggestions", delayed):
+            owner._start_local_version_suggestion_decision(
+                self.catalog, "target", items, "reject",
+                cancel_event=threading.Event(), on_done=finished.append,
+            )
+            task = owner._sqlite_background_tasks[0]
+            binding = task["destroy_binding"]
+            self.wait_for(started.is_set)
+            owner._stop_sqlite_background_tasks(self.catalog.filename)
+            owner._stop_sqlite_background_tasks(self.catalog.filename)
+            self.assertTrue(task["thread"].is_alive())
+            self.assertIn(task, owner._sqlite_background_tasks)
+            self.assertTrue(task["cancel_event"].is_set())
+            self.assertFalse(owner._bulk_edit_active)
+            self.assertIsNone(task["poll_after"])
+            self.assertNotIn(binding, owner.root.bind("<Destroy>"))
+            release.set()
+            task["thread"].join(timeout=5)
+        deadline = time.monotonic() + 5
+        while task in owner._sqlite_background_tasks and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertNotIn(task, owner._sqlite_background_tasks)
+        self.assertEqual(finished, [])
+        self.assertTrue(all(not v["rejections"] for v in self.catalog.file_versions("target")))
+        owner.root.destroy()
+
     def test_application_records_suggestion_decisions_in_undo_history(self):
         owner = object.__new__(TextureDatabaseApp)
         owner._active_sqlite_catalog = lambda: self.catalog

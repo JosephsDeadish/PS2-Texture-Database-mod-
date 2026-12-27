@@ -366,6 +366,9 @@ the selected texture's available local version. Search filters include game
 serial, region, release revision, original/replacement role, and a perceptual
 distance threshold. Results are paginated, show exact or perceptual match
 evidence, and show side-by-side previews only when local images are available.
+Select a match and choose **Open selected texture** (or press Enter) to inspect
+its catalog record. If the catalog changes, search again before opening a match.
+Canceling a search leaves the dialog open so you can adjust it and retry.
 The comparison also shows indexed image dimensions and whether transparency is
 present when this information is available. Different resolutions alone do
 not distinguish LODs from mipmaps or resized replacements.
@@ -446,10 +449,9 @@ suggestions together or reconsider a rejection. Rejections are local to the
 exact file version and persist across rescans; confirmed metadata is protected.
 Reconsideration restores the suggestion only if its recorded state is unchanged.
 Reconsider an existing rejection before rejecting another suggestion for that version.
-These decisions support catalog undo/redo. The review window limits each
-suggestion decision to 500 versions. Verification can be cancelled; the
-subsequent atomic database update runs on the UI thread and cannot be cancelled
-from the window.
+These decisions support catalog undo/redo. For file-backed catalogs, verification
+and the atomic database update run in the background. Cancellation before commit
+rolls back the entire decision.
 
 Use **Review local file conflicts…** in the File menu or texture workspace
 to browse paginated groups of file versions with the same exact release and
@@ -542,7 +544,9 @@ because their historical normalization cannot be established.
   summaries and their original per-record outcomes in pages. Open a linked
   catalog record only when it still exists; undo does not rewrite the historical
   outcome. Export a selected scan as a metadata-only JSON report without local
-  paths or free-text reasons. The report is not a portable catalog import.
+  paths or free-text reasons. Export runs in the background and can be canceled;
+  an incomplete export does not replace an existing report. The report is not
+  a portable catalog import.
   Canceled or failed scans, monitored imports, and older scans without summary
   records are not reconstructed; existing recognition-review history remains
   available.

@@ -2396,10 +2396,13 @@ class TextureDatabaseApp:
                 or not _same_report_path(task_filename, filename)
             ):
                 continue
-            task["closed"] = True
             cancel_event = task.get("cancel_event")
             if cancel_event is not None:
                 cancel_event.set()
+            stop = task.get("stop")
+            if stop is not None:
+                stop()
+            task["closed"] = True
             connection = task.get("connection")
             if connection is not None:
                 try:
@@ -4236,7 +4239,211 @@ class TextureDatabaseApp:
                 self._decide_local_file_version_suggestions(
                     database, target_id, items, decision, **options,
                 ),
+            suggestion_decision_async_callback=lambda target_id, items, decision, **options:
+                self._start_local_version_suggestion_decision(
+                    database, target_id, items, decision, **options,
+                ),
         )
+
+    @staticmethod
+    def _local_version_suggestion_worker(
+        filename: str, texture_id: str, items: list[dict[str, Any]], decision: str,
+        cancel_event: threading.Event, ready: threading.Event, messages: queue.Queue,
+        result: queue.Queue,
+    ) -> None:
+        token = ""
+        error = None
+        writer = None
+        committed = False
+        try:
+            writer = SQLiteCatalog(filename)
+            token = writer.create_catalog_undo_capture()
+            with writer.transaction() as connection:
+                writer.decide_file_version_suggestions(
+                    texture_id, items, decision, cancel_event=cancel_event,
+                )
+                cursor = connection.execute(
+                    """SELECT table_name,key_json,before_json,after_json
+                       FROM temp.gui_catalog_undo_rows
+                       WHERE token=? AND before_json IS NOT after_json
+                       ORDER BY sequence""", (token,),
+                )
+                while batch := cursor.fetchmany(100):
+                    while True:
+                        if cancel_event.is_set():
+                            raise ValueError("Local-version review was cancelled.")
+                        try:
+                            messages.put(("capture", token, [tuple(row) for row in batch]),
+                                         timeout=0.05)
+                            break
+                        except queue.Full:
+                            pass
+                while True:
+                    if cancel_event.is_set():
+                        raise ValueError("Local-version review was cancelled.")
+                    try:
+                        messages.put(("prepared", token), timeout=0.05)
+                        break
+                    except queue.Full:
+                        pass
+                while not ready.wait(0.05):
+                    if cancel_event.is_set():
+                        raise ValueError("Local-version review was cancelled.")
+                if cancel_event.is_set():
+                    raise ValueError("Local-version review was cancelled.")
+            committed = True
+        except Exception as caught:
+            error = caught
+        finally:
+            if writer is not None:
+                try:
+                    writer.close()
+                except Exception as caught:
+                    if error is None and not committed:
+                        error = caught
+        result.put_nowait((token, error))
+
+    def _start_local_version_suggestion_decision(
+        self, database: SQLiteCatalog, texture_id: str, items: list[dict[str, Any]],
+        decision: str, *, cancel_event: threading.Event, on_done: Callable[..., None],
+    ) -> None:
+        if self._active_sqlite_catalog() is not database:
+            raise ValueError("The active catalog changed; reopen version review.")
+        if getattr(self, "_bulk_edit_active", False):
+            raise ValueError("Wait for the current bulk operation to finish.")
+        if database.filename == ":memory:":
+            self._decide_local_file_version_suggestions(
+                database, texture_id, items, decision, cancel_event=cancel_event,
+            )
+            on_done()
+            return
+        database._ensure_catalog_undo_capture()
+        ready = threading.Event()
+        messages: queue.Queue = queue.Queue(maxsize=3)
+        result: queue.Queue = queue.Queue(maxsize=1)
+        task: dict[str, Any] = {
+            "kind": "local_version_suggestion", "filename": database.filename,
+            "closed": False, "cancel_event": cancel_event, "thread": None,
+            "poll_after": None, "messages": messages,
+        }
+        background_tasks = getattr(self, "_sqlite_background_tasks", None)
+        if background_tasks is None:
+            background_tasks = self._sqlite_background_tasks = []
+        self._bulk_edit_active = True
+        worker = threading.Thread(
+            target=TextureDatabaseApp._local_version_suggestion_worker,
+            args=(database.filename, texture_id, items, decision, cancel_event,
+                  ready, messages, result), name="local-version-review", daemon=True,
+        )
+        task["thread"] = worker
+        background_tasks.append(task)
+
+        def stop() -> None:
+            if task["closed"]:
+                return
+            task["closed"] = True
+            cancel_event.set()
+            ready.set()
+            after_id = task.get("poll_after")
+            if after_id is not None:
+                try:
+                    self.root.after_cancel(after_id)
+                except tk.TclError:
+                    pass
+                getattr(self.root, "_owned_after_ids", set()).discard(after_id)
+                task["poll_after"] = None
+            self._bulk_edit_active = False
+            try:
+                self.root.unbind("<Destroy>", destroy_binding)
+            except tk.TclError:
+                pass
+            task["destroy_binding"] = None
+
+            def forget_after_exit() -> None:
+                worker.join()
+                try:
+                    background_tasks.remove(task)
+                except ValueError:
+                    pass
+
+            threading.Thread(
+                target=forget_after_exit, name="local-version-review-cleanup", daemon=True,
+            ).start()
+
+        task["stop"] = stop
+
+        def root_destroyed(event: Any) -> None:
+            if event.widget is self.root:
+                stop()
+
+        destroy_binding = self.root.bind("<Destroy>", root_destroyed, add="+")
+        task["destroy_binding"] = destroy_binding
+        try:
+            worker.start()
+        except RuntimeError:
+            self._bulk_edit_active = False
+            background_tasks.remove(task)
+            self.root.unbind("<Destroy>", destroy_binding)
+            raise
+        import_error: Exception | None = None
+
+        def poll() -> None:
+            nonlocal import_error
+            task["poll_after"] = None
+            if task["closed"]:
+                return
+            try:
+                message = messages.get_nowait()
+            except queue.Empty:
+                try:
+                    token, error = result.get_nowait()
+                except queue.Empty:
+                    task["poll_after"] = _schedule_owned_callback(self.root, 35, poll)
+                    return
+                message = ("done", token, error)
+            kind, token = message[:2]
+            if kind == "capture":
+                if import_error is None and not cancel_event.is_set():
+                    try:
+                        database.connection.executemany(
+                            """INSERT INTO temp.gui_catalog_undo_rows(
+                                   token,table_name,key_json,before_json,after_json
+                               ) VALUES(?,?,?,?,?)""",
+                            ((token, *row) for row in message[2]),
+                        )
+                        database.connection.commit()
+                    except (ValueError, sqlite3.Error) as error:
+                        database.connection.rollback()
+                        import_error = error
+                        cancel_event.set()
+            elif kind == "prepared":
+                if self._active_sqlite_catalog() is not database:
+                    import_error = ValueError("The active catalog changed; reopen version review.")
+                    cancel_event.set()
+                ready.set()
+            else:
+                self._bulk_edit_active = False
+                if task in background_tasks:
+                    background_tasks.remove(task)
+                self.root.unbind("<Destroy>", destroy_binding)
+                error = import_error or message[2]
+                if error is not None:
+                    if token:
+                        database.discard_catalog_undo_capture(token)
+                else:
+                    self._register_sqlite_catalog_capture(
+                        database,
+                        "Reject local version suggestions" if decision == "reject"
+                        else "Reconsider local version suggestions",
+                        token,
+                    )
+                    self._review_center_refresh_history_buttons()
+                    self.refresh()
+                on_done(error)
+                return
+            task["poll_after"] = _schedule_owned_callback(self.root, 1, poll)
+
+        task["poll_after"] = _schedule_owned_callback(self.root, 35, poll)
 
     def _decide_local_file_version_suggestions(
         self, database: SQLiteCatalog, texture_id: str, items: list[dict[str, Any]],
@@ -4459,6 +4666,9 @@ class TextureDatabaseApp:
         self._close_conflict_review_workspaces()
         self._cancel_sqlite_query()
         if old_catalog is not None:
+            for dialog, owner in tuple(getattr(self, "_scan_history_dialogs", {}).items()):
+                if owner is old_catalog:
+                    dialog.destroy()
             self._stop_sqlite_background_tasks(old_catalog.filename, wait=True)
         if old_catalog is not None:
             self._discard_sqlite_undo_history(old_catalog)
@@ -6934,6 +7144,7 @@ class TextureDatabaseApp:
             return False
         self._review_center_cancel_task("_review_center_query_task")
         self._review_center_cancel_task("_review_center_count_task")
+        self._review_center_cancel_task("_workspace_overview_count_task")
         current = getattr(self, "_workspace_current", None)
         if record and current is not None and current[1] is not action:
             self._workspace_history.append(
@@ -8937,27 +9148,77 @@ class TextureDatabaseApp:
         self._encyclopedia_context_picker.configure(width=context_width)
         self._encyclopedia_role_filter_picker.configure(width=role_width)
 
+    @staticmethod
+    def _workspace_overview_counts(
+        database: SQLiteCatalog, recent_games: tuple[dict[str, str], ...],
+    ) -> tuple[dict[str, int], list[tuple[dict[str, str], dict[str, Any]]]]:
+        connection = database.connection
+        status_sql = documentation_status_sql("t")
+        stats = {
+            "games": int(connection.execute("SELECT COUNT(*) FROM games").fetchone()[0]),
+            "textures": 0, "confirmed": 0, "suggested": 0,
+            "partial": 0, "undocumented": 0,
+        }
+        status_keys = {
+            "Confirmed": "confirmed", "Suggested": "suggested",
+            "Partially documented": "partial", "Undocumented": "undocumented",
+        }
+        for row in connection.execute(
+            f"SELECT ({status_sql}) AS status, COUNT(*) AS count "
+            "FROM textures t GROUP BY status"
+        ):
+            stats[status_keys[row["status"]]] = int(row["count"])
+            stats["textures"] += int(row["count"])
+        stats["review"] = stats["textures"] - stats["confirmed"]
+        recent = []
+        for item in recent_games:
+            release = connection.execute(
+                """SELECT id,title,disc_serial,executable_crc
+                   FROM games WHERE id=?""", (item["id"],)
+            ).fetchone()
+            if (
+                release is not None and release["title"] == item["title"]
+                and release["disc_serial"] == item["serial"]
+            ):
+                recent.append((item, dict(release)))
+        return stats, recent
+
     def _refresh_workspace_overview(self) -> None:
         database = self._active_sqlite_catalog()
         if database is None or not hasattr(self, "_overview_stats"):
             return
-        connection = database.connection
-        status_sql = documentation_status_sql("t")
-        stats = connection.execute(
-            f"""SELECT
-                 (SELECT COUNT(*) FROM games) AS games,
-                 (SELECT COUNT(*) FROM textures) AS textures,
-                 (SELECT COUNT(*) FROM textures t WHERE ({status_sql})='Confirmed')
-                     AS confirmed,
-                 (SELECT COUNT(*) FROM textures t WHERE ({status_sql})='Suggested')
-                     AS suggested,
-                 (SELECT COUNT(*) FROM textures t
-                  WHERE ({status_sql})='Partially documented') AS partial,
-                 (SELECT COUNT(*) FROM textures t WHERE ({status_sql})='Undocumented')
-                     AS undocumented,
-                 (SELECT COUNT(*) FROM textures t
-                  WHERE ({status_sql})!='Confirmed') AS review"""
-        ).fetchone()
+        recent_games = tuple(dict(item) for item in self._recent_games)
+        for value in self._overview_stats.values():
+            value.set("…")
+        self._overview_documentation_status.set("Loading documentation status…")
+        self._overview_onboarding.pack_forget()
+        self._review_center_run_reader(
+            "workspace_overview_counts", database,
+            lambda reader: self._workspace_overview_counts(reader, recent_games),
+            lambda result, error: self._display_workspace_overview(
+                database, result, error,
+            ),
+            task_attribute="_workspace_overview_count_task",
+            check_review_scope=False,
+        )
+
+    def _display_workspace_overview(
+        self, database: SQLiteCatalog, result: Any, error: Exception | None,
+    ) -> None:
+        if (
+            self._active_sqlite_catalog() is not database
+            or not self._workspace_overview.winfo_manager()
+        ):
+            return
+        if error is not None:
+            for value in self._overview_stats.values():
+                value.set("—")
+            self._overview_documentation_status.set(
+                "Documentation totals unavailable. Reopen Overview to retry."
+            )
+            self.status.set(f"Overview · counts unavailable: {error}")
+            return
+        stats, recent = result
         for key in ("games", "textures", "documented", "review"):
             display_key = "confirmed" if key == "documented" else key
             self._overview_stats[key].set(f"{stats[display_key]:,}")
@@ -8982,16 +9243,7 @@ class TextureDatabaseApp:
         self._cover_thumbnail_pending.clear()
         self._cover_thumbnail_deferred.clear()
         visible_recent: list[dict[str, str]] = []
-        for item in self._recent_games:
-            release = connection.execute(
-                """SELECT id,title,disc_serial,executable_crc
-                   FROM games WHERE id=?""", (item["id"],)
-            ).fetchone()
-            if (
-                release is None or release["title"] != item["title"]
-                or release["disc_serial"] != item["serial"]
-            ):
-                continue
+        for item, release in recent:
             visible_recent.append(item)
             label = release["title"]
             if release["disc_serial"]:
@@ -21779,15 +22031,21 @@ class TextureDatabaseApp:
             prefix="ps2tdb-reverse-search-"
         )
         cache_cleanup_pending = {"value": False}
+        cache_cleanup_lock = threading.Lock()
+        displayed_marker: tuple[int, int] | None = None
 
         def cancel_search(_event: Any = None) -> None:
             search_cancel.set()
-            if search_worker_done.is_set():
-                search_cache_directory.cleanup()
-            else:
-                cache_cleanup_pending["value"] = True
 
-        dialog.bind("<Destroy>", lambda event: cancel_search()
+        def close_search() -> None:
+            cancel_search()
+            with cache_cleanup_lock:
+                if search_worker_done.is_set():
+                    search_cache_directory.cleanup()
+                else:
+                    cache_cleanup_pending["value"] = True
+
+        dialog.bind("<Destroy>", lambda event: close_search()
                     if event.widget is dialog else None, add="+")
 
         path_row = ttk.Frame(dialog, padding=10)
@@ -21957,7 +22215,9 @@ class TextureDatabaseApp:
         footer_status = ttk.Label(footer, text="")
         footer_status.grid(row=0, column=0, sticky="w")
         buttons = ttk.Frame(footer)
-        buttons.grid(row=0, column=1, sticky="e")
+        buttons.grid(row=1, column=0, sticky="w")
+        navigation = ttk.Frame(footer)
+        navigation.grid(row=2, column=0, sticky="e", pady=(6, 0))
         def generate_search_fingerprints() -> None:
             if self._fingerprint_generation_running:
                 self.generate_missing_fingerprints()
@@ -21984,16 +22244,25 @@ class TextureDatabaseApp:
         )
         search_button = ttk.Button(buttons, text="Search", command=lambda: start_search(0, True))
         search_button.pack(side="left", padx=(8, 0))
-        previous_button = ttk.Button(buttons, text="← Previous", state="disabled",
+        cancel_button = ttk.Button(
+            buttons, text="Cancel search", command=cancel_search, state="disabled"
+        )
+        cancel_button.pack(side="left", padx=(8, 0))
+        previous_button = ttk.Button(navigation, text="← Previous", state="disabled",
                                      command=lambda: start_search(max(0, query_offset - 25), False))
-        previous_button.pack(side="left", padx=(8, 0))
-        next_button = ttk.Button(buttons, text="Next →", state="disabled",
+        previous_button.pack(side="left")
+        next_button = ttk.Button(navigation, text="Next →", state="disabled",
                                  command=lambda: start_search(query_offset + 25, False))
         next_button.pack(side="left", padx=(8, 0))
-        ttk.Button(buttons, text="Close", command=dialog.destroy).pack(
-            side="left", padx=(8, 0)
+        open_button = ttk.Button(navigation, text="Open selected texture", state="disabled",
+                                 command=lambda: open_selected_result())
+        open_button.pack(side="left", padx=(8, 0))
+        self._attach_tooltip(
+            open_button,
+            "Open the selected catalog record in the texture workspace. "
+            "Visual similarity is not proof of identity.",
         )
-        ttk.Button(buttons, text="Cancel search", command=cancel_search).pack(
+        ttk.Button(navigation, text="Close", command=dialog.destroy).pack(
             side="left", padx=(8, 0)
         )
 
@@ -22014,6 +22283,9 @@ class TextureDatabaseApp:
 
         def selected_result(_event: Any = None) -> None:
             selection = table.selection()
+            open_button.configure(
+                state="normal" if selection and not worker_active["value"] else "disabled"
+            )
             if not selection:
                 return
             item = result_map.get(selection[0])
@@ -22041,6 +22313,33 @@ class TextureDatabaseApp:
             return f"Resolution: {resolution} · Transparency: {transparency}"
 
         table.bind("<<TreeviewSelect>>", selected_result)
+
+        def open_selected_result(_event: Any = None) -> None:
+            selection = table.selection()
+            if worker_active["value"] or not selection:
+                return
+            item = result_map.get(selection[0])
+            if item is None:
+                return
+            if (
+                self._active_sqlite_catalog() is not database
+                or displayed_marker != (
+                    database.connection.total_changes,
+                    database.connection.execute("PRAGMA data_version").fetchone()[0],
+                )
+                or database.get_texture(item["record"]["id"]) is None
+            ):
+                status_var.set("Catalog changed; search again before opening a match.")
+                open_button.configure(state="disabled")
+                return
+            if not self._confirm_detail_draft():
+                return
+            texture_id = item["record"]["id"]
+            dialog.destroy()
+            self.open_texture_by_id(texture_id)
+
+        table.bind("<Double-1>", open_selected_result)
+        table.bind("<Return>", open_selected_result)
 
         def start_search(offset: int, compute_reference: bool) -> None:
             nonlocal reference_fingerprints, reference_preview, query_offset, query_total
@@ -22077,6 +22376,8 @@ class TextureDatabaseApp:
             search_button.configure(state="disabled")
             previous_button.configure(state="disabled")
             next_button.configure(state="disabled")
+            open_button.configure(state="disabled")
+            cancel_button.configure(state="normal")
             status_var.set("Fingerprinting the reference and searching SQLite…")
             filters_value = {
                 "game_serial": serial_var.get().strip(),
@@ -22135,16 +22436,17 @@ class TextureDatabaseApp:
                 except Exception as error:
                     job_queue.put(("error", error))
                 finally:
-                    search_worker_done.set()
-                    if cache_cleanup_pending["value"]:
-                        search_cache_directory.cleanup()
+                    with cache_cleanup_lock:
+                        search_worker_done.set()
+                        if cache_cleanup_pending["value"]:
+                            search_cache_directory.cleanup()
 
             threading.Thread(
                 target=worker, name="local-reverse-image-search", daemon=True,
             ).start()
 
             def poll() -> None:
-                nonlocal reference_fingerprints, reference_preview, query_offset, query_total
+                nonlocal reference_fingerprints, reference_preview, query_offset, query_total, displayed_marker
                 if not dialog.winfo_exists():
                     return
                 try:
@@ -22159,6 +22461,8 @@ class TextureDatabaseApp:
                     return
                 worker_active["value"] = False
                 search_button.configure(state="normal")
+                cancel_button.configure(state="disabled")
+                selected_result()
                 current_database = self._active_sqlite_catalog()
                 if search_cancel.is_set():
                     status_var.set("Search cancelled.")
@@ -22191,6 +22495,7 @@ class TextureDatabaseApp:
                     )
                     return
                 _kind, _path, reference_fingerprints, reference_preview, query_offset, results = item
+                displayed_marker = search_marker
                 query_total = results["total"]
                 for row_id in table.get_children():
                     table.delete(row_id)
@@ -28157,6 +28462,9 @@ class TextureDatabaseApp:
 
     def close(self) -> None:
         if getattr(self, "_bulk_edit_active", False):
+            for task in getattr(self, "_sqlite_background_tasks", ()):
+                if task.get("kind") == "local_version_suggestion" and not task.get("closed"):
+                    task["cancel_event"].set()
             messagebox.showinfo(
                 "Bulk operation in progress",
                 "Cancel the active bulk operation and wait for its transaction to roll back before closing.",
@@ -30567,7 +30875,7 @@ class TextureDatabaseApp:
         item_label.pack(side="left", expand=True)
         state: dict[str, Any] = {
             "scan_page": 0, "item_page": 0, "scan_id": "", "scan_rows": {},
-            "item_rows": {}, "scan_total": 0, "item_total": 0,
+            "item_rows": {}, "scan_total": 0, "item_total": 0, "export": None,
         }
         page_size = 50
 
@@ -30654,6 +30962,8 @@ class TextureDatabaseApp:
                 )
 
         def export_selected() -> None:
+            if state["export"] is not None:
+                return
             if not state["scan_id"]:
                 messagebox.showinfo("Export scan summary", "Select a scan first.", parent=dialog)
                 return
@@ -30664,17 +30974,129 @@ class TextureDatabaseApp:
             if not destination:
                 return
             try:
-                database.export_scan_summary(state["scan_id"], destination)
+                if self._protected_destination(destination):
+                    raise ValueError(
+                        "Choose a destination that is not the open database or a cataloged texture."
+                    )
+                database._require_separate_export_destination(Path(destination))
+                if database.filename == ":memory:" or "mode=memory" in database.filename.casefold():
+                    raise ValueError("Scan summary export requires a file-backed catalog.")
             except (OSError, sqlite3.Error, ValueError) as error:
                 messagebox.showerror("Export scan summary", str(error), parent=dialog)
                 return
-            messagebox.showinfo("Export scan summary", "Metadata-only report exported.", parent=dialog)
+            task: dict[str, Any] = {
+                "filename": database.filename, "closed": False,
+                "cancel_event": threading.Event(), "connection": None,
+                "thread": None, "result": queue.Queue(maxsize=1),
+            }
+            scan_id = state["scan_id"]
+            state["export"] = task
+            export_button.configure(state="disabled")
+            cancel_button.configure(state="normal")
+            export_label.configure(text="Exporting metadata-only report…")
+            background_tasks = self._sqlite_background_tasks
+            background_tasks.append(task)
+
+            def worker() -> None:
+                catalog = None
+                try:
+                    catalog = SQLiteCatalog.open_reader(task["filename"])
+                    task["connection"] = catalog.connection
+                    catalog.export_scan_summary(
+                        scan_id, destination, cancel_event=task["cancel_event"],
+                    )
+                    task["result"].put_nowait(None)
+                except Exception as error:
+                    task["result"].put_nowait(error)
+                finally:
+                    if catalog is not None:
+                        catalog.close()
+                    task["connection"] = None
+                    if task in background_tasks:
+                        background_tasks.remove(task)
+
+            def poll() -> None:
+                if task["closed"]:
+                    state["export"] = None
+                    export_button.configure(state="normal")
+                    cancel_button.configure(state="disabled")
+                    export_label.configure(text="Export cancelled.")
+                    return
+                try:
+                    error = task["result"].get_nowait()
+                except queue.Empty:
+                    _schedule_owned_callback(dialog, 100, poll)
+                    return
+                state["export"] = None
+                export_button.configure(state="normal")
+                cancel_button.configure(state="disabled")
+                if task["cancel_event"].is_set() and error is not None:
+                    export_label.configure(text="Export cancelled.")
+                elif error is not None:
+                    export_label.configure(text="Export failed.")
+                    messagebox.showerror("Export scan summary", str(error), parent=dialog)
+                else:
+                    export_label.configure(text="Metadata-only report exported.")
+                    messagebox.showinfo(
+                        "Export scan summary", "Metadata-only report exported.", parent=dialog,
+                    )
+
+            task["thread"] = threading.Thread(
+                target=worker, name="scan-summary-export", daemon=True,
+            )
+            try:
+                task["thread"].start()
+            except RuntimeError as error:
+                background_tasks.remove(task)
+                state["export"] = None
+                export_button.configure(state="normal")
+                cancel_button.configure(state="disabled")
+                export_label.configure(text="Export failed.")
+                messagebox.showerror("Export scan summary", str(error), parent=dialog)
+                return
+            _schedule_owned_callback(dialog, 100, poll)
+
+        def cancel_export(*, update_ui: bool = True) -> None:
+            task = state["export"]
+            if task is None:
+                return
+            task["cancel_event"].set()
+            connection = task.get("connection")
+            if connection is not None:
+                try:
+                    connection.interrupt()
+                except sqlite3.Error:
+                    pass
+            if update_ui:
+                cancel_button.configure(state="disabled")
+                export_label.configure(text="Cancelling export…")
+
+        def close_history() -> None:
+            cancel_export()
+            dialog.destroy()
 
         buttons = ttk.Frame(frame)
         buttons.pack(fill="x", pady=(6, 0))
         ttk.Button(buttons, text="Open catalog record", command=open_selected).pack(side="left")
-        ttk.Button(buttons, text="Export selected scan…", command=export_selected).pack(side="left", padx=6)
-        ttk.Button(buttons, text="Close", command=dialog.destroy).pack(side="right")
+        export_button = ttk.Button(buttons, text="Export selected scan…", command=export_selected)
+        export_button.pack(side="left", padx=6)
+        cancel_button = ttk.Button(buttons, text="Cancel export", command=cancel_export, state="disabled")
+        cancel_button.pack(side="left")
+        export_label = ttk.Label(buttons, text="")
+        export_label.pack(side="left", padx=6)
+        ttk.Button(buttons, text="Close", command=close_history).pack(side="right")
+        dialog.protocol("WM_DELETE_WINDOW", close_history)
+        histories = getattr(self, "_scan_history_dialogs", None)
+        if histories is None:
+            histories = self._scan_history_dialogs = {}
+        histories[dialog] = database
+
+        def history_destroyed(event: Any) -> None:
+            if event.widget is dialog:
+                cancel_export(update_ui=False)
+                histories.pop(dialog, None)
+
+        dialog.bind("<Destroy>", history_destroyed, add="+")
         items.bind("<Double-1>", lambda _event: open_selected())
         items.bind("<Return>", lambda _event: open_selected())
         dialog._scan_history_scans = scans

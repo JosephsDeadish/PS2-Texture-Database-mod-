@@ -152,6 +152,76 @@ class FileVersionClassificationTests(unittest.TestCase):
         self.catalog.apply_catalog_undo_capture(token, undo=False)
         self.assertTrue(all(not v["rejections"] for v in self.catalog.file_versions("target")))
 
+    def test_large_suggestion_decisions_are_atomic_and_undoable(self):
+        records = []
+        for index in range(500):
+            path = self.root / "large-decisions" / f"{index:04}.png"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            content = f"version-{index}".encode()
+            path.write_bytes(content)
+            records.append(("target", self.record(
+                path=path, file_sha256=hashlib.sha256(content).hexdigest(),
+            )))
+        self.catalog.attach_file_versions(records)
+        snapshots = self.catalog.file_versions("target")
+        entries = [
+            {"version_id": v["id"], "expected": v,
+             "verified_signature": self.catalog.verify_file_version_for_classification(v)}
+            for v in snapshots
+        ]
+        self.assertEqual(len(entries), 501)
+        stale = list(entries)
+        stale[-1] = dict(stale[-1], expected=dict(stale[-1]["expected"]))
+        stale[-1]["expected"]["classification_revision"] += 1
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.catalog.decide_file_version_suggestions("target", stale, "reject")
+        self.assertTrue(all(not v["rejections"] for v in self.catalog.file_versions("target")))
+
+        class CancelLate:
+            calls = 0
+            def is_set(self):
+                self.calls += 1
+                return self.calls > 1000
+
+        with self.assertRaisesRegex(ValueError, "cancelled"):
+            self.catalog.decide_file_version_suggestions(
+                "target", entries, "reject", cancel_event=CancelLate(),
+            )
+        self.assertTrue(all(not v["rejections"] for v in self.catalog.file_versions("target")))
+        with self.assertRaisesRegex(ValueError, "unique"):
+            self.catalog.decide_file_version_suggestions(
+                "target", (entry for entry in [*entries, entries[0]]), "reject",
+            )
+        self.assertTrue(all(not v["rejections"] for v in self.catalog.file_versions("target")))
+        for decision in ("reject", "reconsider"):
+            current = self.catalog.file_versions("target")
+            entries = [
+                {"version_id": v["id"], "expected": v,
+                 "verified_signature": self.catalog.verify_file_version_for_classification(v)}
+                for v in current
+            ]
+            token = self.catalog.create_catalog_undo_capture()
+            self.assertEqual(
+                self.catalog.decide_file_version_suggestions(
+                    "target", (entry for entry in entries), decision,
+                ), 501,
+            )
+            self.catalog.finalize_catalog_undo_capture(token)
+            self.assertTrue(all(
+                bool(v["rejections"]) == (decision == "reject")
+                for v in self.catalog.file_versions("target")
+            ))
+            self.catalog.apply_catalog_undo_capture(token, undo=True)
+            self.assertTrue(all(
+                bool(v["rejections"]) == (decision != "reject")
+                for v in self.catalog.file_versions("target")
+            ))
+            self.catalog.apply_catalog_undo_capture(token, undo=False)
+            self.assertTrue(all(
+                bool(v["rejections"]) == (decision == "reject")
+                for v in self.catalog.file_versions("target")
+            ))
+
     def test_decisions_reject_changed_bytes_and_cancel_during_transaction(self):
         second = self.root / "replacements" / "active" / "second.png"
         second.parent.mkdir(parents=True)

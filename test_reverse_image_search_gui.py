@@ -1,3 +1,4 @@
+import gc
 import os
 import tempfile
 import time
@@ -335,6 +336,7 @@ class ReverseImageSearchGuiTests(unittest.TestCase):
                 self.skipTest(f"Tk display is unavailable: {error}")
             root.withdraw()
             window = app.TextureDatabaseApp(root)
+            self.addCleanup(gc.collect)
             self.addCleanup(root.destroy)
             self.addCleanup(window._stop_thumbnail_workers)
             self.addCleanup(window._sqlite_working_directory.cleanup)
@@ -456,6 +458,68 @@ class ReverseImageSearchGuiTests(unittest.TestCase):
                     if change == "reference":
                         entry.delete(0, "end")
                         entry.insert(0, str(path))
+
+            search_button = next(
+                item for item in controls if isinstance(item, app.ttk.Button)
+                and item.cget("text") == "Search"
+            )
+            open_button = next(
+                item for item in controls if isinstance(item, app.ttk.Button)
+                and item.cget("text") == "Open selected texture"
+            )
+            search_button.invoke()
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                root.update()
+                if "indexed candidates" in search_status():
+                    break
+                time.sleep(0.01)
+            self.assertIn("indexed candidates", search_status())
+            candidate_row = next(
+                row for row in table.get_children()
+                if "candidate-target" in table.item(row, "values")[3]
+            )
+            table.selection_set(candidate_row)
+            root.update()
+            self.assertEqual(str(open_button.cget("state")), "normal")
+
+            window.sqlite_catalog.update_texture_fields(
+                "candidate", {"description": "Changed since search"},
+            )
+            with patch.object(window, "open_texture_by_id",
+                              wraps=window.open_texture_by_id) as open_texture:
+                open_button.invoke()
+                self.assertIn("Catalog changed; search again", search_status())
+                open_texture.assert_not_called()
+                self.assertTrue(dialog.winfo_exists())
+
+                search_button.invoke()
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline:
+                    root.update()
+                    if "indexed candidates" in search_status():
+                        break
+                    time.sleep(0.01)
+                self.assertIn("indexed candidates", search_status())
+                candidate_row = next(
+                    row for row in table.get_children()
+                    if "candidate-target" in table.item(row, "values")[3]
+                )
+                table.selection_set(candidate_row)
+                root.update()
+                with patch.object(window, "_confirm_detail_draft", return_value=False):
+                    open_button.invoke()
+                self.assertTrue(dialog.winfo_exists())
+                open_texture.assert_not_called()
+                with patch.object(window, "_confirm_detail_draft", return_value=True):
+                    root.deiconify()
+                    table.focus_force()
+                    root.update()
+                    table.event_generate("<Return>")
+                    root.update()
+                self.assertFalse(dialog.winfo_exists())
+                open_texture.assert_called_once_with("candidate")
+                self.assertEqual(window._detail_id, "candidate")
 
     def test_reverse_search_generates_missing_fingerprints_then_refreshes(self):
         with tempfile.TemporaryDirectory() as temporary:

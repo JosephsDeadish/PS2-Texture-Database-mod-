@@ -3128,9 +3128,18 @@ class SQLiteCatalog:
         ).fetchone()
         return str(row["id"]) if row else ""
 
-    def export_scan_summary(self, scan_id: str, destination: str | Path) -> None:
-        """Stream a path-free metadata report; local free text is intentionally omitted."""
-        self._require_separate_export_destination(Path(destination))
+    def export_scan_summary(
+        self, scan_id: str, destination: str | Path, *, cancel_event: Any = None,
+    ) -> None:
+        """Atomically stream a path-free report; omit local free text."""
+        destination = Path(destination)
+        self._require_separate_export_destination(destination)
+
+        def check_cancelled() -> None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Scan summary export cancelled.")
+
+        check_cancelled()
         row = self.connection.execute(
             "SELECT * FROM scan_summaries WHERE scan_id=?", (scan_id,)
         ).fetchone()
@@ -3138,30 +3147,45 @@ class SQLiteCatalog:
             raise ValueError("The scan summary no longer exists.")
         def safe(value: str) -> str:
             return value if re.fullmatch(r"[A-Za-z0-9_. -]{0,255}", value) else ""
-        with open(destination, "w", encoding="utf-8", newline="\n") as stream:
-            stream.write('{"format":"ps2tdb-scan-summary","version":1,"scan":')
-            json.dump(
-                {"scan_id": scan_id, "created_at": row["created_at"],
-                 "summary": json.loads(row["summary_json"])}, stream, ensure_ascii=False,
+        temporary_path = None
+        try:
+            descriptor, temporary_path = tempfile.mkstemp(
+                prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent,
             )
-            stream.write(',"outcomes":[')
-            first = True
-            for item in self.connection.execute(
-                """SELECT record_number,action,file_name,game_serial,pcsx2_identifier
-                   FROM scan_summary_items WHERE scan_id=? ORDER BY record_number""", (scan_id,),
-            ):
-                if not first:
-                    stream.write(",")
-                first = False
-                json.dump({
-                    "record_number": item["record_number"],
-                    "action": item["action"] if item["action"] in (
-                        "recognized", "imported", "ambiguous", "conflict", "skipped"
-                    ) else "unknown",
-                    "file_name": safe(item["file_name"]), "game_serial": safe(item["game_serial"]),
-                    "pcsx2_identifier": safe(item["pcsx2_identifier"]),
-                }, stream, ensure_ascii=False)
-            stream.write("]}\n")
+            with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
+                stream.write('{"format":"ps2tdb-scan-summary","version":1,"scan":')
+                json.dump(
+                    {"scan_id": scan_id, "created_at": row["created_at"],
+                     "summary": json.loads(row["summary_json"])}, stream, ensure_ascii=False,
+                )
+                stream.write(',"outcomes":[')
+                first = True
+                for item in self.connection.execute(
+                    """SELECT record_number,action,file_name,game_serial,pcsx2_identifier
+                       FROM scan_summary_items WHERE scan_id=? ORDER BY record_number""", (scan_id,),
+                ):
+                    check_cancelled()
+                    if not first:
+                        stream.write(",")
+                    first = False
+                    json.dump({
+                        "record_number": item["record_number"],
+                        "action": item["action"] if item["action"] in (
+                            "recognized", "imported", "ambiguous", "conflict", "skipped"
+                        ) else "unknown",
+                        "file_name": safe(item["file_name"]), "game_serial": safe(item["game_serial"]),
+                        "pcsx2_identifier": safe(item["pcsx2_identifier"]),
+                    }, stream, ensure_ascii=False)
+                stream.write("]}\n")
+            check_cancelled()
+            os.replace(temporary_path, destination)
+            temporary_path = None
+        finally:
+            if temporary_path is not None:
+                try:
+                    os.unlink(temporary_path)
+                except FileNotFoundError:
+                    pass
 
     def archive_scan_recognition_reviews(
         self, scan_id: str, rows: Iterable[dict[str, Any]],
@@ -5436,9 +5460,57 @@ class SQLiteCatalog:
         if decision not in ("reject", "reconsider"):
             raise ValueError("Invalid local-version suggestion decision.")
         if not isinstance(entries, Sequence):
-            entries = list(islice(entries, 501))
-            if len(entries) > 500:
-                raise ValueError("One-shot local-version iterables are limited to 500 records.")
+            # A disk-backed spool preserves bounded memory while hashing before the
+            # write transaction and still detecting duplicates across the stream.
+            spool = sqlite3.connect("")
+            try:
+                spool.execute("CREATE TABLE decisions (id TEXT PRIMARY KEY, item TEXT NOT NULL)")
+                count = 0
+                for item in entries:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise ValueError("Local-version review was cancelled.")
+                    if not isinstance(item, dict):
+                        raise ValueError("Each local-version review must be a record.")
+                    version_id = str(item.get("version_id") or "")
+                    if not version_id:
+                        raise ValueError("Each selected local version must be unique.")
+                    expected = item.get("expected")
+                    if not isinstance(expected, dict) or "rejections" not in expected:
+                        raise ValueError(
+                            "A complete version snapshot is required; refresh review."
+                        )
+                    prepared = dict(item)
+                    if expected.get("available") and prepared.get("verified_signature") is None:
+                        prepared["verified_signature"] = (
+                            self.verify_file_version_for_classification(expected)
+                        )
+                    try:
+                        spool.execute(
+                            "INSERT INTO decisions VALUES (?,?)",
+                            (version_id, json.dumps(prepared)),
+                        )
+                    except sqlite3.IntegrityError as error:
+                        raise ValueError(
+                            "Each selected local version must be unique."
+                        ) from error
+                    count += 1
+                if not count:
+                    raise ValueError("Select one or more local versions.")
+
+                def prepared_entries() -> Iterator[dict[str, Any]]:
+                    for row in spool.execute("SELECT item FROM decisions ORDER BY rowid"):
+                        prepared = json.loads(row[0])
+                        if prepared.get("verified_signature") is not None:
+                            prepared["verified_signature"] = tuple(
+                                prepared["verified_signature"]
+                            )
+                        yield prepared
+
+                return self._apply_file_version_suggestion_decisions(
+                    texture_id, prepared_entries(), decision, count, cancel_event,
+                )
+            finally:
+                spool.close()
         if not entries:
             raise ValueError("Select one or more local versions.")
         if any(not isinstance(item, dict) for item in entries):
@@ -5454,6 +5526,14 @@ class SQLiteCatalog:
                 raise ValueError("A complete version snapshot is required; refresh review.")
             if expected.get("available") and item.get("verified_signature") is None:
                 item["verified_signature"] = self.verify_file_version_for_classification(expected)
+        return self._apply_file_version_suggestion_decisions(
+            texture_id, iter(entries), decision, len(entries), cancel_event,
+        )
+
+    def _apply_file_version_suggestion_decisions(
+        self, texture_id: str, entries: Iterable[dict[str, Any]], decision: str,
+        count: int, cancel_event: Any | None,
+    ) -> int:
         with self.transaction() as connection:
             for item in entries:
                 if cancel_event is not None and cancel_event.is_set():
@@ -5507,7 +5587,7 @@ class SQLiteCatalog:
                 )
             if cancel_event is not None and cancel_event.is_set():
                 raise ValueError("Local-version review was cancelled.")
-        return len(entries)
+        return count
 
     def apply_folder_workflow_rules(
         self, root: str | Path, rules: Iterable[dict[str, Any]], *,
