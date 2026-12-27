@@ -82,6 +82,22 @@ class InspectorUxTests(unittest.TestCase):
                 break
             parent = parent.master
 
+    def test_parent_destruction_cancels_pending_decode_callbacks(self):
+        parent = tk.Toplevel(self.root)
+        inspector = TextureInspectorWindow(parent, [self.version])
+        comparison = TextureComparisonWindow(parent, self.version, self.version)
+        self.assertIsNotNone(inspector._load_poll_after_id)
+        self.assertIsNotNone(comparison._load_poll_after_id)
+        parent.destroy()
+        self.root.update()
+        for workspace in (inspector, comparison):
+            self.assertTrue(workspace._closed)
+            self.assertIsNone(workspace._load_poll_after_id)
+            self.assertTrue(workspace._load_results.empty())
+            workspace.close()
+        self.assertIsNone(inspector.photo)
+        self.assertEqual(comparison.photos, [None, None])
+
     def test_narrow_controls_and_documentation_actions(self):
         inspector = self.inspector
         self.assertTrue(inspector._controls_wrapped)

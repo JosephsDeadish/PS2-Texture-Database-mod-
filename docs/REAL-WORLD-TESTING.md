@@ -7,6 +7,31 @@ scope, not release readiness.
 
 ## Current checkpoint follow-up
 
+### Responsive visual workspace follow-up
+
+- Guided setup uses responsive profile, scan-option and footer action rows,
+  expanding path entries and bounded help wrapping. Seven rendered tests pass,
+  including action bounds at 610×470, 900×690 and 1200×900.
+- Encyclopedia hierarchy examples have larger local previews, documentation/
+  dimensions/source/exact-target summaries and guarded direct navigation.
+  Review Center switches between stacked and side-by-side evidence, wraps
+  explanations, and clears stale matched-example actions and detail scrolling.
+  Populated tests exercise both themes at 900×650, 1280×720 and 1920×1080.
+  The focused workspace regression run passed 65 tests under Linux/Xvfb.
+- Destroying an inspector/comparison parent now cancels decode polling and
+  releases queued/visible images. All 23 inspector tests pass, including
+  parent-destruction cleanup. This does not close application-wide finalizer
+  and worker-shutdown acceptance.
+- The 271-test application checkpoint still has one original-version
+  comparison-label assertion failure, reproduced with unchanged baseline
+  application code. A pending `_poll_load` teardown warning prompted the
+  destruction fix and did not recur in the subsequent 271-test run (which still
+  has that baseline assertion failure). Native Windows/DPI tests remain
+  necessary. Do not interpret these results as complete real-world acceptance.
+- Larger application-shell, gallery, scan/recognition and workflow improvements
+  remain open. No packaging workflow was dispatched. Actual Manifest v1 consumer
+  work belongs in the separate Mod Manager repository, not repeated inspection here.
+
 Encyclopedia cards show bounded descriptions, and Back/Forward preserves entity
 search and filter context while respecting canceled unsaved texture drafts.
 Ten focused tests passed under Linux/Xvfb. Rendered card checks used 900×650
@@ -22,7 +47,8 @@ real-catalog acceptance and broader Tk lifecycle validation remain open.
 Guided setup can validate a selected first-scan folder and reveal the resulting
 diagnostics without starting a scan. Six focused tests passed under Linux/Xvfb.
 Rendered checks covered 610×470 and 1200×900 in light and simulated dark
-themes; existing text clipping remained in the large views. Native Windows and
+themes; existing text clipping remained in the large views at that checkpoint,
+before the responsive follow-up above. Native Windows and
 real-catalog acceptance are still required.
 
 The separate Mod Manager was rechecked read-only at default-branch commit

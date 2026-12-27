@@ -23,6 +23,23 @@ separately.
 
 ## Current checkpoint follow-up
 
+- Guided setup now reflows profile/options/footer actions and puts path labels
+  above expanding entries. Seven rendered setup tests pass, including control
+  bounds at 610×470, 900×690 and 1200×900; native Windows/DPI acceptance remains.
+- Encyclopedia hierarchy examples now have larger previews, exact-target
+  summaries and direct texture navigation (button, Enter and double-click).
+  Review Center evidence stacks at narrow widths, wraps explanations and resets
+  stale contextual actions. Populated rendered tests exercise both themes at
+  900×650, 1280×720 and 1920×1080. Sixty-five focused workspace tests pass.
+- Inspector and comparison teardown now handles parent/widget destruction,
+  cancels decode polls and releases queued images; 23 inspector tests pass.
+  Broader worker/finalizer acceptance remains open. The 271-test application
+  checkpoint has one original-version comparison-label failure, also reproduced
+  with the unchanged baseline application; it is not a green full-suite result.
+- Still open: broader shell/gallery/scanning/recognition redesign, real-catalog
+  acceptance and production Windows checks. Mod Manager consumer implementation
+  belongs in its own repository using the existing Manifest v1 fixture; no
+  further consumer inspection or packaging workflow was dispatched here.
 - Encyclopedia cards now show bounded descriptions, and Back/Forward restores
   entity search and filter context while respecting unsaved texture drafts.
   Ten focused tests passed under Linux/Xvfb; rendered card checks covered
@@ -37,7 +54,8 @@ separately.
   brings its diagnostics into view without starting a scan. Six focused tests
   passed under Linux/Xvfb. Rendered checks at 610×470 and 1200×900 used light
   and simulated dark themes; pre-existing text clipping remains at large
-  sizes, and native Windows acceptance is outstanding.
+  sizes in that earlier checkpoint; the responsive follow-up above addresses
+  those layouts, and native Windows acceptance is outstanding.
 - The separate Mod Manager's current default-branch commit remains
   `64be86df70728f4212b516ffe82d61cdeab74957`. Its catalogue loader reads
   per-type JSON arrays of mod entries, not the `.ps2tdb.json` manifest-v1

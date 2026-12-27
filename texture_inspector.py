@@ -178,6 +178,7 @@ class TextureInspectorWindow:
         self.fit = True
         self._build()
         self.window.protocol("WM_DELETE_WINDOW", self.close)
+        self.window.bind("<Destroy>", self._on_destroy, add="+")
         if self.versions:
             self.version_picker.current(0)
         self._version_changed()
@@ -511,7 +512,13 @@ class TextureInspectorWindow:
         if self.versions and self.on_annotate:
             self.on_annotate(self.versions[self.version_picker.current()])
 
+    def _on_destroy(self, event: Any) -> None:
+        if event.widget is self.window:
+            self.close()
+
     def close(self) -> None:
+        if self._closed:
+            return
         self._closed = True
         self._load_generation += 1
         if self._load_poll_after_id is not None:
@@ -523,10 +530,19 @@ class TextureInspectorWindow:
         worker = getattr(self, "_load_thread", None)
         if worker is not None and worker is not threading.current_thread():
             worker.join(timeout=1.0)
+        while True:
+            try:
+                _generation, result = self._load_results.get_nowait()
+            except queue.Empty:
+                break
+            if result[0] is not None:
+                result[0][0].close()
         if self.image is not None:
             self.image.close()
             self.image = None
-        self.window.destroy()
+        self.photo = None
+        if self.window.winfo_exists():
+            self.window.destroy()
 
     def _load_version(self) -> None:
         selected = self.version_picker.current()
@@ -815,6 +831,7 @@ class TextureComparisonWindow:
         self._load_stop = threading.Event()
         self._load_lock = threading.Lock()
         self._load_poll_after_id: str | None = None
+        self.window.bind("<Destroy>", self._on_destroy, add="+")
         toolbar = ttk.Frame(self.window, padding=8)
         toolbar.pack(fill="x")
         ttk.Label(toolbar, text="Layout").grid(row=0, column=0, sticky="w")
@@ -1143,7 +1160,13 @@ class TextureComparisonWindow:
         if event.delta:
             self._zoom(1.2 if event.delta > 0 else 1 / 1.2)
 
+    def _on_destroy(self, event: Any) -> None:
+        if event.widget is self.window:
+            self.close()
+
     def close(self) -> None:
+        if self._closed:
+            return
         self._closed = True
         for variable, trace in self._traces:
             variable.trace_remove("write", trace)
@@ -1171,7 +1194,8 @@ class TextureComparisonWindow:
                 image.close()
                 self.images[index] = None
             self.photos[index] = None
-        self.window.destroy()
+        if self.window.winfo_exists():
+            self.window.destroy()
 
 
 class FileVersionReviewWindow:
