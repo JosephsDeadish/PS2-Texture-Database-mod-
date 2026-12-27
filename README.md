@@ -147,10 +147,11 @@ count, file size, and version-scoped fingerprints. The target identity is
 repeated on each version for validation; a version ID or matching hash does not
 identify a texture independently. Imported versions are unavailable metadata
 placeholders and do not point to local files. Availability, private local paths,
-backup/WIP/active installation state, image bytes, and thumbnails are not
-shared. Importing a manifest never locates, installs, moves, deletes, or edits
-user files. The current version model does not preserve independent per-version
-notes or detailed evidence provenance.
+image bytes, and thumbnails are not shared. Folder-derived dump organization
+and backup/WIP labels are still local-only; they are not equivalent to the
+Mod Manager's installed-pack state. Importing a manifest never locates,
+installs, moves, deletes, or edits user files. The current version model does
+not preserve independent per-version notes or detailed evidence provenance.
 
 Entity metadata can also carry optional `field_provenance` for individual
 names, descriptions, and tags, with explicit suggested/confirmed/unverified

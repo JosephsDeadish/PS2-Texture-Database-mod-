@@ -17,10 +17,12 @@ and acceptance cases. The production exporter now supports optional metadata-onl
 `texture_file_versions`: exact release/target identity, classification and
 confidence status, format, hashes, dimensions, alpha/palette/mipmap
 characteristics and version-scoped fingerprints. Local paths, availability,
-installation/workflow state and image bytes remain private and local. Import
-creates unavailable metadata placeholders and is independent of the producer
-application running. Version-specific notes and detailed provenance are not
-represented by the current model. The focused implementation-agent validation
+installation state and image bytes remain private and local. Folder-derived
+organized/unorganized and backup/WIP labels are also still local-only and are
+not yet available to the consumer. Import creates unavailable metadata
+placeholders and is independent of the producer application running.
+Version-specific notes and detailed provenance are not represented by the
+current model. The focused implementation-agent validation
 reported **28 manifest tests passed**; the two synthetic-fixture expectations
 were then updated for portable versions and the fixture regenerated, but the
 fixture suite was not rerun after that extension. No manager consumer was run,

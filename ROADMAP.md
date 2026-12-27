@@ -35,8 +35,10 @@ separately.
   characteristics, source kind, review status, hashes and version-scoped
   fingerprints against a manifest texture's exact release and replacement
   target. Import stores versions as unavailable placeholders; availability,
-  installation state and private paths remain local. The version model cannot
-  represent independent version notes or detailed evidence provenance.
+  installation state and private paths remain local. Folder-derived
+  organized/unorganized and backup/WIP labels are not yet exported as
+  shareable version characteristics. The version model cannot represent
+  independent version notes or detailed evidence provenance.
   Twenty-eight focused manifest tests passed in the implementation agent's
   validation; fixture expectations were updated for the new supported array,
   and the regenerated fixture still requires a post-extension focused rerun.
