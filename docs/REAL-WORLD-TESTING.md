@@ -37,7 +37,14 @@ baseline `27a8a19`: a conflicting semantic role raises `KeyError: 'role'` in
 and `test_rescan_without_source_evidence_clears_only_unconfirmed_suggestions`
 expects an empty source kind where the confirmed version retains
 `replacement`. No full-suite pass is claimed.
-The folder-rule UI has a 1,000-version limit and no cancellation control.
+The earlier 1,000-version/no-cancellation limitation has been superseded:
+folder-rule application now pages through indexed version paths in batches of
+500, runs in the existing background review worker, reports progress, supports
+cancellation with transaction rollback, and participates in undo/redo. The
+gallery also labels documentation as Confirmed, Suggested, Partially documented,
+or Undocumented. This status model is currently gallery-specific; other
+workspaces, filters, and statistics still need to converge on the same
+definitions.
 An additional 33 focused tests, including rendered GUI tests, passed after
 including the selected root in folder-rule matching.
 Live Monitoring now exposes the existing game overview for a uniquely matched
@@ -120,10 +127,17 @@ recreated identity conflicts and search/version/relationship restoration. The
 196-test database, scan-recognition and scan-evidence run passed, as did one
 rendered scan relink/undo/redo workflow.
 
-The two prior Review Center errors were test doubles missing the new paginated
-scan-recognition method. Adding empty paged results to those doubles restored
-the full Tk-enabled `test_app` run: **235 tests passed** under Linux/Xvfb.
-Native Windows/DPI and real-catalog testing remain open.
+The two prior Review Center fixture errors were test doubles missing the new
+paginated scan-recognition method. Adding empty paged results to those doubles
+restored the Tk-enabled `test_app` run: **235 tests passed** under Linux/Xvfb.
+Separately, two folder-related failures reproduced on the unchanged baseline:
+the role test contained contradictory semantic role evidence, and a confirmed
+rescan incorrectly expected source-kind evidence to be cleared. The role test
+now records the explicit reviewer correction before confirmation; scan updates
+refresh source-kind evidence independently while retaining confirmed
+classification and workflow decisions. Focused verification of these changes
+is listed in the latest checkpoint below. Native Windows/DPI and real-catalog
+testing remain open.
 
 Shutdown handling now binds scheduled Tk callbacks to their owning widget,
 waits for integrity/restore workers before delivering results, and defers

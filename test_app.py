@@ -7711,10 +7711,13 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
                         self.window._apply_theme()
                         self.root.update()
                         card = self.window._gallery_cards[("main", "journey-0")]
-                        self.assertIn("Documented · name / tags only", card["status"].cget("text"))
+                        self.assertIn(
+                            "Documentation: Partially documented",
+                            card["status"].cget("text"),
+                        )
                         suggested = self.window._gallery_cards[("main", "journey-1")]
                         self.assertIn(
-                            "Documented · name / tags only; description suggested",
+                            "Documentation: Suggested",
                             suggested["status"].cget("text"),
                         )
                         self.assertTrue(card["frame"].winfo_ismapped())
@@ -7760,7 +7763,11 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             self.record(id=texture_id, file_name=f"{texture_id}.png",
                         pcsx2_identifier=texture_id, description="", tags=[],
                         metadata={}, related=[])
-            for texture_id in ("suggested", "unverified", "confirmed")
+            for texture_id in ("suggested", "unverified", "confirmed", "undocumented")
+        ])
+        database.import_records([
+            self.record(id="partial", file_name="partial.png", pcsx2_identifier="partial",
+                        description="", tags=["blue"], metadata={}, related=[])
         ])
         entity = database.create_entity("Test entity", "Character")
         for texture_id in ("suggested", "unverified", "confirmed"):
@@ -7769,15 +7776,23 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
                 confirmation_status=texture_id,
             )
         self.window._toggle_gallery_view()
-        self._pump_until(lambda: len(self.window._gallery_visible_ids) == 3)
+        self._pump_until(lambda: len(self.window._gallery_visible_ids) == 5)
         for texture_id in ("suggested", "unverified"):
             self.assertIn(
-                "Needs documentation",
+                "Documentation: Suggested",
                 self.window._gallery_cards[("main", texture_id)]["status"].cget("text"),
             )
         self.assertIn(
-            "Documented",
+            "Documentation: Confirmed",
             self.window._gallery_cards[("main", "confirmed")]["status"].cget("text"),
+        )
+        self.assertIn(
+            "Documentation: Partially documented",
+            self.window._gallery_cards[("main", "partial")]["status"].cget("text"),
+        )
+        self.assertIn(
+            "Documentation: Undocumented",
+            self.window._gallery_cards[("main", "undocumented")]["status"].cget("text"),
         )
 
     def test_gallery_switch_is_sqlite_paged_and_selection_survives_view_changes(self):

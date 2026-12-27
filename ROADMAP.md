@@ -31,10 +31,18 @@ separately.
 - Reusable local folder workflow-state rules suggest organized/unorganized
   dumps and active/inactive, backup, or WIP replacements on linked versions
   without rescanning. Confirmed reviews and stored source-kind evidence are
-  preserved, and application is undoable. Each operation is limited to 1,000
-  versions; bulk confirmation and a cancellable background UI remain open.
-  Matching includes the selected root itself, with deeper rules taking
-  precedence; 33 focused tests, including rendered GUI tests, passed.
+  preserved, and application is undoable. Indexed keyset pages of 500 remove
+  the former 1,000-version ceiling. The existing background review worker
+  provides progress and cancellation; one transaction makes cancellation
+  rollback-safe and captures undo/redo. Matching includes the selected root
+  itself, with deeper rules taking precedence. Folder-rule outcomes remain
+  suggestions; bulk confirmation, correction, and persistent rejection are
+  still open.
+- Gallery cards now distinguish Confirmed, Suggested, Partially documented,
+  and Undocumented using authored descriptions, confirmation status, names,
+  and tags. This taxonomy is not yet shared by library filters/statistics,
+  release overview, encyclopedia, inspector, Review Center, and scan results;
+  their counts and filters still need a consistent cross-workspace model.
 - The game overview links to the existing Review Center with the exact release
   selected. Its queues and optional counts cover documentation, classification
   and image suggestions, missing preferred images, duplicates and file-version
@@ -46,12 +54,13 @@ separately.
 - Schema v23 adds an index for release-scoped recognition history. Opening a
   v22 catalog upgrades it; older application versions may not open the upgraded
   catalog. Back up the catalog before upgrading.
-- Focused synthetic checks passed: 124 release-review and rendered GUI tests,
-  156 migration and backup tests, 53 staging/integration tests, and two rendered
-  folder-rule creation/apply/undo/redo tests. The folder-rule combined run had
-  one failure and a broader coverage run also had one failure; both reproduce
-  on the unchanged baseline. Native Windows, real-catalog acceptance, and the
-  full suite remain unverified.
+- Earlier focused synthetic checks passed: 124 release-review and rendered GUI
+  tests, 156 migration and backup tests, 53 staging/integration tests, and two
+  rendered folder-rule creation/apply/undo/redo tests. The two previously
+  reproduced folder-role and confirmed-rescan failures have since been
+  addressed; current focused results are recorded in
+  `docs/REAL-WORLD-TESTING.md`. Native Windows, real-catalog acceptance, and
+  the full suite remain unverified.
 - Gallery actions connect selected textures directly to the existing inspector,
   quick documentation, local-version review and LOD workflows. The inspector
   exposes version classification and review actions while retaining exact

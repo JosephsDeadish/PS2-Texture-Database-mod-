@@ -424,6 +424,49 @@ class FileVersionClassificationTests(unittest.TestCase):
             ),
         )
 
+    def test_folder_workflow_rule_cancellation_rolls_back_after_a_full_batch(self):
+        from database import _path_key
+
+        rows = [
+            (
+                f"cancel-version-{index:04}", "target",
+                str(self.root / "replacements" / "backups" / f"extra-{index:04}.png"),
+                _path_key(str(self.root / "replacements" / "backups" / f"extra-{index:04}.png")),
+            )
+            for index in range(1004)
+        ]
+        self.catalog.connection.executemany(
+            """INSERT INTO texture_file_versions(
+                   id,texture_id,local_path,local_path_key
+               ) VALUES(?,?,?,?)""",
+            rows,
+        )
+        cancellation = threading.Event()
+        progress = []
+
+        def cancel_after_first_batch(processed, total):
+            progress.append((processed, total))
+            cancellation.set()
+
+        with self.assertRaisesRegex(InterruptedError, "cancelled"):
+            self.catalog.apply_folder_workflow_rules(
+                self.root / "replacements",
+                [{
+                    "name": "Backups", "classification": "replacement",
+                    "workflow_state": "inactive",
+                }],
+                cancel_event=cancellation,
+                progress_callback=cancel_after_first_batch,
+            )
+        self.assertEqual(progress, [(500, 1005)])
+        self.assertEqual(
+            self.catalog.connection.execute(
+                """SELECT COUNT(*) FROM texture_file_versions
+                   WHERE id LIKE 'cancel-version-%' AND workflow_status='suggested'"""
+            ).fetchone()[0],
+            0,
+        )
+
     def test_folder_workflow_rules_validate_paths_and_states(self):
         for root, rules in (
             (".", [{"name": "Backups", "classification": "replacement",

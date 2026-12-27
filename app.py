@@ -3552,8 +3552,9 @@ class TextureDatabaseApp:
             ids = [row["id"] for row in rows]
             variants = set()
             confirmed_associations = set()
-            associations = set()
-            categorized = set()
+            suggested_associations = set()
+            confirmed_categories = set()
+            suggested_categories = set()
             for start in range(0, len(ids), 400):
                 batch = ids[start:start + 400]
                 placeholders = ",".join("?" for _ in batch)
@@ -3571,16 +3572,25 @@ class TextureDatabaseApp:
                         batch,
                     )
                 )
-                associations.update(
+                suggested_associations.update(
                     result[0] for result in database.connection.execute(
                         f"SELECT DISTINCT texture_id FROM texture_entity_associations "
-                        f"WHERE texture_id IN ({placeholders})", batch,
+                        f"WHERE confirmation_status!='confirmed' "
+                        f"AND texture_id IN ({placeholders})", batch,
                     )
                 )
-                categorized.update(
+                confirmed_categories.update(
                     result[0] for result in database.connection.execute(
                         f"SELECT DISTINCT texture_id FROM texture_categories "
-                        f"WHERE texture_id IN ({placeholders})", batch,
+                        f"WHERE confirmation_status='confirmed' "
+                        f"AND texture_id IN ({placeholders})", batch,
+                    )
+                )
+                suggested_categories.update(
+                    result[0] for result in database.connection.execute(
+                        f"SELECT DISTINCT texture_id FROM texture_categories "
+                        f"WHERE confirmation_status!='confirmed' "
+                        f"AND texture_id IN ({placeholders})", batch,
                     )
                 )
             rows = [
@@ -3588,8 +3598,9 @@ class TextureDatabaseApp:
                     **row,
                     "gallery_is_variant": row["id"] in variants or bool(row.get("variant_of")),
                     "gallery_confirmed_association": row["id"] in confirmed_associations,
-                    "gallery_association": row["id"] in associations,
-                    "gallery_category": row["id"] in categorized,
+                    "gallery_suggested_association": row["id"] in suggested_associations,
+                    "gallery_confirmed_category": row["id"] in confirmed_categories,
+                    "gallery_suggested_category": row["id"] in suggested_categories,
                 }
                 for row in rows
             ]
@@ -3828,7 +3839,7 @@ class TextureDatabaseApp:
             )
             has_documentation = bool(
                 has_authored_description or row.get("gallery_confirmed_association")
-                or row.get("gallery_category")
+                or row.get("gallery_confirmed_category")
             )
             has_local_file = Path(str(row.get("path") or "")).is_file()
             if category_card:
@@ -3845,15 +3856,22 @@ class TextureDatabaseApp:
             else:
                 has_name = bool(row.get("display_name") or metadata.get("display_name"))
                 has_tags = bool(row.get("tags"))
+                has_suggestion = bool(
+                    (
+                        has_description
+                        and metadata.get("description_origin")
+                        == "folder_filename_suggestion"
+                    )
+                    or row.get("gallery_suggested_association")
+                    or row.get("gallery_suggested_category")
+                )
                 status_text = (
-                    "Documented" if has_documentation
-                    else "Counted as documented · Needs documentation review (association unconfirmed)"
-                    if row.get("gallery_association")
-                    else "Documented · name / tags only; description suggested"
-                    if (has_name or has_tags) and has_description
-                    else "Documented · name / tags only" if has_name or has_tags
-                    else "Suggested · folder / filename" if has_description
-                    else "Needs documentation"
+                    "Documentation: Confirmed" if has_documentation
+                    else "Documentation: Suggested · Needs documentation review"
+                    if has_suggestion
+                    else "Documentation: Partially documented"
+                    if has_name or has_tags
+                    else "Documentation: Undocumented"
                 )
                 status_text += "  ·  Local" if has_local_file else "  ·  Missing"
             status = ttk.Label(
