@@ -433,8 +433,8 @@ def suggest_image_content(
                 and edges >= 0.08 and min(features["width"], features["height"]) >= 64):
             add("builtin:environment", 0.18, "Opaque, varied surface-like image may be environmental.")
 
+        best: dict[str, tuple[float, str, dict[str, Any]]] = {}
         if isinstance(release_id, str) and release_id:
-            best: dict[str, tuple[float, str]] = {}
             for example in itertools.islice(confirmed_examples, 200):
                 if (not isinstance(example, dict)
                         or example.get("classification_status") != "confirmed"
@@ -471,8 +471,19 @@ def suggest_image_content(
                 else:
                     continue
                 if category not in best or score > best[category][0]:
-                    best[category] = (score, reason)
-            for category, (score, reason) in best.items():
+                    best[category] = (score, reason, {
+                        "texture_id": example.get("texture_id"),
+                        "pcsx2_identifier": example.get("pcsx2_identifier"),
+                        "file_name": example.get("file_name"),
+                        "image_role": (
+                            example.get("image_role")
+                            or example.get("fingerprint", {}).get("image_role")
+                            or "unknown"
+                        ),
+                        "similarity": round(score, 3),
+                        "evidence": reason,
+                    })
+            for category, (score, reason, match) in best.items():
                 add(category, score, reason)
     result = []
     for category, evidence in scores.items():
@@ -482,6 +493,15 @@ def suggest_image_content(
         result.append({
             "category_id": category, "confidence": round(score, 3),
             "evidence": [reason for _, reason in evidence[:3]], "status": "suggested",
+            **(
+                {"visual_matches": [best[category][2]]}
+                if category in best and all(
+                    isinstance(best[category][2].get(key), str)
+                    and best[category][2][key]
+                    for key in ("texture_id", "pcsx2_identifier", "file_name")
+                )
+                else {}
+            ),
             **folder_details.get(category, {}),
         })
     return sorted(result, key=lambda item: (-item["confidence"], item["category_id"]))[:20]

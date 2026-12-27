@@ -137,15 +137,30 @@ class ImageFingerprintTests(unittest.TestCase):
         original = fingerprint_bytes(image_bytes(image))
         resized = fingerprint_bytes(image_bytes(
             image.resize((96, 96), Image.Resampling.NEAREST)))
-        example = {"release_id": "release-1", "classification_status": "confirmed",
-                   "category_id": "characters", "fingerprint": original}
+        example = {
+            "release_id": "release-1", "classification_status": "confirmed",
+            "category_id": "characters", "fingerprint": original,
+            "texture_id": "confirmed-texture",
+            "pcsx2_identifier": "target-original",
+            "file_name": "target-original.png", "image_role": "original",
+        }
         same = suggest_image_content(original, confirmed_examples=[example],
                                      release_id="release-1")
         self.assertEqual(same[0]["category_id"], "characters")
         self.assertIn("Exact decoded pixels", same[0]["evidence"][0])
+        self.assertEqual(same[0]["visual_matches"], [{
+            "texture_id": "confirmed-texture",
+            "pcsx2_identifier": "target-original",
+            "file_name": "target-original.png",
+            "image_role": "original",
+            "similarity": 0.72,
+            "evidence": "Exact decoded pixels match a confirmed example in this release.",
+        }])
+        self.assertNotIn("path", repr(same[0]["visual_matches"]).casefold())
         similar = suggest_image_content(resized, confirmed_examples=[example],
                                         release_id="release-1")
         self.assertIn("characters", [item["category_id"] for item in similar])
+        self.assertIn("confirmed-texture", repr(similar[0]["visual_matches"]))
         for altered in (
             dict(example, release_id="release-2"),
             dict(example, classification_status="suggested"),
@@ -283,6 +298,69 @@ class SQLiteImageFingerprintTests(unittest.TestCase):
             "description": "Manual documentation",
             "tags": ["confirmed"],
         }])
+
+    def _add_visual_example_pair(self):
+        image = Image.new("RGB", (48, 48), "black")
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((8, 8, 23, 39), fill="red")
+        draw.ellipse((26, 10, 42, 26), fill="blue")
+        reference_path = self.root / "confirmed-reference.png"
+        candidate_path = self.root / "unclassified-candidate.png"
+        image.save(reference_path)
+        image.save(candidate_path)
+        self.add_texture("confirmed-reference", reference_path, target="ref-slot")
+        self.add_texture("unclassified-candidate", candidate_path, target="candidate-slot")
+        category_id = self.catalog.add_category("Characters")
+        self.catalog.set_texture_category("confirmed-reference", category_id)
+        self.catalog.generate_missing_fingerprints()
+        return category_id
+
+    def test_category_suggestions_retain_bounded_exact_visual_example(self):
+        category_id = self._add_visual_example_pair()
+
+        suggestions = self.catalog.suggest_texture_image_content(
+            "unclassified-candidate",
+        )
+        suggestion = next(item for item in suggestions if item["category_id"] == category_id)
+
+        self.assertEqual(suggestion["visual_matches"][0]["texture_id"], "confirmed-reference")
+        self.assertEqual(
+            suggestion["visual_matches"][0]["pcsx2_identifier"], "ref-slot",
+        )
+        self.assertEqual(
+            suggestion["visual_matches"][0]["file_name"], "ref-slot.png",
+        )
+        self.assertEqual(suggestion["visual_matches"][0]["image_role"], "replacement")
+        self.assertEqual(len(suggestion["visual_matches"]), 1)
+        self.assertNotIn(str(self.root), repr(suggestion["visual_matches"]))
+        self.assertTrue(self.catalog.image_content_suggestion_evidence_is_current(
+            "unclassified-candidate", category_id,
+        ))
+
+    def test_confirm_rejects_visual_suggestion_after_example_loses_confirmation(self):
+        category_id = self._add_visual_example_pair()
+        self.catalog.suggest_texture_image_content("unclassified-candidate")
+
+        self.catalog.connection.execute(
+            """UPDATE texture_categories SET confirmation_status='suggested'
+               WHERE texture_id='confirmed-reference' AND category_id=?""",
+            (category_id,),
+        )
+        self.catalog.connection.commit()
+
+        self.assertFalse(self.catalog.image_content_suggestion_evidence_is_current(
+            "unclassified-candidate", category_id,
+        ))
+        with self.assertRaisesRegex(ValueError, "Current image evidence changed"):
+            self.catalog.review_image_content_suggestion(
+                "unclassified-candidate", category_id, status="confirmed",
+            )
+        self.assertFalse(self.catalog.connection.execute(
+            """SELECT 1 FROM texture_categories
+               WHERE texture_id='unclassified-candidate' AND category_id=?
+                 AND confirmation_status='confirmed'""",
+            (category_id,),
+        ).fetchone())
 
     def test_texture_search_complete_beyond_limit_and_without_shared_bands(self):
         count = 5105

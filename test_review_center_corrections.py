@@ -137,6 +137,7 @@ class ReviewCenterCorrectionTests(unittest.TestCase):
             "_review_center_mark_suggestion_button",
             "_review_center_use_folder_source_button",
             "_review_center_reject_correction_button", "_review_center_open_button",
+            "_review_center_example_button",
             "_review_center_versions_button", "_review_center_document_selected_button",
             "_review_center_item_lod_button", "_review_center_assign_serial_button",
             "_review_center_relink_button", "_review_center_duplicate_button",
@@ -164,6 +165,60 @@ class ReviewCenterCorrectionTests(unittest.TestCase):
         window._review_center_table.selection.return_value = ()
         window._review_center_selection_changed()
         window._review_center_open_button.configure.assert_called_with(state="disabled")
+
+    def test_review_center_explains_visual_example_and_opens_exact_release_record(self):
+        category_id = self.catalog.add_category("Characters")
+        self.catalog.set_texture_category("beta", category_id)
+        target = self.catalog.get_texture("alpha")
+        window = self.window
+        window._review_center_rows = {
+            "candidate": {
+                **target,
+                "id": "alpha",
+                "review_source": "image_content",
+                "review_kind": "Image category",
+                "category_id": category_id,
+                "category_name": "Characters",
+                "confidence": 0.6,
+                "evidence": ["Similar structure in this release"],
+                "status": "suggested",
+                "visual_matches": [{
+                    "texture_id": "beta", "pcsx2_identifier": "beta",
+                    "file_name": "beta.png", "image_role": "original",
+                    "similarity": 0.72,
+                    "evidence": "Exact decoded pixels match a confirmed example.",
+                }],
+            }
+        }
+        window._review_center_table = Mock()
+        window._review_center_table.selection.return_value = ("candidate",)
+        for name in (
+            "_review_center_confirm_button", "_review_center_reject_button",
+            "_review_center_mark_suggestion_button", "_review_center_use_folder_source_button",
+            "_review_center_reject_correction_button", "_review_center_open_button",
+            "_review_center_example_button", "_review_center_versions_button",
+            "_review_center_document_selected_button", "_review_center_item_lod_button",
+            "_review_center_assign_serial_button", "_review_center_relink_button",
+            "_review_center_duplicate_button", "_review_center_conflict_button",
+            "_review_center_reconsider_button", "_review_center_detail",
+            "_review_center_preview", "_set_preview_canvas_text",
+            "_cancel_thumbnail_requests",
+        ):
+            setattr(window, name, Mock())
+        window._review_center_selection_changed()
+
+        details = window._review_center_detail.set.call_args.args[0]
+        self.assertIn("Confirmed same-release visual example", details)
+        self.assertIn("target beta", details)
+        self.assertIn("0.720 similarity", details)
+        window._review_center_example_button.configure.assert_any_call(state="normal")
+
+        window.open_texture_by_id = Mock()
+        window._review_center_selected_row = Mock(
+            return_value=window._review_center_rows["candidate"],
+        )
+        window._review_center_open_visual_example()
+        window.open_texture_by_id.assert_called_once_with("beta")
 
     def test_changed_rules_and_catalog_reject_stale_selection(self):
         rows = self.rows()

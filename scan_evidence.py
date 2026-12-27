@@ -391,6 +391,7 @@ class ScanCatalogEvidence:
                 for key in (
                     "category_id", "confidence", "evidence", "status",
                     "entity_name", "entity_type", "role", "usage_context",
+                    "visual_matches",
                 )
                 if key in item
             }

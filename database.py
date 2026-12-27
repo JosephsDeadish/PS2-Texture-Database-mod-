@@ -7896,7 +7896,10 @@ class SQLiteCatalog:
         if not release_id:
             return []
         rows = self.connection.execute(
-            """SELECT f.*,c.category_id FROM textures t
+            """SELECT f.*,c.category_id,t.id AS matched_texture_id,
+                      t.pcsx2_identifier AS matched_identifier,
+                      t.pcsx2_filename AS matched_file_name
+               FROM textures t
                JOIN texture_categories c ON c.texture_id=t.id
                JOIN image_fingerprints f ON f.texture_id=t.id
                WHERE t.game_id=? AND c.confirmation_status='confirmed'
@@ -7915,6 +7918,10 @@ class SQLiteCatalog:
         return [
             {"release_id": release_id, "classification_status": "confirmed",
              "category_id": row["category_id"],
+             "texture_id": row["matched_texture_id"],
+             "pcsx2_identifier": row["matched_identifier"],
+             "file_name": row["matched_file_name"],
+             "image_role": row["image_role"],
              "fingerprint": self._image_content_fingerprint(row["texture_id"], row)}
             for row in rows
         ]
@@ -7984,6 +7991,68 @@ class SQLiteCatalog:
                 ):
                     raise ValueError("Invalid or non-portable image-content evidence.")
                 details = {"fingerprint_signature": fingerprint_signature}
+                visual_matches = suggestion.get("visual_matches", [])
+                if not isinstance(visual_matches, (list, tuple)) or len(visual_matches) > 3:
+                    raise ValueError("Invalid visual example evidence.")
+                retained_matches = []
+                for match in visual_matches:
+                    if not isinstance(match, dict):
+                        raise ValueError("Invalid visual example evidence.")
+                    matched_id = match.get("texture_id")
+                    matched_target = match.get("pcsx2_identifier")
+                    matched_name = match.get("file_name")
+                    similarity = match.get("similarity")
+                    match_evidence = match.get("evidence")
+                    if (
+                        not isinstance(matched_id, str) or not matched_id
+                        or len(matched_id) > 256
+                        or not isinstance(matched_target, str) or not matched_target
+                        or len(matched_target) > 512
+                        or not isinstance(matched_name, str) or not matched_name
+                        or len(matched_name) > 255
+                        or not isinstance(similarity, (int, float))
+                        or isinstance(similarity, bool)
+                        or not math.isfinite(similarity) or not 0 <= similarity <= 1
+                        or not isinstance(match_evidence, str)
+                        or not 1 <= len(match_evidence) <= 512
+                        or any(ord(char) < 32 for char in match_evidence)
+                    ):
+                        raise ValueError("Invalid visual example evidence.")
+                    exemplar = connection.execute(
+                        """SELECT game_id,pcsx2_identifier,pcsx2_filename
+                           FROM textures WHERE id=?""",
+                        (matched_id,),
+                    ).fetchone()
+                    confirmed = connection.execute(
+                        """SELECT 1 FROM texture_categories
+                           WHERE texture_id=? AND category_id=?
+                             AND confirmation_status='confirmed'""",
+                        (matched_id, category_id),
+                    ).fetchone()
+                    exemplar_fingerprint = self._image_content_fingerprint(
+                        matched_id, require_available=True,
+                    )
+                    if (
+                        exemplar is None or exemplar["game_id"] != row["game_id"]
+                        or exemplar["pcsx2_identifier"] != matched_target
+                        or exemplar["pcsx2_filename"] != matched_name
+                        or confirmed is None or exemplar_fingerprint is None
+                        or exemplar_fingerprint.get("release_id") != row["game_id"]
+                    ):
+                        continue
+                    retained_matches.append({
+                        "texture_id": matched_id,
+                        "pcsx2_identifier": matched_target,
+                        "file_name": matched_name,
+                        "image_role": exemplar_fingerprint.get("image_role", "unknown"),
+                        "similarity": round(float(similarity), 3),
+                        "evidence": match_evidence,
+                        "fingerprint_signature": self._image_content_fingerprint_signature(
+                            exemplar_fingerprint,
+                        ),
+                    })
+                if retained_matches:
+                    details["visual_matches"] = retained_matches
                 if suggestion.get("detail_source") == "folder":
                     for key in ("role", "usage_context", "entity_name", "entity_type"):
                         value = suggestion.get(key)
@@ -8112,7 +8181,47 @@ class SQLiteCatalog:
             current = file_content_signature(path)
         except (OSError, ValueError):
             return False
-        return current["file_sha256"] == fingerprint["source_file_sha256"]
+        if current["file_sha256"] != fingerprint["source_file_sha256"]:
+            return False
+        matches = details.get("visual_matches", ())
+        if not isinstance(matches, list) or len(matches) > 3:
+            return False
+        release_id = self.connection.execute(
+            "SELECT game_id FROM textures WHERE id=?", (texture_id,),
+        ).fetchone()
+        if release_id is None:
+            return False
+        for match in matches:
+            if (
+                not isinstance(match, dict)
+                or not isinstance(match.get("texture_id"), str)
+                or not isinstance(match.get("fingerprint_signature"), str)
+            ):
+                return False
+            exemplar = self.connection.execute(
+                """SELECT game_id,pcsx2_identifier,pcsx2_filename
+                   FROM textures WHERE id=?""",
+                (match["texture_id"],),
+            ).fetchone()
+            confirmed = self.connection.execute(
+                """SELECT 1 FROM texture_categories
+                   WHERE texture_id=? AND category_id=?
+                     AND confirmation_status='confirmed'""",
+                (match["texture_id"], category_id),
+            ).fetchone()
+            exemplar_fingerprint = self._image_content_fingerprint(
+                match["texture_id"], require_available=True,
+            )
+            if (
+                exemplar is None or exemplar["game_id"] != release_id["game_id"]
+                or exemplar["pcsx2_identifier"] != match.get("pcsx2_identifier")
+                or exemplar["pcsx2_filename"] != match.get("file_name")
+                or confirmed is None or exemplar_fingerprint is None
+                or self._image_content_fingerprint_signature(exemplar_fingerprint)
+                != match["fingerprint_signature"]
+            ):
+                return False
+        return True
 
     def image_content_suggestions(self, texture_id: str) -> list[dict[str, Any]]:
         return [

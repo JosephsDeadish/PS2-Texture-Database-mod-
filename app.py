@@ -6179,6 +6179,12 @@ class TextureDatabaseApp:
             state="disabled",
         )
         self._review_center_open_button.pack(side="left")
+        self._review_center_example_button = ttk.Button(
+            queue_item_actions, text="Open matched example…",
+            command=self._review_center_open_visual_example,
+            state="disabled",
+        )
+        self._review_center_example_button.pack(side="left", padx=(4, 0))
         self._review_center_versions_button = ttk.Button(
             queue_item_actions, text="Review local versions…",
             command=self._review_center_open_versions,
@@ -6314,6 +6320,7 @@ class TextureDatabaseApp:
         self._review_center_use_folder_source_button.configure(state="disabled")
         self._review_center_reject_correction_button.configure(state="disabled")
         self._review_center_open_button.configure(state="disabled")
+        self._review_center_example_button.configure(state="disabled")
         self._review_center_versions_button.configure(state="disabled")
         self._review_center_document_selected_button.configure(state="disabled")
         self._review_center_item_lod_button.configure(state="disabled")
@@ -9317,6 +9324,14 @@ class TextureDatabaseApp:
         if database is None:
             return
         self._review_center_open_button.configure(state="normal")
+        if (
+            row.get("review_source") == "image_content"
+            and any(
+                isinstance(match, dict) and isinstance(match.get("texture_id"), str)
+                for match in row.get("visual_matches", ())
+            )
+        ):
+            self._review_center_example_button.configure(state="normal")
         self._review_center_versions_button.configure(state="normal")
         self._review_center_document_selected_button.configure(state="normal")
         self._review_center_item_lod_button.configure(state="normal")
@@ -9364,6 +9379,17 @@ class TextureDatabaseApp:
             ):
                 if row.get(key):
                     detail += f"\nFolder hint for {label.lower()}: {row[key]}"
+            for match in row.get("visual_matches", ()):
+                if not isinstance(match, dict):
+                    continue
+                detail += (
+                    "\nConfirmed same-release visual example: "
+                    f"{match.get('file_name') or match.get('texture_id') or 'texture'}"
+                    f" · target {match.get('pcsx2_identifier') or 'unknown'}"
+                    f" · {match.get('image_role') or 'unknown'} image version"
+                    f" · {match.get('similarity', 0):.3f} similarity"
+                    f" · {match.get('evidence') or 'visual match'}"
+                )
             if row["review_source"] == "image_rejected":
                 detail += (
                     "\nThis persisted rejection is historical evidence. It cannot "
@@ -9897,6 +9923,36 @@ class TextureDatabaseApp:
         row = self._review_center_selected_row()
         if row is not None:
             self.open_texture_by_id(row["id"])
+
+    def _review_center_open_visual_example(self) -> None:
+        row = self._review_center_selected_row()
+        database = self._active_sqlite_catalog()
+        if (
+            row is None or row.get("review_source") != "image_content"
+            or database is None or database is not self._review_center_database
+        ):
+            return
+        match = next((
+            item for item in row.get("visual_matches", ())
+            if isinstance(item, dict) and isinstance(item.get("texture_id"), str)
+        ), None)
+        if match is None:
+            return
+        example = database.get_texture(match["texture_id"])
+        category = database.connection.execute(
+            """SELECT 1 FROM texture_categories
+               WHERE texture_id=? AND category_id=? AND confirmation_status='confirmed'""",
+            (match["texture_id"], row.get("category_id")),
+        ).fetchone()
+        if (
+            example is None or example.get("game_id") != row.get("game_id")
+            or example.get("pcsx2_identifier") != match.get("pcsx2_identifier")
+            or example.get("file_name") != match.get("file_name")
+            or category is None
+        ):
+            self._review_center_load_page()
+            return
+        self.open_texture_by_id(match["texture_id"])
 
     def _review_center_document_selected(self) -> None:
         database = self._active_sqlite_catalog()
@@ -29677,6 +29733,16 @@ class TextureDatabaseApp:
                     "(suggestion; review only)"
                 )
                 lines.extend(f"  {evidence}" for evidence in item.get("evidence", ()))
+                for match in item.get("visual_matches", ()):
+                    if not isinstance(match, dict):
+                        continue
+                    lines.append(
+                        "  Confirmed same-release example: "
+                        f"{match.get('file_name') or match.get('texture_id') or 'texture'}"
+                        f" · target {match.get('pcsx2_identifier') or 'unknown'}"
+                        f" · {match.get('image_role') or 'unknown'} version"
+                        f" · {match.get('similarity', 0):.3f} similarity"
+                    )
                 details = " · ".join(
                     str(item[key]) for key in ("entity_name", "role", "usage_context")
                     if item.get(key)

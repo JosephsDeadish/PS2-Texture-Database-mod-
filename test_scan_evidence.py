@@ -134,6 +134,11 @@ class ScanCatalogEvidenceTests(unittest.TestCase):
             "status": "suggested",
             "entity_name": "Forest",
             "detail_source": "folder",
+            "visual_matches": [{
+                "texture_id": "confirmed-example",
+                "pcsx2_identifier": "known-slot",
+                "image_role": "original",
+            }],
             "path": str(self.root / "must-not-leak.png"),
         }
         with (
@@ -163,6 +168,11 @@ class ScanCatalogEvidenceTests(unittest.TestCase):
             "evidence": ["similar structure to a confirmed example"],
             "status": "suggested",
             "entity_name": "Forest",
+            "visual_matches": [{
+                "texture_id": "confirmed-example",
+                "pcsx2_identifier": "known-slot",
+                "image_role": "original",
+            }],
         }])
         self.assertNotIn("path", str(result["image_content_suggestions"]))
         fingerprint.assert_called_once_with(str(staged_path))
