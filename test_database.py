@@ -4090,6 +4090,12 @@ class SQLiteCatalogTests(unittest.TestCase):
                 "atlas-texture",
             )
             self.assertEqual(
+                catalog.query_entity_textures(entity_id, limit=10)[0][0][
+                    "documentation_status"
+                ],
+                "Confirmed",
+            )
+            self.assertEqual(
                 catalog.query_page(
                     virtual_collection=("entity", entity_id), limit=10
                 )[1],

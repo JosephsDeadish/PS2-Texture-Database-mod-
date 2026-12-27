@@ -261,6 +261,60 @@ class FileVersionReviewTests(unittest.TestCase):
             self.wait_for(lambda: not self.review._classification_pending)
         self.assertIn("confirmed", self.review.status.get())
 
+    def test_bulk_confirmation_checks_selected_files_and_preserves_notes(self):
+        selected = [
+            item_id for item_id, item in self.review.versions.items()
+            if item["classification"] == "replacement"
+        ]
+        original_notes = {
+            item_id: self.review.versions[item_id]["notes"] for item_id in selected
+        }
+        self.review.table.selection_set(selected)
+        self.review._selection_changed()
+        self.review.review_role.set("replacement")
+        self.review.review_location.set("inactive")
+        self.review.confirm_classification()
+        self.wait_for(lambda: not self.review._classification_pending)
+
+        self.assertIn("2 local version(s)", self.review.status.get())
+        for item_id in selected:
+            version = self.review.versions[item_id]
+            self.assertEqual(version["classification_status"], "confirmed")
+            self.assertEqual(version["replacement_location"], "inactive")
+            self.assertEqual(version["notes"], original_notes[item_id])
+
+    def test_bulk_confirmation_cancels_background_file_verification(self):
+        selected = list(self.review.versions)[:2]
+        before = {
+            item_id: self.review.versions[item_id]["classification_status"]
+            for item_id in selected
+        }
+        self.review.table.selection_set(selected)
+        self.review._selection_changed()
+        started = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        original = self.catalog.verify_file_version_for_classification
+
+        def slow_verify(expected):
+            started.set()
+            release.wait(5)
+            return original(expected)
+
+        with patch.object(self.catalog, "verify_file_version_for_classification",
+                          side_effect=slow_verify):
+            self.review.confirm_classification()
+            self.wait_for(started.is_set)
+            self.review.cancel_classification()
+            release.set()
+            self.wait_for(lambda: not self.review._classification_pending)
+
+        self.assertIn("cancelled", self.review.status.get().casefold())
+        for item_id in selected:
+            self.assertEqual(
+                self.review.versions[item_id]["classification_status"], before[item_id],
+            )
+
     def test_closed_review_is_not_retained_by_classification_worker(self):
         for destroy_parent in (False, True):
             with self.subTest(destroy_parent=destroy_parent):

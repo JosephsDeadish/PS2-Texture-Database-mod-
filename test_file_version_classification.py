@@ -83,6 +83,91 @@ class FileVersionClassificationTests(unittest.TestCase):
             self.confirm(self.version(), classification="original",
                          replacement_location="backup")
 
+    def test_bulk_classification_rolls_back_when_any_snapshot_is_stale(self):
+        second_path = self.root / "replacements" / "active" / "second.png"
+        second_path.parent.mkdir(parents=True)
+        second_path.write_bytes(b"second version")
+        self.catalog.attach_file_versions([
+            ("target", self.record(path=second_path, file_sha256=hashlib.sha256(
+                second_path.read_bytes(),
+            ).hexdigest())),
+        ])
+        snapshots = self.catalog.file_versions("target")
+        before = {
+            item["id"]: item["classification_status"] for item in snapshots
+        }
+        entries = [
+            {
+                "version_id": item["id"],
+                "expected": dict(item),
+                "verified_signature": self.catalog.verify_file_version_for_classification(
+                    item,
+                ),
+                "classification": "replacement",
+                "replacement_location": "active",
+            }
+            for item in snapshots
+        ]
+        entries[-1]["expected"]["classification_revision"] += 1
+
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.catalog.set_file_version_classifications("target", entries)
+
+        current = {item["id"]: item for item in self.catalog.file_versions("target")}
+        self.assertEqual(
+            {version_id: item["classification_status"] for version_id, item in current.items()},
+            before,
+        )
+
+    def test_bulk_classification_undo_and_redo_replay_all_versions(self):
+        second_path = self.root / "replacements" / "active" / "second.png"
+        second_path.parent.mkdir(parents=True)
+        second_path.write_bytes(b"second version")
+        self.catalog.attach_file_versions([
+            ("target", self.record(
+                path=second_path,
+                file_sha256=hashlib.sha256(second_path.read_bytes()).hexdigest(),
+            )),
+        ])
+        snapshots = self.catalog.file_versions("target")
+        before = {
+            item["id"]: (item["classification"], item["classification_status"])
+            for item in snapshots
+        }
+        entries = [
+            {
+                "version_id": item["id"], "expected": item,
+                "verified_signature": self.catalog.verify_file_version_for_classification(
+                    item,
+                ),
+                "classification": "replacement",
+                "replacement_location": "inactive",
+            }
+            for item in snapshots
+        ]
+        token = self.catalog.create_catalog_undo_capture()
+        self.assertEqual(
+            self.catalog.set_file_version_classifications("target", entries), 2,
+        )
+        self.assertGreater(self.catalog.finalize_catalog_undo_capture(token), 0)
+
+        self.assertEqual(
+            self.catalog.apply_catalog_undo_capture(token, undo=True), 2,
+        )
+        restored = {
+            item["id"]: (item["classification"], item["classification_status"])
+            for item in self.catalog.file_versions("target")
+        }
+        self.assertEqual(restored, before)
+        self.assertEqual(
+            self.catalog.apply_catalog_undo_capture(token, undo=False), 2,
+        )
+        self.assertTrue(all(
+            item["classification_status"] == "confirmed"
+            and item["replacement_location"] == "inactive"
+            for item in self.catalog.file_versions("target")
+        ))
+
     def test_independent_version_documentation_is_persisted_and_validated(self):
         version = self.version()
         self.confirm(

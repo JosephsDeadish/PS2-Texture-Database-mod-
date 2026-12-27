@@ -1264,10 +1264,12 @@ class FileVersionReviewWindow:
     def __init__(
         self, parent: tk.Misc, database: Any, texture_id: str, *,
         classification_callback: Callable[..., None] | None = None,
+        bulk_classification_callback: Callable[..., int] | None = None,
     ) -> None:
         self.database = database
         self.texture_id = texture_id
         self.classification_callback = classification_callback
+        self.bulk_classification_callback = bulk_classification_callback
         self.window = tk.Toplevel(parent)
         self.window.title("Local file-version review")
         self.window.geometry("1100x700")
@@ -1276,6 +1278,7 @@ class FileVersionReviewWindow:
         self.identity = tk.StringVar()
         self._closed = False
         self._classification_pending = False
+        self._classification_cancel_event: threading.Event | None = None
         self._classification_after_id: str | None = None
         self.comparisons: list[TextureComparisonWindow] = []
 
@@ -1326,7 +1329,7 @@ class FileVersionReviewWindow:
             text = tk.Text(pane, height=13, wrap="word", state="disabled")
             text.pack(fill="both", expand=True)
             self.details.append(text)
-        review = ttk.LabelFrame(container, text="Confirm classification for one selected version")
+        review = ttk.LabelFrame(container, text="Confirm classification for selected version(s)")
         review.pack(fill="x", pady=(5, 0))
         self.review_role = tk.StringVar(value="unknown")
         self.review_organization = tk.StringVar(value="unknown")
@@ -1366,6 +1369,17 @@ class FileVersionReviewWindow:
         documentation.columnconfigure(1, weight=1)
         ttk.Button(review, text="Confirm classification",
                    command=self.confirm_classification).pack(side="left", padx=8)
+        self.cancel_classification_button = ttk.Button(
+            review, text="Cancel verification", command=self.cancel_classification,
+            state="disabled",
+        )
+        self.cancel_classification_button.pack(side="left")
+        ttk.Label(
+            review,
+            text="For multiple selections, the role and workflow fields apply to all; "
+                 "version notes and evidence details are retained individually.",
+            wraplength=520,
+        ).pack(side="left", padx=5)
         actions = ttk.Frame(container)
         actions.pack(fill="x", pady=(6, 0))
         ttk.Button(actions, text="Refresh", command=self.refresh).pack(side="left")
@@ -1422,7 +1436,7 @@ class FileVersionReviewWindow:
 
     def _selection_changed(self, _event: Any = None) -> None:
         selected = self._selected_ids()
-        if len(selected) == 1:
+        if selected:
             version = self.versions[selected[0]]
             self.review_role.set(version.get("classification") or "unknown")
             self.review_organization.set(version.get("dump_organization") or "unknown")
@@ -1443,7 +1457,7 @@ class FileVersionReviewWindow:
                 widget.insert("1.0", self._evidence(self.versions[selected[index]]))
             widget.configure(state="disabled")
         if len(selected) > 2:
-            self.status.set("Select exactly two records.")
+            self.status.set("Comparison requires exactly two records.")
 
     @staticmethod
     def _evidence(version: dict[str, Any]) -> str:
@@ -1484,46 +1498,63 @@ class FileVersionReviewWindow:
             self.status.set("A classification review is already in progress.")
             return
         selected = self._selected_ids()
-        if len(selected) != 1:
-            self.status.set("Select exactly one version to confirm its classification.")
+        if not selected:
+            self.status.set("Select one or more versions to confirm their classification.")
             return
-        version_id = selected[0]
-        expected = dict(self.versions[version_id])
-        values = {
+        if len(selected) > 500:
+            self.status.set("Select at most 500 versions for one review.")
+            return
+        values: dict[str, Any] = {
             "classification": self.review_role.get(),
             "dump_organization": self.review_organization.get(),
             "replacement_location": self.review_location.get(),
         }
-        notes = self.review_notes.get("1.0", "end-1c")
-        if len(notes) > 5000:
-            self.status.set("Version notes must be at most 5000 characters.")
-            return
-        confidence_text = self.review_confidence.get().strip()
-        try:
-            confidence = None if not confidence_text else float(confidence_text) / 100
-        except ValueError:
-            self.status.set("Confidence must be a number from 0 to 100.")
-            return
-        if confidence is not None and (
-            not math.isfinite(confidence) or not 0 <= confidence <= 1
-        ):
-            self.status.set("Confidence must be a number from 0 to 100.")
-            return
-        provenance = dict(expected.get("provenance") or {})
-        source = self.review_provenance_source.get().strip()
-        if source:
-            provenance["source"] = source
-        else:
-            provenance.pop("source", None)
-        values.update(notes=notes, confidence=confidence, provenance=provenance)
+        if len(selected) == 1:
+            version_id = selected[0]
+            expected = self.versions[version_id]
+            notes = self.review_notes.get("1.0", "end-1c")
+            if len(notes) > 5000:
+                self.status.set("Version notes must be at most 5000 characters.")
+                return
+            confidence_text = self.review_confidence.get().strip()
+            try:
+                confidence = None if not confidence_text else float(confidence_text) / 100
+            except ValueError:
+                self.status.set("Confidence must be a number from 0 to 100.")
+                return
+            if confidence is not None and (
+                not math.isfinite(confidence) or not 0 <= confidence <= 1
+            ):
+                self.status.set("Confidence must be a number from 0 to 100.")
+                return
+            provenance = dict(expected.get("provenance") or {})
+            source = self.review_provenance_source.get().strip()
+            if source:
+                provenance["source"] = source
+            else:
+                provenance.pop("source", None)
+            values.update(notes=notes, confidence=confidence, provenance=provenance)
+        items = [
+            {"version_id": version_id, "expected": dict(self.versions[version_id]), **values}
+            for version_id in selected
+        ]
         results: queue.Queue = queue.Queue(maxsize=1)
         verify_version = self.database.verify_file_version_for_classification
+        cancel_event = threading.Event()
         self._classification_pending = True
-        self.status.set("Checking local file before confirming classification…")
+        self._classification_cancel_event = cancel_event
+        self.cancel_classification_button.configure(state="normal")
+        self.status.set(
+            f"Checking local evidence for {len(items):,} version(s) before confirmation…"
+        )
 
         def verify() -> None:
             try:
-                results.put((verify_version(expected), None))
+                for item in items:
+                    if cancel_event.is_set():
+                        raise ValueError("Local-version review was cancelled.")
+                    item["verified_signature"] = verify_version(item["expected"])
+                results.put((items, None))
             except (OSError, ValueError) as error:
                 results.put((None, str(error)))
 
@@ -1537,25 +1568,52 @@ class FileVersionReviewWindow:
                 self._classification_after_id = self.window.after(50, finish)
                 return
             self._classification_pending = False
+            self._classification_cancel_event = None
+            self.cancel_classification_button.configure(state="disabled")
+            if cancel_event.is_set() and error is None:
+                self.status.set("Local-version review was cancelled.")
+                return
             if error is not None:
-                self.status.set(f"Could not confirm classification: {error}")
+                self.status.set(
+                    str(error) if "cancelled" in error.casefold()
+                    else f"Could not confirm classification: {error}"
+                )
                 return
             try:
-                apply = self.classification_callback or self.database.set_file_version_classification
-                apply(
-                    self.texture_id, version_id, expected=expected,
-                    verified_signature=signature, **values,
-                )
+                if len(selected) == 1:
+                    item = items[0]
+                    apply = (
+                        self.classification_callback
+                        or self.database.set_file_version_classification
+                    )
+                    apply(
+                        self.texture_id, item["version_id"],
+                        expected=item["expected"],
+                        verified_signature=item["verified_signature"], **values,
+                    )
+                else:
+                    apply = (
+                        self.bulk_classification_callback
+                        or self.database.set_file_version_classifications
+                    )
+                    apply(self.texture_id, items)
             except (sqlite3.Error, OSError, ValueError) as error:
                 self.status.set(f"Could not confirm classification: {error}")
                 return
             self.refresh()
-            self.table.selection_set(version_id)
+            self.table.selection_set(*selected)
             self._selection_changed()
-            self.status.set("Classification confirmed for this local version.")
+            self.status.set(
+                f"Classification confirmed for {len(selected):,} local version(s)."
+            )
 
         threading.Thread(target=verify, daemon=True).start()
         self._classification_after_id = self.window.after(50, finish)
+
+    def cancel_classification(self) -> None:
+        if self._classification_cancel_event is not None:
+            self._classification_cancel_event.set()
+            self.status.set("Cancelling local-version verification…")
 
     def compare(self) -> None:
         selected = self._selected_ids()
@@ -1599,6 +1657,8 @@ class FileVersionReviewWindow:
 
     def close(self) -> None:
         self._closed = True
+        if self._classification_cancel_event is not None:
+            self._classification_cancel_event.set()
         for comparison in self.comparisons:
             if not comparison._closed:
                 comparison.close()

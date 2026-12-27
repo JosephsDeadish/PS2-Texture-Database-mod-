@@ -7797,6 +7797,27 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             self.window._gallery_cards[("main", "undocumented")]["status"].cget("text"),
         )
 
+    def test_review_center_displays_shared_documentation_status(self):
+        database = self.window.sqlite_catalog
+        database.import_records([
+            self.record(
+                id="review-status", file_name="review-status.png",
+                pcsx2_identifier="review-status", description="Folder / generated",
+                metadata={"description_origin": "folder_filename_suggestion"},
+                related=[],
+            ),
+        ])
+        row = database._record_by_id("review-status")
+        row.update(review_source="corrections", review_kind="Documentation review")
+        self.window._review_center_rows = {}
+        self.window._review_center_offset = 0
+        self.window._review_center_display_page(database, [row], 1, 50)
+        item_id = next(iter(self.window._review_center_rows))
+        self.assertEqual(
+            self.window._review_center_table.item(item_id, "values")[-1],
+            "Suggested",
+        )
+
     def test_gallery_switch_is_sqlite_paged_and_selection_survives_view_changes(self):
         texture_ids = self._import_gallery_records(30, png_ids={0, 1})
         started = time.perf_counter()

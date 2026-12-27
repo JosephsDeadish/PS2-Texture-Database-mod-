@@ -5136,6 +5136,51 @@ class SQLiteCatalog:
                 ),
             )
 
+    def set_file_version_classifications(
+        self, texture_id: str, classifications: Iterable[dict[str, Any]], *,
+        cancel_event: Any | None = None,
+    ) -> int:
+        """Confirm a bounded set of version states atomically after evidence checks."""
+        entries = list(classifications)
+        if not entries or len(entries) > 500:
+            raise ValueError("Select between 1 and 500 local versions.")
+        version_ids = [str(item.get("version_id") or "") for item in entries]
+        if any(not version_id for version_id in version_ids) or (
+            len(set(version_ids)) != len(version_ids)
+        ):
+            raise ValueError("Each selected local version must be unique.")
+        prepared = []
+        for item in entries:
+            if cancel_event is not None and cancel_event.is_set():
+                raise ValueError("Local-version review was cancelled.")
+            expected = item.get("expected")
+            if not isinstance(expected, dict):
+                raise ValueError("A complete version snapshot is required; refresh review.")
+            signature = item.get("verified_signature")
+            if expected.get("available") and signature is None:
+                signature = self.verify_file_version_for_classification(expected)
+            prepared.append((item, signature))
+
+        with self.transaction():
+            for item, signature in prepared:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ValueError("Local-version review was cancelled.")
+                fields = {
+                    key: item[key]
+                    for key in (
+                        "classification", "dump_organization", "replacement_location",
+                        "notes", "confidence", "provenance",
+                    )
+                    if key in item
+                }
+                self.set_file_version_classification(
+                    texture_id, str(item["version_id"]),
+                    expected=item["expected"],
+                    verified_signature=signature,
+                    **fields,
+                )
+        return len(prepared)
+
     def apply_folder_workflow_rules(
         self, root: str | Path, rules: Iterable[dict[str, Any]], *,
         cancel_event: Any | None = None, progress_callback: Any = None,

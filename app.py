@@ -4227,6 +4227,8 @@ class TextureDatabaseApp:
             self.root, database, texture_id,
             classification_callback=lambda target_id, version_id, **fields:
                 self._confirm_local_file_version(database, target_id, version_id, **fields),
+            bulk_classification_callback=lambda target_id, items:
+                self._confirm_local_file_versions(database, target_id, items),
         )
 
     def _confirm_local_file_version(
@@ -4243,6 +4245,25 @@ class TextureDatabaseApp:
         self._push_sqlite_catalog_capture("Confirm local version", token)
         self._review_center_refresh_history_buttons()
         self.refresh()
+
+    def _confirm_local_file_versions(
+        self, database: SQLiteCatalog, texture_id: str,
+        classifications: list[dict[str, Any]],
+    ) -> int:
+        if self._active_sqlite_catalog() is not database:
+            raise ValueError("The active catalog changed; reopen version review.")
+        token = database.create_catalog_undo_capture()
+        try:
+            count = database.set_file_version_classifications(
+                texture_id, classifications,
+            )
+        except (sqlite3.Error, OSError, ValueError):
+            database.discard_catalog_undo_capture(token)
+            raise
+        self._push_sqlite_catalog_capture("Confirm local versions", token)
+        self._review_center_refresh_history_buttons()
+        self.refresh()
+        return count
 
     def _gallery_inspect_selected(self, _event: Any = None) -> str:
         texture_id = self._gallery_last_selected_id
