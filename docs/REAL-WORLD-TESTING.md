@@ -11,18 +11,21 @@ Scoped recognition can now process a snapshot of the selected release and
 observed folder in bounded batches without navigating every page. Progress,
 cancellation and saved evidence are available in the staged browser; changing
 scope cancels the worker, while changing pages retains completed evidence.
-Exact documented targets have a guarded navigation action. Source/version and
-semantic context are review evidence, not proof of an entity or a catalog
+Folder-hierarchy suggestions now travel with this saved evidence and render
+their confidence, category, entity/role/context hints and explanation. Exact
+documented targets have a guarded navigation action. Source/version and
+semantic context remain review evidence, not proof of an entity or a catalog
 classification.
 
-The staging database now supports signature-checked saved suggestions and
-explicit decision primitives, and the scan transaction exposes a checked,
-undo-aware local-source classification callback, but the application scan
-worker does not yet invoke it. This is not yet a complete, durable
-recognition-review workflow: the temporary staging database is removed after
-scanning, and semantic, category, entity and LOD decisions are not applied to
-the catalog. Review persistence through scan completion, connected review and
-safe confirmation of those types remain open.
+The staged browser now connects signature-checked decisions to explicit
+confirmation, correction and rejection controls. The application scan worker
+uses the existing transaction-aware source-classification callback, and
+reviewed documentation is applied only to exact mapped targets under
+stale-evidence checks and authored-metadata safeguards. Before the disposable
+staging file is removed, reviewed and unresolved suggestions are archived into
+schema v22 and remain available from the Review Center after catalog reopen.
+Semantic/entity/category/LOD metadata is not integrated for ambiguous or
+incomplete identities; those decisions remain durable review evidence.
 
 Focused synthetic queue tests processed 5,000 staged records in batches of at
 most 100 and checked cancellation and page-independent scope. Populated
@@ -42,15 +45,15 @@ contexts, additional materials, texture-map roles, and body-part roles. These
 are medium-confidence review suggestions only; they do not replace confirmed
 documentation or establish exact entity/replacement identity.
 
-The scan browser now offers **Suggest categories for page** for the current
+The scan browser offers **Suggest categories for page** for the current
 filtered, paginated staged results. The batch is capped at 50 and includes only
 records with provisional exact-release/new-target evidence; each record's
 confidence and evidence remains available when selected. Progress is reported
 per item, and the batch can be canceled or is canceled when search, release,
-folder, or page scope changes. Suggestions remain transient: neither staging
-records nor the authoritative catalog are modified. This improves batch
-inspection, but does not yet provide confirmation/correction/rejection of
-uncommitted suggestions or new visual entity/LOD identity claims.
+folder, or page scope changes. Review decisions are now saved with
+compare-and-set signatures, integrated only when exact identities and evidence
+permit, and otherwise retained for later review. These hints never make visual
+entity or replacement-target identity claims.
 
 Validation with temporary Tk 8.6/Pillow 13.0.0 and Linux/Xvfb:
 
@@ -72,14 +75,27 @@ Validation with temporary Tk 8.6/Pillow 13.0.0 and Linux/Xvfb:
   staging statistics. These use synthetic records (with mocked page-evidence
   generation for interactive cancellation); they do not establish real-catalog
   suggestion quality or Windows/DPI acceptance.
+- Current connected workflow verification: `python -m unittest -q
+  test_scan_recognition_queue test_scan_staging test_scan_recognition` — **70
+  tests passed**. With temporary Tk/Pillow and Linux/Xvfb,
+  `python -m unittest -q test_live_scan_gallery` — **18 rendered tests passed**.
+  A populated actual-folder scan was paused at the integration boundary, its
+  staged suggestions were confirmed/corrected/rejected in the GUI, the real
+  integration worker completed, staging was deleted, and the catalog was
+  reopened with all three decisions plus one unresolved suggestion intact. A
+  separate worker regression applied a confirmed replacement classification
+  only to its exact mapped target. The archive regression found and fixed
+  tuple-style access to SQLite review rows. Closing the scan browser now clears
+  its state/widget references and collects Tcl-variable cycles on the UI
+  thread; the 18-test rendered suite passed without Tk finalizer warnings.
+  These are synthetic local-file acceptance results, not the user's catalog,
+  Windows/DPI testing, or proof of application-wide lifecycle stability.
 
 The observed-folder facet is a navigation/filter aid, not automatic
-classification of directory purpose. Larger recognition coverage, reviewable
-entity/location/material/texture-role suggestions combining multiple
-independent evidence sources, reviewable LOD relationships, durable decisions
-for uncommitted suggestions, broader application workflows, real-catalog
-acceptance, native Windows/DPI testing, and application-wide Tk lifecycle
-validation remain open.
+classification of directory purpose. Broader multi-source recognition for
+materials, locations, texture roles and LOD relationships, additional
+application workflows, real-catalog acceptance, native Windows/DPI testing,
+and application-wide Tk lifecycle validation remain open.
 
 ### Responsive visual workspace follow-up
 
@@ -96,12 +112,12 @@ validation remain open.
   releases queued/visible images. All 23 inspector tests pass, including
   parent-destruction cleanup. This does not close application-wide finalizer
   and worker-shutdown acceptance.
-- The 271-test application checkpoint still has one original-version
+- The historical 271-test application checkpoint had one original-version
   comparison-label assertion failure, reproduced with unchanged baseline
-  application code. A pending `_poll_load` teardown warning prompted the
-  destruction fix and did not recur in the subsequent 271-test run (which still
-  has that baseline assertion failure). Native Windows/DPI tests remain
-  necessary. Do not interpret these results as complete real-world acceptance.
+  application code. The rendered synthetic encyclopedia journey now passes
+  both Original and Replacement comparison-label assertions under Linux/Xvfb.
+  The full application suite was not rerun for this checkpoint; native
+  Windows/DPI tests and full real-catalog acceptance remain necessary.
 - Larger application-shell, gallery, scan/recognition and workflow improvements
   remain open. No packaging workflow was dispatched. Actual Manifest v1 consumer
   work belongs in the separate Mod Manager repository, not repeated inspection here.

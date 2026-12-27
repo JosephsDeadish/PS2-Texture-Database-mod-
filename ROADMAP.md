@@ -28,19 +28,28 @@ separately.
   staged evidence retained across page changes. Exact documented targets can
   be opened after their identity is rechecked. New semantic and confirmed
   documentation context remains evidence, not an automatic identity decision.
-- Staging now has compare-and-set storage and explicit decision primitives, and
-  scan integration has a transaction- and undo-aware source-classification
-  callback, but the application scan worker does not yet invoke that callback.
-  These are not a complete durable recognition-review workflow: staged evidence
-  is still disposable at scan completion, and semantic,
-  entity, category and LOD decisions are not integrated into the catalog.
-  Complete connected review, durable storage, stale-evidence handling and
-  real-catalog acceptance before marking the recognition milestone complete.
-  The existing scan action is undo-only; scan redo remains open.
+- The staged browser now connects compare-and-set decisions to confirmation,
+  correction and rejection controls. Bounded recognition carries the staged
+  folder-hierarchy category/entity/role/context hints into saved evidence and
+  renders their confidence and explanations as review-only suggestions. The
+  scan integration worker consumes reviewed source decisions through the
+  existing transactional classification callback and applies supported
+  documentation only to exact mapped targets, with signature/staleness checks
+  and authored-documentation safeguards. Scan completion archives all reviewed
+  and unresolved suggestions into schema v22 before disposable staging cleanup;
+  the Review Center can reopen the durable queue. A rendered acceptance used the
+  actual folder scanner, confirmed/corrected/rejected selected items, integrated
+  the scan, removed staging, reopened the catalog, and verified all four
+  outcomes persisted. A separate worker regression confirmed exact-target
+  source classification. Scan import remains undoable; redo is still open.
 - Synthetic queue coverage includes 5,000 staged records in bounded batches.
   Focused scoped-navigation checks ran under Linux/Xvfb, including a populated
-  light/dark theme check. Native Windows/DPI, large real catalogs and the
-  outstanding Tk finalizer/worker-shutdown issues remain unverified.
+  light/dark theme check. An investigation traced scan-browser Tk `StringVar`
+  finalizers to dialog cycles collected during integration-worker allocations;
+  close now severs scan-window state/widget references and collects those
+  cycles on the UI thread. Eighteen rendered scan-gallery tests passed without
+  finalizer warnings. Native Windows/DPI and large real-catalog behavior remain
+  unverified; broader application lifecycle validation is still required.
 - Guided setup now reflows profile/options/footer actions and puts path labels
   above expanding entries. Seven rendered setup tests pass, including control
   bounds at 610×470, 900×690 and 1200×900; native Windows/DPI acceptance remains.
@@ -52,12 +61,17 @@ separately.
 - Inspector and comparison teardown now handles parent/widget destruction,
   cancels decode polls and releases queued images; 23 inspector tests pass.
   Broader worker/finalizer acceptance remains open. The 271-test application
-  checkpoint has one original-version comparison-label failure, also reproduced
-  with the unchanged baseline application; it is not a green full-suite result.
-- Still open: broader shell/gallery/scanning/recognition redesign, real-catalog
-  acceptance and production Windows checks. Mod Manager consumer implementation
-  belongs in its own repository using the existing Manifest v1 fixture; no
-  further consumer inspection or packaging workflow was dispatched here.
+  checkpoint historically had one original-version comparison-label failure,
+  also reproduced with the unchanged baseline application. The rendered
+  synthetic encyclopedia journey now passes both Original and Replacement
+  comparison-label assertions under Linux/Xvfb; the full application suite was
+  not rerun for this checkpoint and is not claimed green.
+- Still open: broader shell/gallery/recognition expansion, real-user-catalog
+  acceptance and production Windows checks. The staged decision/archive
+  workflow is implemented, but ambiguous/incomplete releases correctly retain
+  review evidence rather than integrating documentation. Mod Manager consumer
+  implementation belongs in its own repository using the existing Manifest v1
+  fixture; no packaging workflow was dispatched here.
 - Encyclopedia cards now show bounded descriptions, and Back/Forward restores
   entity search and filter context while respecting unsaved texture drafts.
   Ten focused tests passed under Linux/Xvfb; rendered card checks covered
