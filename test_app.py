@@ -3452,7 +3452,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.assertEqual(existing_cover.read_bytes(), original_cover)
 
     def test_game_overview_is_distinct_and_opens_release_scoped_views(self):
-        self.root.geometry("1280x720+0+0")
+        self.root.geometry("900x650+0+0")
         self._pump_until(lambda: bool(self.root.winfo_ismapped()))
         self.window.sqlite_catalog.import_records([
             self.record(id="overview-release-texture", related=[]),
@@ -3472,6 +3472,28 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(self.window._game_overview_title.get(), game["title"])
         self.assertIn("1 known catalog textures", self.window._game_overview_summary.get())
+        secondary = self.window._overview_download_cover_button.master
+        primary = secondary.master.winfo_children()[0]
+        for width, height in ((900, 650), (1280, 900)):
+            self.root.geometry(f"{width}x{height}+0+0")
+            for dark in (False, True):
+                self.window.dark_mode.set(dark)
+                self.root.update()
+                self.assertEqual(self.window.dark_mode.get(), dark)
+                for button in (*primary.winfo_children(), *secondary.winfo_children()):
+                    with self.subTest(width=width, dark=dark, button=button.cget("text")):
+                        self.assertTrue(button.winfo_ismapped())
+                        self.assertGreaterEqual(
+                            button.winfo_width(), button.winfo_reqwidth(),
+                        )
+                        self.assertLessEqual(
+                            button.winfo_rootx() + button.winfo_width(),
+                            self.root.winfo_rootx() + self.root.winfo_width(),
+                        )
+                        self.assertLessEqual(
+                            button.winfo_rooty() + button.winfo_height(),
+                            self.root.winfo_rooty() + self.root.winfo_height(),
+                        )
         self.assertGreaterEqual(
             self.window._overview_download_cover_button.winfo_width(),
             self.window._overview_download_cover_button.winfo_reqwidth(),
@@ -5884,6 +5906,23 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         ):
             self.window._encyclopedia_review_versions_button.invoke()
             self.window._encyclopedia_compare_lods_button.invoke()
+            callbacks = review_window.call_args.kwargs
+            callbacks["classification_callback"](
+                "linked-review-texture", "version-1",
+                expected={"id": "version-1"}, classification="replacement",
+            )
+            callbacks["bulk_classification_callback"](
+                "linked-review-texture", [{"version_id": "version-1"}],
+            )
+            callbacks["suggestion_decision_callback"](
+                "linked-review-texture", [], "reject",
+            )
+            callbacks["suggestion_decision_async_callback"](
+                "linked-review-texture", [], "reject",
+            )
+            callbacks["bulk_review_async_callback"](
+                "linked-review-texture", [], "reject",
+            )
 
         review_window.assert_called_once_with(
             self.root, database, "linked-review-texture",
@@ -5893,36 +5932,121 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             suggestion_decision_async_callback=ANY,
             bulk_review_async_callback=ANY,
         )
-        callbacks = review_window.call_args.kwargs
-        callback_args = ("linked-review-texture", "version-1")
-        callbacks["classification_callback"](*callback_args, classification="replacement")
-        callbacks["bulk_classification_callback"](
-            "linked-review-texture", [{"version_id": "version-1"}],
-        )
-        callbacks["suggestion_decision_callback"](
-            "linked-review-texture", [], "reject",
-        )
-        callbacks["suggestion_decision_async_callback"](
-            "linked-review-texture", [], "reject",
-        )
-        callbacks["bulk_review_async_callback"](
-            "linked-review-texture", [], "reject",
-        )
         confirm_one.assert_called_once_with(
-            database, "linked-review-texture", "version-1", classification="replacement",
+            database, "linked-review-texture", "version-1",
+            expected={"id": "version-1"}, classification="replacement",
         )
         confirm_many.assert_called_once_with(
             database, "linked-review-texture", [{"version_id": "version-1"}],
         )
         self.assertEqual(decide.call_count, 1)
-        self.assertEqual(decide.call_args.args[:3], (database, "linked-review-texture", []))
-        self.assertEqual(decide.call_args.args[3], "reject")
+        self.assertEqual(
+            decide.call_args.args[:4], (database, "linked-review-texture", [], "reject"),
+        )
         self.assertEqual(decide_async.call_count, 2)
         for call in decide_async.call_args_list:
             self.assertEqual(
-                call.args[:3], (database, "linked-review-texture", [], "reject"),
+                call.args[:4], (database, "linked-review-texture", [], "reject"),
             )
         lod_review.assert_called_once_with("linked-review-texture")
+
+    def test_large_catalog_capture_replay_is_cancellable_and_supports_undo_redo(self):
+        database = self.window.sqlite_catalog
+        database.import_records([self.record(id="history-replay-texture", related=[])])
+        token = database.create_catalog_undo_capture()
+        database.update_texture_fields(
+            "history-replay-texture", {"description": "Captured description"},
+        )
+        self.assertGreater(database.finalize_catalog_undo_capture(token), 0)
+        self.window._register_sqlite_catalog_capture(database, "History replay test", token)
+        self.window._catalog_history_async_threshold = 0
+        self.assertNotEqual(database.filename, ":memory:")
+        self.assertIs(self.window._active_sqlite_catalog(), database)
+        self.assertGreater(database.catalog_undo_capture_count(token), 0)
+        action = self.window._sqlite_undo_history[-1]
+        with (
+            patch.object(self.window, "_confirm_detail_draft", return_value=True),
+            patch("app.messagebox") as dialogs,
+        ):
+            self.window.undo_catalog_change()
+            self.assertTrue(self.window._bulk_edit_active)
+            task = next(
+                task for task in self.window._sqlite_background_tasks
+                if task["kind"] == "catalog_history_replay"
+            )
+            task["cancel"]()
+            self.assertTrue(task["cancel_event"].is_set())
+            self.assertFalse(task["commit_ready"].is_set())
+            self._pump_until(lambda: not self.window._bulk_edit_active)
+            self.assertIs(self.window._sqlite_undo_history[-1], action)
+            self.assertFalse(self.window._sqlite_redo_history)
+            self.assertEqual(
+                database.get_texture("history-replay-texture")["description"],
+                "Captured description",
+            )
+
+            self.window.undo_catalog_change()
+            stopping_task = next(
+                task for task in self.window._sqlite_background_tasks
+                if task["kind"] == "catalog_history_replay"
+            )
+            callback = stopping_task["poll_after"]
+            stopping_task["stop"]()
+            stopping_task["thread"].join(timeout=5)
+            self.assertFalse(stopping_task["thread"].is_alive())
+            with self.assertRaises(app.tk.TclError):
+                self.root.tk.call("after", "info", callback)
+            self.assertIs(self.window._sqlite_undo_history[-1], action)
+            self.assertFalse(self.window._sqlite_redo_history)
+            self.assertEqual(
+                database.get_texture("history-replay-texture")["description"],
+                "Captured description",
+            )
+
+            self.window.undo_catalog_change()
+            self.assertTrue(self.window._bulk_edit_active)
+            self._pump_until(lambda: not self.window._bulk_edit_active)
+            self.assertFalse(self.window._sqlite_undo_history)
+            self.assertEqual(
+                database.get_texture("history-replay-texture")["description"],
+                self.record(id="history-replay-texture")["description"],
+            )
+            self.window.redo_catalog_change()
+            self.assertTrue(self.window._bulk_edit_active)
+            self._pump_until(lambda: not self.window._bulk_edit_active)
+        dialogs.showerror.assert_not_called()
+        self.assertFalse(self.window._sqlite_redo_history)
+        self.assertEqual(
+            database.get_texture("history-replay-texture")["description"],
+            "Captured description",
+        )
+        self.assertNotEqual(self.window._sqlite_undo_history[-1][2]["token"], token)
+        self.assertEqual(database.catalog_undo_capture_count(token), 0)
+
+        stale_token = database.create_catalog_undo_capture()
+        database.update_texture_fields(
+            "history-replay-texture", {"description": "Stale captured value"},
+        )
+        database.finalize_catalog_undo_capture(stale_token)
+        self.window._register_sqlite_catalog_capture(
+            database, "Stale history test", stale_token,
+        )
+        database.update_texture_fields(
+            "history-replay-texture", {"description": "Later edit"},
+        )
+        stale_action = self.window._sqlite_undo_history[-1]
+        with (
+            patch.object(self.window, "_confirm_detail_draft", return_value=True),
+            patch("app.messagebox") as stale_dialogs,
+        ):
+            self.window.undo_catalog_change()
+            self._pump_until(lambda: not self.window._bulk_edit_active)
+        self.assertIs(self.window._sqlite_undo_history[-1], stale_action)
+        self.assertEqual(
+            database.get_texture("history-replay-texture")["description"], "Later edit",
+        )
+        stale_dialogs.showerror.assert_called_once()
+        self.assertIn("changed after this action", stale_dialogs.showerror.call_args.args[1])
 
     def test_encyclopedia_evidence_preview_documentation_and_status(self):
         database = self.window.sqlite_catalog
@@ -8352,6 +8476,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.window.open_encyclopedia()
         self.window._encyclopedia_open_entity(parent)
         self.window._encyclopedia_open_entity(child)
+        self.window._encyclopedia_navigation_toggle.invoke()
         for width, height in ((860, 700), (1280, 800), (1600, 1000)):
             self.root.geometry(f"{width}x{height}+0+0")
             self.root.update()

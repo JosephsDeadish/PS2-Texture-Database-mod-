@@ -4251,6 +4251,347 @@ class TextureDatabaseApp:
         )
 
     @staticmethod
+    def _catalog_capture_replay_worker(
+        filename: str, token: str, undo: bool, expected_capture_count: int,
+        cancel_event: threading.Event,
+        commit_ready: threading.Event, messages: queue.Queue, input_batches: queue.Queue,
+        output_acks: queue.Queue, result: queue.Queue,
+    ) -> None:
+        writer = None
+        output_token = ""
+        error: Exception | None = None
+        committed = False
+        try:
+            writer = SQLiteCatalog(filename)
+            writer._ensure_catalog_undo_capture()
+            sequence = 0
+            imported_count = 0
+            while True:
+                if cancel_event.is_set():
+                    raise ValueError("Catalog undo/redo was cancelled.")
+                messages.put(("need_input", sequence), timeout=0.05)
+                while True:
+                    if cancel_event.is_set():
+                        raise ValueError("Catalog undo/redo was cancelled.")
+                    try:
+                        rows = input_batches.get(timeout=0.05)
+                        break
+                    except queue.Empty:
+                        pass
+                if not rows:
+                    break
+                imported_count += writer.import_catalog_undo_capture_rows(
+                    token, (tuple(row[1:]) for row in rows), _prepared=True,
+                )
+                sequence = rows[-1][0]
+            if imported_count != expected_capture_count:
+                raise ValueError("The catalog undo capture changed during transfer.")
+
+            if cancel_event.is_set():
+                raise ValueError("Catalog undo/redo was cancelled.")
+            output_token = writer.create_catalog_undo_capture()
+            writer.connection.execute("BEGIN IMMEDIATE")
+            writer.apply_catalog_undo_capture(
+                token, undo=undo, _prepared=True, cancel_event=cancel_event,
+            )
+            output_count = writer.finalize_catalog_undo_capture(
+                output_token, _prepared=True,
+            )
+            if output_count == 0:
+                raise ValueError("Catalog replay produced no reversible changes.")
+            cursor = writer.connection.execute(
+                """SELECT sequence,table_name,key_json,before_json,after_json
+                   FROM temp.gui_catalog_undo_rows WHERE token=? ORDER BY sequence """
+                + ("DESC" if undo else "ASC"),
+                (output_token,),
+            )
+            while batch := cursor.fetchmany(100):
+                if cancel_event.is_set():
+                    raise ValueError("Catalog undo/redo was cancelled.")
+                payload = [
+                    (row[1], row[2], row[4], row[3]) if undo
+                    else tuple(row[1:])
+                    for row in batch
+                ]
+                messages.put(("output_capture", output_token, payload), timeout=0.05)
+                while True:
+                    if cancel_event.is_set():
+                        raise ValueError("Catalog undo/redo was cancelled.")
+                    try:
+                        accepted = output_acks.get(timeout=0.05)
+                        break
+                    except queue.Empty:
+                        pass
+                if not accepted:
+                    raise ValueError("Catalog undo/redo capture transfer was cancelled.")
+            messages.put(("prepared", output_token, output_count), timeout=0.05)
+            while not commit_ready.wait(0.05):
+                if cancel_event.is_set():
+                    raise ValueError("Catalog undo/redo was cancelled.")
+            if cancel_event.is_set():
+                raise ValueError("Catalog undo/redo was cancelled.")
+            writer.connection.commit()
+            committed = True
+        except Exception as caught:
+            error = caught
+            if writer is not None and writer.connection.in_transaction:
+                writer.connection.rollback()
+        finally:
+            if writer is not None:
+                try:
+                    writer.close()
+                except Exception as caught:
+                    if error is None and not committed:
+                        error = caught
+        result.put((output_token, error, committed))
+
+    def _start_catalog_capture_replay(
+        self, database: SQLiteCatalog,
+        action: tuple[str, str, dict[str, Any], dict[str, Any]],
+        source_history: list[tuple[str, str, dict[str, Any], dict[str, Any]]],
+        target_history: list[tuple[str, str, dict[str, Any], dict[str, Any]]],
+        *, undo: bool,
+    ) -> bool:
+        if action[0] != "sqlite catalog" or database.filename == ":memory:":
+            return False
+        token = action[2]["token"]
+        database._ensure_catalog_undo_capture()
+        threshold = max(0, int(getattr(self, "_catalog_history_async_threshold", 500)))
+        capture_count = database.catalog_undo_capture_count(token, _prepared=True)
+        if capture_count < threshold:
+            return False
+        if getattr(self, "_bulk_edit_active", False):
+            return False
+        if self._active_sqlite_catalog() is not database:
+            return False
+
+        cancel_event = threading.Event()
+        commit_ready = threading.Event()
+        messages: queue.Queue = queue.Queue(maxsize=2)
+        input_batches: queue.Queue = queue.Queue(maxsize=1)
+        output_acks: queue.Queue = queue.Queue(maxsize=1)
+        result: queue.Queue = queue.Queue(maxsize=1)
+        task: dict[str, Any] = {
+            "kind": "catalog_history_replay", "filename": database.filename,
+            "closed": False, "cancel_event": cancel_event,
+            "thread": None, "poll_after": None, "messages": messages,
+            "output_token": "", "output_count": 0,
+            "capture_count": capture_count,
+            "commit_ready": commit_ready,
+        }
+        background_tasks = getattr(self, "_sqlite_background_tasks", None)
+        if background_tasks is None:
+            background_tasks = self._sqlite_background_tasks = []
+        self._bulk_edit_active = True
+        progress = tk.Toplevel(self.root)
+        progress.title("Undoing catalog changes" if undo else "Redoing catalog changes")
+        progress.transient(self.root)
+        ttk.Label(
+            progress,
+            text=f"Validating and replaying {capture_count:,} catalog changes…",
+            padding=(16, 14),
+        ).pack(fill="x")
+
+        def cancel() -> None:
+            if cancel_event.is_set():
+                return
+            cancel_event.set()
+            cancel_button.configure(state="disabled")
+            status.configure(text="Cancelling and rolling back…")
+
+        status = ttk.Label(progress, text="Cancellation is available until commit.", padding=(16, 0, 16, 12))
+        status.pack(fill="x")
+        cancel_button = ttk.Button(progress, text="Cancel", command=cancel)
+        cancel_button.pack(anchor="e", padx=16, pady=(0, 14))
+        progress.protocol("WM_DELETE_WINDOW", cancel)
+        progress.bind("<Escape>", lambda _event: cancel())
+        progress.grab_set()
+
+        worker = threading.Thread(
+            target=TextureDatabaseApp._catalog_capture_replay_worker,
+            args=(database.filename, token, undo, capture_count, cancel_event, commit_ready,
+                  messages, input_batches, output_acks, result),
+            name="catalog-history-replay", daemon=True,
+        )
+        task["thread"] = worker
+        task["cancel"] = cancel
+        background_tasks.append(task)
+
+        def stop() -> None:
+            if task["closed"]:
+                return
+            task["closed"] = True
+            cancel_event.set()
+            commit_ready.set()
+            if task["output_token"]:
+                try:
+                    database.discard_catalog_undo_capture(task["output_token"])
+                except sqlite3.Error:
+                    pass
+            after_id = task.get("poll_after")
+            if after_id is not None:
+                try:
+                    self.root.after_cancel(after_id)
+                except tk.TclError:
+                    pass
+                getattr(self.root, "_owned_after_ids", set()).discard(after_id)
+                task["poll_after"] = None
+            self._bulk_edit_active = False
+            try:
+                if progress.winfo_exists():
+                    progress.grab_release()
+                    progress.destroy()
+            except tk.TclError:
+                pass
+            try:
+                self.root.unbind("<Destroy>", destroy_binding)
+            except tk.TclError:
+                pass
+            threading.Thread(
+                target=lambda: (worker.join(), background_tasks.remove(task)
+                                if task in background_tasks else None),
+                name="catalog-history-cleanup", daemon=True,
+            ).start()
+
+        task["stop"] = stop
+
+        def root_destroyed(event: Any) -> None:
+            if event.widget is self.root:
+                stop()
+
+        destroy_binding = self.root.bind("<Destroy>", root_destroyed, add="+")
+        try:
+            worker.start()
+        except RuntimeError:
+            self._bulk_edit_active = False
+            background_tasks.remove(task)
+            self.root.unbind("<Destroy>", destroy_binding)
+            progress.grab_release()
+            progress.destroy()
+            raise
+
+        import_error: Exception | None = None
+        last_input_sequence = 0
+
+        def poll() -> None:
+            nonlocal import_error, last_input_sequence
+            task["poll_after"] = None
+            if task["closed"]:
+                return
+            try:
+                message = messages.get_nowait()
+            except queue.Empty:
+                try:
+                    output_token, error, committed = result.get_nowait()
+                except queue.Empty:
+                    task["poll_after"] = _schedule_owned_callback(self.root, 35, poll)
+                    return
+                self._bulk_edit_active = False
+                if task in background_tasks:
+                    background_tasks.remove(task)
+                try:
+                    self.root.unbind("<Destroy>", destroy_binding)
+                except tk.TclError:
+                    pass
+                try:
+                    progress.grab_release()
+                    progress.destroy()
+                except tk.TclError:
+                    pass
+                if committed and error is None:
+                    if self._active_sqlite_catalog() is database:
+                        history_is_current = bool(
+                            source_history and source_history[-1] is action
+                        )
+                        if history_is_current:
+                            source_history.pop()
+                            updated_action = (
+                                action[0], action[1],
+                                {**action[2], "token": output_token}, action[3],
+                            )
+                            target_history.append(updated_action)
+                            database.discard_catalog_undo_capture(token)
+                        else:
+                            source_history[:] = [
+                                candidate for candidate in source_history
+                                if candidate is not action
+                            ]
+                            database.discard_catalog_undo_capture(token)
+                            database.discard_catalog_undo_capture(output_token)
+                        self._sqlite_dirty = True
+                        self.clear_details()
+                        self.refresh()
+                        if getattr(self, "_encyclopedia_image_suggestion_picker", None):
+                            self._encyclopedia_load_recognition_evidence()
+                    else:
+                        pass
+                else:
+                    if output_token:
+                        database.discard_catalog_undo_capture(output_token)
+                    if error is not None and (
+                        import_error is not None or not cancel_event.is_set()
+                    ):
+                        messagebox.showerror(
+                            "Could not undo catalog change" if undo
+                            else "Could not redo catalog change",
+                            str(import_error or error), parent=self.root,
+                        )
+                    elif cancel_event.is_set():
+                        self.status.set("Catalog undo/redo was cancelled.")
+                self._review_center_refresh_history_buttons()
+                return
+
+            kind = message[0]
+            if kind == "need_input":
+                last_input_sequence = int(message[1])
+                try:
+                    rows = database.catalog_undo_capture_rows(
+                        token, after_sequence=last_input_sequence, limit=100,
+                        _prepared=True,
+                    )
+                except (ValueError, sqlite3.Error) as error:
+                    import_error = error
+                    cancel_event.set()
+                    rows = []
+                input_batches.put_nowait(rows)
+            elif kind == "output_capture":
+                output_token, rows = message[1], message[2]
+                task["output_token"] = output_token
+                try:
+                    database.import_catalog_undo_capture_rows(
+                        output_token, rows, _prepared=True,
+                    )
+                    task["output_count"] += len(rows)
+                    output_acks.put_nowait(True)
+                except (ValueError, sqlite3.Error) as error:
+                    database.connection.rollback()
+                    import_error = error
+                    cancel_event.set()
+                    output_acks.put_nowait(False)
+            elif kind == "prepared":
+                output_token, expected_count = message[1], int(message[2])
+                task["output_token"] = output_token
+                if (
+                    import_error is not None
+                    or task["output_count"] != expected_count
+                    or self._active_sqlite_catalog() is not database
+                    or not source_history or source_history[-1] is not action
+                ):
+                    if import_error is None:
+                        import_error = ValueError(
+                            "The catalog or history changed before replay could commit."
+                        )
+                    cancel_event.set()
+                else:
+                    status.configure(text="Committing verified catalog changes…")
+                    cancel_button.configure(state="disabled")
+                commit_ready.set()
+            task["poll_after"] = _schedule_owned_callback(self.root, 1, poll)
+
+        task["poll_after"] = _schedule_owned_callback(self.root, 35, poll)
+        return True
+
+    @staticmethod
     def _local_version_suggestion_worker(
         filename: str, texture_id: str, items: list[dict[str, Any]], decision: str,
         cancel_event: threading.Event, ready: threading.Event, messages: queue.Queue,
@@ -26807,6 +27148,8 @@ class TextureDatabaseApp:
         self._undo_history = history
 
     def undo_catalog_change(self) -> None:
+        if getattr(self, "_bulk_edit_active", False):
+            return
         if getattr(self, "_scan_active", False):
             messagebox.showinfo("Scan in progress", "Wait for the scan to finish before undoing.",
                                 parent=self.root)
@@ -26818,6 +27161,11 @@ class TextureDatabaseApp:
             history = getattr(self, "_sqlite_undo_history", [])
             if not history:
                 messagebox.showinfo("Undo", "There is no catalog change to undo.", parent=self.root)
+                return
+            pending_action = history[-1]
+            if self._start_catalog_capture_replay(
+                database, pending_action, history, self._sqlite_redo_history, undo=True,
+            ):
                 return
             _action, texture_id, before, after = history.pop()
             if _action == "recognition scan":
@@ -26997,6 +27345,8 @@ class TextureDatabaseApp:
         self.refresh()
 
     def redo_catalog_change(self) -> None:
+        if getattr(self, "_bulk_edit_active", False):
+            return
         if getattr(self, "_scan_active", False):
             messagebox.showinfo(
                 "Scan in progress", "Wait for the scan to finish before redoing changes.",
@@ -27014,6 +27364,12 @@ class TextureDatabaseApp:
         history = self._sqlite_redo_history
         if not history:
             messagebox.showinfo("Redo", "There is no catalog change to redo.", parent=self.root)
+            return
+        pending_action = history[-1]
+        if self._start_catalog_capture_replay(
+            database, pending_action, self._sqlite_redo_history,
+            self._sqlite_undo_history, undo=False,
+        ):
             return
         action = history.pop()
         try:

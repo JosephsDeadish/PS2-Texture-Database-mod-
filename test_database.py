@@ -4686,6 +4686,47 @@ class SQLiteCatalogUndoCaptureTests(unittest.TestCase):
                 catalog.apply_catalog_undo_capture(token, undo=True)
             self.assertEqual(catalog.get_texture("texture")["description"], "later edit")
 
+    def test_catalog_capture_stream_transfers_inverse_for_redo(self):
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([self.record()])
+            token = catalog.create_catalog_undo_capture()
+            catalog.update_texture_fields("texture", {"description": "captured"})
+            catalog.finalize_catalog_undo_capture(token)
+            with SQLiteCatalog(self.path) as worker:
+                worker._ensure_catalog_undo_capture()
+                rows = catalog.catalog_undo_capture_rows(token, limit=1)
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(
+                    worker.import_catalog_undo_capture_rows(
+                        token, (tuple(row[1:]) for row in rows), _prepared=True,
+                    ),
+                    1,
+                )
+                output_token = worker.create_catalog_undo_capture()
+                worker.connection.execute("BEGIN IMMEDIATE")
+                worker.apply_catalog_undo_capture(
+                    token, undo=True, _prepared=True,
+                )
+                output_count = worker.finalize_catalog_undo_capture(
+                    output_token, _prepared=True,
+                )
+                output_rows = worker.catalog_undo_capture_rows(
+                    output_token, limit=10, _prepared=True,
+                )
+                catalog.import_catalog_undo_capture_rows(
+                    output_token,
+                    ((row[1], row[2], row[4], row[3]) for row in output_rows),
+                )
+                worker.connection.commit()
+
+            self.assertEqual(
+                catalog.get_texture("texture")["description"], "documented",
+            )
+            self.assertGreater(output_count, 0)
+            catalog.discard_catalog_undo_capture(token)
+            catalog.apply_catalog_undo_capture(output_token, undo=False)
+            self.assertEqual(catalog.get_texture("texture")["description"], "captured")
+
 
 if __name__ == "__main__":
     unittest.main()

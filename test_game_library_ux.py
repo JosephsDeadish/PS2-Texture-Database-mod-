@@ -803,9 +803,26 @@ class GameLibraryUXTests(unittest.TestCase):
     def test_game_encyclopedia_actions_reflow_in_both_themes(self):
         release_id = self.window.sqlite_catalog.get_texture("library-ux-texture")["game_id"]
         self.window.open_game_encyclopedia(release_id)
+        self._pump_until(
+            lambda: self.window._sqlite_query_task is None
+            and self.window._sqlite_query_pending is None
+        )
+        if self.window._workspace_inspector_visible:
+            self.window._encyclopedia_inspector_toggle_button.invoke()
+        listing_path = str(self.window._encyclopedia_listing_frame)
+        if (
+            not self.window._encyclopedia_results_visible
+            or listing_path not in self.window._encyclopedia_panes.panes()
+        ):
+            self.window._encyclopedia_results_toggle_button.invoke()
+        self.window._game_browse_actions_button.invoke()
         actions = self.window._game_browse_actions
         for width, height in ((900, 650), (1280, 900)):
             self.root.geometry(f"{width}x{height}+0+0")
+            self._pump_until(
+                lambda: self.window._encyclopedia_entity_previous.winfo_ismapped()
+                and all(button.winfo_ismapped() for button in actions.winfo_children()),
+            )
             for dark in (False, True):
                 with self.subTest(width=width, dark=dark):
                     self.window.dark_mode.set(dark)
@@ -815,9 +832,16 @@ class GameLibraryUXTests(unittest.TestCase):
                         self.window._encyclopedia_entity_previous,
                         self.window._encyclopedia_entity_next,
                     ):
-                        self.assertTrue(button.winfo_ismapped())
+                        self.assertTrue(
+                            button.winfo_ismapped(),
+                            f"{button} manager={button.winfo_manager()}, "
+                            f"parent={button.master} mapped={button.master.winfo_ismapped()}",
+                        )
                     for button in actions.winfo_children():
-                        self.assertTrue(button.winfo_ismapped())
+                        self.assertTrue(
+                            button.winfo_ismapped(),
+                            f"{button.cget('text')} not mapped: {button.grid_info()}",
+                        )
                         self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth())
                         self.assertLessEqual(
                             button.winfo_rootx() + button.winfo_width(),

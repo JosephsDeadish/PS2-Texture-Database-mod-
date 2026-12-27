@@ -16185,8 +16185,51 @@ class SQLiteCatalog:
             self.connection.commit()
         return count
 
+    def catalog_undo_capture_rows(
+        self, token: str, *, after_sequence: int = 0, limit: int = 100,
+        _prepared: bool = False,
+    ) -> list[tuple[int, str, str, str | None, str | None]]:
+        """Read a bounded page of a catalog capture for cross-connection replay."""
+        if not _prepared:
+            self._ensure_catalog_undo_capture()
+        return [
+            tuple(row) for row in self.connection.execute(
+                """SELECT sequence,table_name,key_json,before_json,after_json
+                   FROM temp.gui_catalog_undo_rows
+                   WHERE token=? AND sequence>?
+                   ORDER BY sequence LIMIT ?""",
+                (token, max(0, int(after_sequence)), max(1, int(limit))),
+            )
+        ]
+
+    def import_catalog_undo_capture_rows(
+        self, token: str, rows: Iterable[tuple[str, str, str | None, str | None]],
+        *, _prepared: bool = False,
+    ) -> int:
+        """Import capture rows without depending on another connection's TEMP schema."""
+        if not _prepared:
+            self._ensure_catalog_undo_capture()
+        values = [(token, *row) for row in rows]
+        if values:
+            self.connection.executemany(
+                """INSERT INTO temp.gui_catalog_undo_rows(
+                       token,table_name,key_json,before_json,after_json
+                   ) VALUES(?,?,?,?,?)""",
+                values,
+            )
+            self.connection.commit()
+        return len(values)
+
+    def catalog_undo_capture_count(self, token: str, *, _prepared: bool = False) -> int:
+        if not _prepared:
+            self._ensure_catalog_undo_capture()
+        return int(self.connection.execute(
+            "SELECT COUNT(*) FROM temp.gui_catalog_undo_rows WHERE token=?", (token,)
+        ).fetchone()[0])
+
     def apply_catalog_undo_capture(
         self, token: str, *, undo: bool, _prepared: bool = False,
+        cancel_event: Any | None = None,
     ) -> int:
         """Replay row deltas atomically, rejecting intervening changes."""
         if not _prepared:
@@ -16291,6 +16334,8 @@ class SQLiteCatalog:
             connection.execute("PRAGMA defer_foreign_keys=ON")
             while batch := cursor.fetchmany(100):
                 for row in batch:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise ValueError("Catalog undo/redo was cancelled.")
                     table_info = metadata(row["table_name"])
                     key = json.loads(row["key_json"])
                     expected_json = row["after_json"] if undo else row["before_json"]
@@ -16308,6 +16353,8 @@ class SQLiteCatalog:
             count = 0
             while batch := cursor.fetchmany(100):
                 for row in batch:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise ValueError("Catalog undo/redo was cancelled.")
                     table_info = metadata(row["table_name"])
                     key = json.loads(row["key_json"])
                     target_json = row["before_json"] if undo else row["after_json"]
