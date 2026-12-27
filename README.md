@@ -153,6 +153,76 @@ classification. The Mod Manager is authoritative for installed packs, load
 order, profiles, conflict winners, and deployment. Manifest exchange does not
 install or deploy mods and does not transfer private local paths.
 
+#### Consumer mapping and acceptance requirements
+
+The manifest is a standalone UTF-8 JSON object, not a live database connection.
+`textures` contains records with `id`, release fields, `file_name`,
+`pcsx2_identifier`, `pcsx2_identifier_explicit`, descriptions, tags, image
+properties, hashes, fingerprints and optional `metadata`. `file_name` is the
+cataloged filename, not necessarily the replacement identifier. An inferred
+identifier (`pcsx2_identifier_explicit: false`) is not confirmed identity.
+Consumer-local indexes may use manifest IDs for references within the same
+contribution, but IDs, names, filenames and hashes alone do not establish an
+identity across catalogs.
+
+The `categories` and `roles` arrays provide vocabulary IDs and names;
+`texture_categories` and `texture_entity_associations` link texture IDs to
+categories and entities. Association `role_id`, `usage_context`,
+`confirmation_status`, `contributor_id` and `metadata` carry distinct usage
+evidence. `entities`, `entity_aliases`, `entity_games`, `entity_categories`
+and `entity_relationships` provide names, release associations, categories
+and location hierarchy. Relationship direction and type must be preserved.
+`contributors`, `revisions` and `entity_revisions` carry attribution and
+history; no single field globally certifies every name, description or tag.
+Display per-field provenance and confirmed/suggested status only when
+provided; absence is unknown, not confirmation.
+
+An LOD family is a release-scoped entity of type `LOD family`. Its texture
+associations may contain non-negative `metadata.lod_order` values, plus
+`lod_member_role` and `lod_usage_context` annotations. Complete, unique
+positions express the author's manual sequence; absent, incomplete, invalid,
+or conflicting values must not be presented as confirmed order. The database
+editor can show a size-based fallback, but dimensions alone do not prove an
+LOD ordering or relationship. Shared documentation is the entity description;
+member annotations and each texture's description remain separate.
+
+Local file versions, their paths, and image bytes are **not** exported as a
+portable version list. Image format, dimensions, hashes and fingerprints in a
+texture record are metadata about that record, not proof that any file exists
+on the consumer's machine. A manager must compare locally available PNG/DDS
+files using its own paths; missing images remain missing, not downloadable.
+The manager's pack IDs, priorities, profiles, winner decisions and deployment
+state are not supplied by, and must not be changed by, a manifest import.
+
+Consumer-side acceptance should exercise both the small example and the
+representative synthetic fixture, including these cases:
+
+1. Import from a local file with the Texture Database closed. Re-import the
+   same metadata without duplicates, then import an update without changing
+   manager settings, packs, priorities, profiles, or saved conflict winners.
+2. Resolve a target only when the available exact release identity and PCSX2
+   target evidence establish one candidate. Test equal hashes across distinct
+   targets, games and releases; incomplete release identity, inferred targets,
+   multiple candidates and no candidates remain ambiguous or unmatched.
+3. Show and filter confirmed and suggested categories, entities, roles,
+   locations, descriptions and tags without upgrading suggestions to facts.
+   Navigate nested locations and distinguish family notes from member notes;
+   show more than nine LOD members without truncation and mark unknown order.
+4. For two locally installed packs claiming the same documented target, show
+   the existing manager conflict controls without choosing a winner from a
+   manifest. Do not equate different targets merely because their bytes match.
+   Local image comparisons must use local files and tolerate missing files.
+5. Ignore unknown optional fields, accept missing optional arrays as empty,
+   and reject malformed input, missing or unsupported versions without a
+   partial update. Verify no import installs, moves, deletes or modifies any
+   texture, and no private paths or image/thumbnail bytes enter shared data.
+
+These are acceptance requirements, not a claim that the separate manager has
+implemented or passed them. Its `TextureHashDB` currently indexes registered
+pack entries by filename and content hash; its filename-only conflict groups
+are not a release-aware manifest metadata provider. Integration must retain
+release context before joining those entries to documentation.
+
 ### Temporary space for large imports and exports
 
 Large manifest imports use temporary SQLite storage for parsed JSON arrays
