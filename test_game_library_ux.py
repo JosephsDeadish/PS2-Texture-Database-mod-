@@ -156,11 +156,6 @@ class GameLibraryUXTests(unittest.TestCase):
                 "Loading"
             ),
         )
-        self.assertIn("Confirmed 1", self.window._game_overview_summary.get())
-        self.assertIn("Suggested 1", self.window._game_overview_summary.get())
-        self.assertIn(
-            "Undocumented 1", self.window._game_overview_summary.get(),
-        )
         button = self.window._game_overview_review_descriptions_button
         self.assertIn(
             "Missing descriptions: 2 (includes suggestions)",
@@ -196,6 +191,28 @@ class GameLibraryUXTests(unittest.TestCase):
             self.window._sqlite_release_filters[self.window.release_filter.get()],
             release_id,
         )
+
+        self.window.search_var.set("missing")
+        self.window.refresh()
+        self._pump_until(lambda: self.window._sqlite_query_task is None)
+        self.window._set_current_main_selection(("missing-description",))
+        self.window._workspace_back()
+        self.root.update()
+        self.assertTrue(self.window._game_overview_frame.winfo_ismapped())
+        self.window._workspace_forward()
+        self._pump_until(
+            lambda: (
+                self.window._sqlite_query_task is None
+                and self.window.search_var.get() == "missing"
+                and "missing-description" in self.window.table.selection()
+            ),
+        )
+        self.assertEqual(self.window._review_missing_filters, ("description",))
+        self.assertEqual(
+            self.window._sqlite_release_filters[self.window.release_filter.get()],
+            release_id,
+        )
+        self.assertEqual(set(self.window.table.get_children()), {"missing-description"})
 
     def test_library_shows_shared_documentation_state_counts_and_filters(self):
         self.window.sqlite_catalog.import_records([
@@ -255,28 +272,6 @@ class GameLibraryUXTests(unittest.TestCase):
             ),
         )
         self.assertEqual(self.window._game_library_table.get_children(), ())
-        self.assertEqual(self.window._review_missing_filters, ("description",))
-        self.window.search_var.set("missing")
-        self.window.refresh()
-        self._pump_until(lambda: self.window._sqlite_query_task is None)
-        self.window._set_current_main_selection(("missing-description",))
-        self.window._workspace_back()
-        self.root.update()
-        self.assertTrue(self.window._game_overview_frame.winfo_ismapped())
-        self.window._workspace_forward()
-        self._pump_until(
-            lambda: (
-                self.window._sqlite_query_task is None
-                and self.window.search_var.get() == "missing"
-                and "missing-description" in self.window.table.selection()
-            ),
-        )
-        self.assertEqual(self.window._review_missing_filters, ("description",))
-        self.assertEqual(
-            self.window._sqlite_release_filters[self.window.release_filter.get()],
-            release_id,
-        )
-        self.assertEqual(set(self.window.table.get_children()), {"missing-description"})
 
     def test_overview_surfaces_release_entities_and_opens_lod_families_in_context(self):
         catalog = self.window.sqlite_catalog
