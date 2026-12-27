@@ -32,6 +32,7 @@ class InspectorUxTests(unittest.TestCase):
             on_document=lambda: self.actions.append("edit"),
             on_refresh_documentation=lambda: {"description": "Refreshed notes"},
             on_review_lod=lambda: self.actions.append("lod"),
+            on_review_versions=lambda: self.actions.append("versions"),
         )
         self.inspector.window.geometry("680x480")
         self.wait_for(lambda: self.inspector.image is not None)
@@ -107,16 +108,17 @@ class InspectorUxTests(unittest.TestCase):
             inspector.mode_picker, inspector.background_picker, inspector.documentation_text,
             *(self.button(text) for text in (
                 "Fit", "100%", "Atlas regions", "Edit documentation…",
-                "Refresh", "Review LOD family…",
+                "Refresh", "Review LOD family…", "Review local versions…",
             )),
         ):
             self.assert_visible(widget)
         self.button("Edit documentation…").invoke()
         self.button("Refresh").invoke()
         self.button("Review LOD family…").invoke()
+        self.button("Review local versions…").invoke()
         self.button("Atlas regions").invoke()
         self.assertIn("Refreshed notes", inspector.documentation_text.get("1.0", "end"))
-        self.assertEqual(self.actions, ["edit", "lod", ("atlas", self.version)])
+        self.assertEqual(self.actions, ["edit", "lod", "versions", ("atlas", self.version)])
 
     def test_keyboard_focus_and_scroll_advanced_identifiers(self):
         inspector = self.inspector
@@ -144,6 +146,41 @@ class InspectorUxTests(unittest.TestCase):
         copy.event_generate("<KeyRelease-space>")
         self.root.update()
         self.assertEqual(inspector.window.clipboard_get(), "unavailable")
+
+    def test_version_identity_documentation_and_review_action(self):
+        inspector = TextureInspectorWindow(
+            self.root, [
+                dict(self.version, classification_status="confirmed", is_preferred=True),
+                dict(self.version, id="version-2", local_path="replacement.png",
+                     classification="replacement", classification_status="suggested"),
+            ],
+            texture={"id": "target", "display_name": "Door", "file_name": "Exact-01.png"},
+            on_review_versions=lambda: self.actions.append("versions"),
+        )
+        try:
+            inspector.window.geometry("680x480")
+            self.wait_for(lambda: inspector.image is not None)
+            self.assertIn("Name: Door", inspector.documentation_text.get("1.0", "end"))
+            self.assertIn("Classification confirmed", inspector.version.get())
+            self.assertIn("Preferred preview", inspector.version.get())
+            self.assertEqual(inspector._advanced_values["PCSX2 filename"].get(), "Exact-01.png")
+            inspector.version_picker.current(1)
+            inspector._version_changed()
+            self.assertIn("Classification suggested", inspector.version.get())
+            self.assertEqual(inspector._advanced_values["Local version ID"].get(), "version-2")
+            button = next(
+                child for child in inspector.documentation_panel.winfo_children()
+                if child.winfo_class() == "TFrame" and any(
+                    item.winfo_class() == "TButton"
+                    and item.cget("text") == "Review local versions…"
+                    for item in child.winfo_children()
+                )
+            )
+            next(item for item in button.winfo_children()
+                 if item.cget("text") == "Review local versions…").invoke()
+            self.assertEqual(self.actions, ["versions"])
+        finally:
+            inspector.close()
 
     def test_keyboard_canvas_controls_and_documentation_theme(self):
         inspector = self.inspector

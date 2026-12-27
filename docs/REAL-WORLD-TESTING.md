@@ -7,6 +7,32 @@ scope, not release readiness.
 
 ## Current checkpoint follow-up
 
+The game overview now opens the existing Review Center for an exact release.
+Its optional counts and queues reuse the catalog's existing review models for
+documentation, classifications, image suggestions, missing preferred images,
+duplicate targets and file-version conflicts. Folder suggestions and durable
+scan-recognition history remain catalog-wide and are explicitly excluded from
+release-scoped results. Gallery actions now link the selected texture to the
+existing inspector, documentation, local-version and LOD workflows; the
+community-sharing window is reused instead of repeatedly opened. These changes
+do not establish native Windows/DPI or real-catalog acceptance; broader
+workspace usability and Tk worker/finalizer validation remain open.
+Two focused community-hub tests passed under Linux/Xvfb, covering the privacy
+explanation, repeated open, child destruction, close/reopen and Escape. A
+broader `test_community_workflow_gui` attempt encountered unrelated pre-existing
+merge-test fixtures lacking `_resolve_sqlite_lod_family_conflicts`; that module
+is not claimed to pass.
+Linux/Xvfb gallery, inspector, file-version, paging, preferences and detail
+regressions passed 112 tests. After the version-review teardown guard, 15 tests
+passed across `test_file_version_review`, `test_inspector_ux` and the
+multi-game gallery-to-inspector journey. These synthetic tests do not replace
+native Windows or populated real-catalog acceptance.
+The release review, correction, application, conflict and conflict-entrypoint
+regressions passed 316 tests under Linux/Xvfb. Four minimum-width subtests in
+`test_conflict_review_ux` also failed against unchanged HEAD. Overview counts
+remain synchronous and conflict queries may scan globally, so large-catalog
+responsiveness remains unverified.
+
 The existing LOD review now compares path-free normalized samples at 16×16,
 8×8 and 4×4, including edge structure. It offers review-only possible-LOD,
 resized-version and recolor/related-variant hints, and includes dimensions,

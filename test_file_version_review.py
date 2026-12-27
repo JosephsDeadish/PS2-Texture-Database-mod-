@@ -305,6 +305,24 @@ class FileVersionReviewTests(unittest.TestCase):
                         worker.join(timeout=5)
                         self.assertFalse(worker.is_alive())
 
+    def test_parent_destruction_handles_already_removed_trace_command(self):
+        parent = tk.Toplevel(self.root)
+        review = FileVersionReviewWindow(parent, self.catalog, "target")
+        errors = []
+        with patch.object(self.root, "report_callback_exception",
+                          side_effect=lambda *args: errors.append(args)), \
+             patch.object(review.review_role, "trace_remove",
+                          side_effect=tk.TclError("interpreter is shutting down")):
+            review._classification_after_id = review.window.after(10000, lambda: None)
+            callback = review._classification_after_id
+            parent.destroy()
+            self.root.update()
+        self.assertTrue(review._closed)
+        self.assertIsNone(review._classification_after_id)
+        self.assertEqual(errors, [])
+        with self.assertRaises(tk.TclError):
+            self.root.tk.call("after", "info", callback)
+
 
 if __name__ == "__main__":
     unittest.main()

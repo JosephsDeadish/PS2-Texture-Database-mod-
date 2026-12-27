@@ -23,6 +23,22 @@ separately.
 
 ## Current checkpoint follow-up
 
+- The game overview links to the existing Review Center with the exact release
+  selected. Its queues and optional counts cover documentation, classification
+  and image suggestions, missing preferred images, duplicates and file-version
+  conflicts using existing review queries. Folder suggestions and durable scan
+  recognition history remain catalog-wide and are explicitly excluded from
+  release-scoped results; they must not be interpreted as zero pending items.
+  Review navigation preserves the scope, queue, search, page and selection.
+- Gallery actions connect selected textures directly to the existing inspector,
+  quick documentation, local-version review and LOD workflows. The inspector
+  exposes version classification and review actions while retaining exact
+  PCSX2 filenames in advanced details. The community-sharing hub reuses its
+  existing window and supports Escape to close it. Linux/Xvfb regressions passed
+  for the connected workflows; native Windows/DPI, real-catalog journeys,
+  broader workspace polish and Tk worker/finalizer validation remain open.
+  Overview aggregates remain synchronous and conflict queries can scan beyond
+  the selected release; performance on large catalogs needs measurement.
 - The existing LOD candidate review now compares path-free normalized samples at
   16×16, 8×8 and 4×4, including edge structure. It distinguishes review-only
   possible LODs, near-identical resized versions and structurally similar

@@ -454,6 +454,7 @@ class ConflictReviewStore:
     @staticmethod
     def candidates_page(
         connection: sqlite3.Connection, *, search: str = "",
+        release_id: str | None = None,
         limit: int = DEFAULT_PAGE_SIZE, offset: int = 0,
     ) -> tuple[list[dict[str, Any]], int]:
         """Read a bounded page of undecided conflict groups without changing catalog state."""
@@ -468,6 +469,7 @@ class ConflictReviewStore:
         ).fetchone() is not None
         where, parameters = ConflictReviewStore._filters(
             search=search, evidence="All evidence", review_state="Needs review",
+            game_id=release_id or "",
         )
         ctes = ConflictReviewStore._group_ctes(
             include_decisions=has_decisions,
@@ -1848,15 +1850,20 @@ class ConflictReviewWindow:
         page_size: int = DEFAULT_PAGE_SIZE,
         background_tasks: list[dict[str, Any]] | None = None,
         search_text: str = "",
+        release_id: str | None = None,
     ):
         self.parent = parent
         self.catalog = catalog
+        self._release_id = release_id
         self.store = ConflictReviewStore(catalog)
         self.on_change = on_change
         self.background_tasks = background_tasks
         self.page_size = max(1, min(int(page_size), MAX_PAGE_SIZE))
         self.window = tk.Toplevel(parent)
-        self.window.title("Local version conflict workspace")
+        self.window.title(
+            "Local version conflict workspace"
+            + (" · exact release" if release_id else "")
+        )
         self.window.geometry("1120x760")
         self.window.minsize(800, 540)
         self._closed = False
@@ -1882,7 +1889,7 @@ class ConflictReviewWindow:
         self._comparisons: list[TextureComparisonWindow] = []
         self._preference_window: ConflictPreferenceWindow | None = None
         self.search = tk.StringVar(value=search_text)
-        self.release = tk.StringVar()
+        self.release = tk.StringVar(value=release_id or "")
         self.evidence = tk.StringVar(value="All evidence")
         self.review_state = tk.StringVar(value="Needs review")
         self.sort = tk.StringVar(value="game")
@@ -1916,6 +1923,8 @@ class ConflictReviewWindow:
         search.bind("<Return>", lambda _event: self._request_page(reset=True))
         ttk.Label(filter_text, text="Release ID").pack(side="left", padx=(8, 2))
         release_entry = ttk.Entry(filter_text, textvariable=self.release, width=14)
+        if self._release_id:
+            release_entry.configure(state="readonly")
         release_entry.pack(side="left")
         release_entry.bind("<Return>", lambda _event: self._request_page(reset=True))
         ttk.Label(filter_choices, text="Evidence").pack(side="left")
@@ -2232,7 +2241,7 @@ class ConflictReviewWindow:
             "limit": self.page_size,
             "after": self._cursor,
             "search": self.search.get(),
-            "release": self.release.get().strip(),
+            "release": getattr(self, "_release_id", None) or self.release.get().strip(),
             "evidence": self.evidence.get(),
             "review_state": self.review_state.get(),
             "sort": self.sort.get(),
@@ -2369,7 +2378,7 @@ class ConflictReviewWindow:
         return {
             "limit": MAX_FILTERED_BULK_GROUPS,
             "search": self.search.get(),
-            "release": self.release.get().strip(),
+            "release": getattr(self, "_release_id", None) or self.release.get().strip(),
             "evidence": self.evidence.get(),
             "review_state": self.review_state.get(),
             "sort": self.sort.get(),

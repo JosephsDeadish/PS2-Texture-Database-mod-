@@ -12079,6 +12079,7 @@ class SQLiteCatalog:
         self,
         *,
         query: str = "",
+        release_id: str | None = None,
         correction_filter: str = "all",
         folder_rules: Iterable[dict[str, str]] = (),
         limit: int = 100,
@@ -12130,6 +12131,9 @@ class SQLiteCatalog:
             " WHERE (" + " OR ".join(f"({condition})" for condition in conditions) + ")"
             if conditions else ""
         )
+        if release_id:
+            where += (" AND " if where else " WHERE ") + "t.game_id=?"
+            parameters.append(release_id)
         search = str(query).strip()
         if search:
             where += (" AND " if where else " WHERE ") + (

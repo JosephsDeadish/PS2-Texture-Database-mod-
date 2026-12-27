@@ -40,7 +40,12 @@ def _label(version: dict[str, Any]) -> str:
     role = (version.get("classification") or "unknown").capitalize()
     dimensions = f"{version.get('width') or '?'}×{version.get('height') or '?'}"
     workflow = _recorded_workflow(version)
-    return f"{local_file_name(version['local_path'])} · {role} · {workflow} · {dimensions}"
+    status = str(version.get("classification_status") or "unverified")
+    preferred = " · Preferred preview" if version.get("is_preferred") else ""
+    return (
+        f"{local_file_name(version['local_path'])} · {role} · {workflow} · "
+        f"{dimensions} · Classification {status}{preferred}"
+    )
 
 
 def _recorded_workflow(version: dict[str, Any]) -> str:
@@ -58,6 +63,9 @@ def _recorded_workflow(version: dict[str, Any]) -> str:
 
 def _texture_documentation(texture: dict[str, Any] | None) -> str:
     texture = texture or {}
+    metadata = texture.get("metadata") or {}
+    if not isinstance(metadata, dict):
+        metadata = {}
     categories = texture.get("categories") or ()
     category_names = ", ".join(
         str(item.get("name", ""))
@@ -71,8 +79,14 @@ def _texture_documentation(texture: dict[str, Any] | None) -> str:
         for item in associations if isinstance(item, dict) and item.get("name")
     )
     fields = (
-        ("Name", texture.get("display_name") or texture.get("name")),
-        ("Description", texture.get("description")),
+        ("Name", texture.get("display_name") or metadata.get("display_name") or texture.get("name")),
+        ("PCSX2 filename", texture.get("file_name")),
+        (
+            "Description (folder / filename suggestion)"
+            if metadata.get("description_origin") == "folder_filename_suggestion"
+            else "Description",
+            texture.get("description"),
+        ),
         ("Alpha behavior", texture.get("alpha_behavior")),
         ("Alpha notes", texture.get("alpha_notes")),
         ("Folder", texture.get("folder")),
@@ -141,6 +155,7 @@ class TextureInspectorWindow:
         on_document: Any = None,
         on_refresh_documentation: Any = None,
         on_review_lod: Any = None,
+        on_review_versions: Any = None,
     ) -> None:
         self.parent = parent
         self.versions = [item for item in versions if item.get("available")]
@@ -149,6 +164,7 @@ class TextureInspectorWindow:
         self.on_document = on_document
         self.on_refresh_documentation = on_refresh_documentation
         self.on_review_lod = on_review_lod
+        self.on_review_versions = on_review_versions
         self.window = tk.Toplevel(parent)
         self.window.title("Texture inspector")
         self.window.geometry("1000x760")
@@ -296,6 +312,11 @@ class TextureInspectorWindow:
                 documentation_actions, text="Review LOD family…",
                 command=self.on_review_lod,
             ).pack(anchor="e", pady=(4, 0))
+        if self.on_review_versions:
+            ttk.Button(
+                documentation_actions, text="Review local versions…",
+                command=self.on_review_versions,
+            ).pack(anchor="e", pady=(4, 0))
         documentation_text_frame.pack(side="left", fill="both", expand=True)
         self._refresh_documentation(fetch=False)
 
@@ -354,7 +375,7 @@ class TextureInspectorWindow:
         for row, label in enumerate((
             "Texture ID", "Game / release identity", "Replacement target", "Local version ID",
             "File SHA-256", "Decoded RGBA fingerprint", "RGB hash",
-            "Alpha hash", "Perceptual hash",
+            "Alpha hash", "Perceptual hash", "PCSX2 filename",
         )):
             value = tk.StringVar(value="unavailable")
             self._advanced_values[label] = value
@@ -502,6 +523,7 @@ class TextureInspectorWindow:
             "RGB hash": version.get("rgb_hash"),
             "Alpha hash": version.get("alpha_hash"),
             "Perceptual hash": version.get("perceptual_hash"),
+            "PCSX2 filename": self.texture.get("file_name"),
         }
         for label, value in values.items():
             self._advanced_values[label].set(str(value or "unavailable"))
@@ -1567,7 +1589,10 @@ class FileVersionReviewWindow:
             except tk.TclError:
                 pass
             self._classification_after_id = None
-        self.review_role.trace_remove("write", self._review_role_trace)
+        try:
+            self.review_role.trace_remove("write", self._review_role_trace)
+        except tk.TclError:
+            pass
 
     def close(self) -> None:
         self._closed = True

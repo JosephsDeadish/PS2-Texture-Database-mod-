@@ -68,6 +68,40 @@ class CommunityWorkflowGuiTests(unittest.TestCase):
         self.workflow.merge_database.assert_called_once_with()
         self.workflow.export_contribution.assert_called_once_with()
 
+    def test_hub_reuses_window_and_reopens_after_destroy(self):
+        self.root.deiconify()
+        self.root.update()
+        TextureDatabaseApp.open_community_databases(self.workflow)
+        first = self.workflow._community_databases_window
+        first.withdraw()
+
+        TextureDatabaseApp.open_community_databases(self.workflow)
+        self.root.update()
+        self.assertIs(self.workflow._community_databases_window, first)
+        self.assertEqual(str(first.state()), "normal")
+        self.assertEqual(
+            [child for child in self.root.winfo_children()
+             if isinstance(child, tk.Toplevel)],
+            [first],
+        )
+
+        child = next(iter(first.winfo_children()))
+        child.destroy()
+        self.assertIs(self.workflow._community_databases_window, first)
+        first.destroy()
+        self.assertIsNone(self.workflow._community_databases_window)
+
+        TextureDatabaseApp.open_community_databases(self.workflow)
+        second = self.workflow._community_databases_window
+        self.assertIsNot(second, first)
+        self.assertTrue(second.winfo_exists())
+        second.focus_force()
+        self.root.update()
+        second.event_generate("<Escape>")
+        self.root.update()
+        self.assertIsNone(self.workflow._community_databases_window)
+        self.assertFalse(second.winfo_exists())
+
     def test_comparison_window_shows_remappings_collisions_and_truncation(self):
         app = object.__new__(TextureDatabaseApp)
         app.root = self.root

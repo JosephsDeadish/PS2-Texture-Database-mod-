@@ -1845,7 +1845,7 @@ class BackgroundScanTests(unittest.TestCase):
 class ReviewCenterCountTests(unittest.TestCase):
     def test_review_counts_use_existing_bounded_sqlite_queries(self):
         catalog = Mock()
-        catalog.query_page.side_effect = [([], 18), ([], 3)]
+        catalog.query_page.side_effect = [([], 18), ([], 3), ([], 2)]
         catalog.catalog_correction_page.return_value = ([], 5)
         catalog.query_image_content_suggestions.return_value = {"count": 7}
         window = TextureDatabaseApp.__new__(TextureDatabaseApp)
@@ -1856,6 +1856,7 @@ class ReviewCenterCountTests(unittest.TestCase):
             {
                 "documentation": 18, "unconfirmed": 3, "corrections": 5,
                 "image_content": 7,
+                "missing_image": 2, "pending_evidence": 10,
             },
         )
 
@@ -1864,6 +1865,7 @@ class ReviewCenterCountTests(unittest.TestCase):
             [
                 ("name", "description", "category", "entity", "role"),
                 ("confirmation",),
+                ("local_image",),
             ],
         )
         self.assertTrue(all(
@@ -2051,6 +2053,7 @@ class ReviewCenterQueueTests(unittest.TestCase):
         for name in action_names:
             setattr(window, name, Mock())
 
+        window._review_center_table.selection.return_value = ()
         window._review_center_load_page()
 
         self.assertEqual(window._review_center_rows, {})
@@ -2295,6 +2298,7 @@ class ReviewCenterQueueTests(unittest.TestCase):
                 display(fetch(reader), None)
         )
 
+        window._review_center_table.selection.return_value = ()
         window._review_center_load_page()
 
         reader.semantic_folder_suggestions_page.assert_called_once_with(
@@ -2923,7 +2927,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
 
         def open_reader(filename):
             reader = real_open_reader(filename)
-            reader.query_page = Mock(side_effect=[([], 4), ([], 2)])
+            reader.query_page = Mock(side_effect=[([], 4), ([], 2), ([], 1)])
             reader.catalog_correction_page = Mock(return_value=([], 1))
             reader.query_image_content_suggestions = Mock(return_value={"count": 0})
             opened_readers.append(reader)
@@ -6955,6 +6959,9 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
 
         self.window.open_game_overview(game_id)
         self.window._overview_open_review_queue()
+        self.assertEqual(self.window._review_center_release_id, game_id)
+        self.assertTrue(self.window._review_center_frame.winfo_manager())
+        self.window.open_unclassified(game_id=game_id)
         review_dialog = next(
             child for child in self.root.winfo_children()
             if isinstance(child, app.tk.Toplevel)
@@ -7589,6 +7596,136 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             missing_card["canvas"].itemcget(placeholder, "fill"),
             "#d0d7e2" if self.window.dark_mode.get() else "#586579",
         )
+
+    def test_gallery_context_and_inspector_keep_exact_multigame_target(self):
+        filename = "ABCDEF0123456789-00000000.png"
+        paths = [Path(self.temporary.name) / f"game-{index}.png" for index in range(2)]
+        for path in paths:
+            write_test_png(path, alpha=True)
+        database = self.window.sqlite_catalog
+        database.import_records([
+            self.record(
+                id=f"journey-{index}", game=f"Game {index}",
+                game_serial=f"SLUS-0000{index + 1}", path=str(path),
+                file_name=filename, pcsx2_identifier="ABCDEF0123456789-00000000",
+                description="", tags=[], metadata={"display_name": f"Name {index}"},
+                file_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                related=[], source_kind="dump",
+            )
+            for index, path in enumerate(paths)
+        ])
+        database.attach_file_versions([(
+            "journey-1", self.record(
+                id="journey-1", game="Game 1", game_serial="SLUS-00002",
+                path=str(paths[0]), file_name=filename,
+                pcsx2_identifier="ABCDEF0123456789-00000000",
+                file_sha256=hashlib.sha256(paths[0].read_bytes()).hexdigest(),
+                source_kind="replacement", related=[],
+            ),
+        )])
+        database.update_texture_fields("journey-1", {
+            "description": "Folder suggestion", "tags": ["scenery"],
+            "metadata": {
+                "display_name": "Name 1",
+                "description_origin": "folder_filename_suggestion",
+            },
+        })
+        self.window.refresh()
+        self.window._toggle_gallery_view()
+        self._pump_until(lambda: all(
+            ("main", f"journey-{index}") in self.window._gallery_cards
+            for index in range(2)
+        ))
+        self.window._gallery_card_click("main", "journey-0", SimpleNamespace(state=0))
+        selection = set(self.window._gallery_selection)
+        inspector_windows = []
+        review_windows = []
+        original_inspector = app.TextureInspectorWindow
+        original_review = app.FileVersionReviewWindow
+        def inspector_factory(*args, **kwargs):
+            inspector = original_inspector(*args, **kwargs)
+            inspector_windows.append(inspector)
+            return inspector
+        def review_factory(*args, **kwargs):
+            review = original_review(*args, **kwargs)
+            review_windows.append(review)
+            return review
+        try:
+            with patch.object(self.window.copy_menu, "tk_popup"), \
+                 patch.object(app, "TextureInspectorWindow", side_effect=inspector_factory), \
+                 patch.object(app, "FileVersionReviewWindow", side_effect=review_factory), \
+                 patch.object(self.window, "open_quick_documentation") as document:
+                self.window._gallery_context_menu(
+                    SimpleNamespace(x_root=0, y_root=0), "journey-1",
+                )
+                menu = self.window.copy_menu
+                labels = {
+                    menu.entrycget(index, "label"): index
+                    for index in range(menu.index("end") + 1)
+                    if menu.type(index) == "command"
+                }
+                menu.invoke(labels["Copy PCSX2 filename"])
+                self.assertEqual(self.root.clipboard_get(), filename)
+                menu.invoke(labels["Inspect image…"])
+                inspector = inspector_windows[-1]
+                self.assertEqual(inspector.texture["id"], "journey-1")
+                self.assertEqual(len(inspector.versions), 2)
+                self.assertIn("Name: Name 1", inspector.documentation_text.get("1.0", "end"))
+                self.assertIn(
+                    "Description (folder / filename suggestion): Folder suggestion",
+                    inspector.documentation_text.get("1.0", "end"),
+                )
+                self.assertEqual(self.window._gallery_selection, selection)
+                self.assertEqual(inspector._advanced_values["PCSX2 filename"].get(), filename)
+                inspector.on_document()
+                document.assert_called_once_with(texture_ids=["journey-1"])
+                inspector.on_review_versions()
+                self.assertEqual(review_windows[-1].texture_id, "journey-1")
+                menu.invoke(labels["Review local versions…"])
+                review = review_windows[-1]
+                self.assertEqual(review.texture_id, "journey-1")
+                version_id = next(iter(review.versions))
+                before = review.versions[version_id]["classification_status"]
+                review.table.selection_set(version_id)
+                review._selection_changed()
+                review.confirm_classification()
+                self._pump_until(lambda: not review._classification_pending)
+                self.assertIn("confirmed", review.status.get())
+                self.assertEqual(review.versions[version_id]["classification_status"], "confirmed")
+                self.window.undo_catalog_change()
+                self.assertEqual(
+                    next(v for v in database.file_versions("journey-1") if v["id"] == version_id)
+                    ["classification_status"], before,
+                )
+                with patch.object(self.window, "_active_sqlite_catalog", return_value=None):
+                    with self.assertRaisesRegex(ValueError, "active catalog changed"):
+                        review.classification_callback("journey-1", version_id)
+                for geometry in ("900x650", "1280x900"):
+                    self.root.geometry(geometry)
+                    for dark in (False, True):
+                        self.window.dark_mode.set(dark)
+                        self.window._apply_theme()
+                        self.root.update()
+                        card = self.window._gallery_cards[("main", "journey-0")]
+                        self.assertIn("Documented · name / tags only", card["status"].cget("text"))
+                        suggested = self.window._gallery_cards[("main", "journey-1")]
+                        self.assertIn(
+                            "Documented · name / tags only; description suggested",
+                            suggested["status"].cget("text"),
+                        )
+                        self.assertTrue(card["frame"].winfo_ismapped())
+                canvas = self.window.main_gallery_canvas
+                canvas.focus_force()
+                self.root.update()
+                canvas.event_generate("<Return>")
+                self.root.update()
+                self.assertEqual(inspector_windows[-1].texture["id"], "journey-0")
+                self.assertEqual(self.window._gallery_selection, selection)
+        finally:
+            for review in review_windows:
+                review.close()
+            for inspector in inspector_windows:
+                inspector.close()
 
     def test_gallery_selection_limit_preserves_selection_and_anchor(self):
         texture_ids = self._import_gallery_records(2)

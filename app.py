@@ -2220,7 +2220,9 @@ class TextureDatabaseApp:
             workspace.on_catalog_changed()
         workspaces.clear()
 
-    def _open_conflict_review_workspace(self, search: str = "") -> None:
+    def _open_conflict_review_workspace(
+        self, search: str = "", *, release_id: str | None = None,
+    ) -> None:
         database = self._active_sqlite_catalog()
         if database is None:
             messagebox.showinfo(
@@ -2235,6 +2237,8 @@ class TextureDatabaseApp:
         }
         if search:
             options["search_text"] = search
+        if release_id:
+            options["release_id"] = release_id
         workspace = ConflictReviewWindow(self.root, database, **options)
         workspaces = self._conflict_review_workspaces
         workspaces.add(workspace)
@@ -3512,6 +3516,8 @@ class TextureDatabaseApp:
             ids = [row["id"] for row in rows]
             variants = set()
             confirmed_associations = set()
+            associations = set()
+            categorized = set()
             for start in range(0, len(ids), 400):
                 batch = ids[start:start + 400]
                 placeholders = ",".join("?" for _ in batch)
@@ -3529,11 +3535,25 @@ class TextureDatabaseApp:
                         batch,
                     )
                 )
+                associations.update(
+                    result[0] for result in database.connection.execute(
+                        f"SELECT DISTINCT texture_id FROM texture_entity_associations "
+                        f"WHERE texture_id IN ({placeholders})", batch,
+                    )
+                )
+                categorized.update(
+                    result[0] for result in database.connection.execute(
+                        f"SELECT DISTINCT texture_id FROM texture_categories "
+                        f"WHERE texture_id IN ({placeholders})", batch,
+                    )
+                )
             rows = [
                 {
                     **row,
                     "gallery_is_variant": row["id"] in variants or bool(row.get("variant_of")),
                     "gallery_confirmed_association": row["id"] in confirmed_associations,
+                    "gallery_association": row["id"] in associations,
+                    "gallery_category": row["id"] in categorized,
                 }
                 for row in rows
             ]
@@ -3764,17 +3784,15 @@ class TextureDatabaseApp:
                         wraplength=size + 32, style="GalleryHint.TLabel",
                     ).pack(fill="x", pady=(2, 0))
             metadata = row.get("metadata") or {}
+            has_description = bool(str(row.get("description") or "").strip())
             has_authored_description = bool(
-                row.get("description")
+                has_description
                 and metadata.get("description_origin")
                 != "folder_filename_suggestion"
             )
             has_documentation = bool(
-                has_authored_description
-                or row.get("tags")
-                or row.get("gallery_confirmed_association")
-                or row.get("display_name")
-                or metadata.get("display_name")
+                has_authored_description or row.get("gallery_confirmed_association")
+                or row.get("gallery_category")
             )
             has_local_file = Path(str(row.get("path") or "")).is_file()
             if category_card:
@@ -3789,9 +3807,16 @@ class TextureDatabaseApp:
                     f"{'Local preview' if has_local_file else 'No local preview'}"
                 )
             else:
+                has_name = bool(row.get("display_name") or metadata.get("display_name"))
+                has_tags = bool(row.get("tags"))
                 status_text = (
                     "Documented" if has_documentation
-                    else "Suggested · folder / filename" if row.get("description")
+                    else "Counted as documented · Needs documentation review (association unconfirmed)"
+                    if row.get("gallery_association")
+                    else "Documented · name / tags only; description suggested"
+                    if (has_name or has_tags) and has_description
+                    else "Documented · name / tags only" if has_name or has_tags
+                    else "Suggested · folder / filename" if has_description
                     else "Needs documentation"
                 )
                 status_text += "  ·  Local" if has_local_file else "  ·  Missing"
@@ -3815,6 +3840,7 @@ class TextureDatabaseApp:
                 )
             for widget in (
                 frame, image_canvas, name_label, file_label, source, info, role_label, status,
+                *([workflow_label] if workflow_label else []),
             ):
                 if context == "entity-cards":
                     if category_card:
@@ -3873,6 +3899,12 @@ class TextureDatabaseApp:
                     widget.bind(
                         "<Double-Button-1>",
                         lambda _event, item=texture_id: self._encyclopedia_select_main_texture_id(item),
+                    )
+            elif context in ("main", "coverage"):
+                for widget in (frame, image_canvas, name_label, file_label, source, info, role_label, status):
+                    widget.bind(
+                        "<Double-Button-1>",
+                        lambda _event, item=texture_id: self.show_texture_inspector(texture_id=item),
                     )
         if context == "coverage":
             for _index, row in indexed_rows:
@@ -4129,10 +4161,56 @@ class TextureDatabaseApp:
         )
         menu.add_separator()
         menu.add_command(
+            label="Inspect image…",
+            command=lambda: self.show_texture_inspector(texture_id=texture_id),
+        )
+        menu.add_command(
+            label="Edit documentation…",
+            command=lambda: self.open_quick_documentation(texture_ids=[texture_id]),
+        )
+        menu.add_command(
+            label="Review local versions…",
+            command=lambda: self._review_gallery_versions(texture_id),
+        )
+        menu.add_command(
             label="Review LOD family",
             command=lambda: self.open_lod_review(texture_id),
         )
         menu.tk_popup(event.x_root, event.y_root)
+        return "break"
+
+    def _review_gallery_versions(self, texture_id: str) -> None:
+        if not self._confirm_detail_draft():
+            return
+        database = self._active_sqlite_catalog()
+        if database is None or database.get_texture(texture_id) is None:
+            return
+
+        FileVersionReviewWindow(
+            self.root, database, texture_id,
+            classification_callback=lambda target_id, version_id, **fields:
+                self._confirm_local_file_version(database, target_id, version_id, **fields),
+        )
+
+    def _confirm_local_file_version(
+        self, database: SQLiteCatalog, texture_id: str, version_id: str, **fields: Any,
+    ) -> None:
+        if self._active_sqlite_catalog() is not database:
+            raise ValueError("The active catalog changed; reopen version review.")
+        token = database.create_catalog_undo_capture()
+        try:
+            database.set_file_version_classification(texture_id, version_id, **fields)
+        except (sqlite3.Error, OSError, ValueError):
+            database.discard_catalog_undo_capture(token)
+            raise
+        self._push_sqlite_catalog_capture("Confirm local version", token)
+        self._review_center_refresh_history_buttons()
+        self.refresh()
+
+    def _gallery_inspect_selected(self, _event: Any = None) -> str:
+        texture_id = self._gallery_last_selected_id
+        if texture_id in self._gallery_selection and texture_id in self._gallery_visible_ids:
+            self.show_texture_inspector(texture_id=texture_id)
         return "break"
 
     def _gallery_move_selection(self, event: Any) -> str:
@@ -4662,7 +4740,7 @@ class TextureDatabaseApp:
 
         recognition_menu = tk.Menu(settings_menu, tearoff=False)
         recognition_menu.add_command(
-            label="Open Review Center", command=self._open_review_center,
+            label="Open Review Center", command=lambda: self.open_release_review(None),
         )
         recognition_menu.add_command(
             label="Replacement coverage…", command=self.open_texture_coverage,
@@ -5090,6 +5168,7 @@ class TextureDatabaseApp:
         self.main_gallery_canvas.bind("<Down>", self._gallery_move_selection)
         self.main_gallery_canvas.bind("<Home>", self._gallery_move_selection)
         self.main_gallery_canvas.bind("<End>", self._gallery_move_selection)
+        self.main_gallery_canvas.bind("<Return>", self._gallery_inspect_selected)
         self.main_gallery_canvas.bind("<Control-c>", self._copy_selected_table_row)
         self.main_gallery_canvas.bind("<Command-c>", self._copy_selected_table_row)
         self.main_gallery_canvas.bind("<MouseWheel>", self._gallery_mousewheel)
@@ -5992,7 +6071,7 @@ class TextureDatabaseApp:
             command=self._overview_open_collections,
         ).pack(side="left", padx=(0, 5))
         ttk.Button(
-            overview_navigation, text="Review queue",
+            overview_navigation, text="Review this release",
             command=self._overview_open_review_queue,
         ).pack(side="left", padx=5)
         ttk.Button(
@@ -6005,6 +6084,7 @@ class TextureDatabaseApp:
         ttk.Label(
             self._game_overview_sections,
             textvariable=self._game_overview_missing_descriptions,
+            wraplength=400, justify="left",
         ).pack(side="left", anchor="n", padx=(0, 12))
         self._game_overview_review_descriptions_button = ttk.Button(
             self._game_overview_sections, text="Review missing descriptions",
@@ -6139,36 +6219,45 @@ class TextureDatabaseApp:
         ).pack(anchor="w", pady=(15, 0))
 
         self._review_center_frame = ttk.Frame(self.root, padding=(16, 10))
+        self._review_center_release_id: str | None = None
+        self._review_center_scope = tk.StringVar(value="Entire catalog")
         ttk.Label(
             self._review_center_frame, text="Review Center",
             font=("TkDefaultFont", 17, "bold"),
         ).pack(anchor="w", pady=(0, 2))
+        scope_bar = ttk.Frame(self._review_center_frame)
+        scope_bar.pack(fill="x", pady=(0, 6))
         ttk.Label(
-            self._review_center_frame,
-            text=(
-                "Review documentation and suggestions. Decisions remain explicit and reversible."
-            ),
-            style="Hint.TLabel", wraplength=900, justify="left",
-        ).pack(anchor="w", pady=(0, 6))
+            scope_bar, textvariable=self._review_center_scope, wraplength=300,
+            justify="left", width=1,
+        ).pack(side="left", fill="x", expand=True)
+        ttk.Button(
+            scope_bar, text="Entire catalog",
+            command=lambda: self.open_release_review(None),
+        ).pack(side="right")
+        ttk.Button(
+            scope_bar, text="Release overview",
+            command=self._review_center_open_overview,
+        ).pack(side="right", padx=6)
 
         review_counts = ttk.Frame(self._review_center_frame)
         review_counts.pack(fill="x", pady=(0, 6))
         count_actions = ttk.Frame(review_counts)
         count_actions.pack(fill="x", pady=(0, 6))
-        ttk.Label(
-            count_actions,
-            text="Catalog-wide counts are optional; opening a queue clears its search.",
-            style="Hint.TLabel",
-        ).pack(side="left")
         self._review_center_count_button = ttk.Button(
-            count_actions, text="Calculate counts",
+            scope_bar, text="Calculate counts",
             command=self._refresh_review_center_counts,
         )
         self._review_center_count_button.pack(side="right")
         self._review_center_count_vars: dict[str, tk.StringVar] = {}
+        self._review_center_aux_counts = tk.StringVar(value="")
+        self._review_center_aux_counts_label = ttk.Label(
+            review_counts, textvariable=self._review_center_aux_counts,
+            style="Hint.TLabel",
+        )
         count_cards = ttk.Frame(review_counts)
         count_cards.pack(fill="x")
-        for column in range(4):
+        for column in range(3):
             count_cards.columnconfigure(column, weight=1, uniform="review-counts")
         self._review_center_count_queue_buttons = {}
         for index, (key, title, description, queue) in enumerate((
@@ -6180,26 +6269,32 @@ class TextureDatabaseApp:
              "Generated descriptions and source-folder suggestions", "Catalog corrections"),
             ("image_content", "Image suggestions",
              "Offline visual evidence; review before accepting", "Image-content suggestions"),
+            ("missing_image", "Missing images",
+             "Preferred local image is unavailable; source files are unchanged", "Missing local images"),
+            ("pending_evidence", "Evidence",
+             "Unconfirmed classifications plus pending image suggestions; items may overlap",
+             "Pending evidence"),
         )):
             card = ttk.Frame(count_cards, style="Card.TFrame", padding=(7, 3))
-            card.grid(row=0, column=index, sticky="ew", padx=(0, 5))
+            card.grid(row=index // 3, column=index % 3, sticky="ew", padx=(0, 5), pady=2)
+            card.columnconfigure(0, weight=1)
             value = tk.StringVar(value="—")
             self._review_center_count_vars[key] = value
             ttk.Label(
                 card, textvariable=value, font=("TkDefaultFont", 11, "bold"),
                 style="Card.TLabel",
-            ).pack(anchor="w")
+            ).grid(row=1, column=0, sticky="w")
             title_label = ttk.Label(
                 card, text=title, font=("TkDefaultFont", 10, "bold"),
                 style="Card.TLabel",
             )
-            title_label.pack(anchor="w", pady=(2, 0))
+            title_label.grid(row=0, column=0, sticky="w")
             self._attach_tooltip(title_label, description)
             button = ttk.Button(
-                card, text="Open queue",
+                card, text="Open", width=5,
                 command=lambda selected=queue: self._review_center_open_count_queue(selected),
             )
-            button.pack(anchor="w", pady=(2, 0))
+            button.grid(row=0, column=1, rowspan=2, padx=(5, 0), sticky="e")
             self._attach_tooltip(button, f"Open {queue}; clear the current search.")
             self._review_center_count_queue_buttons[key] = button
 
@@ -6219,7 +6314,7 @@ class TextureDatabaseApp:
             queue_filters, textvariable=self._review_center_filter,
             values=(
                 "All indexed queues", "Documentation gaps",
-                "Unconfirmed classifications", "Catalog corrections",
+                "Unconfirmed classifications", "Pending evidence", "Catalog corrections",
                 "Folder category suggestions", "Image-content suggestions",
                 "Rejected image suggestions", "Missing game serials",
                 "Missing local images", "No available local versions",
@@ -6296,7 +6391,8 @@ class TextureDatabaseApp:
         queue_horizontal_scroll.grid(row=1, column=0, sticky="ew")
         self._bind_copy_menu(self._review_center_table)
 
-        queue_details_outer = ttk.Frame(queue_body)
+        queue_details_outer = ttk.Frame(queue_body, width=260, height=120)
+        queue_details_outer.grid_propagate(False)
         queue_details_outer.grid(row=0, column=1, sticky="nsew")
         queue_details_outer.columnconfigure(0, weight=1)
         queue_details_outer.rowconfigure(0, weight=1)
@@ -6308,6 +6404,8 @@ class TextureDatabaseApp:
                 wraplength=max(1, event.width - 40 if stacked else event.width * 2 // 5 - 40),
             )
             queue_body.rowconfigure(1, weight=1 if stacked else 0)
+            queue_body.rowconfigure(0, uniform="review-rows" if stacked else "")
+            queue_body.rowconfigure(1, uniform="review-rows" if stacked else "")
             queue_tree_frame.grid_configure(
                 padx=(0, 0 if stacked else 10),
             )
@@ -6701,6 +6799,8 @@ class TextureDatabaseApp:
             and not self._confirm_detail_draft()
         ):
             return False
+        self._review_center_cancel_task("_review_center_query_task")
+        self._review_center_cancel_task("_review_center_count_task")
         current = getattr(self, "_workspace_current", None)
         if record and current is not None and current[1] is not action:
             self._workspace_history.append(
@@ -6814,6 +6914,8 @@ class TextureDatabaseApp:
                 "entity_collection_offset": self._encyclopedia_collection_offset,
                 "entity_selection": list(self._encyclopedia_collection.selection()),
             })
+        if hasattr(self, "_review_center_filter"):
+            state["review_center"] = self._review_center_capture_state()
         return state
 
     def _restore_workspace_state(
@@ -6858,6 +6960,8 @@ class TextureDatabaseApp:
             self.run_universal_search(reset=False, game_library=True)
         elif title in {"Textures", "Gallery"}:
             self.refresh()
+        if title == "Review Center" and "review_center" in state:
+            self._review_center_restore_state(state["review_center"])
         if title == "Encyclopedia" or (
             title == "Games" and state.get("entity_workspace")
         ):
@@ -8583,6 +8687,7 @@ class TextureDatabaseApp:
 
     def _refresh_review_center_counts(self) -> None:
         database = self._active_sqlite_catalog()
+        release_id = getattr(self, "_review_center_release_id", None)
         if database is None:
             self._review_center_cancel_task("_review_center_count_task")
             for value in self._review_center_count_vars.values():
@@ -8590,6 +8695,11 @@ class TextureDatabaseApp:
             self.status.set("Review Center · open a SQLite catalog to see available counts")
             return
         if self._review_center_source_key(self._review_center_filter.get()) == "semantic":
+            if release_id:
+                self._review_center_queue_status.set(
+                    "Folder suggestions are catalog-wide only; switch to Entire catalog."
+                )
+                return
             root = self._review_center_semantic_root.get().strip()
             if not root:
                 self._review_center_cancel_task("_review_center_count_task")
@@ -8634,13 +8744,23 @@ class TextureDatabaseApp:
             value.set("Counting…")
 
         def finished(result: Any, error: Exception | None) -> None:
+            if getattr(self, "_review_center_release_id", None) != release_id:
+                return
             if error is not None:
                 for value in self._review_center_count_vars.values():
                     value.set("Unavailable")
                 self.status.set(f"Review Center · counts unavailable: {error}")
                 return
             for key, value in result.items():
-                self._review_center_count_vars[key].set(f"{value:,}")
+                if key in self._review_center_count_vars:
+                    self._review_center_count_vars[key].set(f"{value:,}")
+            if release_id:
+                self._review_center_aux_counts.set(
+                    f"Duplicate targets: {result['duplicate_targets']:,} · "
+                    f"File-version conflicts: {result['conflicts']:,} · "
+                    "Open these types in the queue selector. Scan history is not counted."
+                )
+                self._review_center_aux_counts_label.pack(fill="x")
             self.status.set(
                 f"Review Center · {result['documentation']:,} documentation candidates · "
                 f"{result['corrections']:,} catalog correction candidates · "
@@ -8649,29 +8769,46 @@ class TextureDatabaseApp:
 
         self._review_center_run_reader(
             "review_center_counts", database,
-            self._review_center_fetch_counts, finished,
+            lambda reader: self._review_center_fetch_counts(
+                reader, release_id=release_id,
+            ), finished,
         )
 
-    def _review_center_fetch_counts(self, reader: SQLiteCatalog) -> dict[str, int]:
+    def _review_center_fetch_counts(
+        self, reader: SQLiteCatalog, *, release_id: str | None = None,
+    ) -> dict[str, int]:
+        scope = {"release_id": release_id} if release_id else {}
         _records, documentation_count = reader.query_page(
-            review_missing=REVIEW_DOCUMENTATION_FIELDS, limit=1,
+            review_missing=REVIEW_DOCUMENTATION_FIELDS, limit=1, **scope,
         )
         _records, unconfirmed_count = reader.query_page(
-            review_missing=("confirmation",), limit=1,
+            review_missing=("confirmation",), limit=1, **scope,
         )
         _records, correction_count = reader.catalog_correction_page(
             query="", correction_filter="all",
             folder_rules=getattr(self, "_folder_classification_rules", ()),
-            limit=1, offset=0,
+            limit=1, offset=0, **scope,
         )
-        return {
+        image_count = reader.query_image_content_suggestions(
+            status="suggested", limit=1, **scope,
+        )["count"]
+        _records, missing_count = reader.query_page(
+            review_missing=("local_image",), limit=1, **scope,
+        )
+        counts = {
             "documentation": documentation_count,
             "unconfirmed": unconfirmed_count,
             "corrections": correction_count,
-            "image_content": reader.query_image_content_suggestions(
-                status="suggested", limit=1,
-            )["count"],
+            "image_content": image_count,
+            "missing_image": missing_count,
+            "pending_evidence": unconfirmed_count + image_count,
         }
+        if release_id:
+            for source in ("duplicate_targets", "conflicts"):
+                _rows, counts[source] = self._review_center_fetch_source(
+                    reader, source, "", 1, 0, release_id=release_id,
+                )
+        return counts
 
     def _review_center_generate_image_suggestions(self) -> None:
         database = self._active_sqlite_catalog()
@@ -8902,6 +9039,7 @@ class TextureDatabaseApp:
             "_review_center_count_task"
             if kind == "review_center_counts" else "_review_center_query_task"
         )
+        release_id = getattr(self, "_review_center_release_id", None)
         self._review_center_cancel_task(attribute)
         try:
             marker = self._review_center_catalog_marker(database)
@@ -8977,6 +9115,8 @@ class TextureDatabaseApp:
                 _schedule_owned_callback(self.root, 40, poll)
                 return
             setattr(self, attribute, None)
+            if getattr(self, "_review_center_release_id", None) != release_id:
+                return
             if self._active_sqlite_catalog() is not database:
                 finished(None, ValueError(
                     "The active catalog changed while this query was running."
@@ -9013,9 +9153,11 @@ class TextureDatabaseApp:
 
     @staticmethod
     def _review_center_source_key(label: str) -> str:
+        label = label.removesuffix(" (catalog-wide only)")
         return {
             "Documentation gaps": "documentation",
             "Unconfirmed classifications": "unconfirmed",
+            "Pending evidence": "pending_evidence",
             "Catalog corrections": "corrections",
             "Folder category suggestions": "semantic",
             "Image-content suggestions": "image_content",
@@ -9030,14 +9172,23 @@ class TextureDatabaseApp:
             "File-version conflicts": "conflicts",
         }.get(label, "all")
 
+    @staticmethod
+    def _review_center_unscoped_sources() -> frozenset[str]:
+        return frozenset(("semantic", "scan_recognition"))
+
     def _review_center_fetch_source(
         self, database: SQLiteCatalog, source: str, query: str,
-        limit: int, offset: int,
+        limit: int, offset: int, *, release_id: str | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
+        if release_id and source in self._review_center_unscoped_sources():
+            raise ValueError(
+                "This source is catalog-wide only. Switch to Entire catalog explicitly."
+            )
+        scope = {"release_id": release_id} if release_id else {}
         if source in ("image_content", "image_rejected"):
             result = database.query_image_content_suggestions(
                 status="rejected" if source == "image_rejected" else "suggested",
-                query=query, offset=offset, limit=limit,
+                query=query, offset=offset, limit=limit, **scope,
             )
             rows = result["rows"]
             return [
@@ -9053,11 +9204,11 @@ class TextureDatabaseApp:
             return database.catalog_correction_page(
                 query=query, correction_filter="all",
                 folder_rules=getattr(self, "_folder_classification_rules", ()),
-                limit=limit, offset=offset,
+                limit=limit, offset=offset, **scope,
             )
         if source == "duplicate_targets":
             groups, count = database.duplicate_target_page(
-                query=query, limit=limit, offset=offset,
+                query=query, limit=limit, offset=offset, **scope,
             )
             return [
                 {
@@ -9072,7 +9223,7 @@ class TextureDatabaseApp:
             from conflict_review import ConflictReviewStore
 
             groups, count = ConflictReviewStore.candidates_page(
-                database.connection, search=query, limit=limit, offset=offset,
+                database.connection, search=query, limit=limit, offset=offset, **scope,
             )
             return [
                 {
@@ -9097,7 +9248,7 @@ class TextureDatabaseApp:
             return database.query_page(
                 query=query, review_missing=review_missing,
                 missing_serial_only=source == "missing_serial",
-                sort_column="game", limit=limit, offset=offset,
+                sort_column="game", limit=limit, offset=offset, **scope,
             )
         missing = (
             REVIEW_DOCUMENTATION_FIELDS
@@ -9105,12 +9256,12 @@ class TextureDatabaseApp:
         )
         return database.query_page(
             query=query, review_missing=missing, sort_column="game",
-            limit=limit, offset=offset,
+            limit=limit, offset=offset, **scope,
         )
 
     def _review_center_page(
         self, database: SQLiteCatalog, source: str, query: str,
-        limit: int, offset: int,
+        limit: int, offset: int, *, release_id: str | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
         """Build a bounded, source-ordered page over existing SQLite review models."""
         sources = (
@@ -9126,9 +9277,18 @@ class TextureDatabaseApp:
             ("duplicate_targets", "Duplicate replacement target"),
             ("conflicts", "File-version conflict"),
         )
-        if source != "all":
+        if release_id:
+            sources = tuple(
+                item for item in sources
+                if item[0] not in self._review_center_unscoped_sources()
+            )
+        if source == "pending_evidence":
+            sources = tuple(
+                item for item in sources if item[0] in ("unconfirmed", "image_content")
+            )
+        if source not in ("all", "pending_evidence"):
             rows, total = self._review_center_fetch_source(
-                database, source, query, limit, offset,
+                database, source, query, limit, offset, release_id=release_id,
             )
             source_label = {
                 **dict(sources),
@@ -9150,7 +9310,7 @@ class TextureDatabaseApp:
         counts: dict[str, int] = {}
         for key, _label in sources:
             _one_row, counts[key] = self._review_center_fetch_source(
-                database, key, query, 1, 0,
+                database, key, query, 1, 0, release_id=release_id,
             )
         total = sum(counts.values())
         if offset >= total and offset:
@@ -9166,7 +9326,7 @@ class TextureDatabaseApp:
             source_offset = remaining_skip
             source_limit = min(remaining_rows, source_count - source_offset)
             rows, _source_total = self._review_center_fetch_source(
-                database, key, query, source_limit, source_offset,
+                database, key, query, source_limit, source_offset, release_id=release_id,
             )
             result.extend(
                 dict(row, review_kind=label, review_source=key) for row in rows
@@ -9206,6 +9366,8 @@ class TextureDatabaseApp:
     def _review_center_load_page(self) -> None:
         self._review_center_cancel_task("_review_center_query_task")
         database = self._active_sqlite_catalog()
+        if not hasattr(self, "_review_center_retained_selection"):
+            self._review_center_retained_selection = self._review_center_selection_keys()
         self._review_center_rows.clear()
         self._review_center_table.delete(*self._review_center_table.get_children())
         self._review_center_detail.set(
@@ -9250,6 +9412,13 @@ class TextureDatabaseApp:
             self._review_center_next_button.configure(state="disabled")
             return
         source = self._review_center_source_key(self._review_center_filter.get())
+        release_id = getattr(self, "_review_center_release_id", None)
+        if release_id and source in self._review_center_unscoped_sources():
+            self._review_center_queue_status.set(
+                "This source is catalog-wide only and is excluded from release totals. "
+                "Switch to Entire catalog explicitly to review it."
+            )
+            return
         try:
             page_size = int(self._review_center_page_size.get())
         except ValueError as error:
@@ -9303,11 +9472,20 @@ class TextureDatabaseApp:
             return
 
         def fetch(reader: SQLiteCatalog) -> tuple[list[dict[str, Any]], int]:
-            return self._review_center_page(reader, source, query, page_size, offset)
+            return self._review_center_page(
+                reader, source, query, page_size, offset, release_id=release_id,
+            )
 
         def display(
             result: Any, error: Exception | None,
         ) -> None:
+            if (
+                getattr(self, "_review_center_release_id", None) != release_id
+                or self._review_center_source_key(self._review_center_filter.get()) != source
+                or self._review_center_search.get().strip() != query
+                or self._review_center_offset != offset
+            ):
+                return
             if error is not None:
                 self._review_center_queue_status.set(f"Review queue unavailable: {error}")
                 return
@@ -9412,6 +9590,15 @@ class TextureDatabaseApp:
             ),
         )
         self._review_center_refresh_history_buttons()
+        selected = set(getattr(self, "_review_center_retained_selection", ()))
+        for iid, row in self._review_center_rows.items():
+            if self._review_center_row_key(row) in selected:
+                self._review_center_table.selection_add(iid)
+                self._review_center_table.see(iid)
+        if hasattr(self, "_review_center_retained_selection"):
+            del self._review_center_retained_selection
+        if self._review_center_table.selection():
+            self._review_center_selection_changed()
 
     def _review_center_refresh_history_buttons(self) -> None:
         if not hasattr(self, "_review_center_undo_button"):
@@ -10183,7 +10370,10 @@ class TextureDatabaseApp:
 
     def _review_center_open_selected(self) -> None:
         row = self._review_center_selected_row()
-        if row is not None:
+        if (
+            row is not None
+            and self._active_sqlite_catalog() is self._review_center_database
+        ):
             self.open_texture_by_id(row["id"])
 
     def _review_center_open_visual_example(self) -> None:
@@ -10317,6 +10507,7 @@ class TextureDatabaseApp:
             self.open_duplicate_target_review(
                 representative_id=row["representative_id"],
                 query=row.get("pcsx2_identifier", ""),
+                release_id=getattr(self, "_review_center_release_id", None),
             )
 
     def _review_center_open_related_conflicts(self) -> None:
@@ -10330,6 +10521,7 @@ class TextureDatabaseApp:
                 row.get("pcsx2_identifier") or row.get("target")
                 or row.get("file_name") or ""
             ),
+            release_id=getattr(self, "_review_center_release_id", None),
         )
 
     def _review_center_open_versions(self) -> None:
@@ -10340,19 +10532,9 @@ class TextureDatabaseApp:
             and database is self._review_center_database
         ):
             def confirm_version(texture_id: str, version_id: str, **fields: Any) -> None:
-                if self._active_sqlite_catalog() is not database:
-                    raise ValueError("The active catalog changed; reopen version review.")
-                token = database.create_catalog_undo_capture()
-                try:
-                    database.set_file_version_classification(
-                        texture_id, version_id, **fields,
-                    )
-                except (sqlite3.Error, OSError, ValueError):
-                    database.discard_catalog_undo_capture(token)
-                    raise
-                self._push_sqlite_catalog_capture("Confirm local version", token)
-                self._review_center_refresh_history_buttons()
-                self.refresh()
+                self._confirm_local_file_version(
+                    database, texture_id, version_id, **fields,
+                )
 
             FileVersionReviewWindow(
                 self.root, database, row["id"], classification_callback=confirm_version,
@@ -10718,7 +10900,125 @@ class TextureDatabaseApp:
         else:
             database.discard_catalog_undo_capture(token)
 
-    def _open_review_center(self) -> None:
+    @staticmethod
+    def _review_center_row_key(row: dict[str, Any]) -> tuple[str, str, str]:
+        return (
+            str(row.get("review_source", "")), str(row.get("id", "")),
+            str(row.get("category_id", "")),
+        )
+
+    def _review_center_selection_keys(self) -> list[tuple[str, str, str]]:
+        table = getattr(self, "_review_center_table", None)
+        if table is None:
+            return []
+        rows = getattr(self, "_review_center_rows", {})
+        return [
+            self._review_center_row_key(rows[iid])
+            for iid in table.selection() if iid in rows
+        ]
+
+    def _review_center_capture_state(self) -> dict[str, Any]:
+        return {
+            "release_id": getattr(self, "_review_center_release_id", None),
+            "filter": self._review_center_filter.get(),
+            "search": self._review_center_search.get(),
+            "page_size": self._review_center_page_size.get(),
+            "offset": self._review_center_offset,
+            "root": self._review_center_semantic_root.get(),
+            "cursors": list(self._review_center_semantic_cursor_stack),
+            "selection": self._review_center_selection_keys(),
+        }
+
+    def _review_center_restore_state(self, state: dict[str, Any]) -> None:
+        self._review_center_set_scope(state.get("release_id"))
+        self._review_center_filter.set(state.get("filter", "All indexed queues"))
+        self._review_center_search.set(state.get("search", ""))
+        self._review_center_page_size.set(state.get("page_size", "50"))
+        self._review_center_offset = max(0, int(state.get("offset", 0)))
+        self._review_center_semantic_root.set(state.get("root", ""))
+        self._review_center_semantic_cursor_stack = list(state.get("cursors") or [None])
+        self._review_center_retained_selection = list(state.get("selection", ()))
+        self._review_center_choose_root_button.configure(
+            state="normal" if self._review_center_source_key(
+                self._review_center_filter.get()
+            ) == "semantic" else "disabled",
+        )
+        self._review_center_load_page()
+
+    def _review_center_set_scope(self, release_id: str | None) -> None:
+        self._review_center_cancel_task("_review_center_query_task")
+        self._review_center_cancel_task("_review_center_count_task")
+        self._review_center_release_id = release_id
+        self._review_center_aux_counts.set("")
+        self._review_center_aux_counts_label.pack_forget()
+        for value in self._review_center_count_vars.values():
+            value.set("Not calculated")
+        database = self._active_sqlite_catalog()
+        release = database.connection.execute(
+            "SELECT title,disc_serial,revision,executable_crc FROM games WHERE id=?",
+            (release_id,),
+        ).fetchone() if database is not None and release_id else None
+        if release_id and release is None:
+            self._review_center_scope.set(
+                "Release no longer available; no other release will be substituted."
+            )
+        elif release:
+            identity = " · ".join(str(value) for value in (
+                release["title"], release["disc_serial"],
+                f"Revision {release['revision']}" if release["revision"] else "",
+                f"CRC {release['executable_crc']}" if release["executable_crc"] else "",
+            ) if value)
+            self._review_center_scope.set(
+                f"Exact release: {identity}"
+            )
+        else:
+            self._review_center_scope.set(
+                "Entire catalog"
+            )
+        labels = tuple(
+            label.removesuffix(" (catalog-wide only)")
+            for label in self._review_center_filter_picker["values"]
+        )
+        self._review_center_filter_picker.configure(values=tuple(
+            label + " (catalog-wide only)"
+            if release_id and self._review_center_source_key(label)
+            in self._review_center_unscoped_sources() else label
+            for label in labels
+        ))
+        tools = getattr(self, "_review_center_tools_frame", None)
+        if tools is not None:
+            tools.pack_forget()
+            self._review_center_tools_toggle.configure(text="More review tools ▾")
+            self._review_center_tools_toggle.configure(
+                state="disabled" if release_id else "normal",
+            )
+
+    def open_release_review(
+        self, release_id: str | None, *, queue_label: str = "All indexed queues",
+    ) -> bool:
+        database = self._active_sqlite_catalog()
+        if release_id and (database is None or database.connection.execute(
+            "SELECT 1 FROM games WHERE id=?", (release_id,),
+        ).fetchone() is None):
+            return False
+
+        def open_review() -> None:
+            self._open_review_center(release_id=release_id)
+            self._review_center_filter.set(queue_label)
+            self._review_center_search.set("")
+            self._review_center_retained_selection = []
+            self._review_center_filter_changed()
+
+        return self._workspace_navigate(open_review, "Review Center")
+
+    def _review_center_open_overview(self) -> None:
+        release_id = getattr(self, "_review_center_release_id", None)
+        if release_id:
+            self.open_game_overview(release_id)
+
+    def _open_review_center(self, *, release_id: str | None = None) -> None:
+        previous_scope = getattr(self, "_review_center_release_id", None)
+        self._review_center_set_scope(release_id)
         self._workspace_overview.pack_forget()
         self._game_overview_frame.pack_forget()
         self._universal_search_frame.pack_forget()
@@ -10742,6 +11042,15 @@ class TextureDatabaseApp:
         self.status.set(
             "Review Center · optional counts run only when you request them"
         )
+        if previous_scope != release_id:
+            self._review_center_offset = 0
+            self._review_center_rows.clear()
+            self._review_center_table.delete(*self._review_center_table.get_children())
+            self._review_center_retained_selection = []
+            self._review_center_preview_image = None
+            self._cancel_thumbnail_requests("review-center")
+            self._set_preview_canvas_text(self._review_center_preview, "Select an item.")
+            self._review_center_detail.set("Refresh the queue for the selected scope.")
 
     def _review_center_open_lod(self) -> None:
         row = self._review_center_selected_row()
@@ -10786,6 +11095,7 @@ class TextureDatabaseApp:
 
     def open_duplicate_target_review(
         self, *, representative_id: str | None = None, query: str = "",
+        release_id: str | None = None,
     ) -> None:
         database = self._active_sqlite_catalog()
         if database is None:
@@ -10795,6 +11105,12 @@ class TextureDatabaseApp:
                 parent=self.root,
             )
             return
+        if release_id and representative_id:
+            target = database.connection.execute(
+                "SELECT game_id FROM textures WHERE id=?", (representative_id,),
+            ).fetchone()
+            if target is None or target["game_id"] != release_id:
+                return
         filename = str(database.filename)
         if (
             filename == ":memory:"
@@ -10811,7 +11127,10 @@ class TextureDatabaseApp:
             return
 
         dialog = tk.Toplevel(self.root)
-        dialog.title("Duplicate replacement-target candidates")
+        dialog.title(
+            "Duplicate replacement-target candidates"
+            + (" · exact release" if release_id else "")
+        )
         dialog.geometry("1120x720")
         dialog.minsize(760, 500)
         dialog.transient(self.root)
@@ -10971,6 +11290,7 @@ class TextureDatabaseApp:
                             if kind == "groups":
                                 result = reader.duplicate_target_page(
                                     query=query, limit=group_page_size, offset=offset,
+                                    **({"release_id": release_id} if release_id else {}),
                                 )
                             else:
                                 result = reader.duplicate_target_members(
@@ -12748,7 +13068,7 @@ class TextureDatabaseApp:
         self.open_collections(game_id=self._game_overview_release_id)
 
     def _overview_open_review_queue(self) -> None:
-        self.open_unclassified(game_id=self._game_overview_release_id)
+        self.open_release_review(self._game_overview_release_id)
 
     def _export_game_metadata(self) -> None:
         release_id = self._game_overview_release_id
@@ -12898,7 +13218,9 @@ class TextureDatabaseApp:
                                 AND catalog_file_available(local_path) THEN 1 ELSE 0 END)
                           AS local_replacements,
                       SUM(CASE WHEN source_kind='replacement' THEN 1 ELSE 0 END)
-                          AS known_replacements
+                          AS known_replacements,
+                      SUM(CASE WHEN NOT catalog_file_available(local_path)
+                               THEN 1 ELSE 0 END) AS missing_images
                FROM textures WHERE game_id=?""",
             (release_id,),
         ).fetchone()
@@ -12922,8 +13244,17 @@ class TextureDatabaseApp:
         ).fetchone()[0]
         known = counts["known"] or 0
         documented = counts["documented"] or 0
+        pending_images = database.connection.execute(
+            """SELECT COUNT(*) FROM texture_image_content_suggestions s
+               JOIN textures t ON t.id=s.texture_id
+               WHERE t.game_id=? AND s.status='suggested'""", (release_id,),
+        ).fetchone()[0]
         self._game_overview_missing_descriptions.set(
-            f"Missing descriptions: {counts['missing_descriptions'] or 0:,}"
+            f"Missing descriptions: {counts['missing_descriptions'] or 0:,}\n"
+            f"Missing preferred images: {counts['missing_images'] or 0:,} · "
+            f"Pending image evidence: {pending_images:,}\n"
+            "Review this release for scoped queues and optional counts. "
+            "Unresolved scan history remains catalog-wide."
         )
         self._game_overview_summary.set(
             f"{known:,} known catalog textures · {documented:,} documented · "
@@ -13035,8 +13366,15 @@ class TextureDatabaseApp:
 
     def _overview_scan_game(self) -> None:
         if self._game_overview_release_id:
-            self.open_game_texture_collection(self._game_overview_release_id)
-        self.scan_folder()
+            release_id = self._game_overview_release_id
+
+            def open_scan() -> None:
+                self.open_game_texture_collection(release_id, _record_navigation=False)
+                self.scan_folder()
+
+            self._workspace_navigate(open_scan, "Textures")
+        else:
+            self.scan_folder()
 
     def open_game_encyclopedia(
         self, release_id: str, *, _record_navigation: bool = True,
@@ -13774,10 +14112,30 @@ class TextureDatabaseApp:
         )
 
     def open_community_databases(self) -> None:
+        existing = getattr(self, "_community_databases_window", None)
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.deiconify()
+                    existing.lift()
+                    return
+            except tk.TclError:
+                pass
         window = tk.Toplevel(self.root)
+        self._community_databases_window = window
         window.title("Community databases")
         window.transient(self.root)
         window.minsize(520, 390)
+
+        def forget_window(event: Any) -> None:
+            if (
+                event.widget is window
+                and getattr(self, "_community_databases_window", None) is window
+            ):
+                self._community_databases_window = None
+
+        window.bind("<Destroy>", forget_window, add="+")
+        window.bind("<Escape>", lambda _event: window.destroy())
         body = ttk.Frame(window, padding=16)
         body.pack(fill="both", expand=True)
         ttk.Label(
@@ -33063,9 +33421,11 @@ class TextureDatabaseApp:
             show_selection()
         search.focus_set()
 
-    def _available_inspection_versions(self) -> tuple[SQLiteCatalog, str, list[dict[str, Any]]] | None:
+    def _available_inspection_versions(
+        self, texture_id: str | None = None,
+    ) -> tuple[SQLiteCatalog, str, list[dict[str, Any]]] | None:
         database = self._active_sqlite_catalog()
-        texture_id = self._detail_id
+        texture_id = texture_id if texture_id is not None else self._detail_id
         if database is None or texture_id is None:
             messagebox.showinfo(
                 "SQLite catalog required",
@@ -33088,15 +33448,17 @@ class TextureDatabaseApp:
             return None
         return database, texture_id, versions
 
-    def show_texture_inspector(self) -> None:
+    def show_texture_inspector(self, *, texture_id: str | None = None) -> None:
         if not self._confirm_detail_draft():
             return
-        available = self._available_inspection_versions()
+        available = self._available_inspection_versions(texture_id)
         if available is None:
             return
         database, texture_id, versions = available
 
         def documentation() -> dict[str, Any] | None:
+            if self._active_sqlite_catalog() is not database:
+                raise ValueError("The active catalog changed; reopen the inspector.")
             texture = database.get_texture(texture_id)
             if texture is None:
                 return None
@@ -33114,13 +33476,24 @@ class TextureDatabaseApp:
         TextureInspectorWindow(
             self.root,
             versions,
-            on_annotate=lambda version: self._show_atlas_annotations(
-                database, texture_id, version,
+            on_annotate=lambda version: (
+                self._show_atlas_annotations(database, texture_id, version)
+                if self._active_sqlite_catalog() is database else None
             ),
             texture=documentation(),
-            on_document=self.open_quick_documentation,
+            on_document=lambda: (
+                self.open_quick_documentation(texture_ids=[texture_id])
+                if self._active_sqlite_catalog() is database else None
+            ),
             on_refresh_documentation=documentation,
-            on_review_lod=lambda: self.open_lod_review(texture_id),
+            on_review_lod=lambda: (
+                self.open_lod_review(texture_id)
+                if self._active_sqlite_catalog() is database else None
+            ),
+            on_review_versions=lambda: (
+                self._review_gallery_versions(texture_id)
+                if self._active_sqlite_catalog() is database else None
+            ),
         )
 
     def show_atlas_annotations(self) -> None:
