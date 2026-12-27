@@ -6,6 +6,7 @@ from __future__ import annotations
 import csv
 import base64
 import copy
+import gc
 import hashlib
 import io
 import itertools
@@ -29487,10 +29488,27 @@ class TextureDatabaseApp:
                 self._cover_thumbnail_pending.discard(key)
         self._scan_staging_cover_keys = set()
         if dialog is not None:
+            state = getattr(dialog, "_scan_discovery_state", None)
+            if isinstance(state, dict):
+                state.clear()
             try:
                 dialog.destroy()
             except tk.TclError:
                 pass
+            for attribute in (
+                "_scan_discovery_state", "_scan_scope_recognition_button",
+                "_scan_scope_recognition_status", "_scan_gallery_canvas",
+                "_scan_image_content_button", "_scan_image_content_status",
+                "_scan_image_content_details", "_scan_recognition_status",
+                "_scan_recognition_confirm_button", "_scan_recognition_correct_button",
+                "_scan_recognition_reject_button", "_scan_query_stop",
+                "_scan_scope_recognition_cancel", "_scan_evidence_cancel",
+                "_scan_image_content_cancel", "_scan_lod_cancel",
+                "_scan_filter_after", "_owned_after_ids",
+            ):
+                if hasattr(dialog, attribute):
+                    delattr(dialog, attribute)
+            gc.collect()
 
     def open_scan_discoveries(self) -> None:
         filename = getattr(self, "_scan_staging_filename", None)

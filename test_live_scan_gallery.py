@@ -2,8 +2,9 @@ import time
 import threading
 import unittest
 import json
+import queue
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 from unittest.mock import patch
 
 import app
@@ -153,6 +154,18 @@ class LiveScanGalleryTests(unittest.TestCase):
         self.window._close_scan_discoveries_dialog()
         self.assertFalse(self.window._scan_staging_cover_keys)
         self.assertFalse(self.window._scan_staging_gallery_targets)
+
+    def test_closing_scan_discoveries_releases_state_and_widget_references(self):
+        state = self.dialog._scan_discovery_state
+        dialog = self.dialog
+        self.window._close_scan_discoveries_dialog()
+        self.assertEqual(state, {})
+        self.assertIsNone(self.window._scan_staging_window)
+        for attribute in (
+            "_scan_discovery_state", "_scan_image_content_status",
+            "_scan_recognition_status", "_owned_after_ids",
+        ):
+            self.assertFalse(hasattr(dialog, attribute), attribute)
 
     def test_observed_folder_filter_browses_nested_paths_and_composes_with_release(self):
         state = self.dialog._scan_discovery_state
@@ -967,6 +980,81 @@ class LiveScanGalleryTests(unittest.TestCase):
             {row["sequence"]: row["status"] for row in archived},
             {1: "confirmed", 2: "corrected", 3: "rejected", 4: "suggested"},
         )
+
+    def test_scan_worker_applies_reviewed_source_to_exact_target(self):
+        worker_root = Path(self.temp.name) / "worker-source"
+        image_directory = worker_root / "replacements"
+        image_directory.mkdir(parents=True)
+        image_path = image_directory / "000000000000ABCD.png"
+        Image.new("RGBA", (8, 8), (20, 40, 60, 255)).save(image_path)
+        scanned = app.TextureCatalog.scan_path_entry(
+            image_path, worker_root, "SLUS-12345", source_kind="replacement",
+        )
+        scanned.update(
+            id="worker-scan-record", game="Example Game",
+            game_serial="SLUS-12345", executable_crc="AB12CD34",
+            region="NTSC-U", revision="1.01",
+            pcsx2_identifier="000000000000ABCD",
+            pcsx2_identifier_explicit=True,
+        )
+        catalog_path = str(Path(self.temp.name) / "worker-catalog.sqlite")
+        with app.SQLiteCatalog(catalog_path) as catalog:
+            target = dict(scanned, id="worker-target", path="", source_kind="dump")
+            catalog.import_records([target])
+            release_id = catalog.get_texture("worker-target")["game_id"]
+
+        staging_path = str(Path(self.temp.name) / "worker-staging.sqlite")
+        writer = ScanStagingStore(staging_path, create=True)
+        writer.append_batch(
+            [scanned], folder_root=worker_root, catalog_filename=catalog_path,
+        )
+        staged = ScanStagingStore.read_records_keyset(staging_path, limit=1)[0]
+        writer.save_suggestions([{
+            "sequence": staged["sequence"],
+            "record_signature": staged["record_signature"],
+            "expected_evidence_signature": None,
+            "suggestion": {
+                "status": "known_target",
+                "release_id": release_id,
+                "textures": [{"texture_id": "worker-target"}],
+                "source_proposal": {
+                    "texture_id": "worker-target",
+                    "classification": "replacement",
+                    "dump_organization": "unknown",
+                    "replacement_location": "active",
+                },
+            },
+        }])
+        saved = ScanStagingStore.read_suggestions_keyset(staging_path, limit=1)[0]
+        self.assertTrue(writer.decide_suggestion(
+            staged["sequence"],
+            record_signature=staged["record_signature"],
+            evidence_signature=saved["evidence_signature"],
+            action="confirm",
+        ))
+        writer.close()
+
+        results = queue.Queue()
+        review_path = str(Path(self.temp.name) / "worker-review.sqlite")
+        spool = TemporaryFile(mode="w+t", encoding="utf-8")
+        spool.write(json.dumps(staged["record"]) + "\n")
+        app.TextureDatabaseApp._scan_integration_worker_run(
+            spool=spool, skipped=0, database_filename=catalog_path,
+            review_filename=review_path, cancel_event=threading.Event(),
+            shutdown_event=threading.Event(), results=results,
+            progress_queue=queue.Queue(),
+            staging_filename=staging_path,
+        )
+        result, skipped, error, archived_review_path = results.get_nowait()
+        self.assertIsNone(error)
+        self.assertEqual(skipped, 0)
+        self.assertEqual(result.classifications_confirmed, 1)
+        self.assertEqual(archived_review_path, review_path)
+        with app.SQLiteCatalog(catalog_path) as catalog:
+            version = catalog.file_versions("worker-target")[0]
+            self.assertEqual(version["classification"], "replacement")
+            self.assertEqual(version["classification_status"], "confirmed")
+            self.assertEqual(version["replacement_location"], "active")
 
     def _staged_status(self, sequence):
         rows = ScanStagingStore.read_suggestions_keyset(
