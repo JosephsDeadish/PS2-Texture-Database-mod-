@@ -179,7 +179,6 @@ VERSION_EVIDENCE_FIELDS = (
     "source_kind", "classification", "classification_status", "dump_organization",
     "replacement_location", "workflow_status",
 )
-FOLDER_WORKFLOW_RULE_VERSION_LIMIT = 1000
 HASH_FINGERPRINT_ALGORITHMS = {
     "file_sha256": "file_sha256",
     "decoded_pixel_hash": "rgba_sha256",
@@ -4899,11 +4898,11 @@ class SQLiteCatalog:
             ).fetchone()
             before = {key: previous[key] for key in VERSION_EVIDENCE_FIELDS}
             after = dict(before)
+            after["source_kind"] = source_kind
             if (
                 previous["classification_status"] != "confirmed"
                 and previous["workflow_status"] != "confirmed"
             ):
-                after["source_kind"] = source_kind
                 after["classification"] = classification
                 after["classification_status"] = classification_status
             effective_source = {
@@ -5132,10 +5131,11 @@ class SQLiteCatalog:
     ) -> dict[str, int]:
         """Apply reusable folder-state rules as suggestions to linked local versions.
 
-        Match the selected root's name and its descendant folders, preferring the
-        deepest match. This reads only indexed local-path metadata and updates at
-        most one bounded page. It does not scan or hash source files, change
-        texture identity, or replace confirmed classifications.
+        Match the selected root's name and descendant folders, preferring the
+        deepest match. Indexed keyset pages bound memory while a single
+        transaction provides atomic cancellation and undo capture. This does
+        not scan or hash source files, change texture identity, or replace
+        confirmed classifications.
         """
         try:
             root_value = os.fspath(root)
@@ -5196,29 +5196,27 @@ class SQLiteCatalog:
                 raise InterruptedError("Folder workflow rule application was cancelled.")
 
         with self.transaction() as connection:
-            cursor = connection.execute(
-                """SELECT id,local_path_key,classification,classification_status,
-                          workflow_status,dump_organization,replacement_location
-                   FROM texture_file_versions
-                   WHERE local_path_key>=? AND local_path_key<?
-                   ORDER BY local_path_key,id LIMIT ?""",
-                (
-                    prefix, prefix + chr(0x10ffff),
-                    FOLDER_WORKFLOW_RULE_VERSION_LIMIT + 1,
-                ),
-            )
-            rows = cursor.fetchmany(FOLDER_WORKFLOW_RULE_VERSION_LIMIT + 1)
-            if len(rows) > FOLDER_WORKFLOW_RULE_VERSION_LIMIT:
-                raise ValueError(
-                    "This folder contains more than 1,000 linked local versions. "
-                    "Choose a narrower folder for this bounded bulk update."
-                )
-            cursor.close()
-            offset = 0
-            while offset < len(rows):
+            total = int(connection.execute(
+                """SELECT COUNT(*) FROM texture_file_versions
+                   WHERE local_path_key>=? AND local_path_key<?""",
+                (prefix, prefix + chr(0x10ffff)),
+            ).fetchone()[0])
+            last_key = ""
+            last_id = ""
+            while True:
                 check_cancelled()
-                batch = rows[offset:offset + 500]
-                offset += len(batch)
+                batch = connection.execute(
+                    """SELECT id,local_path_key,classification,classification_status,
+                              workflow_status,dump_organization,replacement_location
+                       FROM texture_file_versions
+                       WHERE local_path_key>=? AND local_path_key<?
+                         AND (local_path_key>? OR (local_path_key=? AND id>?))
+                       ORDER BY local_path_key,id LIMIT 500""",
+                    (prefix, prefix + chr(0x10ffff), last_key, last_key, last_id),
+                ).fetchall()
+                if not batch:
+                    break
+                last_key, last_id = batch[-1]["local_path_key"], batch[-1]["id"]
                 updates = []
                 for row in batch:
                     counts["processed"] += 1
@@ -5261,18 +5259,18 @@ class SQLiteCatalog:
                         classification, organization, location, row["id"],
                     ))
                 check_cancelled()
-                for values in updates:
-                    connection.execute(
+                if updates:
+                    connection.executemany(
                         """UPDATE texture_file_versions
                            SET classification=?,classification_status='suggested',
                                dump_organization=?,replacement_location=?,workflow_status='suggested',
                                classification_revision=classification_revision+1
                            WHERE id=?""",
-                        values,
+                        updates,
                     )
-                    counts["updated"] += 1
+                    counts["updated"] += len(updates)
                 if callable(progress_callback):
-                    progress_callback(counts["processed"])
+                    progress_callback(counts["processed"], total)
                 check_cancelled()
         return counts
 
