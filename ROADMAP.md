@@ -362,6 +362,16 @@ real-catalog and application-wide acceptance remain open.
 - [x] Group game-library size, missing-cover and documentation filters and
   reflow them at narrow widths; label the documentation filter and explain
   that its counts are catalog metadata, not total game coverage.
+- [x] Keep texture filenames visible on main-gallery cards and add one batched,
+  page-bounded local-version summary that distinguishes organized/original
+  dumps from active, inactive, backup, and work-in-progress replacements;
+  clearly qualify suggested and unverified workflow evidence.
+- [x] Identify original/replacement sides and recorded workflow in version
+  comparisons, and keep overlay previews fitted to narrow canvases without
+  changing zoom when switching layouts.
+- [x] Render populated local-version gallery cards in light/dark themes at
+  128px/320px thumbnail sizes; pass the focused comparison and application
+  GUI regression suites on Linux/Xvfb.
 - [x] Surface SQLite scan discoveries through a separate disposable staging
   store and non-modal paginated browser with local lazy previews, live
   statistics, exact folder-state evidence, and unconfirmed semantic hints.

@@ -522,6 +522,12 @@ organization, sharing, and Settings layout acceptance remains outstanding.
   CRC; wrap documentation statistics and size cards to their chosen cover art.
 - [x] Keep cover-size, missing-cover and documentation filters together and
   reflow the groups at narrow widths; clarify what documentation counts mean.
+- [x] Show texture filenames by default and surface page-batched local-version
+  evidence for original/organized dumps and active, backup, and WIP replacements;
+  keep inferred workflow states visibly marked as suggested or unverified.
+- [x] Identify original and replacement comparison sides, include their recorded
+  workflow, and fit overlay images to small canvases without changing the zoom
+  when switching comparison layouts.
 
 Linux/Xvfb, Python 3.12.3, Tk 8.6, Pillow 13.0.0:
 ```sh
@@ -540,6 +546,19 @@ the card, while large-cover cards naturally require vertical scrolling at this
 window height. This does not establish native Windows/DPI behavior, actual
 PCSX2 cover discovery, real-catalog usability, or responsive acceptance for
 the other workspaces.
+
+The gallery/comparison follow-up was rendered under Linux/Xvfb with the
+temporary Tk 8.6/Pillow 13.0.0 test environment. The populated main gallery
+displayed the filename plus suggested original-organized, replacement-active,
+replacement-backup, and replacement-WIP evidence in both themes at 128px and
+320px thumbnails. `test_app.SQLiteWorkingGuiIntegrationTests` passed all 112
+tests; `test_file_version_review`, `test_texture_inspector_gui`, and
+`test_live_scan_gallery` passed 31 focused tests. This includes the unchanged
+Original/Replacement comparison-label assertions and narrow-overlay fit/zoom
+regressions. One earlier combined run emitted an ignored Tk `Variable`
+finalizer warning; a later repeat of the focused suites passed without it, so
+the broader Tk lifecycle warning remains under investigation. Native Windows,
+DPI, and real-catalog acceptance remain outstanding.
 
 Organization dry runs now show complete candidate paths through all selected
 rules, including combinations of ambiguous associations. The preview names
