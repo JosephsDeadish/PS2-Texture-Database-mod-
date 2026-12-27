@@ -8001,7 +8001,7 @@ class SQLiteCatalog:
                     matched_id = match.get("texture_id")
                     matched_target = match.get("pcsx2_identifier")
                     matched_name = match.get("file_name")
-                    similarity = match.get("similarity")
+                    match_score = match.get("match_score")
                     match_evidence = match.get("evidence")
                     if (
                         not isinstance(matched_id, str) or not matched_id
@@ -8010,9 +8010,9 @@ class SQLiteCatalog:
                         or len(matched_target) > 512
                         or not isinstance(matched_name, str) or not matched_name
                         or len(matched_name) > 255
-                        or not isinstance(similarity, (int, float))
-                        or isinstance(similarity, bool)
-                        or not math.isfinite(similarity) or not 0 <= similarity <= 1
+                        or not isinstance(match_score, (int, float))
+                        or isinstance(match_score, bool)
+                        or not math.isfinite(match_score) or not 0 <= match_score <= 1
                         or not isinstance(match_evidence, str)
                         or not 1 <= len(match_evidence) <= 512
                         or any(ord(char) < 32 for char in match_evidence)
@@ -8045,7 +8045,7 @@ class SQLiteCatalog:
                         "pcsx2_identifier": matched_target,
                         "file_name": matched_name,
                         "image_role": exemplar_fingerprint.get("image_role", "unknown"),
-                        "similarity": round(float(similarity), 3),
+                        "match_score": round(float(match_score), 3),
                         "evidence": match_evidence,
                         "fingerprint_signature": self._image_content_fingerprint_signature(
                             exemplar_fingerprint,
@@ -8183,7 +8183,7 @@ class SQLiteCatalog:
             return False
         if current["file_sha256"] != fingerprint["source_file_sha256"]:
             return False
-        matches = details.get("visual_matches", ())
+        matches = details.get("visual_matches", [])
         if not isinstance(matches, list) or len(matches) > 3:
             return False
         release_id = self.connection.execute(

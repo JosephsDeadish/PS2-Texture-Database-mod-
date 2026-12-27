@@ -9324,11 +9324,14 @@ class TextureDatabaseApp:
         if database is None:
             return
         self._review_center_open_button.configure(state="normal")
+        visual_matches = row.get("visual_matches")
+        if not isinstance(visual_matches, (list, tuple)):
+            visual_matches = ()
         if (
             row.get("review_source") == "image_content"
             and any(
                 isinstance(match, dict) and isinstance(match.get("texture_id"), str)
-                for match in row.get("visual_matches", ())
+                for match in visual_matches
             )
         ):
             self._review_center_example_button.configure(state="normal")
@@ -9379,15 +9382,24 @@ class TextureDatabaseApp:
             ):
                 if row.get(key):
                     detail += f"\nFolder hint for {label.lower()}: {row[key]}"
-            for match in row.get("visual_matches", ()):
+            visual_matches = row.get("visual_matches")
+            if not isinstance(visual_matches, (list, tuple)):
+                visual_matches = ()
+            for match in visual_matches:
                 if not isinstance(match, dict):
                     continue
+                match_score = match.get("match_score")
+                match_score_text = (
+                    f"{match_score:.3f}"
+                    if isinstance(match_score, (int, float))
+                    and not isinstance(match_score, bool) else "unrated"
+                )
                 detail += (
                     "\nConfirmed same-release visual example: "
                     f"{match.get('file_name') or match.get('texture_id') or 'texture'}"
                     f" · target {match.get('pcsx2_identifier') or 'unknown'}"
                     f" · {match.get('image_role') or 'unknown'} image version"
-                    f" · {match.get('similarity', 0):.3f} similarity"
+                    f" · {match_score_text} visual match score"
                     f" · {match.get('evidence') or 'visual match'}"
                 )
             if row["review_source"] == "image_rejected":
@@ -9932,8 +9944,11 @@ class TextureDatabaseApp:
             or database is None or database is not self._review_center_database
         ):
             return
+        visual_matches = row.get("visual_matches")
+        if not isinstance(visual_matches, (list, tuple)):
+            visual_matches = ()
         match = next((
-            item for item in row.get("visual_matches", ())
+            item for item in visual_matches
             if isinstance(item, dict) and isinstance(item.get("texture_id"), str)
         ), None)
         if match is None:
@@ -29736,12 +29751,18 @@ class TextureDatabaseApp:
                 for match in item.get("visual_matches", ()):
                     if not isinstance(match, dict):
                         continue
+                    match_score = match.get("match_score")
+                    match_score_text = (
+                        f"{match_score:.3f}"
+                        if isinstance(match_score, (int, float))
+                        and not isinstance(match_score, bool) else "unrated"
+                    )
                     lines.append(
                         "  Confirmed same-release example: "
                         f"{match.get('file_name') or match.get('texture_id') or 'texture'}"
                         f" · target {match.get('pcsx2_identifier') or 'unknown'}"
                         f" · {match.get('image_role') or 'unknown'} version"
-                        f" · {match.get('similarity', 0):.3f} similarity"
+                        f" · {match_score_text} visual match score"
                     )
                 details = " · ".join(
                     str(item[key]) for key in ("entity_name", "role", "usage_context")

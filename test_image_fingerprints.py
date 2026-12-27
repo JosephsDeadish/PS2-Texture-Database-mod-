@@ -153,7 +153,7 @@ class ImageFingerprintTests(unittest.TestCase):
             "pcsx2_identifier": "target-original",
             "file_name": "target-original.png",
             "image_role": "original",
-            "similarity": 0.72,
+            "match_score": 0.72,
             "evidence": "Exact decoded pixels match a confirmed example in this release.",
         }])
         self.assertNotIn("path", repr(same[0]["visual_matches"]).casefold())

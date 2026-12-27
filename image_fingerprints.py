@@ -480,7 +480,7 @@ def suggest_image_content(
                             or example.get("fingerprint", {}).get("image_role")
                             or "unknown"
                         ),
-                        "similarity": round(score, 3),
+                        "match_score": round(score, 3),
                         "evidence": reason,
                     })
             for category, (score, reason, match) in best.items():

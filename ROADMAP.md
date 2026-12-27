@@ -23,6 +23,21 @@ separately.
 
 ## Current checkpoint follow-up
 
+- Same-release visual category suggestions now retain the bounded confirmed
+  example that produced the visual score: catalog texture ID, exact
+  replacement-target identifier, target filename, source image role, heuristic
+  match score, and explanation. The reference is path-free and remains a suggestion,
+  never an entity/target identity decision. Stored reviews revalidate the
+  example's release, confirmed category association, available image
+  fingerprint, and target identity before applying a category. The Review
+  Center explains the match and can open its exact example record. Focused
+  image/fingerprint and staged-evidence tests passed 49 cases; 25 Review
+  Center tests passed with rendered Tk under Linux/Xvfb. Real-catalog and
+  native Windows acceptance remain open.
+- The Tk-enabled `test_app` module passed 234 tests after the recognition and
+  Review Center additions. No finalizer/worker-shutdown crash was observed in
+  this run; the historical intermittent lifecycle failure is not considered
+  resolved without broader repeated and native-Windows validation.
 - The manifest-v1 consumer mapping and acceptance checklist now document
   release/target ambiguity, association confidence, LOD membership and order,
   metadata-only limitations, offline updates, and manager-owned state. A
@@ -97,6 +112,11 @@ separately.
   bounded set of confirmed examples from that same release, and returns
   transient review-only category hints without paths or image data. Ambiguous
   releases and unavailable local images yield no suggestions.
+- Review Center visual-category evidence now identifies the exact confirmed
+  same-release example and replacement target that supported the score, with
+  a one-click route to that catalog texture. Example evidence is bounded,
+  path-free, and revalidated before category confirmation; the similar
+  appearance does not establish entity identity.
 - Synthetic manifest-v1 tests now exercise distinct release/target identities
   with matching hashes, category and role associations, unknown optional
   fields, path/byte exclusion, and rollback on invalid metadata. This is not
@@ -308,6 +328,8 @@ real-catalog and application-wide acceptance remain open.
 - [ ] Continue the remaining encyclopedia, gallery/inspector, Review Center,
   monitoring, reverse-image search, community-sharing and Settings UI work;
   validate populated workflows in both themes and at narrow window sizes.
+- [x] Explain same-release visual-category match examples in Review Center and
+  navigate directly to the still-confirmed exact target record.
 - [x] Resolve unsafe contributor attribution collisions interactively before
   backup, revalidate the complete mapping, and preserve revision/entity
   attribution through the atomic merge.

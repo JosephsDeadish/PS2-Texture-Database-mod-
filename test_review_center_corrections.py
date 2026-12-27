@@ -1,3 +1,4 @@
+import json
 import unittest
 import threading
 import time
@@ -185,7 +186,7 @@ class ReviewCenterCorrectionTests(unittest.TestCase):
                 "visual_matches": [{
                     "texture_id": "beta", "pcsx2_identifier": "beta",
                     "file_name": "beta.png", "image_role": "original",
-                    "similarity": 0.72,
+                    "match_score": 0.72,
                     "evidence": "Exact decoded pixels match a confirmed example.",
                 }],
             }
@@ -210,7 +211,7 @@ class ReviewCenterCorrectionTests(unittest.TestCase):
         details = window._review_center_detail.set.call_args.args[0]
         self.assertIn("Confirmed same-release visual example", details)
         self.assertIn("target beta", details)
-        self.assertIn("0.720 similarity", details)
+        self.assertIn("0.720 visual match score", details)
         window._review_center_example_button.configure.assert_any_call(state="normal")
 
         window.open_texture_by_id = Mock()
@@ -521,6 +522,76 @@ class ReviewCenterCorrectionGuiTests(unittest.TestCase):
                     catalog.image_content_suggestions("review-image")[0]["status"],
                     "rejected",
                 )
+            finally:
+                if window is not None:
+                    window._cleanup_working_database()
+                root.destroy()
+
+    def test_visual_example_action_renders_and_opens_confirmed_reference(self):
+        with patch("app._read_workspace_preferences", return_value={}), \
+             patch("app._write_workspace_preferences"):
+            try:
+                root = app.tk.Tk()
+            except app.tk.TclError as error:
+                self.skipTest(f"Tk display unavailable: {error}")
+            window = None
+            try:
+                root.withdraw()
+                window = TextureDatabaseApp(root)
+                catalog = window.sqlite_catalog
+                catalog.import_records([
+                    {
+                        "id": texture_id, "game": "Example",
+                        "game_serial": "SLUS-12345", "file_name": f"{texture_id}.png",
+                        "pcsx2_identifier": texture_id,
+                        "pcsx2_identifier_explicit": True,
+                    }
+                    for texture_id in ("visual-candidate", "confirmed-example")
+                ])
+                category = catalog.add_category("Visual example category")
+                catalog.set_texture_category("confirmed-example", category)
+                match = {
+                    "texture_id": "confirmed-example",
+                    "pcsx2_identifier": "confirmed-example",
+                    "file_name": "confirmed-example.png",
+                    "image_role": "original", "match_score": 0.72,
+                    "evidence": "Similar pattern in this release",
+                }
+                with catalog.transaction() as connection:
+                    connection.execute(
+                        """INSERT INTO texture_image_content_suggestions(
+                               texture_id,category_id,confidence,evidence_json,status,details_json
+                           ) VALUES(?,?,?,'["Similar pattern"]','suggested',?)""",
+                        (
+                            "visual-candidate", category, 0.72,
+                            json.dumps({
+                                "fingerprint_signature": "test-signature",
+                                "visual_matches": [match],
+                            }),
+                        ),
+                    )
+                rows, total = window._review_center_page(
+                    catalog, "image_content", "", 50, 0,
+                )
+                window._review_center_display_page(catalog, rows, total, 50)
+                window._review_center_table.selection_set(
+                    window._review_center_table.get_children(),
+                )
+                window._review_center_selection_changed()
+
+                self.assertIn(
+                    "Confirmed same-release visual example",
+                    window._review_center_detail.get(),
+                )
+                self.assertIn(
+                    "0.720 visual match score", window._review_center_detail.get(),
+                )
+                self.assertEqual(
+                    str(window._review_center_example_button["state"]), "normal",
+                )
+                with patch.object(window, "open_texture_by_id") as open_texture:
+                    window._review_center_example_button.invoke()
+                open_texture.assert_called_once_with("confirmed-example")
             finally:
                 if window is not None:
                     window._cleanup_working_database()
