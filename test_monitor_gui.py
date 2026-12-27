@@ -681,7 +681,20 @@ class MonitoringGuiTests(unittest.TestCase):
                 open_lod.assert_called_once_with("target")
                 with patch.object(app, "FileVersionReviewWindow") as review_versions:
                     self.window._open_monitored_versions()
-                review_versions.assert_called_once_with(self.root, other, "target")
+                review_versions.assert_called_once()
+                self.assertEqual(
+                    review_versions.call_args.args, (self.root, other, "target"),
+                )
+                self.assertTrue(all(
+                    callable(review_versions.call_args.kwargs[name])
+                    for name in (
+                        "classification_callback",
+                        "bulk_classification_callback",
+                        "suggestion_decision_callback",
+                        "suggestion_decision_async_callback",
+                        "bulk_review_async_callback",
+                    )
+                ))
         self.window._update_monitor_details()
         self.assertIn("Catalog target: target", state["details"].cget("text"))
 

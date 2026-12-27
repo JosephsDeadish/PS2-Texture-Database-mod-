@@ -20738,8 +20738,17 @@ class TextureDatabaseApp:
         dialog = tk.Toplevel(self.root)
         dialog.title("Texture organization")
         dialog.transient(self.root)
-        dialog.geometry("1160x680")
-        dialog.minsize(900, 520)
+        available_width = self.root.winfo_width()
+        available_height = self.root.winfo_height()
+        if available_width < 760:
+            available_width = self.root.winfo_screenwidth()
+        if available_height < 500:
+            available_height = self.root.winfo_screenheight()
+        dialog.geometry(
+            f"{min(1920, max(760, available_width - 32))}x"
+            f"{min(1080, max(480, available_height - 72))}"
+        )
+        dialog.minsize(760, 480)
         dialog.columnconfigure(0, weight=1)
         dialog.rowconfigure(3, weight=1)
 
@@ -20971,7 +20980,9 @@ class TextureDatabaseApp:
         header = ttk.Frame(dialog, padding=10)
         header.grid(row=0, column=0, sticky="ew")
         header.columnconfigure(1, weight=1)
-        ttk.Label(header, text="Scope").grid(row=0, column=0, sticky="w")
+        header.columnconfigure(3, weight=1)
+        scope_label = ttk.Label(header, text="Scope")
+        scope_label.grid(row=0, column=0, sticky="w")
         scope_picker = ttk.Combobox(
             header, textvariable=scope, state="readonly", width=29,
             values=(
@@ -20980,10 +20991,12 @@ class TextureDatabaseApp:
             ),
         )
         scope_picker.grid(row=0, column=1, sticky="w", padx=(6, 14))
-        ttk.Label(header, text="Search").grid(row=0, column=2, sticky="w")
+        search_label = ttk.Label(header, text="Search")
+        search_label.grid(row=0, column=2, sticky="w")
         search_entry = ttk.Entry(header, textvariable=search, width=30)
         search_entry.grid(row=0, column=3, sticky="ew", padx=6)
-        ttk.Button(header, text="Plan / Refresh", command=load_page).grid(
+        plan_button = ttk.Button(header, text="Plan / Refresh", command=load_page)
+        plan_button.grid(
             row=0, column=4, padx=(6, 0),
         )
         search_entry.bind("<Return>", lambda _event: (page_state.update(number=0), load_page()))
@@ -20991,57 +21004,147 @@ class TextureDatabaseApp:
             "<<ComboboxSelected>>", lambda _event: (page_state.update(number=0), load_page()),
         )
 
+        header_layout = {"compact": None}
+
+        def reflow_header(_event: Any = None) -> None:
+            compact = min(header.winfo_width(), self.root.winfo_width()) < 1600
+            if header_layout["compact"] is compact:
+                return
+            header_layout["compact"] = compact
+            if compact:
+                scope_picker.grid_configure(
+                    row=0, column=1, columnspan=3, sticky="ew", padx=(6, 0),
+                )
+                search_label.grid_configure(row=1, column=0, sticky="w")
+                search_entry.grid_configure(
+                    row=1, column=1, columnspan=3, sticky="ew", padx=(6, 0),
+                )
+                plan_button.grid_configure(row=1, column=4, padx=(6, 0))
+            else:
+                scope_picker.grid_configure(
+                    row=0, column=1, columnspan=1, sticky="w", padx=(6, 14),
+                )
+                search_label.grid_configure(row=0, column=2, sticky="w")
+                search_entry.grid_configure(
+                    row=0, column=3, columnspan=1, sticky="ew", padx=6,
+                )
+                plan_button.grid_configure(row=0, column=4, padx=(6, 0))
+
+        header.bind("<Configure>", reflow_header, add="+")
+
         paths = ttk.Frame(dialog, padding=(10, 0, 10, 8))
         paths.grid(row=1, column=0, sticky="ew")
         paths.columnconfigure(1, weight=1)
-        ttk.Label(paths, text="Source directory").grid(row=0, column=0, sticky="w")
-        ttk.Entry(paths, textvariable=source_directory).grid(
+        source_label = ttk.Label(paths, text="Source directory")
+        source_label.grid(row=0, column=0, sticky="w")
+        source_entry = ttk.Entry(paths, textvariable=source_directory)
+        source_entry.grid(
             row=0, column=1, sticky="ew", padx=6,
         )
-        ttk.Button(
+        source_browse = ttk.Button(
             paths, text="Browse…",
             command=lambda: directory_picker(source_directory, "Choose source directory"),
-        ).grid(row=0, column=2)
-        ttk.Label(paths, text="Approved source root").grid(
+        )
+        source_browse.grid(row=0, column=2)
+        approved_label = ttk.Label(paths, text="Approved source root")
+        approved_label.grid(
             row=1, column=0, sticky="w", pady=(5, 0),
         )
-        ttk.Entry(paths, textvariable=approved_source).grid(
+        approved_entry = ttk.Entry(paths, textvariable=approved_source)
+        approved_entry.grid(
             row=1, column=1, sticky="ew", padx=6, pady=(5, 0),
         )
-        ttk.Button(
+        approved_browse = ttk.Button(
             paths, text="Browse…",
             command=lambda: directory_picker(approved_source, "Choose approved source root"),
-        ).grid(row=1, column=2, pady=(5, 0))
-        ttk.Label(paths, text="Destination").grid(
+        )
+        approved_browse.grid(row=1, column=2, pady=(5, 0))
+        destination_label = ttk.Label(paths, text="Destination")
+        destination_label.grid(
             row=2, column=0, sticky="w", pady=(5, 0),
         )
-        ttk.Entry(paths, textvariable=destination_root).grid(
+        destination_entry = ttk.Entry(paths, textvariable=destination_root)
+        destination_entry.grid(
             row=2, column=1, sticky="ew", padx=6, pady=(5, 0),
         )
-        ttk.Button(
+        destination_browse = ttk.Button(
             paths, text="Browse…",
             command=lambda: directory_picker(destination_root, "Choose destination directory"),
-        ).grid(row=2, column=2, pady=(5, 0))
+        )
+        destination_browse.grid(row=2, column=2, pady=(5, 0))
+
+        paths_layout = {"compact": None}
+
+        def reflow_paths(_event: Any = None) -> None:
+            compact = min(paths.winfo_width(), self.root.winfo_width()) < 1600
+            if paths_layout["compact"] is compact:
+                return
+            paths_layout["compact"] = compact
+            if compact:
+                source_entry.configure(width=14)
+                approved_entry.configure(width=14)
+                destination_entry.configure(width=14)
+                source_entry.grid_configure(
+                    row=0, column=1, columnspan=3, sticky="ew",
+                )
+                source_browse.grid_configure(row=0, column=4, pady=0)
+                approved_entry.grid_configure(row=1, column=1, pady=(5, 0))
+                approved_browse.grid_configure(row=1, column=2)
+                destination_label.grid_configure(
+                    row=1, column=3, sticky="w", padx=(8, 0), pady=(5, 0),
+                )
+                destination_entry.grid_configure(
+                    row=1, column=4, pady=(5, 0),
+                )
+                destination_browse.grid_configure(
+                    row=1, column=5, pady=(5, 0),
+                )
+                paths.columnconfigure(1, weight=1)
+                paths.columnconfigure(4, weight=1)
+            else:
+                source_entry.configure(width=20)
+                approved_entry.configure(width=20)
+                destination_entry.configure(width=20)
+                source_entry.grid_configure(row=0, column=1, columnspan=1)
+                source_browse.grid_configure(row=0, column=2)
+                approved_entry.grid_configure(row=1, column=1)
+                approved_browse.grid_configure(row=1, column=2)
+                destination_label.grid_configure(
+                    row=2, column=0, sticky="w", padx=0, pady=(5, 0),
+                )
+                destination_entry.grid_configure(row=2, column=1)
+                destination_browse.grid_configure(row=2, column=2)
+                paths.columnconfigure(4, weight=0)
+
+        paths.bind("<Configure>", reflow_paths, add="+")
 
         options = ttk.Frame(dialog, padding=(10, 0, 10, 6))
         options.grid(row=2, column=0, sticky="ew")
         options.columnconfigure(3, weight=1)
-        ttk.Label(options, text="Preset").grid(row=0, column=0, sticky="w")
+        preset_label = ttk.Label(options, text="Preset")
+        preset_label.grid(row=0, column=0, sticky="w")
         preset_picker = ttk.Combobox(
             options, textvariable=preset, state="readonly", width=22,
             values=tuple(ORGANIZATION_PRESETS),
         )
         preset_picker.grid(row=0, column=1, sticky="w", padx=(6, 12))
         preset_picker.bind("<<ComboboxSelected>>", set_preset)
-        ttk.Label(options, text="Hierarchy (advanced, comma-separated)").grid(
+        hierarchy_label = ttk.Label(
+            options, text="Hierarchy (advanced, comma-separated)",
+        )
+        hierarchy_label.grid(
             row=0, column=2, sticky="w",
         )
         hierarchy_entry = ttk.Entry(options, textvariable=hierarchy, width=50)
         hierarchy_entry.grid(row=0, column=3, sticky="ew", padx=6)
-        ttk.Checkbutton(options, text="Include tags", variable=include_tags).grid(
+        include_tags_button = ttk.Checkbutton(
+            options, text="Include tags", variable=include_tags,
+        )
+        include_tags_button.grid(
             row=1, column=0, sticky="w", pady=(5, 0),
         )
-        ttk.Label(options, text="Output").grid(
+        output_label = ttk.Label(options, text="Output")
+        output_label.grid(
             row=1, column=1, sticky="e", pady=(5, 0),
         )
         profile_picker = ttk.Combobox(
@@ -21055,13 +21158,85 @@ class TextureDatabaseApp:
         profile_picker.bind(
             "<<ComboboxSelected>>", lambda _event: load_page(),
         )
-        ttk.Label(
+        profile_help = ttk.Label(
             options,
             text=(
                 "General exports are not PCSX2 load folders; the compatibility profile "
                 "targets only the source-verified v2.0.0 layout."
             ),
-        ).grid(row=1, column=3, sticky="w", padx=(8, 0), pady=(5, 0))
+        )
+        profile_help.grid(row=1, column=3, sticky="w", padx=(8, 0), pady=(5, 0))
+
+        options_layout = {"compact": None}
+
+        def reflow_options(_event: Any = None) -> None:
+            compact = min(options.winfo_width(), self.root.winfo_width()) < 1600
+            if compact:
+                profile_help.configure(
+                    wraplength=max(
+                        300, min(options.winfo_width(), self.root.winfo_width()) - 28,
+                    ),
+                )
+            if options_layout["compact"] is compact:
+                return
+            options_layout["compact"] = compact
+            if compact:
+                hierarchy_label.configure(text="Hierarchy")
+                profile_picker.configure(width=24)
+                profile_help.configure(
+                    text=(
+                        "General exports are not PCSX2 load folders; the verified "
+                        "profile uses its source-verified layout."
+                    ),
+                )
+                preset_picker.grid_configure(
+                    row=0, column=1, columnspan=3, sticky="w",
+                )
+                hierarchy_label.grid_configure(row=1, column=0, sticky="w")
+                hierarchy_entry.grid_configure(
+                    row=1, column=1, columnspan=3, sticky="ew",
+                )
+                include_tags_button.grid_configure(row=2, column=0, sticky="w")
+                output_label.grid_configure(row=2, column=1, sticky="e")
+                profile_picker.grid_configure(
+                    row=2, column=2, columnspan=2, sticky="w", padx=6, pady=(5, 0),
+                )
+                profile_help.grid_configure(
+                    row=3, column=0, columnspan=4, sticky="ew",
+                    padx=0, pady=(5, 0),
+                )
+                options.columnconfigure(1, weight=1)
+            else:
+                hierarchy_label.configure(
+                    text="Hierarchy (advanced, comma-separated)",
+                )
+                profile_picker.configure(width=33)
+                profile_help.configure(
+                    text=(
+                        "General exports are not PCSX2 load folders; the compatibility profile "
+                        "targets only the source-verified v2.0.0 layout."
+                    ),
+                )
+                preset_picker.grid_configure(
+                    row=0, column=1, columnspan=1, sticky="w",
+                )
+                hierarchy_label.grid_configure(row=0, column=2, sticky="w")
+                hierarchy_entry.grid_configure(
+                    row=0, column=3, columnspan=1, sticky="ew",
+                )
+                include_tags_button.grid_configure(row=1, column=0, sticky="w")
+                output_label.grid_configure(row=1, column=1, sticky="e")
+                profile_picker.grid_configure(
+                    row=1, column=2, columnspan=1, sticky="w", padx=6, pady=(5, 0),
+                )
+                profile_help.grid_configure(
+                    row=1, column=3, columnspan=1, sticky="w",
+                    padx=(8, 0), pady=(5, 0),
+                )
+                options.columnconfigure(1, weight=0)
+                profile_help.configure(wraplength=0)
+
+        options.bind("<Configure>", reflow_options, add="+")
 
         table_frame = ttk.Frame(dialog, padding=(10, 0, 10, 6))
         table_frame.grid(row=3, column=0, sticky="nsew")
@@ -21081,23 +21256,75 @@ class TextureDatabaseApp:
             preview.heading(column, text=title)
             preview.column(column, width=width, minwidth=80, stretch=column == "metadata")
         scroll = ttk.Scrollbar(table_frame, orient="vertical", command=preview.yview)
-        preview.configure(yscrollcommand=scroll.set)
+        horizontal_scroll = ttk.Scrollbar(
+            table_frame, orient="horizontal", command=preview.xview,
+        )
+        preview.configure(
+            xscrollcommand=horizontal_scroll.set, yscrollcommand=scroll.set,
+        )
         preview.grid(row=0, column=0, sticky="nsew")
         self._bind_copy_menu(preview)
         scroll.grid(row=0, column=1, sticky="ns")
+        horizontal_scroll.grid(row=1, column=0, sticky="ew")
         folder_tree = ttk.Treeview(table_frame, show="tree headings", height=12)
         folder_tree.heading("#0", text="Proposed folder tree")
         folder_tree.column("#0", width=260, minwidth=140, stretch=True)
+        folder_horizontal_scroll = ttk.Scrollbar(
+            table_frame, orient="horizontal", command=folder_tree.xview,
+        )
         folder_scroll = ttk.Scrollbar(
             table_frame, orient="vertical", command=folder_tree.yview,
         )
-        folder_tree.configure(yscrollcommand=folder_scroll.set)
+        folder_tree.configure(
+            xscrollcommand=folder_horizontal_scroll.set,
+            yscrollcommand=folder_scroll.set,
+        )
         folder_tree.grid(row=0, column=2, sticky="nsew", padx=(8, 0))
         self._bind_copy_menu(folder_tree)
         folder_scroll.grid(row=0, column=3, sticky="ns")
+        folder_horizontal_scroll.grid(row=1, column=2, sticky="ew", padx=(8, 0))
+
+        table_layout = {"compact": None}
+
+        def reflow_table(_event: Any = None) -> None:
+            compact = min(table_frame.winfo_width(), self.root.winfo_width()) < 1600
+            if table_layout["compact"] is compact:
+                return
+            table_layout["compact"] = compact
+            if compact:
+                preview.configure(height=4)
+                folder_tree.configure(height=4)
+                preview.heading("source", text="Local file")
+                preview.heading("destination", text="Destination")
+                preview.heading("metadata", text="Metadata")
+                folder_tree.heading("#0", text="Folder tree")
+                for column, width in (
+                    ("source", 140), ("destination", 160),
+                    ("status", 80), ("metadata", 190),
+                ):
+                    preview.column(column, width=width, minwidth=70)
+                folder_tree.column("#0", width=160, minwidth=100, stretch=True)
+            else:
+                preview.configure(height=10)
+                folder_tree.configure(height=12)
+                preview.heading("source", text="Current local file")
+                preview.heading("destination", text="Proposed destination")
+                preview.heading("metadata", text="Metadata and review details")
+                folder_tree.heading("#0", text="Proposed folder tree")
+                for column, width in (
+                    ("source", 245), ("destination", 285),
+                    ("status", 105), ("metadata", 430),
+                ):
+                    preview.column(
+                        column, width=width, minwidth=80,
+                        stretch=column == "metadata",
+                    )
+                folder_tree.column("#0", width=260, minwidth=140, stretch=True)
+
+        table_frame.bind("<Configure>", reflow_table, add="+")
 
         resolution = ttk.Frame(table_frame)
-        resolution.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(6, 0))
+        resolution.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(6, 0))
         resolution.columnconfigure(1, weight=1)
         ttk.Label(resolution, text="Resolve ambiguous destination").grid(
             row=0, column=0, sticky="w",
@@ -21189,7 +21416,8 @@ class TextureDatabaseApp:
         footer = ttk.Frame(dialog, padding=(10, 2, 10, 10))
         footer.grid(row=4, column=0, sticky="ew")
         footer.columnconfigure(0, weight=1)
-        ttk.Label(footer, textvariable=summary).grid(row=0, column=0, sticky="w")
+        summary_label = ttk.Label(footer, textvariable=summary)
+        summary_label.grid(row=0, column=0, sticky="w")
         pages = ttk.Frame(footer)
         pages.grid(row=1, column=0, sticky="w", pady=(6, 0))
 
@@ -21206,12 +21434,14 @@ class TextureDatabaseApp:
         ttk.Button(pages, text="Exclude selected", command=exclude_selected).pack(
             side="left", padx=(12, 0),
         )
-        ttk.Radiobutton(footer, text="Copy (default)", variable=operation, value="copy").grid(
-            row=0, column=1, sticky="e",
+        copy_radio = ttk.Radiobutton(
+            footer, text="Copy (default)", variable=operation, value="copy",
         )
-        ttk.Radiobutton(footer, text="Move", variable=operation, value="move").grid(
-            row=0, column=2, sticky="e", padx=(8, 14),
+        copy_radio.grid(row=0, column=1, sticky="e")
+        move_radio = ttk.Radiobutton(
+            footer, text="Move", variable=operation, value="move",
         )
+        move_radio.grid(row=0, column=2, sticky="e", padx=(8, 14))
         progress = ttk.Progressbar(footer, mode="determinate", length=160, maximum=100)
         progress.grid(row=1, column=1, sticky="e")
         run_button = ttk.Button(footer, text="Execute operation", command=lambda: None)
@@ -21221,6 +21451,12 @@ class TextureDatabaseApp:
         dialog._organization_candidate_picker = candidate_picker
         dialog._organization_use_candidate_button = use_candidate_button
         dialog._organization_preview = preview
+        dialog._organization_folder_tree = folder_tree
+        dialog._organization_scope_picker = scope_picker
+        dialog._organization_search_entry = search_entry
+        dialog._organization_plan_button = plan_button
+        dialog._organization_horizontal_scroll = horizontal_scroll
+        dialog._organization_folder_horizontal_scroll = folder_horizontal_scroll
         cancel_button = ttk.Button(
             footer, text="Cancel", command=state["cancel"].set, state="disabled",
         )
@@ -21286,10 +21522,65 @@ class TextureDatabaseApp:
             except (OSError, ValueError, sqlite3.Error) as error:
                 messagebox.showerror("Recovery failed", str(error), parent=dialog)
 
-        ttk.Button(
+        recover_button = ttk.Button(
             footer, text="Recover interrupted operation…",
             command=recover_last_operation,
-        ).grid(row=2, column=0, sticky="w", pady=(6, 0))
+        )
+        recover_button.grid(row=2, column=0, sticky="w", pady=(6, 0))
+
+        footer_layout = {"compact": None}
+
+        def reflow_footer(_event: Any = None) -> None:
+            compact = min(footer.winfo_width(), self.root.winfo_width()) < 1600
+            if compact:
+                summary_label.configure(
+                    wraplength=max(
+                        260,
+                        min(420, min(footer.winfo_width(), self.root.winfo_width()) - 470),
+                    ),
+                )
+            if footer_layout["compact"] is compact:
+                return
+            footer_layout["compact"] = compact
+            if compact:
+                summary_label.grid_configure(
+                    row=0, column=0, columnspan=3, sticky="w",
+                )
+                pages.grid_configure(
+                    row=1, column=0, columnspan=5, sticky="w",
+                )
+                copy_radio.grid_configure(row=0, column=3, sticky="e")
+                move_radio.grid_configure(
+                    row=0, column=4, sticky="e", padx=(8, 0),
+                )
+                progress.grid_configure(row=2, column=0, sticky="w")
+                run_button.grid_configure(row=2, column=1, sticky="e", padx=(8, 0))
+                cancel_button.grid_configure(row=2, column=2, sticky="e", padx=(8, 0))
+                close_button.grid_configure(row=2, column=3, sticky="e", padx=(8, 0))
+                recover_button.grid_configure(
+                    row=2, column=4, sticky="e", padx=(8, 0), pady=0,
+                )
+            else:
+                summary_label.grid_configure(
+                    row=0, column=0, columnspan=1, sticky="w",
+                )
+                pages.grid_configure(
+                    row=1, column=0, columnspan=1, sticky="w",
+                )
+                copy_radio.grid_configure(row=0, column=1, sticky="e")
+                move_radio.grid_configure(
+                    row=0, column=2, sticky="e", padx=(8, 14),
+                )
+                progress.grid_configure(row=1, column=1, sticky="e")
+                run_button.grid_configure(row=1, column=2, sticky="e", padx=(8, 0))
+                cancel_button.grid_configure(row=1, column=3, sticky="e", padx=(8, 0))
+                close_button.grid_configure(row=1, column=4, sticky="e", padx=(8, 0))
+                recover_button.grid_configure(
+                    row=2, column=0, sticky="w", padx=0, pady=(6, 0),
+                )
+                summary_label.configure(wraplength=0)
+
+        footer.bind("<Configure>", reflow_footer, add="+")
 
         def execute() -> None:
             plan = state.get("plan")

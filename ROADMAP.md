@@ -705,6 +705,21 @@ replacing SQLite or changing catalog semantics. Encyclopedia milestone 1 now
 has entity/category cards and contextual recognition review; native Windows,
 real-catalog and application-wide acceptance remain open.
 
+### Finite workspace acceptance checkpoint (2026-12-27)
+
+- [x] Organization workspace: populated previews fit 900×650, 1280×720, and
+  1920×1080 in both themes. Controls and action rows reflow; file and folder
+  tables retain horizontal scrolling and the dry-run action remains usable.
+- [x] Main SQLite GUI workflows: 128 Linux/Xvfb tests passed, including game
+  overview, encyclopedia, gallery/inspector, Review Center, scan staging, and
+  deferred staging/review cleanup.
+- [x] Specialized GUI workflows: 99 tests passed across monitoring, inspector,
+  version/LOD review, reverse-image search, community sharing, and folder
+  rules; 7 guided-setup tests and 25 backup/integrity tests also passed.
+- [ ] Run native Windows/DPI and real-catalog acceptance; inspect all
+  secondary workspaces at each target geometry and rerun the complete suite.
+  The historical Tk cross-thread/finalizer root cause remains unproven.
+
 - [ ] Establish consistent, accessible visual styles and light/dark themes
   across workspaces, dialogs and classic widgets.
 - [ ] Make navigation, game/release/category/entity browsing, gallery cards,

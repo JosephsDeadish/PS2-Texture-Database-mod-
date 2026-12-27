@@ -3535,6 +3535,84 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.assertGreater(card["frame"].winfo_height(), self.window.thumbnail_size + 194)
         self.assertGreaterEqual(card["frame"].winfo_height(), content_bottom)
 
+    def test_organization_workspace_fits_populated_target_sizes_in_both_themes(self):
+        source = Path(self.temporary.name) / "organization-source" / "layout.png"
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"organization layout fixture")
+        self.window.sqlite_catalog.import_records([
+            self.record(
+                id="organization-layout-texture",
+                path=str(source),
+                file_name=source.name,
+                related=[],
+            ),
+        ])
+        self.window.refresh()
+        self.root.update()
+
+        for width, height in ((900, 650), (1280, 720), (1920, 1080)):
+            self.root.geometry(f"{width}x{height}+0+0")
+            self.root.update()
+            for dark in (False, True):
+                with self.subTest(width=width, height=height, dark=dark):
+                    self.window.dark_mode.set(dark)
+                    self.window._apply_theme()
+                    self.root.update()
+                    self.window.open_organization_workspace()
+                    self.root.update()
+                    dialog = next(
+                        widget for widget in self.root.winfo_children()
+                        if isinstance(widget, app.tk.Toplevel)
+                        and widget.title() == "Texture organization"
+                    )
+                    self.assertTrue(dialog.winfo_ismapped())
+                    self.assertLessEqual(dialog.winfo_width(), width)
+                    self.assertLessEqual(dialog.winfo_height(), height)
+                    self.assertGreaterEqual(dialog.winfo_rootx(), self.root.winfo_rootx())
+                    self.assertGreaterEqual(dialog.winfo_rooty(), self.root.winfo_rooty())
+                    self.assertLessEqual(
+                        dialog.winfo_rootx() + dialog.winfo_width(),
+                        self.root.winfo_rootx() + self.root.winfo_width(),
+                    )
+                    self.assertLessEqual(
+                        dialog.winfo_rooty() + dialog.winfo_height(),
+                        self.root.winfo_rooty() + self.root.winfo_height(),
+                    )
+                    self.assertTrue(dialog._organization_scope_picker.winfo_viewable())
+                    self.assertTrue(dialog._organization_search_entry.winfo_viewable())
+                    self.assertTrue(dialog._organization_horizontal_scroll.winfo_viewable())
+                    self.assertTrue(
+                        dialog._organization_folder_horizontal_scroll.winfo_viewable(),
+                    )
+                    self.assertEqual(
+                        str(dialog._organization_run_button.cget("state")), "normal",
+                    )
+
+                    dialog._organization_plan_button.invoke()
+                    self.root.update()
+                    self.assertEqual(
+                        len(dialog._organization_preview.get_children()), 1,
+                    )
+                    for widget in (
+                        dialog._organization_scope_picker,
+                        dialog._organization_search_entry,
+                        dialog._organization_plan_button,
+                        dialog._organization_preview,
+                        dialog._organization_folder_tree,
+                        dialog._organization_folder_horizontal_scroll,
+                        dialog._organization_run_button,
+                    ):
+                        self.assertLessEqual(
+                            widget.winfo_rootx() + widget.winfo_width(),
+                            dialog.winfo_rootx() + dialog.winfo_width(),
+                        )
+                    self._acceptance_screenshot(
+                        f"organization-{width}x{height}-"
+                        f"{'dark' if dark else 'light'}",
+                    )
+                    dialog.destroy()
+                    self.root.update()
+
     def test_inspector_actions_and_encyclopedia_filters_adapt_to_narrow_width(self):
         self.window.open_encyclopedia()
         self.window._resize_detail_action_labels(SimpleNamespace(width=320))
@@ -4694,7 +4772,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         folder_tree = next(
             widget for widget in widgets
             if isinstance(widget, app.ttk.Treeview)
-            and "Proposed folder tree" in widget.heading("#0")["text"]
+            and widget.heading("#0")["text"] in ("Folder tree", "Proposed folder tree")
         )
         self.assertEqual(len(preview.get_children()), 1)
         values = preview.item(preview.get_children()[0], "values")

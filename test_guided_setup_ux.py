@@ -138,6 +138,7 @@ class GuidedSetupUxTests(unittest.TestCase):
         saved = []
         wizard = self.make_wizard(on_save=lambda *values: saved.append(values))
         wizard.window.update()
+        wizard.window.focus_force()
         wizard.window.event_generate("<Control-s>")
         wizard.window.update()
         self.assertEqual(len(saved), 1)
@@ -145,6 +146,7 @@ class GuidedSetupUxTests(unittest.TestCase):
 
         canceled = self.make_wizard()
         canceled.window.update()
+        canceled.window.focus_force()
         canceled.window.event_generate("<Escape>")
         canceled.window.update()
         self.assertFalse(canceled.window.winfo_exists())
@@ -160,6 +162,7 @@ class GuidedSetupUxTests(unittest.TestCase):
         )
         wizard.scan_folder.set(str(scan_folder))
         wizard.window.update()
+        wizard.window.focus_force()
         wizard.window.event_generate("<Control-Return>")
         wizard.window.update()
 
