@@ -37,7 +37,9 @@ separately.
 - Encyclopedia navigation, game actions and collection filters can collapse;
   texture evidence and entity details have separate scrollable tabs to leave
   more room for the gallery. Six focused rendered Tk tests passed, including a
-  populated 900×650 gallery; additional review-button verification is pending.
+  populated 900×650 gallery; a separate check exercised both review routes.
+  The existing `test_encyclopedia_collection_review_buttons_route_selected_texture`
+  still fails because its mock expectation omits five existing callbacks.
 - Local-version review supports filtered Select All beyond 10,000 using
   disk-backed frozen evidence and asynchronous transactional decisions with
   cancellation and undo/redo. Eighty-seven version-review, classification and

@@ -28,7 +28,9 @@ unverified.
 Encyclopedia game actions, relationship navigation and collection filters now
 collapse, with separate scrollable texture-evidence and entity-details tabs.
 Six focused rendered Tk tests passed, including a populated 900×650 gallery.
-Additional review-button verification is pending.
+A separate rendered check exercised both review routes. The existing
+`test_encyclopedia_collection_review_buttons_route_selected_texture` still
+fails because its mock expectation omits five existing callback arguments.
 
 Filtered local-version Select All now exceeds 10,000 using disk-backed frozen
 evidence and asynchronous transactional decisions with cancellation and
