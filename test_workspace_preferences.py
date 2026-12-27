@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -498,6 +499,84 @@ class ResponsiveWindowGuiTests(unittest.TestCase):
         self.root.update_idletasks()
         remaining = set(self.root.tk.call("after", "info"))
         self.assertFalse(pending & remaining)
+
+    def test_backup_settings_remain_usable_with_long_history_and_small_window(self):
+        self.window._backup_settings = replace(
+            self.window._backup_settings,
+            last_backup_path="/backup/" + "very-long-name-" * 35 + ".ps2tdb",
+            last_error="Backup warning: " + "details " * 120,
+        )
+        self.window.open_automatic_backup_settings()
+        dialog = next(
+            child for child in self.root.winfo_children()
+            if isinstance(child, app.tk.Toplevel)
+            and child.title() == "Automatic backup settings"
+        )
+        self.root.update()
+        for dark in (False, True):
+            self.window.dark_mode.set(dark)
+            self.window._apply_theme()
+            for width, height in ((520, 320), (900, 600), (1100, 700)):
+                dialog.geometry(f"{width}x{height}+0+0")
+                self.root.update()
+                self.root.update_idletasks()
+                canvas = next(
+                    child for child in dialog.winfo_children()
+                    if isinstance(child, app.tk.Canvas)
+                )
+                buttons = [
+                    widget for child in dialog.winfo_children()
+                    for widget in child.winfo_children()
+                    if isinstance(widget, app.ttk.Button)
+                ]
+                with self.subTest(dark=dark, size=(width, height)):
+                    self.assertEqual(canvas.cget("background"),
+                                     "#171c24" if dark else "#f4f6fa")
+                    self.assertEqual(
+                        {button.cget("text") for button in buttons},
+                        {"Create backup now", "Save", "Close"},
+                    )
+                    for button in buttons:
+                        self.assertTrue(button.winfo_ismapped())
+                        self.assertLessEqual(
+                            button.winfo_rootx() + button.winfo_width(),
+                            dialog.winfo_rootx() + dialog.winfo_width(),
+                        )
+                        self.assertLessEqual(
+                            button.winfo_rooty() + button.winfo_height(),
+                            dialog.winfo_rooty() + dialog.winfo_height(),
+                        )
+                    if height == 320:
+                        canvas.yview_moveto(0)
+                        canvas.event_generate("<Button-5>")
+                        self.root.update()
+                        self.assertGreater(canvas.yview()[0], 0)
+                    canvas.yview_moveto(1)
+                    self.root.update_idletasks()
+                    self.assertAlmostEqual(canvas.yview()[1], 1.0)
+        dialog.event_generate("<Escape>")
+        self.root.update()
+        self.assertFalse(dialog.winfo_exists())
+
+    def test_backup_settings_save_keeps_existing_policy(self):
+        self.window.open_automatic_backup_settings()
+        dialog = next(
+            child for child in self.root.winfo_children()
+            if isinstance(child, app.tk.Toplevel)
+            and child.title() == "Automatic backup settings"
+        )
+        self.root.update()
+        save = next(
+            widget for child in dialog.winfo_children()
+            for widget in child.winfo_children()
+            if isinstance(widget, app.ttk.Button) and widget.cget("text") == "Save"
+        )
+        with patch("app.save_backup_settings") as save_settings:
+            save.invoke()
+        save_settings.assert_called_once_with(
+            self.window._backup_settings_path, self.window._backup_settings,
+        )
+        self.assertFalse(dialog.winfo_exists())
 
     def test_toolbar_page_size_updates_the_settings_selection(self):
         self.window.page_size_picker.set("250")

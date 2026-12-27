@@ -6555,39 +6555,90 @@ class TextureDatabaseApp:
         ).pack(anchor="w", pady=(0, 2))
         scope_bar = ttk.Frame(self._review_center_frame)
         scope_bar.pack(fill="x", pady=(0, 6))
-        ttk.Label(
-            scope_bar, textvariable=self._review_center_scope, wraplength=300,
-            justify="left", width=1,
-        ).pack(side="left", fill="x", expand=True)
-        ttk.Button(
+        self._review_center_scope_bar = scope_bar
+        scope_entry = ttk.Entry(
+            scope_bar, textvariable=self._review_center_scope, state="readonly", width=1,
+        )
+        self._review_center_scope_entry = scope_entry
+        scope_entry.pack(side="left", fill="x", expand=True)
+        self._attach_tooltip(
+            scope_entry, "Current review scope. Use the arrow keys to read the full identity.",
+        )
+        scope_catalog_button = ttk.Button(
             scope_bar, text="Entire catalog",
             command=lambda: self.open_release_review(None),
-        ).pack(side="right")
-        ttk.Button(
+        )
+        scope_catalog_button.pack(side="right")
+        scope_overview_button = ttk.Button(
             scope_bar, text="Release overview",
             command=self._review_center_open_overview,
-        ).pack(side="right", padx=6)
+        )
+        scope_overview_button.pack(side="right", padx=6)
+
+        def reflow_review_scope(event: Any) -> None:
+            compact = event.width < 500
+            scope_catalog_button.configure(
+                text="Catalog" if compact else "Entire catalog",
+                width=7 if compact else 0,
+            )
+            scope_overview_button.configure(
+                text="Overview" if compact else "Release overview",
+                width=8 if compact else 0,
+            )
+
+        scope_bar.bind("<Configure>", reflow_review_scope)
 
         review_counts = ttk.Frame(self._review_center_frame)
         review_counts.pack(fill="x", pady=(0, 6))
-        count_actions = ttk.Frame(review_counts)
-        count_actions.pack(fill="x", pady=(0, 6))
+        count_heading = ttk.Frame(review_counts)
+        count_heading.pack(fill="x")
+        count_content = ttk.Frame(review_counts)
+        self._review_center_count_content = count_content
+        self._review_center_counts_toggle = ttk.Button(
+            count_heading, text="Show queue overview ▾",
+        )
+        self._review_center_counts_toggle.pack(side="left")
+
+        def toggle_review_counts() -> None:
+            if count_content.winfo_manager():
+                count_content.pack_forget()
+                self._review_center_counts_toggle.configure(text="Show queue overview ▾")
+            else:
+                count_content.pack(fill="x", pady=(4, 0))
+                self._review_center_counts_toggle.configure(text="Hide queue overview ▴")
+
+        self._review_center_counts_toggle.configure(command=toggle_review_counts)
+
+        def calculate_review_counts() -> None:
+            if not count_content.winfo_manager():
+                toggle_review_counts()
+            self._refresh_review_center_counts()
+
         self._review_center_count_button = ttk.Button(
-            scope_bar, text="Calculate counts",
-            command=self._refresh_review_center_counts,
+            count_heading, text="Calculate counts",
+            command=calculate_review_counts,
         )
         self._review_center_count_button.pack(side="right")
         self._review_center_count_vars: dict[str, tk.StringVar] = {}
         self._review_center_aux_counts = tk.StringVar(value="")
         self._review_center_aux_counts_label = ttk.Label(
-            review_counts, textvariable=self._review_center_aux_counts,
+            count_content, textvariable=self._review_center_aux_counts,
             style="Hint.TLabel",
         )
-        count_cards = ttk.Frame(review_counts)
+        count_cards = ttk.Frame(count_content)
         count_cards.pack(fill="x")
-        for column in range(3):
-            count_cards.columnconfigure(column, weight=1, uniform="review-counts")
+        self._review_center_count_cards: dict[str, Any] = {}
+        self._review_center_count_title_labels: dict[str, Any] = {}
+        self._review_center_count_value_labels: dict[str, Any] = {}
+        self._review_center_count_full_titles: dict[str, str] = {}
+        count_sections: dict[str, list[Any]] = {"metadata": [], "evidence": []}
         self._review_center_count_queue_buttons = {}
+
+        def open_overview_queue(queue: str) -> None:
+            if count_content.winfo_manager():
+                toggle_review_counts()
+            self._review_center_open_count_queue(queue)
+
         for index, (key, title, description, queue) in enumerate((
             ("documentation", "Documentation",
              "Missing a name, description, category, entity, or role", "Documentation gaps"),
@@ -6603,43 +6654,99 @@ class TextureDatabaseApp:
              "Unconfirmed classifications plus pending image suggestions; items may overlap",
              "Pending evidence"),
         )):
+            section = "metadata" if index < 3 else "evidence"
             card = ttk.Frame(count_cards, style="Card.TFrame", padding=(7, 3))
-            card.grid(row=index // 3, column=index % 3, sticky="ew", padx=(0, 5), pady=2)
             card.columnconfigure(0, weight=1)
             value = tk.StringVar(value="—")
             self._review_center_count_vars[key] = value
-            ttk.Label(
+            value_label = ttk.Label(
                 card, textvariable=value, font=("TkDefaultFont", 11, "bold"),
                 style="Card.TLabel",
-            ).grid(row=1, column=0, sticky="w")
+            )
+            self._review_center_count_value_labels[key] = value_label
+            value_label.grid(row=0, column=1, sticky="e", padx=(5, 0))
             title_label = ttk.Label(
-                card, text=title, font=("TkDefaultFont", 10, "bold"),
+                card,
+                text=title,
+                font=("TkDefaultFont", 10, "bold"),
                 style="Card.TLabel",
             )
             title_label.grid(row=0, column=0, sticky="w")
+            self._review_center_count_title_labels[key] = title_label
+            self._review_center_count_full_titles[key] = title
             self._attach_tooltip(title_label, description)
             button = ttk.Button(
                 card, text="Open", width=5,
-                command=lambda selected=queue: self._review_center_open_count_queue(selected),
+                command=lambda selected=queue: open_overview_queue(selected),
             )
-            button.grid(row=0, column=1, rowspan=2, padx=(5, 0), sticky="e")
+            button.grid(row=0, column=2, padx=(5, 0), sticky="e")
             self._attach_tooltip(button, f"Open {queue}; clear the current search.")
             self._review_center_count_queue_buttons[key] = button
+            self._review_center_count_cards[key] = card
+            count_sections[section].append(card)
+
+        self._review_center_count_grid = count_cards
+        compact_count_titles = {
+            "documentation": "Docs",
+            "unconfirmed": "Unconfirmed",
+            "corrections": "Corrections",
+            "image_content": "Image hints",
+            "missing_image": "Missing files",
+            "pending_evidence": "Evidence",
+        }
+
+        def reflow_review_counts(event: Any) -> None:
+            columns = 3 if event.width >= 600 else 2 if event.width >= 400 else 1
+            for column in range(3):
+                count_cards.columnconfigure(
+                    column, weight=1 if column < columns else 0,
+                    uniform="review-counts" if column < columns else "",
+                )
+            compact_cards = columns < 3
+            for key, card in self._review_center_count_cards.items():
+                title_label = self._review_center_count_title_labels[key]
+                value_label = self._review_center_count_value_labels[key]
+                button = self._review_center_count_queue_buttons[key]
+                title_label.configure(
+                    text=(
+                        compact_count_titles[key] if compact_cards
+                        else self._review_center_count_full_titles[key]
+                    )
+                )
+                button.configure(width=4 if compact_cards else 5)
+                if columns > 1 and event.width // columns < 350:
+                    title_label.grid(row=0, column=0, columnspan=3, sticky="w")
+                    value_label.grid(row=1, column=0, columnspan=2, sticky="w")
+                    button.grid(row=1, column=2, padx=(5, 0), sticky="e")
+                else:
+                    title_label.grid(row=0, column=0, columnspan=1, sticky="w")
+                    value_label.grid(
+                        row=0, column=1, columnspan=1, sticky="e", padx=(5, 0),
+                    )
+                    button.grid(row=0, column=2, padx=(5, 0), sticky="e")
+            row = 0
+            for cards in count_sections.values():
+                for index, card in enumerate(cards):
+                    card.grid(
+                        row=row + index // columns, column=index % columns,
+                        sticky="ew", padx=(0, 5), pady=2,
+                    )
+                row += (len(cards) + columns - 1) // columns
+
+        count_cards.bind("<Configure>", reflow_review_counts)
 
         review_queue = ttk.Frame(
             self._review_center_frame, style="Card.TFrame", padding=12,
         )
         review_queue.pack(fill="both", expand=True, pady=(0, 12))
-        ttk.Label(
-            review_queue, text="Unified review queue",
-            font=("TkDefaultFont", 13, "bold"), style="Card.TLabel",
-        ).pack(anchor="w", pady=(0, 7))
         queue_filters = ttk.Frame(review_queue)
         queue_filters.pack(fill="x", pady=(0, 7))
-        queue_filters.columnconfigure(2, weight=1)
+        queue_scope_controls = ttk.Frame(queue_filters)
+        queue_scope_controls.pack(fill="x", pady=(0, 4))
+        self._review_center_scope_controls = queue_scope_controls
         self._review_center_filter = tk.StringVar(value="All indexed queues")
         self._review_center_filter_picker = ttk.Combobox(
-            queue_filters, textvariable=self._review_center_filter,
+            queue_scope_controls, textvariable=self._review_center_filter,
             values=(
                 "All indexed queues", "Documentation gaps",
                 "Unconfirmed classifications", "Pending evidence", "Catalog corrections",
@@ -6650,40 +6757,43 @@ class TextureDatabaseApp:
                 "Scanned recognition", "Duplicate replacement targets",
                 "File-version conflicts",
             ),
-            state="readonly", width=18,
+            state="readonly", width=1,
         )
-        self._review_center_filter_picker.grid(row=0, column=0, sticky="ew", padx=(0, 7))
+        queue_scope_controls.columnconfigure(0, weight=1)
+        self._review_center_filter_picker.grid(row=0, column=0, sticky="ew")
         self._review_center_semantic_root = tk.StringVar()
         self._review_center_choose_root_button = ttk.Button(
-            queue_filters, text="Choose folder…",
+            queue_scope_controls, text="Choose folder…",
             command=self._review_center_choose_semantic_root,
             state="disabled",
         )
-        self._review_center_choose_root_button.grid(row=0, column=1, sticky="ew", padx=(0, 7))
+        self._review_center_choose_root_button.grid(row=0, column=1, padx=(5, 0))
         self._review_center_search = tk.StringVar()
+        queue_search_controls = ttk.Frame(queue_filters)
+        queue_search_controls.pack(fill="x")
+        self._review_center_search_controls = queue_search_controls
         self._review_center_search_entry = ttk.Entry(
-            queue_filters, textvariable=self._review_center_search,
+            queue_search_controls, textvariable=self._review_center_search, width=1,
         )
-        self._review_center_search_entry.grid(
-            row=1, column=0, columnspan=2, sticky="ew", padx=(0, 7), pady=(5, 0),
-        )
+        queue_search_controls.columnconfigure(0, weight=1)
+        self._review_center_search_entry.grid(row=0, column=0, sticky="ew")
         ttk.Button(
-            queue_filters, text="Search", command=self._review_center_reset_page,
-        ).grid(row=1, column=3, sticky="ew", padx=(0, 7), pady=(5, 0))
+            queue_search_controls, text="Search", width=6,
+            command=self._review_center_reset_page,
+        ).grid(row=0, column=1, padx=(5, 0))
         ttk.Button(
-            queue_filters, text="Refresh queue", command=self._review_center_reset_page,
-        ).grid(row=0, column=3, sticky="ew", padx=(0, 7))
-        ttk.Button(
-            queue_filters, text="Generate suggestions…",
-            command=self._review_center_generate_image_suggestions,
-        ).grid(row=1, column=2, sticky="e", padx=(0, 7), pady=(5, 0))
+            queue_search_controls, text="Refresh", width=7,
+            command=self._review_center_reset_page,
+        ).grid(row=0, column=2, padx=(5, 0))
 
         queue_body = ttk.Frame(review_queue)
         queue_body.pack(fill="both", expand=True)
+        self._review_center_queue_body = queue_body
         queue_body.columnconfigure(0, weight=3, uniform="review-body")
         queue_body.columnconfigure(1, weight=2, uniform="review-body")
         queue_body.rowconfigure(0, weight=1)
         queue_tree_frame = ttk.Frame(queue_body, width=320, height=180)
+        self._review_center_queue_tree_frame = queue_tree_frame
         queue_tree_frame.grid_propagate(False)
         queue_tree_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
         queue_tree_frame.columnconfigure(0, weight=1)
@@ -6721,20 +6831,21 @@ class TextureDatabaseApp:
         self._bind_copy_menu(self._review_center_table)
 
         queue_details_outer = ttk.Frame(queue_body, width=260, height=120)
+        self._review_center_queue_details_outer = queue_details_outer
         queue_details_outer.grid_propagate(False)
         queue_details_outer.grid(row=0, column=1, sticky="nsew")
         queue_details_outer.columnconfigure(0, weight=1)
         queue_details_outer.rowconfigure(0, weight=1)
         def reflow_review_body(event: Any) -> None:
-            stacked = event.width < 1000
+            stacked = event.width < 600
             queue_body.columnconfigure(0, weight=1 if stacked else 3, uniform="")
             queue_body.columnconfigure(1, weight=0 if stacked else 2, uniform="")
             review_detail_label.configure(
                 wraplength=max(1, event.width - 40 if stacked else event.width * 2 // 5 - 40),
             )
             queue_body.rowconfigure(1, weight=1 if stacked else 0)
-            queue_body.rowconfigure(0, uniform="review-rows" if stacked else "")
-            queue_body.rowconfigure(1, uniform="review-rows" if stacked else "")
+            queue_body.rowconfigure(0, weight=2 if stacked else 1, uniform="")
+            queue_body.rowconfigure(1, uniform="")
             queue_tree_frame.grid_configure(
                 padx=(0, 0 if stacked else 10),
             )
@@ -6781,7 +6892,7 @@ class TextureDatabaseApp:
         self._review_center_preview = tk.Canvas(
             queue_details, height=180, highlightthickness=0, borderwidth=0,
         )
-        self._review_center_preview.grid(row=1, column=0, sticky="ew", pady=(5, 5))
+        self._review_center_preview.grid(row=2, column=0, sticky="ew", pady=(5, 5))
         self._review_center_preview.bind(
             "<Configure>",
             lambda event: self._preview_canvas_resized(event, "review-center"),
@@ -6794,7 +6905,8 @@ class TextureDatabaseApp:
             queue_details, textvariable=self._review_center_detail,
             style="CardHint.TLabel", wraplength=360, justify="left",
         )
-        review_detail_label.grid(row=2, column=0, sticky="ew", pady=(0, 6))
+        self._review_center_detail_label = review_detail_label
+        review_detail_label.grid(row=1, column=0, sticky="ew", pady=(5, 6))
         review_detail_label.bind(
             "<Configure>",
             lambda event: review_detail_label.configure(wraplength=max(1, event.width - 8)),
@@ -6982,34 +7094,48 @@ class TextureDatabaseApp:
         queue_paging = ttk.Frame(queue_footer)
         queue_paging.pack(fill="x", pady=(3, 0))
         self._review_center_page_size = tk.StringVar(value="50")
-        ttk.Label(queue_paging, text="Rows:").pack(side="left", padx=(0, 3))
+        page_size_label = ttk.Label(queue_paging, text="Rows:")
+        page_size_label.grid(row=0, column=0, padx=(0, 3))
         self._review_center_page_size_picker = ttk.Combobox(
             queue_paging, textvariable=self._review_center_page_size,
             values=("25", "50", "100"), state="readonly", width=5,
         )
-        self._review_center_page_size_picker.pack(side="left", padx=(0, 8))
+        self._review_center_page_size_picker.grid(row=0, column=1, padx=(0, 4))
         self._review_center_previous_button = ttk.Button(
-            queue_paging, text="← Previous", command=self._review_center_previous_page,
+            queue_paging, text="← Prev", width=6, command=self._review_center_previous_page,
             state="disabled",
         )
-        self._review_center_previous_button.pack(side="left", padx=(0, 4))
+        self._review_center_previous_button.grid(row=0, column=2, padx=(0, 3))
         self._review_center_next_button = ttk.Button(
-            queue_paging, text="Next →", command=self._review_center_next_page,
+            queue_paging, text="Next →", width=6, command=self._review_center_next_page,
             state="disabled",
         )
-        self._review_center_next_button.pack(side="left")
+        self._review_center_next_button.grid(row=0, column=3)
         self._review_center_undo_button = ttk.Button(
-            queue_paging, text="Undo",
+            queue_paging, text="Undo", width=5,
             command=self._review_center_undo,
             state="disabled",
         )
-        self._review_center_undo_button.pack(side="left", padx=(8, 0))
+        self._review_center_undo_button.grid(row=0, column=4, padx=(4, 0))
         self._review_center_redo_button = ttk.Button(
-            queue_paging, text="Redo",
+            queue_paging, text="Redo", width=5,
             command=self._review_center_redo,
             state="disabled",
         )
-        self._review_center_redo_button.pack(side="left", padx=(4, 0))
+        self._review_center_redo_button.grid(row=0, column=5, padx=(4, 0))
+
+        def reflow_review_paging(event: Any) -> None:
+            compact = event.width < 430
+            self._review_center_undo_button.grid_configure(
+                row=1 if compact else 0, column=0 if compact else 4,
+                columnspan=2 if compact else 1, sticky="w",
+            )
+            self._review_center_redo_button.grid_configure(
+                row=1 if compact else 0, column=2 if compact else 5,
+                columnspan=2 if compact else 1, sticky="w",
+            )
+
+        queue_paging.bind("<Configure>", reflow_review_paging)
         self._review_center_offset = 0
         self._review_center_total = 0
         self._review_center_rows: dict[str, dict[str, Any]] = {}
@@ -7054,6 +7180,10 @@ class TextureDatabaseApp:
         self._review_center_tools_toggle = review_tools_toggle
         self._review_center_tools_frame = review_workflows
         review_workflows.columnconfigure((0, 1, 2), weight=1, uniform="review-center")
+        ttk.Button(
+            review_workflows, text="Generate suggestions…",
+            command=self._review_center_generate_image_suggestions,
+        ).grid(row=3, column=0, sticky="ew", padx=3, pady=2)
         self._review_center_scan_button = ttk.Button(
             review_workflows, text="Scan a folder…", command=self.scan_folder,
         )
@@ -15348,6 +15478,8 @@ class TextureDatabaseApp:
         )
         self._refresh_encyclopedia_release_choices()
 
+        results_controls = ttk.Frame(window, padding=(8, 0, 8, 3))
+        results_controls.pack(fill="x")
         panes = ttk.Panedwindow(window, orient="horizontal")
         panes.pack(fill="both", expand=True, padx=8, pady=(0, 8))
         self._encyclopedia_panes = panes
@@ -15359,11 +15491,20 @@ class TextureDatabaseApp:
         self._encyclopedia_listing_frame = listing
         self._encyclopedia_detail_frame = right
         self._encyclopedia_results_toggle_button = ttk.Button(
-            searchbar,
+            results_controls,
             text="Hide results" if self._encyclopedia_results_visible else "Show results",
             command=self._toggle_encyclopedia_results,
         )
-        self._encyclopedia_results_toggle_button.pack(side="right", padx=(8, 0))
+        self._encyclopedia_results_toggle_button.pack(side="left")
+        inspector_button = ttk.Button(
+            results_controls, text="Inspector", width=9,
+            command=self._toggle_workspace_inspector,
+        )
+        inspector_button.pack(side="left", padx=(4, 0))
+        self._attach_tooltip(
+            inspector_button, "Show or hide the texture inspector to make room for the encyclopedia.",
+        )
+        self._encyclopedia_inspector_toggle_button = inspector_button
         listing_heading = ttk.Frame(listing)
         listing_heading.pack(fill="x", pady=(0, 4))
         self._encyclopedia_listing_heading_label = ttk.Label(
@@ -15746,64 +15887,117 @@ class TextureDatabaseApp:
         navigation = ttk.Frame(right)
         self._encyclopedia_navigation_frame = navigation
         navigation.pack(fill="x", pady=(5, 0))
+        history_navigation = ttk.Frame(navigation)
+        history_navigation.pack(fill="x")
         self._encyclopedia_back_button = ttk.Button(
-            navigation, text="← Back",
+            history_navigation, text="← Back",
             command=self._encyclopedia_go_back,
         )
         self._encyclopedia_back_button.pack(side="left")
         self._encyclopedia_forward_button = ttk.Button(
-            navigation, text="Forward →",
+            history_navigation, text="Forward →",
             command=self._encyclopedia_go_forward,
             state="disabled",
         )
         self._encyclopedia_forward_button.pack(side="left", padx=(3, 0))
-        self._encyclopedia_related_list = ttk.Combobox(navigation, state="readonly")
-        self._encyclopedia_related_list.pack(side="left", fill="x", expand=True, padx=4)
+        related_navigation = ttk.Frame(navigation)
+        related_navigation.pack(fill="x", pady=(4, 0))
+        related_heading = ttk.Frame(related_navigation)
+        related_heading.pack(fill="x")
+        ttk.Label(related_heading, text="Related entities").pack(side="left")
+        self._encyclopedia_related_status = tk.StringVar(value="No related entities")
+        ttk.Label(
+            related_heading, textvariable=self._encyclopedia_related_status,
+            style="Hint.TLabel",
+        ).pack(side="left", padx=6)
+        related_paging = ttk.Frame(related_navigation)
+        related_paging.pack(fill="x")
+        self._encyclopedia_related_next = ttk.Button(
+            related_paging, text="→", width=3, state="disabled",
+            command=lambda: self._encyclopedia_related_page(1),
+        )
+        self._encyclopedia_related_next.pack(side="right")
+        self._encyclopedia_related_previous = ttk.Button(
+            related_paging, text="←", width=3, state="disabled",
+            command=lambda: self._encyclopedia_related_page(-1),
+        )
+        self._encyclopedia_related_previous.pack(side="right")
+        self._encyclopedia_related_list = ttk.Combobox(related_paging, state="readonly")
+        self._encyclopedia_related_list.pack(side="left", fill="x", expand=True)
         self._encyclopedia_related_list.bind(
             "<<ComboboxSelected>>", lambda _event: self._encyclopedia_open_related()
         )
-        ttk.Button(
-            navigation, text="◀", command=lambda: self._encyclopedia_related_page(-1)
-        ).pack(side="left", padx=(4, 0))
-        ttk.Button(
-            navigation, text="▶", command=lambda: self._encyclopedia_related_page(1)
-        ).pack(side="left")
-        self._encyclopedia_related_status = tk.StringVar(value="No related entities")
-        ttk.Label(navigation, textvariable=self._encyclopedia_related_status).pack(side="left", padx=4)
+        self._attach_tooltip(self._encyclopedia_related_previous, "Previous related entities")
+        self._attach_tooltip(self._encyclopedia_related_next, "Next related entities")
         self._attach_tooltip(
             self._encyclopedia_related_list,
             "Choose a related location, character, or other entity to open its collection.",
         )
         parent_navigation = ttk.Frame(right)
         parent_navigation.pack(fill="x", pady=(4, 0))
-        ttk.Label(parent_navigation, text="Navigate to parent:").pack(side="left")
+        parent_heading = ttk.Frame(parent_navigation)
+        parent_heading.pack(fill="x")
+        ttk.Label(parent_heading, text="Navigate to parent").pack(side="left")
+        self._encyclopedia_parent_page_offset = 0
+        self._encyclopedia_parent_picker_ids: dict[str, str] = {}
+        self._encyclopedia_parent_status = tk.StringVar(value="No parent location")
+        ttk.Label(
+            parent_heading, textvariable=self._encyclopedia_parent_status,
+            style="Hint.TLabel",
+        ).pack(side="left", padx=6)
+        parent_paging = ttk.Frame(parent_navigation)
+        parent_paging.pack(fill="x")
+        self._encyclopedia_parent_next = ttk.Button(
+            parent_paging, text="→", width=3, state="disabled",
+            command=lambda: self._encyclopedia_parent_page(1),
+        )
+        self._encyclopedia_parent_next.pack(side="right")
+        self._encyclopedia_parent_previous = ttk.Button(
+            parent_paging, text="←", width=3, state="disabled",
+            command=lambda: self._encyclopedia_parent_page(-1),
+        )
+        self._encyclopedia_parent_previous.pack(side="right")
         self._encyclopedia_parent_picker = ttk.Combobox(
-            parent_navigation, state="readonly", width=28,
+            parent_paging, state="readonly", width=28,
         )
-        self._encyclopedia_parent_picker.pack(
-            side="left", fill="x", expand=True, padx=(5, 3),
-        )
+        self._encyclopedia_parent_picker.pack(side="left", fill="x", expand=True)
         self._encyclopedia_parent_picker.bind(
             "<<ComboboxSelected>>",
             lambda _event: self._encyclopedia_open_selected_parent(),
         )
-        self._encyclopedia_parent_page_offset = 0
-        self._encyclopedia_parent_picker_ids: dict[str, str] = {}
-        self._encyclopedia_parent_status = tk.StringVar(value="No parent location")
-        ttk.Button(
-            parent_navigation, text="←",
-            command=lambda: self._encyclopedia_parent_page(-1),
-        ).pack(side="left")
-        ttk.Label(
-            parent_navigation, textvariable=self._encyclopedia_parent_status,
-            style="Hint.TLabel",
-        ).pack(side="left", padx=3)
-        ttk.Button(
-            parent_navigation, text="→",
-            command=lambda: self._encyclopedia_parent_page(1),
-        ).pack(side="left")
-        self._encyclopedia_breadcrumbs = ttk.Frame(right)
-        self._encyclopedia_breadcrumbs.pack(fill="x", pady=(4, 0))
+        self._attach_tooltip(self._encyclopedia_parent_previous, "Previous parents")
+        self._attach_tooltip(self._encyclopedia_parent_next, "Next parents")
+        self._attach_tooltip(
+            self._encyclopedia_parent_picker,
+            "Choose any hierarchical parent. The path below shows one parent chain.",
+        )
+        breadcrumb_container = ttk.Frame(right)
+        breadcrumb_container.pack(fill="x", pady=(4, 0))
+        breadcrumb_canvas = tk.Canvas(
+            breadcrumb_container, height=32, highlightthickness=0, borderwidth=0,
+            background="#171c24" if self.dark_mode.get() else "#f4f6fa",
+        )
+        self._encyclopedia_breadcrumb_canvas = breadcrumb_canvas
+        breadcrumb_canvas.pack(fill="x")
+        breadcrumb_scroll = ttk.Scrollbar(
+            breadcrumb_container, orient="horizontal", command=breadcrumb_canvas.xview,
+        )
+        breadcrumb_scroll.pack(fill="x")
+        breadcrumb_canvas.configure(xscrollcommand=breadcrumb_scroll.set)
+        self._encyclopedia_breadcrumbs = ttk.Frame(breadcrumb_canvas)
+        breadcrumb_canvas.create_window(
+            0, 0, anchor="nw", window=self._encyclopedia_breadcrumbs,
+        )
+        self._encyclopedia_breadcrumbs.bind(
+            "<Configure>",
+            lambda _event: breadcrumb_canvas.configure(
+                scrollregion=breadcrumb_canvas.bbox("all"),
+            ),
+        )
+        self._attach_tooltip(
+            breadcrumb_scroll,
+            "Scroll to see the rest of the path and recent entities.",
+        )
 
         collection_frame = ttk.LabelFrame(right, text="Linked texture collection", padding=8)
         collection_frame.pack(fill="both", expand=True, pady=(8, 0))
@@ -16545,9 +16739,12 @@ class TextureDatabaseApp:
         except (sqlite3.Error, ValueError) as error:
             self._encyclopedia_parent_picker_ids = {}
             picker.configure(values=())
+            picker.set("")
             self._encyclopedia_parent_status.set(
                 f"Could not load parents: {error}",
             )
+            self._encyclopedia_parent_previous.configure(state="disabled")
+            self._encyclopedia_parent_next.configure(state="disabled")
             return
         names = [parent["name"] for parent in parents]
         labels = []
@@ -16572,6 +16769,15 @@ class TextureDatabaseApp:
             )
         else:
             self._encyclopedia_parent_status.set("No hierarchical parent")
+        self._encyclopedia_parent_previous.configure(
+            state="normal" if self._encyclopedia_parent_page_offset > 0 else "disabled",
+        )
+        self._encyclopedia_parent_next.configure(
+            state=(
+                "normal" if self._encyclopedia_parent_page_offset + len(parents) < total
+                else "disabled"
+            ),
+        )
 
     def _encyclopedia_parent_page(self, page_delta: int) -> None:
         database = self._active_sqlite_catalog()
@@ -22589,6 +22795,15 @@ class TextureDatabaseApp:
             f"{start}–{min(self._encyclopedia_related_offset + len(rows), total)} of {total}"
         )
         self._encyclopedia_related_total = total
+        self._encyclopedia_related_previous.configure(
+            state="normal" if self._encyclopedia_related_offset > 0 else "disabled",
+        )
+        self._encyclopedia_related_next.configure(
+            state=(
+                "normal" if self._encyclopedia_related_offset + len(rows) < total
+                else "disabled"
+            ),
+        )
 
     def _encyclopedia_related_page(self, delta: int) -> None:
         next_offset = max(0, self._encyclopedia_related_offset + delta * 50)
@@ -27414,8 +27629,28 @@ class TextureDatabaseApp:
         dialog = tk.Toplevel(self.root)
         dialog.title("Automatic backup settings")
         dialog.transient(self.root)
-        dialog.resizable(False, False)
-        dialog.columnconfigure(1, weight=1)
+        dialog.rowconfigure(0, weight=1)
+        dialog.columnconfigure(0, weight=1)
+        canvas = tk.Canvas(
+            dialog, width=660, height=350, highlightthickness=0,
+            background=self.style.lookup("TFrame", "background"),
+        )
+        scroll = ttk.Scrollbar(dialog, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=scroll.set)
+        canvas.grid(row=0, column=0, sticky="nsew")
+        scroll.grid(row=0, column=1, sticky="ns")
+        content = ttk.Frame(canvas, padding=(12, 12, 12, 4))
+        content.columnconfigure(1, weight=1)
+        content_window = canvas.create_window((0, 0), window=content, anchor="nw")
+        content.bind(
+            "<Configure>",
+            lambda _event: canvas.configure(scrollregion=canvas.bbox("all")),
+        )
+        def resize_content(event: Any) -> None:
+            canvas.itemconfigure(content_window, width=event.width)
+            for label in (backup_label, status_label):
+                label.configure(wraplength=max(120, event.width - 36))
+        canvas.bind("<Configure>", resize_content)
         settings = self._backup_settings
         enabled = tk.BooleanVar(value=settings.enabled)
         before_major = tk.BooleanVar(value=settings.before_major_operations)
@@ -27425,18 +27660,18 @@ class TextureDatabaseApp:
         age = tk.StringVar(value=str(settings.retention_age_days))
         size = tk.StringVar(value=str(settings.storage_limit_mb))
         ttk.Checkbutton(
-            dialog, text="Enable automatic local backups", variable=enabled,
-        ).grid(row=0, column=0, columnspan=3, sticky="w", padx=12, pady=(12, 8))
-        ttk.Label(dialog, text="Backup directory").grid(row=1, column=0, sticky="w", padx=12)
-        ttk.Entry(dialog, textvariable=directory, width=58).grid(
+            content, text="Enable automatic local backups", variable=enabled,
+        ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
+        ttk.Label(content, text="Backup directory").grid(row=1, column=0, sticky="w")
+        ttk.Entry(content, textvariable=directory, width=28).grid(
             row=1, column=1, sticky="ew", padx=6, pady=4,
         )
         ttk.Button(
-            dialog, text="Browse…",
+            content, text="Browse…",
             command=lambda: directory.set(
                 filedialog.askdirectory(parent=dialog) or directory.get()
             ),
-        ).grid(row=1, column=2, padx=(0, 12))
+        ).grid(row=1, column=2)
 
         for row, label, variable in (
             (2, "Interval (minutes; 5–525600)", interval),
@@ -27444,28 +27679,46 @@ class TextureDatabaseApp:
             (4, "Maximum age (days)", age),
             (5, "Storage limit (MiB)", size),
         ):
-            ttk.Label(dialog, text=label).grid(
-                row=row, column=0, sticky="w", padx=12, pady=4,
+            ttk.Label(content, text=label).grid(
+                row=row, column=0, sticky="w", pady=4,
             )
-            ttk.Entry(dialog, textvariable=variable, width=14).grid(
+            ttk.Entry(content, textvariable=variable, width=14).grid(
                 row=row, column=1, sticky="w", padx=6, pady=4,
             )
         ttk.Checkbutton(
-            dialog, text="Create a backup before major database operations",
+            content, text="Create a backup before major database operations",
             variable=before_major,
-        ).grid(row=6, column=0, columnspan=3, sticky="w", padx=12, pady=8)
+        ).grid(row=6, column=0, columnspan=3, sticky="w", pady=8)
         last_backup = (
             f"Last successful backup: {settings.last_success_at or 'none'}"
             + (f" · {settings.last_backup_path}" if settings.last_backup_path else "")
         )
-        ttk.Label(
-            dialog, text=last_backup, wraplength=680, justify="left",
-        ).grid(row=7, column=0, columnspan=3, sticky="w", padx=12, pady=(3, 0))
+        backup_label = ttk.Label(
+            content, text=last_backup, wraplength=600, justify="left",
+        )
+        backup_label.grid(row=7, column=0, columnspan=3, sticky="w", pady=(3, 0))
         last_status = settings.last_error or self._backup_status or self._backup_settings_error
-        ttk.Label(
-            dialog, text=last_status or "Backups are verified before retention cleanup.",
-            wraplength=680, justify="left",
-        ).grid(row=8, column=0, columnspan=3, sticky="w", padx=12, pady=(3, 8))
+        status_label = ttk.Label(
+            content, text=last_status or "Backups are verified before retention cleanup.",
+            wraplength=600, justify="left",
+        )
+        status_label.grid(row=8, column=0, columnspan=3, sticky="w", pady=(3, 8))
+
+        def scroll_content(event: Any) -> str:
+            if getattr(event, "num", None) in (4, 5):
+                units = -1 if event.num == 4 else 1
+            else:
+                delta = int(getattr(event, "delta", 0))
+                if not delta:
+                    return "break"
+                units = -(delta // 120) if abs(delta) >= 120 else (-1 if delta > 0 else 1)
+            canvas.yview_scroll(units, "units")
+            return "break"
+
+        for widget in (canvas, content, *content.winfo_children()):
+            widget.bind("<MouseWheel>", scroll_content, add="+")
+            widget.bind("<Button-4>", scroll_content, add="+")
+            widget.bind("<Button-5>", scroll_content, add="+")
 
         def save_settings() -> bool:
             try:
@@ -27495,7 +27748,7 @@ class TextureDatabaseApp:
             return True
 
         buttons = ttk.Frame(dialog, padding=12)
-        buttons.grid(row=9, column=0, columnspan=3, sticky="e")
+        buttons.grid(row=1, column=0, columnspan=2, sticky="e")
         ttk.Button(
             buttons, text="Create backup now",
             command=lambda: save_settings() and self._start_automatic_backup(manual=True),
@@ -27505,6 +27758,8 @@ class TextureDatabaseApp:
             command=lambda: save_settings() and dialog.destroy(),
         ).pack(side="left", padx=(0, 8))
         ttk.Button(buttons, text="Close", command=dialog.destroy).pack(side="left")
+        self._bind_responsive_toolbar(buttons)
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
 
     def _recovery_journal_diagnostics(self, database_filename: str | Path) -> dict[str, Any]:
         return TextureDatabaseApp._recovery_journal_diagnostics_for_roots(
@@ -35088,7 +35343,7 @@ class TextureDatabaseApp:
         search.focus_set()
 
     def _available_inspection_versions(
-        self, texture_id: str | None = None,
+        self, texture_id: str | None = None, *, page_size: int | None = None,
     ) -> tuple[SQLiteCatalog, str, list[dict[str, Any]]] | None:
         database = self._active_sqlite_catalog()
         texture_id = texture_id if texture_id is not None else self._detail_id
@@ -35099,7 +35354,26 @@ class TextureDatabaseApp:
                 parent=self.root,
             )
             return None
-        versions = [item for item in database.file_versions(texture_id) if item["available"]]
+        limit = max(1, min(100, page_size or 100))
+        preferred_position = database.preferred_file_version_position(texture_id)
+        first_offset = (
+            (preferred_position[0] // limit) * limit if preferred_position else 0
+        )
+        versions: list[dict[str, Any]] = []
+        count = database.file_versions_page(
+            texture_id, limit=1, offset=0,
+        )[1]
+        offsets = itertools.chain(
+            (first_offset,),
+            (offset for offset in range(0, count, limit) if offset != first_offset),
+        )
+        for offset in offsets:
+            page, count = database.file_versions_page(
+                texture_id, limit=limit, offset=offset,
+            )
+            versions = [item for item in page if item["available"]]
+            if versions or offset + len(page) >= count:
+                break
         versions.sort(key=lambda item: (
             not item["is_preferred"],
             {"original": 0, "replacement": 1, "unknown": 2}.get(item["classification"], 3),
@@ -35117,7 +35391,7 @@ class TextureDatabaseApp:
     def show_texture_inspector(self, *, texture_id: str | None = None) -> None:
         if not self._confirm_detail_draft():
             return
-        available = self._available_inspection_versions(texture_id)
+        available = self._available_inspection_versions(texture_id, page_size=1)
         if available is None:
             return
         database, texture_id, versions = available
@@ -35141,7 +35415,9 @@ class TextureDatabaseApp:
 
         TextureInspectorWindow(
             self.root,
-            versions,
+            [],
+            database=database,
+            texture_id=texture_id,
             on_annotate=lambda version: (
                 self._show_atlas_annotations(database, texture_id, version)
                 if self._active_sqlite_catalog() is database else None
@@ -35199,14 +35475,16 @@ class TextureDatabaseApp:
     def _navigate_atlas_region(
         self, database: SQLiteCatalog, result: dict[str, Any],
     ) -> None:
-        versions = [
-            item for item in database.file_versions(result["texture_id"])
-            if item["available"]
-        ]
-        version = next(
-            (item for item in versions if item["id"] == result.get("version_id")),
-            next((item for item in versions if item["is_preferred"]), None),
+        version_id = result.get("version_id")
+        versions = database.file_versions_by_ids(
+            result["texture_id"], [version_id] if version_id else [],
         )
+        version = next((item for item in versions if item["available"]), None)
+        if version is None:
+            preferred = self._available_inspection_versions(
+                result["texture_id"], page_size=1,
+            )
+            version = preferred[2][0] if preferred else None
         if version is None:
             messagebox.showinfo(
                 "Local reference unavailable",
@@ -35246,7 +35524,10 @@ class TextureDatabaseApp:
         texture_id = self._detail_id
         if database is None or texture_id is None:
             return
-        versions = database.file_versions(texture_id)
+        page_size = 100
+        versions, version_count = database.file_versions_page(
+            texture_id, limit=page_size, offset=0,
+        )
         if not versions:
             messagebox.showinfo(
                 "No local versions",
@@ -35277,21 +35558,63 @@ class TextureDatabaseApp:
         table.pack(fill="both", expand=True)
         self._bind_copy_menu(table)
         version_ids: dict[str, str] = {}
-        for version in versions:
-            item_id = version["id"]
-            version_ids[item_id] = item_id
-            table.insert(
-                "", "end", iid=item_id,
-                values=(
-                    "Preferred" if version["is_preferred"] else "",
-                    "Available" if version["available"] else "Unavailable",
-                    version["classification"],
-                    f"{version['width'] or '?'} × {version['height'] or '?'}",
-                    version["image_format"],
-                    version["file_sha256"],
-                    version["local_path"],
-                ),
+        current_page = 1
+        page_count = max(1, (version_count + page_size - 1) // page_size)
+
+        def populate_page() -> None:
+            nonlocal versions, version_count, current_page, page_count
+            versions, version_count = database.file_versions_page(
+                texture_id, limit=page_size, offset=(current_page - 1) * page_size,
             )
+            page_count = max(1, (version_count + page_size - 1) // page_size)
+            if current_page > page_count:
+                current_page = page_count
+                versions, version_count = database.file_versions_page(
+                    texture_id, limit=page_size, offset=(current_page - 1) * page_size,
+                )
+                page_count = max(1, (version_count + page_size - 1) // page_size)
+            table.delete(*table.get_children())
+            version_ids.clear()
+            for version in versions:
+                item_id = version["id"]
+                version_ids[item_id] = item_id
+                table.insert(
+                    "", "end", iid=item_id,
+                    values=(
+                        "Preferred" if version["is_preferred"] else "",
+                        "Available" if version["available"] else "Unavailable",
+                        version["classification"],
+                        f"{version['width'] or '?'} × {version['height'] or '?'}",
+                        version["image_format"],
+                        version["file_sha256"],
+                        version["local_path"],
+                    ),
+                )
+            page_label.set(
+                f"Page {current_page} of {page_count} · {version_count:,} versions"
+            )
+            previous_button.configure(state="normal" if current_page > 1 else "disabled")
+            next_button.configure(
+                state="normal" if current_page < page_count else "disabled",
+            )
+
+        navigation = ttk.Frame(container)
+        navigation.pack(fill="x", pady=(6, 0))
+        page_label = tk.StringVar()
+        previous_button = ttk.Button(navigation, text="Previous")
+        previous_button.pack(side="left")
+        ttk.Label(navigation, textvariable=page_label).pack(side="left", padx=8)
+        next_button = ttk.Button(navigation, text="Next")
+        next_button.pack(side="left")
+
+        def move_page(direction: int) -> None:
+            nonlocal current_page
+            current_page = min(page_count, max(1, current_page + direction))
+            populate_page()
+
+        previous_button.configure(command=lambda: move_page(-1))
+        next_button.configure(command=lambda: move_page(1))
+        populate_page()
         ttk.Button(
             container, text="Review versions…",
             command=lambda: self._open_file_version_review(database, texture_id),

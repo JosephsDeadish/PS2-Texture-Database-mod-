@@ -602,7 +602,7 @@ class ReviewCenterCorrectionGuiTests(unittest.TestCase):
                         root.update()
                         outer = window._review_center_details_canvas.master
                         body = outer.master
-                        expected_row = 1 if body.winfo_width() < 1000 else 0
+                        expected_row = 1 if body.winfo_width() < 600 else 0
                         self.assertEqual(int(outer.grid_info()["row"]), expected_row)
                         self.assertLessEqual(
                             outer.winfo_x() + outer.winfo_width(), body.winfo_width(),

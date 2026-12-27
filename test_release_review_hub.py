@@ -268,6 +268,143 @@ class ReleaseReviewNavigationTests(unittest.TestCase):
             time.sleep(0.01)
         self.fail("Review worker did not finish.")
 
+    def test_populated_review_layout_reflows_across_themes_and_widths(self):
+        window = self.window
+        window.open_release_review(
+            self.releases["1.00"], queue_label="Documentation gaps",
+        )
+        self.pump(lambda: window._review_center_query_task is None)
+        self.assertTrue(window._review_center_table.get_children())
+        iid = window._review_center_table.get_children()[0]
+        window._review_center_table.selection_set(iid)
+        window._review_center_selection_changed()
+        self.assertIn("Review Game", window._review_center_detail.get())
+        self.assertEqual(str(window._review_center_open_button["state"]), "normal")
+        self.assertEqual(str(window._review_center_versions_button["state"]), "normal")
+        self.assertEqual(
+            window._review_center_count_title_labels["documentation"]["text"],
+            "Documentation",
+        )
+        self.assertEqual(
+            window._review_center_count_title_labels["missing_image"]["text"],
+            "Missing images",
+        )
+
+        self.root.minsize(520, 520)
+        for dark in (False, True):
+            window.dark_mode.set(dark)
+            window._apply_theme()
+            for width, height in (
+                (520, 700), (700, 700), (860, 700), (1120, 820), (1600, 980),
+            ):
+                self.root.geometry(f"{width}x{height}")
+                self.root.update()
+                self.assertEqual(bool(window.dark_mode.get()), dark)
+                self.assertFalse(window._review_center_count_content.winfo_viewable())
+                self.assertTrue(window._review_center_scope_entry.winfo_viewable())
+                self.assertEqual(
+                    window._review_center_scope_entry.get(),
+                    window._review_center_scope.get(),
+                )
+                self.assertTrue(window._review_center_search_entry.winfo_viewable())
+                self.assertTrue(window._review_center_detail_label.winfo_viewable())
+                self.assertIn("Review Game", window._review_center_detail.get())
+                table = window._review_center_table
+                visible_rows = sum(
+                    bool(bounds) and bounds[1] + bounds[3] <= table.winfo_height()
+                    for bounds in (table.bbox(item) for item in table.get_children())
+                )
+                self.assertGreaterEqual(
+                    visible_rows, 3 if width >= 860 else 2,
+                    f"{width}x{height} should show meaningful queue rows",
+                )
+                for button in (
+                    window._review_center_previous_button,
+                    window._review_center_next_button,
+                    window._review_center_undo_button,
+                    window._review_center_redo_button,
+                ):
+                    self.assertTrue(button.winfo_viewable(), button.cget("text"))
+                    self.assertLessEqual(
+                        button.winfo_rootx() + button.winfo_width(),
+                        self.root.winfo_rootx() + self.root.winfo_width(),
+                    )
+                expected_detail_row = (
+                    1 if window._review_center_queue_body.winfo_width() < 600 else 0
+                )
+                self.assertEqual(
+                    int(window._review_center_queue_details_outer.grid_info()["row"]),
+                    expected_detail_row,
+                )
+                window._review_center_details_canvas.yview_moveto(1)
+                self.root.update()
+                self.assertGreater(
+                    window._review_center_details_canvas.yview()[0], 0,
+                )
+                window._review_center_details_canvas.yview_moveto(0)
+                window._review_center_counts_toggle.invoke()
+                self.root.update()
+                self.assertGreater(window._review_center_count_grid.winfo_width(), 0)
+                card_columns = {
+                    key: int(card.grid_info()["column"])
+                    for key, card in window._review_center_count_cards.items()
+                }
+                count_width = window._review_center_count_grid.winfo_width()
+                expected_columns = 3 if count_width >= 600 else 2 if count_width >= 400 else 1
+                if width == 520:
+                    self.assertLessEqual(expected_columns, 2)
+                else:
+                    self.assertGreaterEqual(expected_columns, 2)
+                self.assertEqual(
+                    card_columns["documentation"], 0,
+                )
+                self.assertEqual(
+                    card_columns["unconfirmed"],
+                    1 if expected_columns > 1 else 0,
+                )
+                self.assertEqual(
+                    window._review_center_count_title_labels["documentation"]["text"],
+                    "Docs" if expected_columns < 3 else "Documentation",
+                )
+                self.assertEqual(
+                    window._review_center_search_controls.winfo_children()[0].winfo_manager(),
+                    "grid",
+                )
+                self.assertTrue(all(
+                    button.winfo_viewable()
+                    for button in window._review_center_count_queue_buttons.values()
+                ))
+                for key, card in window._review_center_count_cards.items():
+                    for child in (
+                        window._review_center_count_title_labels[key],
+                        window._review_center_count_value_labels[key],
+                        window._review_center_count_queue_buttons[key],
+                    ):
+                        self.assertTrue(child.winfo_viewable(), key)
+                        self.assertLessEqual(
+                            child.winfo_rootx() + child.winfo_width(),
+                            card.winfo_rootx() + card.winfo_width(),
+                            key,
+                        )
+                window._review_center_counts_toggle.invoke()
+                self.root.update()
+
+    def test_selecting_overview_queue_restores_room_for_results(self):
+        window = self.window
+        window.open_release_review(self.releases["1.00"])
+        self.pump(lambda: window._review_center_query_task is None)
+        window._review_center_search.set("old search")
+        window._review_center_counts_toggle.invoke()
+        self.root.update()
+        self.assertTrue(window._review_center_count_content.winfo_viewable())
+        window._review_center_count_queue_buttons["documentation"].invoke()
+        self.pump(lambda: window._review_center_query_task is None)
+        self.assertFalse(window._review_center_count_content.winfo_viewable())
+        self.assertEqual(window._review_center_filter.get(), "Documentation gaps")
+        self.assertEqual(window._review_center_search.get(), "")
+        self.assertEqual(window._review_center_release_id, self.releases["1.00"])
+        self.assertTrue(window._review_center_table.get_children())
+
     def test_back_forward_retains_release_filter_page_and_selection(self):
         window = self.window
         first, second = self.releases["1.00"], self.releases["1.01"]
@@ -536,15 +673,19 @@ class ReleaseReviewNavigationTests(unittest.TestCase):
                 window._apply_theme()
                 self.root.update()
                 scope_buttons = [
-                    child for child in window._review_center_count_button.master.winfo_children()
+                    child for child in window._review_center_scope_bar.winfo_children()
                     if isinstance(child, app.ttk.Button)
                 ]
                 self.assertEqual(
                     {button.cget("text") for button in scope_buttons},
-                    {"Calculate counts", "Entire catalog", "Release overview"},
+                    {"Entire catalog", "Release overview"},
                 )
+                if not window._review_center_count_content.winfo_manager():
+                    window._review_center_counts_toggle.invoke()
+                    self.root.update()
                 for button in (
-                    *scope_buttons, *window._review_center_count_queue_buttons.values(),
+                    *scope_buttons, window._review_center_count_button,
+                    *window._review_center_count_queue_buttons.values(),
                 ):
                     self.assertTrue(button.winfo_viewable(), button.cget("text"))
                     self.assertLessEqual(
@@ -552,5 +693,7 @@ class ReleaseReviewNavigationTests(unittest.TestCase):
                         self.root.winfo_rootx() + self.root.winfo_width(),
                         button.cget("text"),
                     )
+                window._review_center_counts_toggle.invoke()
+                self.root.update()
                 self.assertTrue(window._review_center_table.winfo_viewable())
-                self.assertTrue(window._review_center_preview.winfo_viewable())
+                self.assertTrue(window._review_center_details_canvas.winfo_viewable())

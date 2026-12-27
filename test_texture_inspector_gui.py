@@ -209,6 +209,88 @@ class TextureInspectorGuiTests(unittest.TestCase):
             "workflow_status": "confirmed",
         }), "Workflow unspecified")
 
+    def test_database_backed_inspector_paginates_without_full_catalog_read(self):
+        preferred = max(self.versions, key=lambda item: item["id"])
+        self.catalog.set_preferred_file_version("atlas-target", preferred["id"])
+        inspector = self._track_window(TextureInspectorWindow(
+            self.root, [], database=self.catalog, texture_id="atlas-target", page_size=1,
+        ))
+        with patch.object(
+            self.catalog, "file_versions",
+            side_effect=AssertionError("unbounded local-version read"),
+        ):
+            self._pump_until(lambda: inspector.image is not None)
+            first_id = inspector.versions[inspector.version_picker.current()]["id"]
+            self.assertEqual(first_id, preferred["id"])
+            self.assertIn("Page 2 of 2", inspector.version_page_label.get())
+            self.assertEqual(len(inspector.versions), 1)
+            inspector._toggle_pinned_version()
+            inspector._navigate_version_page(-1)
+            self._pump_until(lambda: inspector.image is not None)
+            self.assertIn("Page 1 of 2", inspector.version_page_label.get())
+            self.assertEqual(len(inspector.versions), 1)
+            current_id = inspector.versions[inspector.version_picker.current()]["id"]
+            self.assertNotEqual(current_id, first_id)
+            with patch("texture_inspector.TextureComparisonWindow") as compare:
+                inspector.compare()
+            self.assertEqual(
+                [item["id"] for item in compare.call_args.args[1:3]],
+                [first_id, current_id],
+            )
+
+    def test_database_backed_inspector_keeps_stale_rows_visible(self):
+        missing = min(self.versions, key=lambda item: item["id"])
+        Path(missing["local_path"]).unlink()
+        inspector = self._track_window(TextureInspectorWindow(
+            self.root, [], database=self.catalog, texture_id="atlas-target", page_size=1,
+        ))
+        with patch.object(
+            self.catalog, "file_versions",
+            side_effect=AssertionError("unbounded local-version read"),
+        ):
+            if inspector._version_offset:
+                inspector._navigate_version_page(-1)
+            self.assertIn("Page 1 of 2", inspector.version_page_label.get())
+            self.assertEqual(len(inspector.versions), 1)
+            self.assertFalse(inspector.versions[0]["available"])
+            self.assertIn("Local file unavailable", inspector.status.get())
+            inspector._navigate_version_page(1)
+            self.assertIn("Page 2 of 2", inspector.version_page_label.get())
+            self.assertEqual(len(inspector.versions), 1)
+
+    def test_preferred_version_remains_selected_when_not_first_in_page(self):
+        preferred = max(self.versions, key=lambda item: item["id"])
+        self.catalog.set_preferred_file_version("atlas-target", preferred["id"])
+        inspector = self._track_window(TextureInspectorWindow(
+            self.root, [], database=self.catalog, texture_id="atlas-target", page_size=2,
+        ))
+        with patch.object(
+            self.catalog, "file_versions",
+            side_effect=AssertionError("unbounded local-version read"),
+        ):
+            self.assertEqual(inspector.version_picker.current(), 1)
+            self.assertEqual(
+                inspector.versions[inspector.version_picker.current()]["id"],
+                preferred["id"],
+            )
+            self.assertIn("Page 1 of 1", inspector.version_page_label.get())
+
+    def test_inspector_refetches_clamped_page_when_catalog_shrinks(self):
+        inspector = self._track_window(TextureInspectorWindow(
+            self.root, [], database=self.catalog, texture_id="atlas-target", page_size=1,
+        ))
+        inspector._navigate_version_page(1)
+        self.assertEqual(inspector._version_offset, 1)
+        versions = self.catalog.file_versions("atlas-target")
+        with self.catalog.transaction() as connection:
+            connection.execute(
+                "DELETE FROM texture_file_versions WHERE id=?", (versions[0]["id"],)
+            )
+        inspector._load_version_page(1)
+        self.assertEqual(inspector._version_offset, 0)
+        self.assertEqual(len(inspector.versions), 1)
+        self.assertIn("Page 1 of 1", inspector.version_page_label.get())
+
     def test_comparison_supports_different_layouts_overlay_and_cleanup(self):
         before = self.original_path.read_bytes(), self.replacement_path.read_bytes()
         original = next(item for item in self.versions if item["classification"] == "original")

@@ -8088,6 +8088,84 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.window._encyclopedia_collection_page(1)
         self.assertLessEqual(len(self.window._gallery_entries["entity"]), MAX_GALLERY_ITEMS)
 
+    def test_connected_entity_navigation_pages_and_restores_history(self):
+        database = self.window.sqlite_catalog
+        child = database.create_entity("Boiler room", "Location")
+        parents = [
+            database.create_entity(f"Building {index:02}", "Building")
+            for index in range(51)
+        ]
+        for parent in parents:
+            database.add_entity_relationship(child, parent, "part of")
+        self.window.open_encyclopedia()
+        self.window._encyclopedia_open_entity(child)
+        self.root.update()
+
+        self.assertEqual(str(self.window._encyclopedia_parent_previous["state"]), "disabled")
+        self.assertEqual(str(self.window._encyclopedia_parent_next["state"]), "normal")
+        self.assertEqual(str(self.window._encyclopedia_related_next["state"]), "normal")
+        self.window._encyclopedia_parent_next.invoke()
+        self.assertIn("51–51 of 51", self.window._encyclopedia_parent_status.get())
+        self.assertEqual(str(self.window._encyclopedia_parent_next["state"]), "disabled")
+        self.window._encyclopedia_related_next.invoke()
+        self.assertEqual(self.window._encyclopedia_related_status.get(), "51–51 of 51")
+        self.assertEqual(str(self.window._encyclopedia_related_next["state"]), "disabled")
+        parent_label = self.window._encyclopedia_parent_picker["values"][0]
+        parent_id = self.window._encyclopedia_parent_picker_ids[parent_label]
+        self.window._encyclopedia_parent_picker.set(parent_label)
+        self.window._encyclopedia_open_selected_parent()
+        self.assertEqual(self.window._encyclopedia_entity_id, parent_id)
+        self.window._encyclopedia_go_back()
+        self.assertEqual(self.window._encyclopedia_entity_id, child)
+        self.window._encyclopedia_go_forward()
+        self.assertEqual(self.window._encyclopedia_entity_id, parent_id)
+
+    def test_connected_entity_layout_in_both_themes(self):
+        database = self.window.sqlite_catalog
+        database.import_records([self.record(id="layout-room-texture", related=[])])
+        parent = database.create_entity("Old Mill and Waterworks", "Building")
+        child = database.create_entity("Boiler Room and Maintenance", "Location")
+        database.add_entity_relationship(child, parent, "part of")
+        database.associate_texture("layout-room-texture", child, role="Wall")
+        self.window.open_encyclopedia()
+        self.window._encyclopedia_open_entity(parent)
+        self.window._encyclopedia_open_entity(child)
+        for width, height in ((860, 700), (1280, 800), (1600, 1000)):
+            self.root.geometry(f"{width}x{height}+0+0")
+            self.root.update()
+            if width == 860:
+                self.assertTrue(self.window._encyclopedia_results_toggle_button.winfo_viewable())
+                self.window._encyclopedia_results_toggle_button.invoke()
+                self.window._encyclopedia_inspector_toggle_button.invoke()
+            elif not self.window._encyclopedia_results_visible:
+                self.window._encyclopedia_inspector_toggle_button.invoke()
+                self.window._encyclopedia_results_toggle_button.invoke()
+            for dark in (False, True):
+                with self.subTest(width=width, dark=dark):
+                    self.window.dark_mode.set(dark)
+                    self.window._apply_theme()
+                    self.root.update()
+                    self.assertTrue(self.window._encyclopedia_parent_picker.winfo_viewable())
+                    self.assertTrue(self.window._encyclopedia_related_list.winfo_viewable())
+                    self.assertGreater(self.window._encyclopedia_parent_picker.winfo_width(), 100)
+                    for button in (
+                        self.window._encyclopedia_parent_next,
+                        self.window._encyclopedia_related_next,
+                    ):
+                        self.assertLessEqual(
+                            button.winfo_rootx() + button.winfo_width(),
+                            button.master.winfo_rootx() + button.master.winfo_width(),
+                        )
+                    if width == 1280:
+                        canvas = self.window._encyclopedia_breadcrumb_canvas
+                        self.assertLess(canvas.xview()[1], 1)
+                        canvas.xview_moveto(1)
+                        self.assertGreater(canvas.xview()[0], 0)
+                        canvas.xview_moveto(0)
+                    self._acceptance_screenshot(
+                        f"entity-{width}-{'dark' if dark else 'light'}",
+                    )
+
     def test_integrated_entity_navigation_and_edit_panel(self):
         database = self.window.sqlite_catalog
         parent = database.create_entity("Building", "Building")

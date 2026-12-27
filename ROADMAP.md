@@ -23,6 +23,28 @@ separately.
 
 ## Current checkpoint follow-up
 
+- Automatic backup settings now use a resizable, vertically scrollable layout
+  with wrapping history/status text and a responsive, always-accessible action
+  row. Rendered Linux/Xvfb checks cover both themes, long paths, scrolling,
+  saving, and narrow through large windows; native Windows/DPI remains open.
+- Encyclopedia navigation now labels parent and related-entity pickers, disables
+  unavailable paging controls, provides horizontally scrollable breadcrumbs,
+  and exposes an inspector toggle. Five focused rendered tests passed in both
+  themes; at 860×700 the texture table remains cramped even with side panels
+  hidden. A broader run encountered a schema-validation error during concurrent
+  database changes, so it is not claimed as passing.
+- Review Center cards separate documentation/classification from evidence/file
+  health; counts, search controls, and queue details reflow at narrower widths.
+  At 860×700 the overview can collapse, leaving populated rows and evidence
+  visible. Thirty-eight focused review tests passed, including light/dark checks;
+  broader native Windows and real-catalog acceptance remain open.
+- The inspector, local-version review and preview picker now browse bounded
+  SQLite pages. Cross-page review selections are retained, and the inspector
+  can pin a version for comparison across pages. Select all is limited to 10,000
+  versions; larger selections require choosing pages manually. A final
+  269-test focused GUI/backend regression passed. Some specialized
+  paths, including missing-image Review Center details, still materialize
+  versions and require separate scalability work.
 - The home overview now loads four-state documentation totals and recent game
   identity checks through the existing cancellable SQLite reader rather than on
   the Tk thread. Leaving the overview cancels its reader; changed-catalog
@@ -67,8 +89,8 @@ separately.
   bounded transactional updates run in cancellable background work, rolling
   back together. One rejection per version is retained until reconsidered.
   Seventy focused catalog and rendered GUI tests passed, including shutdown and
-  catalog-switch cancellation. In-memory catalogs still update synchronously
-  and the review window materializes its version list. Native Windows and
+  catalog-switch cancellation. In-memory catalogs still update synchronously.
+  Native Windows and
   real-catalog acceptance remain open.
 - Completed SQLite scans now store paginated summary history and historical
   outcomes, with identity-checked record navigation and path-free metadata

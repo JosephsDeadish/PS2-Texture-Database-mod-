@@ -79,6 +79,168 @@ class FileVersionReviewTests(unittest.TestCase):
             time.sleep(0.01)
         self.fail("Timed out waiting for image comparison")
 
+    def test_sqlite_local_version_pages_are_bounded_and_stably_ordered(self):
+        expected = self.catalog.file_versions("target")
+        page1, count = self.catalog.file_versions_page("target", limit=2, offset=0)
+        page2, count2 = self.catalog.file_versions_page("target", limit=2, offset=2)
+        self.assertEqual(count, count2)
+        self.assertEqual(count, len(expected))
+        self.assertEqual([item["id"] for item in page1 + page2],
+                         sorted(item["id"] for item in expected))
+        self.assertEqual(self.catalog.file_versions_page(
+            "target", limit=2, offset=100,
+        ), ([], count))
+        statements = []
+        self.catalog.connection.set_trace_callback(statements.append)
+        try:
+            self.catalog.file_versions_page("target", limit=2)
+            self.catalog.file_versions_page("target", limit=2, available_only=True)
+        finally:
+            self.catalog.connection.set_trace_callback(None)
+        queries = [
+            sql for sql in statements
+            if "SELECT v.*" in sql and "ORDER BY" in sql
+        ]
+        self.assertEqual(len(queries), 2)
+        for query in queries:
+            plan = self.catalog.connection.execute("EXPLAIN QUERY PLAN " + query).fetchall()
+            details = [row[3] for row in plan]
+            self.assertTrue(any(
+                "texture_file_versions_texture_idx" in detail for detail in details
+            ), details)
+            self.assertFalse(any("TEMP B-TREE" in detail for detail in details), details)
+        with self.assertRaises(ValueError):
+            self.catalog.file_versions_page("target", limit=1001)
+
+    def test_available_only_counts_stored_flags_not_filesystem_state(self):
+        self.paths[0].unlink()
+        rows, total = self.catalog.file_versions_page(
+            "target", limit=10, available_only=True,
+        )
+        self.assertEqual(total, 3)
+        self.assertEqual(len(rows), 3)
+        missing = next(row for row in rows if row["local_path"] == str(self.paths[0]))
+        self.assertFalse(missing["available"])
+
+    def test_cross_page_comparison_reloads_off_page_and_detects_deletion(self):
+        self.review.close()
+        self.review = FileVersionReviewWindow(
+            self.root, self.catalog, "target", page_size=1,
+        )
+        first = self.review.table.get_children()[0]
+        self.review.table.selection_set(first)
+        self.review._navigate_page(1)
+        second = self.review.table.get_children()[0]
+        self.review.table.selection_set(second)
+        self.review._selection_changed()
+        with self.catalog.transaction() as connection:
+            connection.execute(
+                "UPDATE texture_file_versions SET notes=? WHERE id=?",
+                ("Updated off page", first),
+            )
+        with patch("texture_inspector.TextureComparisonWindow") as comparison:
+            comparison.return_value._closed = False
+            self.review.compare()
+            compared = comparison.call_args.args[1:3]
+            self.assertEqual(compared[0]["notes"], "Updated off page")
+            comparison.return_value._closed = True
+            with self.catalog.transaction() as connection:
+                connection.execute(
+                    "DELETE FROM texture_file_versions WHERE id=?", (first,),
+                )
+            comparison.reset_mock()
+            self.review.compare()
+            comparison.assert_not_called()
+            self.assertIn("removed", self.review.status.get())
+
+    def test_review_pages_without_full_materialization_and_refreshes_selection(self):
+        self.review.close()
+        self.review = FileVersionReviewWindow(
+            self.root, self.catalog, "target", page_size=1,
+        )
+        selected = self.review.table.get_children()[0]
+        self.review.table.selection_set(selected)
+        with patch.object(
+            self.catalog, "file_versions",
+            side_effect=AssertionError("unbounded local-version read"),
+        ):
+            self.review.refresh()
+            self.assertEqual(self.review.table.selection(), (selected,))
+            self.assertIn("Page 1 of 3", self.review.page_label.get())
+            self.review._navigate_page(1)
+            self.assertIn("Page 2 of 3", self.review.page_label.get())
+            self.assertEqual(len(self.review.table.get_children()), 1)
+            self.assertEqual(self.review.table.selection(), ())
+            self.assertEqual(self.review._selected_ids(), [selected])
+
+    def test_review_refetches_page_after_total_shrinks_below_offset(self):
+        self.review.close()
+        self.review = FileVersionReviewWindow(
+            self.root, self.catalog, "target", page_size=1,
+        )
+        versions = self.catalog.file_versions("target")
+        with self.catalog.transaction() as connection:
+            connection.executemany(
+                "DELETE FROM texture_file_versions WHERE id=?",
+                [(item["id"],) for item in versions[1:]],
+            )
+        self.review._page_offset = 2
+        self.review.refresh()
+        self.assertEqual(self.review._page_offset, 0)
+        self.assertEqual(len(self.review.table.get_children()), 1)
+        self.assertIn("Page 1 of 1", self.review.page_label.get())
+
+    def test_preview_picker_recounts_and_clamps_after_versions_removed(self):
+        owner = object.__new__(TextureDatabaseApp)
+        owner.root = self.root
+        owner._detail_id = "target"
+        owner._active_sqlite_catalog = lambda: self.catalog
+        owner._confirm_detail_draft = lambda: True
+        owner._bind_copy_menu = lambda _table: None
+        owner.refresh = lambda: None
+        page = self.catalog.file_versions_page
+
+        def small_pages(texture_id, *, limit, offset, **kwargs):
+            records, total = page(texture_id, limit=1, offset=offset // limit, **kwargs)
+            return records, total * 100
+
+        with patch.object(self.catalog, "file_versions_page", side_effect=small_pages):
+            owner.show_local_file_versions()
+            dialog = next(
+                child for child in self.root.winfo_children()
+                if isinstance(child, tk.Toplevel)
+                and child.title() == "Local texture versions"
+            )
+            try:
+                container = dialog.winfo_children()[0]
+                table = next(
+                    child for child in container.winfo_children()
+                    if isinstance(child, ttk.Treeview)
+                )
+                navigation = next(
+                    child for child in container.winfo_children()
+                    if isinstance(child, ttk.Frame)
+                )
+                next_button = next(
+                    child for child in navigation.winfo_children()
+                    if isinstance(child, ttk.Button) and child.cget("text") == "Next"
+                )
+                label = next(
+                    child for child in navigation.winfo_children()
+                    if isinstance(child, ttk.Label)
+                )
+                ids = [row["id"] for row in self.catalog.file_versions("target")]
+                self.catalog.connection.executemany(
+                    "DELETE FROM texture_file_versions WHERE id=?",
+                    [(item_id,) for item_id in ids[1:]],
+                )
+                next_button.invoke()
+                self.assertEqual(len(table.get_children()), 1)
+                self.assertIn("Page 1 of 1", label.cget("text"))
+                self.assertEqual(str(next_button.cget("state")), "disabled")
+            finally:
+                dialog.destroy()
+
     def test_select_two_replacements_and_compare_without_mutation(self):
         source_before = [path.read_bytes() for path in self.paths]
         rows_before = [tuple(row) for row in self.catalog.connection.execute(
@@ -333,7 +495,7 @@ class FileVersionReviewTests(unittest.TestCase):
 
     def test_large_suggestion_decisions_run_in_background_with_undo(self):
         records = []
-        for index in range(498):
+        for index in range(1002):
             path = Path(self.directory.name) / "more" / f"{index:04}.png"
             path.parent.mkdir(exist_ok=True)
             content = f"version-{index}".encode()
@@ -356,9 +518,13 @@ class FileVersionReviewTests(unittest.TestCase):
                     self.catalog, target, items, decision, **options,
                 )
         )
-        selected = list(self.review.versions)
-        self.assertEqual(len(selected), 501)
-        self.review.table.selection_set(selected)
+        with patch.object(
+            self.catalog, "file_versions",
+            side_effect=AssertionError("unbounded local-version read"),
+        ):
+            self.review.select_all_versions()
+        selected = self.review._selected_ids()
+        self.assertEqual(len(selected), 1005)
         for decision in ("reject", "reconsider"):
             self.review.decide_suggestions(decision)
             self.wait_for(lambda: not self.review._classification_pending)
@@ -376,7 +542,6 @@ class FileVersionReviewTests(unittest.TestCase):
                 for v in self.catalog.file_versions("target")
             ))
             self.review.refresh()
-            self.review.table.selection_set(selected)
 
     def test_suggestion_transaction_can_be_cancelled_without_blocking_tk(self):
         owner = object.__new__(TextureDatabaseApp)

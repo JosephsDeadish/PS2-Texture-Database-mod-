@@ -5,7 +5,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from PIL import Image
 
@@ -1272,6 +1272,10 @@ class SemanticFolderReviewTests(unittest.TestCase):
         window._active_sqlite_catalog = lambda: self.catalog
         window._confirm_detail_draft = lambda: True
         window._bind_copy_menu = lambda table: None
+        window._confirm_local_file_version = Mock()
+        window._confirm_local_file_versions = Mock()
+        window._decide_local_file_version_suggestions = Mock()
+        window._start_local_version_suggestion_decision = Mock()
         with patch.object(app, "FileVersionReviewWindow") as review:
             window.show_local_file_versions()
             dialog = next(child for child in root.winfo_children()
@@ -1281,7 +1285,34 @@ class SemanticFolderReviewTests(unittest.TestCase):
                           if isinstance(child, ttk.Button)
                           and child.cget("text") == "Review versions…")
             button.invoke()
-            review.assert_called_once_with(root, self.catalog, texture_id)
+            review.assert_called_once()
+            args, callbacks = review.call_args
+            self.assertEqual(args, (root, self.catalog, texture_id))
+            self.assertEqual(set(callbacks), {
+                "classification_callback", "bulk_classification_callback",
+                "suggestion_decision_callback", "suggestion_decision_async_callback",
+            })
+            callbacks["classification_callback"](texture_id, "version", notes="reviewed")
+            window._confirm_local_file_version.assert_called_once_with(
+                self.catalog, texture_id, "version", notes="reviewed",
+            )
+            items = [{"version_id": "version"}]
+            callbacks["bulk_classification_callback"](texture_id, items)
+            window._confirm_local_file_versions.assert_called_once_with(
+                self.catalog, texture_id, items,
+            )
+            callbacks["suggestion_decision_callback"](
+                texture_id, items, "reject", cancel_event="cancel",
+            )
+            window._decide_local_file_version_suggestions.assert_called_once_with(
+                self.catalog, texture_id, items, "reject", cancel_event="cancel",
+            )
+            callbacks["suggestion_decision_async_callback"](
+                texture_id, items, "reconsider", on_done="done",
+            )
+            window._start_local_version_suggestion_decision.assert_called_once_with(
+                self.catalog, texture_id, items, "reconsider", on_done="done",
+            )
             dialog.destroy()
 
 

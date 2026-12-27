@@ -5237,6 +5237,140 @@ class SQLiteCatalog:
             versions.append(version)
         return versions
 
+    def file_versions_page(
+        self,
+        texture_id: str,
+        *,
+        limit: int = 100,
+        offset: int = 0,
+        available_only: bool = False,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Return an ID-ordered page and total.
+
+        ``available_only`` filters the stored availability flag, not current
+        filesystem state. Each returned row is checked locally and may therefore
+        report unavailable even when included in the stored-availability total.
+        """
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError("Local-version page limit must be a positive integer.")
+        if limit > 1000:
+            raise ValueError("Local-version page limit cannot exceed 1000 records.")
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ValueError("Local-version page offset must be a non-negative integer.")
+        texture = self.connection.execute(
+            "SELECT local_path_key FROM textures WHERE id=?", (texture_id,)
+        ).fetchone()
+        if texture is None:
+            return [], 0
+        available_clause = " AND available=1" if available_only else ""
+        count = self.connection.execute(
+            f"""SELECT COUNT(*) FROM texture_file_versions
+                WHERE texture_id=?{available_clause}""",
+            (texture_id,),
+        ).fetchone()[0]
+        rows = self.connection.execute(
+            f"""SELECT v.*,
+                       (SELECT json_group_array(json(r.suggestion_json))
+                        FROM local_version_rejections r WHERE r.version_id=v.id)
+                        AS rejections_json
+                FROM texture_file_versions v
+                WHERE texture_id=?{available_clause}
+                ORDER BY id
+                LIMIT ? OFFSET ?""",
+            (texture_id, limit, offset),
+        )
+        versions = []
+        for row in rows:
+            version = dict(row)
+            version["rejections"] = json.loads(version.pop("rejections_json") or "[]")
+            version["provenance"] = json.loads(version.get("provenance_json") or "{}")
+            version["available"] = bool(
+                version["available"] and self._file_available(version["local_path"])
+            )
+            version["is_preferred"] = (
+                bool(version["local_path_key"])
+                and version["local_path_key"] == texture["local_path_key"]
+                and version["available"]
+            )
+            versions.append(version)
+        return versions, count
+
+    def file_versions_by_ids(
+        self, texture_id: str, version_ids: Iterable[str],
+    ) -> list[dict[str, Any]]:
+        """Reload explicitly selected local-version records in bounded SQL batches."""
+        identifiers = list(dict.fromkeys(str(value) for value in version_ids if value))
+        if not identifiers:
+            return []
+        texture = self.connection.execute(
+            "SELECT local_path_key FROM textures WHERE id=?", (texture_id,)
+        ).fetchone()
+        if texture is None:
+            return []
+        versions_by_id: dict[str, dict[str, Any]] = {}
+        for start in range(0, len(identifiers), 400):
+            batch = identifiers[start:start + 400]
+            placeholders = ",".join("?" for _ in batch)
+            rows = self.connection.execute(
+                f"""SELECT v.*,
+                           (SELECT json_group_array(json(r.suggestion_json))
+                            FROM local_version_rejections r WHERE r.version_id=v.id)
+                            AS rejections_json
+                    FROM texture_file_versions v
+                    WHERE v.texture_id=? AND v.id IN ({placeholders})""",
+                (texture_id, *batch),
+            )
+            for row in rows:
+                version = dict(row)
+                version["rejections"] = json.loads(
+                    version.pop("rejections_json") or "[]"
+                )
+                version["provenance"] = json.loads(
+                    version.get("provenance_json") or "{}"
+                )
+                version["available"] = bool(
+                    version["available"] and self._file_available(version["local_path"])
+                )
+                version["is_preferred"] = (
+                    bool(version["local_path_key"])
+                    and version["local_path_key"] == texture["local_path_key"]
+                    and version["available"]
+                )
+                versions_by_id[str(version["id"])] = version
+        return [
+            versions_by_id[version_id]
+            for version_id in identifiers if version_id in versions_by_id
+        ]
+
+    def preferred_file_version_position(
+        self, texture_id: str,
+    ) -> tuple[int, str] | None:
+        """Locate the preferred available version without loading the version collection."""
+        texture = self.connection.execute(
+            "SELECT local_path_key FROM textures WHERE id=?", (texture_id,)
+        ).fetchone()
+        if texture is None or not texture["local_path_key"]:
+            return None
+        candidates = self.connection.execute(
+            """SELECT id,local_path,local_path_key,file_sha256
+               FROM texture_file_versions
+               WHERE texture_id=? AND local_path_key=? AND available=1
+               ORDER BY CASE classification
+                   WHEN 'original' THEN 0 WHEN 'replacement' THEN 1 ELSE 2 END,
+                   file_sha256,id""",
+            (texture_id, texture["local_path_key"]),
+        )
+        for candidate in candidates:
+            if not self._file_available(candidate["local_path"]):
+                continue
+            position = self.connection.execute(
+                """SELECT COUNT(*) FROM texture_file_versions
+                   WHERE texture_id=? AND id<?""",
+                (texture_id, candidate["id"]),
+            ).fetchone()[0]
+            return int(position), str(candidate["id"])
+        return None
+
     def texture_file_workflow_summaries(
         self, texture_ids: Iterable[str],
     ) -> dict[str, list[dict[str, Any]]]:

@@ -7,6 +7,36 @@ scope, not release readiness.
 
 ## Current checkpoint follow-up
 
+Automatic backup settings now wrap long history/status text in a resizable,
+scrollable area while keeping actions accessible. Seven focused backup and
+settings tests passed, including rendered light/dark checks at 520×320, 900×600,
+and 1100×700. Native Windows/DPI and real backup histories remain unverified.
+
+Encyclopedia parent and related-entity navigation now has labeled pickers and
+correct paging-button states, horizontally scrollable breadcrumbs, and an
+inspector toggle. Five focused GUI tests passed. Populated screenshots were
+inspected in both themes at 860×700, 1280×800 and 1600×1000; at the narrowest
+size the texture table remains cramped even after hiding side panels. A broader
+run had 18 passes and one `Backup failed catalog schema validation` error
+during concurrent database changes; it is not claimed as passing.
+
+Review Center cards now distinguish documentation/classification from
+evidence/file health, and counts, search controls, and details reflow. The
+overview collapses and evidence moves beside the queue at 860×700; three
+populated test rows remain visible. Thirty-eight focused tests passed, including
+light/dark rendering at widths 520, 860, 1120, and 1600 px. Selection details for missing-image queues still
+materialize local versions and need bounded queries; Windows and real catalogs
+remain unverified.
+
+Local-version review, inspector, and preview selection now use bounded SQLite
+pages. Review selections persist across pages; Select all is capped at 10,000,
+with larger selections requiring manual page selection. The inspector retains
+preferred selection, shows missing files and permits one pinned cross-page
+comparison. A final 269-test focused GUI/backend regression passed, including
+stale pages and 1,005 selected versions. An earlier broader run had two
+failures: a narrow inspector layout regression was fixed, and a pre-existing
+review-window callback expectation was corrected and strengthened.
+
 The home overview now calculates four-state documentation totals and validates
 recent game identities on a cancellable background SQLite reader. Three
 rendered Linux/Xvfb tests passed for status counts, identity filtering,
@@ -88,8 +118,7 @@ undo/redo. Rejection and reconsideration no longer have a 500-version ceiling;
 verification and bounded transactional background updates are cancellable and
 roll back together. One rejection per version remains until reconsidered.
 A focused 70-test version-review run passed, including rendered GUI and
-migration tests. In-memory catalogs update synchronously, and the review window
-still materializes its version list. Cancellation after commit reports success
+migration tests. In-memory catalogs update synchronously. Cancellation after commit reports success
 and retains undo rather than claiming rollback.
 Latest focused verification on the updated snapshot, using temporary
 Tk/Pillow libraries and Linux/Xvfb: `test_file_version_classification`,

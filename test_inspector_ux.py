@@ -105,6 +105,8 @@ class InspectorUxTests(unittest.TestCase):
         self.assertGreater(inspector.canvas.winfo_height(), 60)
         for widget in (
             inspector.version_picker, inspector.compare_picker, inspector.compare_button,
+            inspector.previous_version_page_button, inspector.next_version_page_button,
+            inspector.pin_version_button,
             inspector.mode_picker, inspector.background_picker, inspector.documentation_text,
             *(self.button(text) for text in (
                 "Fit", "100%", "Atlas regions", "Edit documentation…",

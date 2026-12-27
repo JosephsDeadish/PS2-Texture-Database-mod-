@@ -421,6 +421,10 @@ reads at most 8 MiB and 4 million pixels per image. Comparison uses the linked
 original dump and replacement versions, keeps zoom and pan synchronized, and
 offers an overlay without changing either source file.
 
+Use **◀** and **▶** to browse local-version pages. To compare versions
+on different pages, select one and choose **Pin version**, then navigate to
+and inspect the other and choose **Compare versions**.
+
 The inspector keeps source/version, dimensions, format, and transparency in
 the main view. Expand **Documentation and classification** to review names,
 descriptions, tags, categories, and entity associations; its edit action uses
@@ -444,6 +448,10 @@ review shows the game/release and target, documentation, recorded hashes,
 dimensions, formats, transparency, and local paths. Comparisons support
 checkerboard, black, and white backgrounds. Hashes describe the recorded scan
 and may be stale; review does not modify files or save a conflict decision.
+Use **Previous** and **Next** to browse review pages; selected versions remain
+selected across pages, and bulk decisions apply to the entire selection.
+**Select all** is available for up to 10,000 versions; for larger collections,
+select the desired versions across pages instead.
 Select one or more versions to reject their current role and workflow
 suggestions together or reconsider a rejection. Rejections are local to the
 exact file version and persist across rescans; confirmed metadata is protected.
@@ -795,6 +803,13 @@ In the encyclopedia hierarchy, a root entity's documented direct-texture count
 is scoped to the selected release and counts textures with confirmed or partial
 documentation. Suggested-only textures are excluded; child entity textures are
 not included.
+
+For a selected entity, use **Related entities** or **Navigate to parent** to
+open connected entries; the arrows page through larger sets. The path shows one
+parent chain, while the parent picker lists all recorded hierarchical parents.
+Scroll the path horizontally for hidden ancestors and recent entries. On a
+narrow window, **Hide results** and **Inspector** make more room for the
+entity and its linked textures.
 
 ## Texture organization
 

@@ -153,6 +153,9 @@ class TextureInspectorWindow:
         parent: tk.Misc,
         versions: list[dict[str, Any]],
         *,
+        database: Any = None,
+        texture_id: str | None = None,
+        page_size: int = 100,
         on_annotate: Any = None,
         texture: dict[str, Any] | None = None,
         on_document: Any = None,
@@ -161,7 +164,16 @@ class TextureInspectorWindow:
         on_review_versions: Any = None,
     ) -> None:
         self.parent = parent
-        self.versions = [item for item in versions if item.get("available")]
+        self.database = database
+        self.texture_id = texture_id
+        self.page_size = max(1, int(page_size))
+        self._version_offset = 0
+        self._version_total = len(versions)
+        self.versions = (
+            [] if database is not None and texture_id is not None
+            else [item for item in versions if item.get("available")]
+        )
+        self._pinned_version: dict[str, Any] | None = None
         self.on_annotate = on_annotate
         self.texture = texture or {}
         self.on_document = on_document
@@ -170,7 +182,7 @@ class TextureInspectorWindow:
         self.on_review_versions = on_review_versions
         self.window = tk.Toplevel(parent)
         self.window.title("Texture inspector")
-        self.window.geometry("1000x760")
+        self.window.geometry("1000x784")
         self.window.minsize(680, 480)
         self._closed = False
         self.image: Image.Image | None = None
@@ -198,7 +210,23 @@ class TextureInspectorWindow:
         self._build()
         self.window.protocol("WM_DELETE_WINDOW", self.close)
         self.window.bind("<Destroy>", self._on_destroy, add="+")
-        if self.versions:
+        if self.database is not None and self.texture_id is not None:
+            preferred_position = getattr(
+                self.database, "preferred_file_version_position", None,
+            )
+            preferred = preferred_position(self.texture_id) if preferred_position else None
+            if preferred:
+                preferred_offset = (preferred[0] // self.page_size) * self.page_size
+                self._load_version_page(preferred_offset, preferred[1])
+            else:
+                self._load_version_page(0)
+        else:
+            self.version_page_label.set(
+                f"Page 1 of 1 · {len(self.versions):,} local versions"
+            )
+            self.previous_version_page_button.configure(state="disabled")
+            self.next_version_page_button.configure(state="disabled")
+        if self.versions and self.version_picker.current() < 0:
             self.version_picker.current(0)
         self._version_changed()
 
@@ -213,8 +241,25 @@ class TextureInspectorWindow:
             versions, textvariable=self.version, state="readonly",
             values=[self._version_label(i) for i in range(len(self.versions))],
         )
-        self.version_picker.grid(row=0, column=1, columnspan=2, sticky="ew")
+        self.version_picker.grid(row=0, column=1, sticky="ew")
         self.version_picker.bind("<<ComboboxSelected>>", self._version_changed)
+        page_controls = ttk.Frame(versions)
+        page_controls.grid(row=0, column=2, sticky="e", padx=(6, 0))
+        self.previous_version_page_button = ttk.Button(
+            page_controls, text="◀", width=3, command=lambda: self._navigate_version_page(-1),
+        )
+        self.previous_version_page_button.pack(side="left")
+        self.version_page_label = tk.StringVar(value="Page 1 of 1")
+        ttk.Label(page_controls, textvariable=self.version_page_label).pack(side="left", padx=4)
+        self.next_version_page_button = ttk.Button(
+            page_controls, text="▶", width=3, command=lambda: self._navigate_version_page(1),
+        )
+        self.next_version_page_button.pack(side="left")
+        self.pin_version_button = ttk.Button(
+            versions, text="Pin version", width=14,
+            command=self._toggle_pinned_version,
+        )
+        self.pin_version_button.grid(row=0, column=3, sticky="e", padx=(8, 0))
         ttk.Label(versions, text="Compare with").grid(
             row=1, column=0, sticky="w", padx=(0, 6), pady=(4, 0),
         )
@@ -457,6 +502,81 @@ class TextureInspectorWindow:
     def _version_label(self, index: int) -> str:
         return f"{_label(self.versions[index])} · #{index + 1}"
 
+    def _load_version_page(self, offset: int, selected_id: str | None = None) -> None:
+        try:
+            versions, count = self.database.file_versions_page(
+                self.texture_id,
+                limit=self.page_size,
+                offset=offset,
+            )
+            page_count = max(1, (count + self.page_size - 1) // self.page_size)
+            clamped_offset = min(offset, (page_count - 1) * self.page_size)
+            if clamped_offset != offset:
+                offset = clamped_offset
+                versions, count = self.database.file_versions_page(
+                    self.texture_id,
+                    limit=self.page_size,
+                    offset=offset,
+                )
+        except (sqlite3.Error, OSError, ValueError) as error:
+            self.versions = []
+            self._version_total = 0
+            self.status.set(f"Could not load local versions: {error}")
+            return
+        self._version_total = count
+        self._version_offset = offset
+        self.versions = list(versions)
+        self.version_picker.configure(
+            values=[self._version_label(index) for index in range(len(self.versions))]
+        )
+        index = next(
+            (i for i, item in enumerate(self.versions) if item.get("id") == selected_id),
+            0 if self.versions else -1,
+        )
+        if index >= 0:
+            self.version_picker.current(index)
+        else:
+            self.version_picker.set("")
+        page_count = max(1, (count + self.page_size - 1) // self.page_size)
+        current_page = offset // self.page_size + 1
+        self.version_page_label.set(
+            f"Page {current_page} of {page_count} · {count:,} local versions"
+        )
+        self.previous_version_page_button.configure(
+            state="normal" if offset else "disabled",
+        )
+        self.next_version_page_button.configure(
+            state="normal" if current_page < page_count else "disabled",
+        )
+
+    def _navigate_version_page(self, direction: int) -> None:
+        page_count = max(
+            1, (self._version_total + self.page_size - 1) // self.page_size,
+        )
+        page = self._version_offset // self.page_size + 1
+        target = min(page_count, max(1, page + direction))
+        if target == page:
+            return
+        selected = self.version_picker.current()
+        selected_id = self.versions[selected]["id"] if 0 <= selected < len(self.versions) else None
+        self._load_version_page((target - 1) * self.page_size, selected_id)
+        self._version_changed()
+
+    def _toggle_pinned_version(self) -> None:
+        selected = self.version_picker.current()
+        if selected < 0 or selected >= len(self.versions):
+            self.status.set("Select a local version before pinning it.")
+            return
+        version = self.versions[selected]
+        if self._pinned_version and self._pinned_version.get("id") == version.get("id"):
+            self._pinned_version = None
+            self.pin_version_button.configure(text="Pin version")
+        else:
+            self._pinned_version = dict(version)
+            self.pin_version_button.configure(
+                text=f"Unpin: {local_file_name(version['local_path'])}"
+            )
+
     def _refresh_documentation(self, *, fetch: bool = True) -> None:
         if fetch and self.on_refresh_documentation:
             try:
@@ -585,6 +705,11 @@ class TextureInspectorWindow:
         self.image_box = (0.0, 0.0, 0.0, 0.0)
         self.image_info.set("")
         self.canvas.delete("image")
+        if not version.get("available"):
+            self.status.set(
+                f"Local file unavailable: {local_file_name(version['local_path'])}"
+            )
+            return
         self.status.set(f"Loading {local_file_name(version['local_path'])}…")
 
         def load() -> None:
@@ -815,6 +940,38 @@ class TextureInspectorWindow:
 
     def compare(self) -> None:
         selected = self.version_picker.current()
+        if 0 <= selected < len(self.versions):
+            current = self.versions[selected]
+            pinned = self._pinned_version
+            if pinned is not None and pinned.get("id") != current.get("id"):
+                selected_version = current
+                loader = getattr(self.database, "file_versions_by_ids", None)
+                if loader is not None:
+                    records = loader(
+                        self.texture_id, [pinned.get("id"), current.get("id")],
+                    )
+                    by_id = {str(item["id"]): item for item in records}
+                    pinned = by_id.get(str(pinned.get("id")))
+                    selected_version = by_id.get(str(current.get("id")))
+                    if pinned is None or selected_version is None:
+                        messagebox.showinfo(
+                            "Comparison unavailable",
+                            "A pinned or inspected version is no longer in the catalog.",
+                            parent=self.window,
+                        )
+                        return
+                    self._pinned_version = pinned
+                if not selected_version.get("available") or not pinned.get("available"):
+                    messagebox.showinfo(
+                        "Comparison unavailable",
+                        "Both the pinned and inspected local versions must be available.",
+                        parent=self.window,
+                    )
+                    return
+                TextureComparisonWindow(
+                    self.window, pinned, selected_version, texture=self.texture,
+                )
+                return
         other = self.compare_picker.current()
         if selected < 0 or other < 0 or other >= len(self._compare_indices):
             messagebox.showinfo(
@@ -823,8 +980,18 @@ class TextureInspectorWindow:
                 parent=self.window,
             )
             return
+        comparison_versions = (
+            self.versions[selected], self.versions[self._compare_indices[other]],
+        )
+        if not all(version.get("available") for version in comparison_versions):
+            messagebox.showinfo(
+                "Comparison unavailable",
+                "Both selected local versions must be available.",
+                parent=self.window,
+            )
+            return
         TextureComparisonWindow(
-            self.window, self.versions[selected], self.versions[self._compare_indices[other]],
+            self.window, *comparison_versions,
         )
 
 
@@ -1256,7 +1423,7 @@ class FileVersionReviewWindow:
     """Review and classify local versions without changing source files.
 
     Construct with ``(parent, database, texture_id)`` where database provides
-    ``get_texture`` and ``file_versions`` as SQLiteCatalog does. The window
+    ``get_texture`` and paged local-version access as SQLiteCatalog does. The window
     remains usable with missing versions; comparison requires two available,
     distinct version records. Refresh reloads catalog evidence.
     """
@@ -1267,6 +1434,7 @@ class FileVersionReviewWindow:
         bulk_classification_callback: Callable[..., int] | None = None,
         suggestion_decision_callback: Callable[..., int] | None = None,
         suggestion_decision_async_callback: Callable[..., None] | None = None,
+        page_size: int = 100,
     ) -> None:
         self.database = database
         self.texture_id = texture_id
@@ -1274,10 +1442,16 @@ class FileVersionReviewWindow:
         self.bulk_classification_callback = bulk_classification_callback
         self.suggestion_decision_callback = suggestion_decision_callback
         self.suggestion_decision_async_callback = suggestion_decision_async_callback
+        self.page_size = max(1, int(page_size))
+        self._page_offset = 0
+        self._page_total = 0
         self.window = tk.Toplevel(parent)
         self.window.title("Local file-version review")
         self.window.geometry("1100x700")
         self.versions: dict[str, dict[str, Any]] = {}
+        self._selected_version_ids: list[str] = []
+        self._selected_versions: dict[str, dict[str, Any]] = {}
+        self._updating_page = False
         self.status = tk.StringVar()
         self.identity = tk.StringVar()
         self._closed = False
@@ -1301,10 +1475,29 @@ class FileVersionReviewWindow:
                  "Folder states are exact-name hints, not confirmed workflow status. "
                  "Scan source is historical evidence; a confirmed role may differ. "
                  "Reject clears the selected role/workflow suggestions together, not "
-                 "confirmed metadata. Reconsider restores unchanged suggestions.",
+                 "confirmed metadata. Reconsider restores unchanged suggestions. "
+                 "Selections are retained across pages; bulk decisions affect only "
+                 "explicitly selected versions. Select all is available up to 10,000 "
+                 "records.",
             wraplength=1050,
         ).pack(fill="x")
         self.documentation_frame.pack(fill="x")
+        page_controls = ttk.Frame(container)
+        page_controls.pack(fill="x", pady=(5, 0))
+        self.previous_page_button = ttk.Button(
+            page_controls, text="Previous", command=lambda: self._navigate_page(-1),
+        )
+        self.previous_page_button.pack(side="left")
+        self.page_label = tk.StringVar(value="Page 1 of 1")
+        ttk.Label(page_controls, textvariable=self.page_label).pack(side="left", padx=8)
+        self.next_page_button = ttk.Button(
+            page_controls, text="Next", command=lambda: self._navigate_page(1),
+        )
+        self.next_page_button.pack(side="left")
+        self.select_all_button = ttk.Button(
+            page_controls, text="Select all versions", command=self.select_all_versions,
+        )
+        self.select_all_button.pack(side="right")
         table_frame = ttk.Frame(container)
         table_frame.pack(fill="both", expand=True, pady=6)
         self.table = ttk.Treeview(
@@ -1403,10 +1596,39 @@ class FileVersionReviewWindow:
     def refresh(self) -> None:
         try:
             texture = self.database.get_texture(self.texture_id)
-            versions = self.database.file_versions(self.texture_id) if texture else []
+            selected = self._selected_ids()
+            if texture:
+                requested_offset = self._page_offset
+                versions, count = self._page(
+                    self._page_offset, self.page_size,
+                )
+                page_count = max(1, (count + self.page_size - 1) // self.page_size)
+                self._page_offset = min(
+                    requested_offset, (page_count - 1) * self.page_size,
+                )
+                if self._page_offset != requested_offset:
+                    versions, count = self._page(self._page_offset, self.page_size)
+                selected_loader = getattr(self.database, "file_versions_by_ids", None)
+                if selected and selected_loader is not None:
+                    selected_versions = selected_loader(self.texture_id, selected)
+                    selected_ids = {str(item["id"]) for item in selected_versions}
+                    self._selected_versions.update(
+                        {str(item["id"]): item for item in selected_versions}
+                    )
+                    for item_id in set(selected) - selected_ids:
+                        self._selected_versions.pop(item_id, None)
+                    self._selected_version_ids = [
+                        item_id for item_id in self._selected_version_ids
+                        if item_id in selected_ids
+                    ]
+                    selected = list(self._selected_version_ids)
+            else:
+                versions, count = [], 0
         except (sqlite3.Error, OSError, ValueError) as error:
             self.status.set(f"Could not load catalog evidence: {error}")
             return
+        self._page_total = count
+        self._update_page_controls()
         self.identity.set(
             f"Texture ID: {self.texture_id} · Game: {(texture or {}).get('game') or 'unknown'} · "
             f"Serial: {(texture or {}).get('game_serial') or 'unknown'} · "
@@ -1419,9 +1641,12 @@ class FileVersionReviewWindow:
         for child in self.documentation_frame.winfo_children():
             child.destroy()
         _show_documentation(self.documentation_frame, texture)
+        self._updating_page = True
         self.table.delete(*self.table.get_children())
         self.versions = {str(item["id"]): item for item in versions}
         for item_id, item in self.versions.items():
+            if item_id in self._selected_versions:
+                self._selected_versions[item_id] = item
             self.table.insert("", "end", iid=item_id, values=(
                 item.get("classification") or "unknown",
                 _folder_location_evidence(item["local_path"], item.get("source_kind")),
@@ -1432,15 +1657,96 @@ class FileVersionReviewWindow:
                 "Preferred" if item.get("is_preferred") else "",
                 item.get("local_path") or "",
             ))
+        retained = [item_id for item_id in selected if item_id in self.versions]
+        if retained:
+            self.table.selection_set(*retained)
+        self._updating_page = False
+        self._selection_changed()
+        if not texture:
+            self.status.set("Texture not found in the catalog.")
+        elif not count:
+            self.status.set("No local versions are linked to this texture.")
+        elif not selected:
+            self.status.set("Select versions to review; comparison requires exactly two records.")
+
+    def _page(self, offset: int, limit: int) -> tuple[list[dict[str, Any]], int]:
+        page_loader = getattr(self.database, "file_versions_page", None)
+        if page_loader is not None:
+            return page_loader(self.texture_id, limit=limit, offset=offset)
+        versions = self.database.file_versions(self.texture_id)
+        return versions[offset:offset + limit], len(versions)
+
+    def _update_page_controls(self) -> None:
+        page_count = max(1, (self._page_total + self.page_size - 1) // self.page_size)
+        current_page = self._page_offset // self.page_size + 1
+        self.page_label.set(
+            f"Page {current_page} of {page_count} · {self._page_total:,} versions"
+        )
+        self.previous_page_button.configure(
+            state="normal" if self._page_offset > 0 else "disabled",
+        )
+        self.next_page_button.configure(
+            state="normal" if current_page < page_count else "disabled",
+        )
+        self.select_all_button.configure(
+            text=f"Select all {self._page_total:,} versions",
+            state="normal" if self._page_total <= 10_000 else "disabled",
+        )
+
+    def _navigate_page(self, direction: int) -> None:
+        page_count = max(1, (self._page_total + self.page_size - 1) // self.page_size)
+        page = self._page_offset // self.page_size + 1
+        target = min(page_count, max(1, page + direction))
+        if target == page:
+            return
+        self._page_offset = (target - 1) * self.page_size
+        self.refresh()
+
+    def select_all_versions(self) -> None:
+        if self._page_total > 10_000:
+            self.status.set(
+                "Select all is limited to 10,000 records; select explicit page subsets instead."
+            )
+            return
+        try:
+            for offset in range(0, self._page_total, self.page_size):
+                page, _count = self._page(offset, self.page_size)
+                for version in page:
+                    item_id = str(version["id"])
+                    if item_id not in self._selected_version_ids:
+                        self._selected_version_ids.append(item_id)
+                    self._selected_versions[item_id] = version
+        except (sqlite3.Error, OSError, ValueError) as error:
+            self.status.set(f"Could not select all local versions: {error}")
+            return
+        self._updating_page = True
+        visible_selection = [
+            item_id for item_id in self.table.get_children()
+            if item_id in self._selected_version_ids
+        ]
+        self.table.selection_set(*visible_selection)
+        self._updating_page = False
         self._selection_changed()
         self.status.set(
-            "Select versions to review; comparison requires exactly two records."
-            if texture else "Texture not found in the catalog."
+            f"All {len(self._selected_version_ids):,} local version(s) selected explicitly."
         )
 
     def _selected_ids(self) -> list[str]:
-        selected = set(self.table.selection())
-        return [item_id for item_id in self.table.get_children() if item_id in selected]
+        if not self._updating_page:
+            visible = set(self.table.get_children())
+            selected = set(self.table.selection())
+            self._selected_version_ids = [
+                item_id for item_id in self._selected_version_ids if item_id not in visible
+            ]
+            for item_id in self.table.get_children():
+                if item_id in selected:
+                    if item_id not in self._selected_version_ids:
+                        self._selected_version_ids.append(item_id)
+                    if item_id in self.versions:
+                        self._selected_versions[item_id] = self.versions[item_id]
+                else:
+                    self._selected_versions.pop(item_id, None)
+        return list(self._selected_version_ids)
 
     def _review_role_changed(self, *_args: Any) -> None:
         if self.review_role.get() != "original":
@@ -1457,7 +1763,7 @@ class FileVersionReviewWindow:
         if not preserve_status:
             self._classification_result_message = None
         if selected:
-            version = self.versions[selected[0]]
+            version = self._selected_versions[selected[0]]
             self.review_role.set(version.get("classification") or "unknown")
             self.review_organization.set(version.get("dump_organization") or "unknown")
             self.review_location.set(version.get("replacement_location") or "unknown")
@@ -1474,7 +1780,7 @@ class FileVersionReviewWindow:
             widget.configure(state="normal")
             widget.delete("1.0", "end")
             if index < len(selected):
-                widget.insert("1.0", self._evidence(self.versions[selected[index]]))
+                widget.insert("1.0", self._evidence(self._selected_versions[selected[index]]))
             widget.configure(state="disabled")
         if preserve_status:
             self.status.set(self._classification_result_message)
@@ -1550,7 +1856,7 @@ class FileVersionReviewWindow:
         }
         if len(selected) == 1:
             version_id = selected[0]
-            expected = self.versions[version_id]
+            expected = self._selected_versions[version_id]
             notes = self.review_notes.get("1.0", "end-1c")
             if len(notes) > 5000:
                 self.status.set("Version notes must be at most 5000 characters.")
@@ -1574,7 +1880,11 @@ class FileVersionReviewWindow:
                 provenance.pop("source", None)
             values.update(notes=notes, confidence=confidence, provenance=provenance)
         items = [
-            {"version_id": version_id, "expected": dict(self.versions[version_id]), **values}
+            {
+                "version_id": version_id,
+                "expected": dict(self._selected_versions[version_id]),
+                **values,
+            }
             for version_id in selected
         ]
         self._verify_and_apply_classification(selected, items, values, None)
@@ -1588,7 +1898,10 @@ class FileVersionReviewWindow:
             self.status.set("Select one or more local versions.")
             return
         items = [
-            {"version_id": version_id, "expected": dict(self.versions[version_id])}
+            {
+                "version_id": version_id,
+                "expected": dict(self._selected_versions[version_id]),
+            }
             for version_id in selected
         ]
         self._verify_and_apply_classification(selected, items, {}, decision)
@@ -1641,7 +1954,6 @@ class FileVersionReviewWindow:
                 decision, "Classification confirmed",
             )
             self._classification_result_message = f"{action} for {len(selected):,} local version(s)."
-            self.table.selection_set(*selected)
             self._selection_changed()
 
         def finish() -> None:
@@ -1710,13 +2022,15 @@ class FileVersionReviewWindow:
             texture = self.database.get_texture(self.texture_id)
             current = {
                 str(item["id"]): item
-                for item in self.database.file_versions(self.texture_id)
+                for item in self.database.file_versions_by_ids(self.texture_id, selected)
             }
         except (sqlite3.Error, OSError, ValueError) as error:
             self.status.set(f"Could not reload catalog evidence: {error}")
             return
-        if not texture or any(item_id not in current or not current[item_id].get("available")
-               for item_id in selected):
+        if not texture or any(item_id not in current for item_id in selected):
+            self.status.set("Comparison unavailable: a selected version was removed.")
+            return
+        if any(not current[item_id].get("available") for item_id in selected):
             self.status.set("Comparison unavailable: a selected version is missing or unavailable.")
             return
         self.comparisons = [item for item in self.comparisons if not item._closed]
