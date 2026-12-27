@@ -54,6 +54,15 @@ separately.
   toolbar minimum-width failures are fixed by shortening the bulk-cancel
   control. Community merge fixtures now include the current LOD conflict
   resolver and assert its passed choices; merge assertions remain intact.
+- Live Monitoring now offers direct navigation to the existing game overview
+  for a uniquely matched catalog record. Navigation rechecks the active catalog,
+  catalog revision, and event release before opening it; unresolved or ambiguous
+  paths remain unavailable. The Community databases action row now uses the
+  shared responsive toolbar reflow. Rendered regressions were added for exact
+  release navigation and compact-width action layout, but could not run in this
+  environment because Python Tk and Pillow are unavailable and system package
+  installation is not permitted. Rerun these focused tests under Linux/Xvfb;
+  native Windows, real-catalog, and general workspace validation remain open.
 - The existing LOD candidate review now compares path-free normalized samples at
   16×16, 8×8 and 4×4, including edge structure. It distinguishes review-only
   possible LODs, near-identical resized versions and structurally similar

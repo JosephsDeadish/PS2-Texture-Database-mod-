@@ -17,6 +17,14 @@ existing inspector, documentation, local-version and LOD workflows; the
 community-sharing window is reused instead of repeatedly opened. These changes
 do not establish native Windows/DPI or real-catalog acceptance; broader
 workspace usability and Tk worker/finalizer validation remain open.
+Live Monitoring now exposes the existing game overview for a uniquely matched
+record, after checking active-catalog, revision, and exact event-release
+identity. The Community databases action row uses the shared responsive
+toolbar. Rendered regressions were added for both behaviors. They could not be
+executed in this environment: Python lacks `tkinter` and Pillow, and installing
+the system GUI packages is not permitted here. The initial test invocation
+failed at module import, so no rendered tests are claimed as passing; rerun
+these focused checks under Linux/Xvfb.
 Two focused community-hub tests passed under Linux/Xvfb, covering the privacy
 explanation, repeated open, child destruction, close/reopen and Escape. A
 broader `test_community_workflow_gui` attempt encountered unrelated pre-existing
