@@ -1,5 +1,6 @@
 import hashlib
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -175,6 +176,226 @@ class FileVersionClassificationTests(unittest.TestCase):
         self.assertEqual(self.version()["replacement_location"], "active")
         self.catalog.undo_scanned_import(result.undo_token)
         self.assertEqual(self.version()["replacement_location"], "backup")
+
+    def test_folder_workflow_rules_bulk_suggest_without_overwriting_confirmed_data(self):
+        nested_path = self.root / "replacements" / "backups" / "active" / "second.png"
+        nested_path.parent.mkdir(parents=True)
+        nested_path.write_bytes(b"second version")
+        self.catalog.attach_file_versions([(
+            "target",
+            self.record(
+                path=str(nested_path),
+                source_kind="dump",
+                file_sha256=hashlib.sha256(nested_path.read_bytes()).hexdigest(),
+            ),
+        )])
+        before_files = (self.path.read_bytes(), nested_path.read_bytes())
+        before_identity = self.catalog.get_texture("target")
+        versions_before = {
+            item["local_path"]: item
+            for item in self.catalog.file_versions("target")
+        }
+        token = self.catalog.create_catalog_undo_capture()
+        result = self.catalog.apply_folder_workflow_rules(
+            self.root,
+            [
+                {
+                    "name": "Backups", "classification": "replacement",
+                    "workflow_state": "inactive",
+                },
+                {
+                    "name": "Active", "classification": "replacement",
+                    "workflow_state": "active",
+                },
+            ],
+        )
+        self.assertEqual(
+            {key: result[key] for key in ("processed", "matched", "updated", "protected")},
+            {"processed": 2, "matched": 2, "updated": 2, "protected": 0},
+        )
+        self.assertGreater(self.catalog.finalize_catalog_undo_capture(token), 0)
+        suggested = {
+            item["local_path"]: item
+            for item in self.catalog.file_versions("target")
+        }
+        self.assertEqual(
+            suggested[str(self.path)]["replacement_location"], "inactive",
+        )
+        self.assertEqual(
+            suggested[str(nested_path)]["replacement_location"], "active",
+        )
+        self.assertEqual(
+            suggested[str(nested_path)]["source_kind"], "dump",
+        )
+        self.assertEqual(
+            suggested[str(nested_path)]["classification_revision"],
+            versions_before[str(nested_path)]["classification_revision"] + 1,
+        )
+        self.assertEqual(
+            suggested[str(nested_path)]["provenance"],
+            versions_before[str(nested_path)]["provenance"],
+        )
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.catalog.set_file_version_classification(
+                "target", versions_before[str(nested_path)]["id"],
+                expected=versions_before[str(nested_path)],
+                classification="replacement",
+            )
+        self.assertEqual(
+            self.catalog.get_texture("target")["pcsx2_identifier"],
+            before_identity["pcsx2_identifier"],
+        )
+        self.assertEqual(self.path.read_bytes(), before_files[0])
+        self.assertEqual(nested_path.read_bytes(), before_files[1])
+        self.catalog.apply_catalog_undo_capture(token, undo=True)
+        undone = {
+            item["local_path"]: item
+            for item in self.catalog.file_versions("target")
+        }
+        self.assertEqual(
+            undone[str(nested_path)]["classification_revision"],
+            versions_before[str(nested_path)]["classification_revision"],
+        )
+        self.assertEqual(
+            undone[str(nested_path)]["replacement_location"],
+            versions_before[str(nested_path)]["replacement_location"],
+        )
+        self.catalog.apply_catalog_undo_capture(token, undo=False)
+
+        versions = {
+            item["local_path"]: item
+            for item in self.catalog.file_versions("target")
+        }
+        self.confirm(
+            versions[str(self.path)],
+            classification="original", dump_organization="organized",
+        )
+        protected_snapshot = next(
+            item for item in self.catalog.file_versions("target")
+            if item["local_path"] == str(self.path)
+        )
+        applied = self.catalog.apply_folder_workflow_rules(
+            self.root,
+            [
+                {
+                    "name": "Backups", "classification": "replacement",
+                    "workflow_state": "backup",
+                },
+                {
+                    "name": "Active", "classification": "replacement",
+                    "workflow_state": "inactive",
+                },
+            ],
+        )
+        self.assertEqual(
+            {key: applied[key] for key in ("matched", "updated", "protected")},
+            {"matched": 2, "updated": 1, "protected": 1},
+        )
+        after = {
+            item["local_path"]: item for item in self.catalog.file_versions("target")
+        }
+        self.assertEqual(
+            (
+                after[str(self.path)]["classification"],
+                after[str(self.path)]["classification_status"],
+                after[str(self.path)]["dump_organization"],
+                after[str(self.path)]["workflow_status"],
+                after[str(self.path)]["classification_revision"],
+            ),
+            (
+                protected_snapshot["classification"],
+                "confirmed",
+                protected_snapshot["dump_organization"],
+                "confirmed",
+                protected_snapshot["classification_revision"],
+            ),
+        )
+        self.assertEqual(
+            after[str(nested_path)]["replacement_location"], "inactive",
+        )
+        self.assertEqual(after[str(nested_path)]["source_kind"], "dump")
+
+    def test_folder_workflow_rule_cancellation_rolls_back_and_reports_processed_rows(self):
+        progress = []
+        cancellation = threading.Event()
+
+        def cancel_after_batch(count):
+            progress.append(count)
+            cancellation.set()
+
+        before = self.version()
+        with self.assertRaisesRegex(InterruptedError, "cancelled"):
+            self.catalog.apply_folder_workflow_rules(
+                self.root,
+                [{
+                    "name": "Backups", "classification": "replacement",
+                    "workflow_state": "inactive",
+                }],
+                cancel_event=cancellation,
+                progress_callback=cancel_after_batch,
+            )
+        self.assertEqual(progress, [1])
+        after = self.version()
+        self.assertEqual(
+            (
+                after["classification"], after["classification_status"],
+                after["replacement_location"], after["workflow_status"],
+                after["classification_revision"],
+            ),
+            (
+                before["classification"], before["classification_status"],
+                before["replacement_location"], before["workflow_status"],
+                before["classification_revision"],
+            ),
+        )
+
+    def test_folder_workflow_rules_validate_paths_and_states(self):
+        for root, rules in (
+            (".", [{"name": "Backups", "classification": "replacement",
+                    "workflow_state": "backup"}]),
+            (str(self.root), [{"name": "Backup", "classification": "original",
+                               "workflow_state": "backup"}]),
+            (str(self.root), [{"name": "../unsafe", "classification": "original",
+                               "workflow_state": "organized"}]),
+        ):
+            with self.subTest(root=root, rules=rules), self.assertRaises(ValueError):
+                self.catalog.apply_folder_workflow_rules(root, rules)
+
+    def test_folder_workflow_rule_limit_refuses_partial_bulk_changes(self):
+        nested_path = self.root / "replacements" / "backups" / "second.png"
+        nested_path.parent.mkdir(parents=True, exist_ok=True)
+        nested_path.write_bytes(b"second version")
+        self.catalog.attach_file_versions([(
+            "target",
+            self.record(
+                path=str(nested_path),
+                file_sha256=hashlib.sha256(nested_path.read_bytes()).hexdigest(),
+            ),
+        )])
+        before = {
+            item["id"]: (
+                item["classification"], item["classification_status"],
+                item["replacement_location"], item["workflow_status"],
+            )
+            for item in self.catalog.file_versions("target")
+        }
+        with patch("database.FOLDER_WORKFLOW_RULE_VERSION_LIMIT", 1):
+            with self.assertRaisesRegex(ValueError, "narrower folder"):
+                self.catalog.apply_folder_workflow_rules(
+                    self.root,
+                    [{
+                        "name": "Backups", "classification": "replacement",
+                        "workflow_state": "inactive",
+                    }],
+                )
+        after = {
+            item["id"]: (
+                item["classification"], item["classification_status"],
+                item["replacement_location"], item["workflow_status"],
+            )
+            for item in self.catalog.file_versions("target")
+        }
+        self.assertEqual(after, before)
 
     def test_rescan_without_source_evidence_clears_only_unconfirmed_suggestions(self):
         result = self.catalog.integrate_scanned_records([self.record(source_kind="")])

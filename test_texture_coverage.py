@@ -54,6 +54,31 @@ class TextureCoverageTests(unittest.TestCase):
         path.write_bytes(content)
         return path
 
+    def test_description_review_includes_generated_suggestions_per_release(self):
+        self.catalog.import_records([
+            self.record("missing", filename="missing.png"),
+            self.record(
+                "suggested", filename="suggested.png",
+                description="characters / hero",
+                metadata={"description_origin": "folder_filename_suggestion"},
+            ),
+            self.record(
+                "authored", filename="authored.png",
+                description="Hero's jacket",
+            ),
+            self.record(
+                "other", serial="SLUS-54321", filename="other.png",
+                description="other suggestion",
+                metadata={"description_origin": "folder_filename_suggestion"},
+            ),
+        ])
+        release_id = self.catalog.get_texture("missing")["game_id"]
+        rows, total = self.catalog.query_page(
+            release_id=release_id, review_missing=("description",), limit=10,
+        )
+        self.assertEqual(total, 2)
+        self.assertEqual({row["id"] for row in rows}, {"missing", "suggested"})
+
     def test_summary_counts_distinct_targets_not_local_versions(self):
         original = self.local_file("original/00000000ABCDEF01.png", b"dump")
         replacement1 = self.local_file("replacement-a/00000000ABCDEF01.png", b"replacement one")

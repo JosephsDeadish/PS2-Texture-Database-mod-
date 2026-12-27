@@ -10,6 +10,19 @@ from unittest.mock import Mock, patch
 import app
 from app import TextureDatabaseApp
 from database import SQLiteCatalog
+from scan_staging import ScanStagingStore
+
+
+def archive_recognition(catalog, sequence, texture_id, action="recognized"):
+    record = {"id": f"scan-{sequence}", "file_name": f"{sequence}.png"}
+    suggestion = {"status": "known_target"}
+    signature = ScanStagingStore.record_signature(sequence, record)
+    catalog.archive_scan_recognition_reviews("c" * 32, [{
+        "sequence": sequence, "record": record, "suggestion": suggestion,
+        "record_signature": signature,
+        "evidence_signature": ScanStagingStore.evidence_signature(signature, suggestion),
+        "status": "suggested", "texture_id": texture_id, "integration_action": action,
+    }])
 
 
 class ReleaseReviewQueryTests(unittest.TestCase):
@@ -57,13 +70,30 @@ class ReleaseReviewQueryTests(unittest.TestCase):
             )
             self.assertEqual((rows, total), ([], 0))
 
-    def test_unsupported_scope_never_falls_back_to_global_query(self):
-        for source in ("semantic", "scan_recognition"):
-            with self.assertRaisesRegex(ValueError, "catalog-wide only"):
-                self.window._review_center_fetch_source(
-                    self.catalog, source, "", 25, 0,
-                    release_id=self.releases["1.00"],
-                )
+    def test_recognition_queue_only_includes_linked_exact_release(self):
+        for sequence, texture_id in enumerate(("1.00-0", "1.01-0", ""), 1):
+            archive_recognition(self.catalog, sequence, texture_id)
+        rows, total = self.window._review_center_page(
+            self.catalog, "scan_recognition", "", 25, 0,
+            release_id=self.releases["1.00"],
+        )
+        self.assertEqual(total, 1)
+        self.assertEqual([row["texture_id"] for row in rows], ["1.00-0"])
+        global_rows, global_total = self.window._review_center_page(
+            self.catalog, "scan_recognition", "", 25, 0,
+        )
+        self.assertEqual(global_total, 3)
+        self.assertEqual({row["texture_id"] for row in global_rows}, {
+            "1.00-0", "1.01-0", "",
+        })
+        all_rows, _ = self.window._review_center_page(
+            self.catalog, "all", "", 100, 0, release_id=self.releases["1.00"],
+        )
+        self.assertEqual(
+            [row["texture_id"] for row in all_rows
+             if row["review_source"] == "scan_recognition"],
+            ["1.00-0"],
+        )
 
     def test_duplicate_and_conflict_counts_match_exact_release_rows(self):
         for revision, release_id in self.releases.items():
@@ -104,25 +134,29 @@ class ReleaseReviewQueryTests(unittest.TestCase):
         window = self.window
         database = Mock(filename="catalog.sqlite")
         window.root = Mock()
-        window._review_center_release_id = self.releases["1.00"]
         window._review_center_catalog_marker = Mock(return_value=(1, 1))
         window._active_sqlite_catalog = Mock(return_value=database)
-        callbacks = []
-        finished = Mock()
-        with patch.object(
-            app.SQLiteCatalog, "open_reader", return_value=nullcontext(Mock()),
-        ), patch(
-            "app._schedule_owned_callback",
-            side_effect=lambda _root, _delay, callback: callbacks.append(callback),
+        for kind, attribute in (
+            ("review_center_counts", "_review_center_count_task"),
+            ("review_center_queue", "_review_center_query_task"),
         ):
-            window._review_center_run_reader(
-                "review_center_counts", database, Mock(return_value={"count": 99}),
-                finished,
-            )
-            window._review_center_count_task["thread"].join(3)
-            window._review_center_release_id = self.releases["1.01"]
-            callbacks.pop(0)()
-        finished.assert_not_called()
+            with self.subTest(kind=kind):
+                window._review_center_release_id = self.releases["1.00"]
+                callbacks = []
+                finished = Mock()
+                with patch.object(
+                    app.SQLiteCatalog, "open_reader", return_value=nullcontext(Mock()),
+                ), patch(
+                    "app._schedule_owned_callback",
+                    side_effect=lambda _root, _delay, callback: callbacks.append(callback),
+                ):
+                    window._review_center_run_reader(
+                        kind, database, Mock(return_value={"count": 99}), finished,
+                    )
+                    getattr(window, attribute)["thread"].join(3)
+                    window._review_center_release_id = self.releases["1.01"]
+                    callbacks.pop(0)()
+                finished.assert_not_called()
 
     def test_stale_catalog_rows_cannot_open_other_catalog_textures(self):
         window = self.window
@@ -132,6 +166,37 @@ class ReleaseReviewQueryTests(unittest.TestCase):
         window.open_texture_by_id = Mock()
         window._review_center_open_selected()
         window.open_texture_by_id.assert_not_called()
+
+    def test_folder_decision_cannot_cross_release_scope(self):
+        window = self.window
+        window._active_sqlite_catalog = Mock(return_value=self.catalog)
+        window._review_center_database = self.catalog
+        window._review_center_release_id = self.releases["1.00"]
+        window._review_center_selected_rows = Mock(return_value=[{
+            "review_source": "semantic", "game_id": self.releases["1.01"],
+        }])
+        with patch("app.messagebox.askyesno") as confirm:
+            window._review_center_apply_semantic_decision("confirm")
+        confirm.assert_not_called()
+
+    def test_folder_decision_aborts_if_scope_changes_during_confirmation(self):
+        window = self.window
+        window._active_sqlite_catalog = Mock(return_value=self.catalog)
+        window._review_center_database = self.catalog
+        window._review_center_release_id = self.releases["1.00"]
+        window._review_center_selected_rows = Mock(return_value=[{
+            "review_source": "semantic", "game_id": self.releases["1.00"],
+        }])
+        window.root = Mock()
+
+        def change_scope(*args, **kwargs):
+            window._review_center_release_id = self.releases["1.01"]
+            return True
+
+        with patch("app.messagebox.askyesno", side_effect=change_scope), \
+                patch.object(self.catalog, "accept_semantic_folder_suggestions") as accept:
+            window._review_center_apply_semantic_decision("confirm")
+        accept.assert_not_called()
 
     def test_review_actions_pass_exact_scope_to_existing_dialogs(self):
         window = self.window
@@ -337,7 +402,7 @@ class ReleaseReviewNavigationTests(unittest.TestCase):
         row = self.window._review_center_rows[rows[0]]
         self.assertEqual(row["game_id"], second_release)
 
-    def test_scope_changes_invalidate_counts_and_label_unsupported_sources(self):
+    def test_scope_changes_invalidate_counts_and_show_scoped_recognition(self):
         window = self.window
         window.open_release_review(self.releases["1.00"])
         window._review_center_count_button.invoke()
@@ -345,15 +410,59 @@ class ReleaseReviewNavigationTests(unittest.TestCase):
         self.assertEqual(window._review_center_count_vars["missing_image"].get(), "3")
         state = window._review_center_capture_state()
         state["release_id"] = self.releases["1.01"]
-        state["filter"] = "Folder category suggestions"
+        state["filter"] = "Scanned recognition"
         window._review_center_restore_state(state)
         self.assertTrue(all(
             value.get() == "Not calculated"
             for value in window._review_center_count_vars.values()
         ))
-        self.assertIn("catalog-wide only", window._review_center_queue_status.get())
+        self.pump(lambda: window._review_center_query_task is None)
         self.assertFalse(window._review_center_table.get_children())
-        self.assertIsNone(window._review_center_query_task)
+
+    def test_recognition_history_release_and_catalog_navigation(self):
+        for sequence, texture_id in enumerate(("r1.00-0", "r1.01-0", ""), 1):
+            archive_recognition(self.catalog, sequence, texture_id)
+        window = self.window
+        window.open_release_review(
+            self.releases["1.00"], queue_label="Scanned recognition",
+        )
+        self.pump(lambda: window._review_center_query_task is None)
+        self.assertEqual(
+            [row["texture_id"] for row in window._review_center_rows.values()],
+            ["r1.00-0"],
+        )
+        window._open_review_center()
+        self.pump(lambda: window._review_center_query_task is None)
+        window._review_center_filter.set("Scanned recognition")
+        window._review_center_filter_changed()
+        self.pump(lambda: window._review_center_query_task is None)
+        self.assertEqual(len(window._review_center_rows), 3)
+
+    def test_folder_review_pages_and_counts_exact_release(self):
+        root = Path(self.directory.name).resolve()
+        for revision in ("1.00", "1.01"):
+            path = root / "characters" / f"{revision}.png"
+            self.catalog.connection.execute(
+                """INSERT INTO texture_file_versions(
+                       id,texture_id,local_path,local_path_key,source_kind,
+                       classification,available)
+                   VALUES(?,?,?,?, 'dump','original',0)""",
+                (f"version-{revision}", f"r{revision}-0", str(path),
+                 str(path).replace("\\", "/").casefold()),
+            )
+        self.catalog.connection.commit()
+        window = self.window
+        window._review_center_semantic_root.set(str(root))
+        window.open_release_review(
+            self.releases["1.00"], queue_label="Folder category suggestions",
+        )
+        self.pump(lambda: window._review_center_query_task is None)
+        rows = list(window._review_center_rows.values())
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["game_id"], self.releases["1.00"])
+        window._refresh_review_center_counts()
+        self.pump(lambda: window._review_center_count_task is None)
+        self.assertIn("1 matching folder suggestions", window._review_center_queue_status.get())
 
     def test_cancelled_navigation_leaves_scope_and_filters_and_scan_untouched(self):
         window = self.window

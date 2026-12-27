@@ -29,6 +29,13 @@ applied. The entire batch is rejected if its evidence has changed; successful
 decisions can be undone or redone. Confirmed file-version classifications are
 preserved. These folder-based suggestions still require human review.
 
+For **Folder category suggestions**, choose a scanned folder. When Review Center
+is opened for a release, suggestions and counts include only that exact release;
+switch to **Entire catalog** to review suggestions across releases.
+Archived scan recognition appears in a release only for a successful automatic
+recognition or import whose linked texture currently belongs to that exact
+release. Unlinked and unresolved history remains under **Entire catalog**.
+
 ## Download a ready-to-run app
 
 Desktop builds are manually dispatched, defaulting to Windows. Linux and macOS
@@ -65,11 +72,14 @@ The application can open and save standalone SQLite `.ps2tdb` catalogs while
 retaining JSON/CSV/TXT import and export compatibility. Opening an existing
 JSON/CSV/TXT catalog automatically creates an adjacent SQLite database and a
 SHA-256-verified `.bak` copy of the original; it never deletes or overwrites
-that legacy source. `SQLiteCatalog` provides schema version 14, transactional
+that legacy source. `SQLiteCatalog` provides schema version 23, transactional
 imports, SQLite WAL journaling, indexed lookups, paginated search, FTS5 when
 available, and a normalized token-index fallback. `export_legacy(...)` writes
 the existing JSON/CSV/TXT formats, and SQLite's online backup API is exposed as
 `backup_to(...)`.
+Opening a schema-v22 catalog upgrades it to v23 with an index for release-scoped
+scan history. Older application versions may not open the upgraded catalog;
+make a backup before upgrading. Read-only readers require the current schema.
 The read-only `SQLiteCatalog.compare(other, detail_limit=1000)` API streams
 through the incoming catalog, matches by the original PCSX2 filename and
 identifier, reports field differences and additions, and separates

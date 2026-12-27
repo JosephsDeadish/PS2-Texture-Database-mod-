@@ -7,16 +7,32 @@ scope, not release readiness.
 
 ## Current checkpoint follow-up
 
+The release overview's missing-description count and its linked review filter
+now include generated folder/filename suggestions, alongside empty descriptions.
+One synthetic SQLite regression and one rendered Linux/Xvfb navigation regression
+passed, including a different release; native Windows and real-catalog
+verification remain open.
+
 The game overview now opens the existing Review Center for an exact release.
 Its optional counts and queues reuse the catalog's existing review models for
 documentation, classifications, image suggestions, missing preferred images,
-duplicate targets and file-version conflicts. Folder suggestions and durable
-scan-recognition history remain catalog-wide and are explicitly excluded from
-release-scoped results. Gallery actions now link the selected texture to the
+duplicate targets and file-version conflicts. Folder suggestions use the
+selected root and release. Archived scan-recognition history is release-scoped
+only for successful integrations linked to a current texture in that release;
+unresolved history remains available in the catalog-wide view. Gallery actions
+now link the selected texture to the
 existing inspector, documentation, local-version and LOD workflows; the
 community-sharing window is reused instead of repeatedly opened. These changes
 do not establish native Windows/DPI or real-catalog acceptance; broader
 workspace usability and Tk worker/finalizer validation remain open.
+
+Schema v23 adds the indexed recognition-history lookup and upgrades v22
+catalogs on open. Older application versions may not open upgraded catalogs;
+back up first. Synthetic checks passed 124 release-review/rendered GUI tests,
+156 migration/backup tests, 53 staging/integration tests, and two rendered
+folder-rule creation/apply/undo/redo tests. A broader coverage run and a
+folder-rule combined run each had one failure; no full-suite pass is claimed.
+The folder-rule UI has a 1,000-version limit and no cancellation control.
 Live Monitoring now exposes the existing game overview for a uniquely matched
 record, after checking active-catalog, revision, and exact event-release
 identity. The Community databases action row uses the shared responsive
@@ -1129,7 +1145,7 @@ user-authored documentation.
 | --- | --- | --- |
 | 1. UI overhaul | Responsive, readable layouts and synchronized light/dark styling in every workspace and dialog; verify populated Windows layouts at 1280×720 and 1920×1080. | **Open.** Linux/Xvfb populated layouts have been reviewed at 900×650, 1280×720, and 1920×1080, and synthetic Tk scaling checks covered 1.0, 1.25, and 1.5. Recent responsive fixes address long gallery cards, inspector actions, game-library and overview controls, encyclopedia search filters, and the nested-collection toolbar; the shared toolbar helper is covered by a rendered Tk regression. Tkinter and Pillow were restored in an isolated local test environment; focused hierarchy, Review Center, path, toolbar, and dialog-bound tests pass. Workflow 51847730273 exposed three Windows-specific failures; path handling and dialog frame margins were corrected, and the toolbar test now processes resize events before checking placement. Native Windows rerun, DPI review, and systematic all-dialog acceptance remain pending. |
 | 2. Navigation and usability | Correct active-workspace state; directly accessible Encyclopedia; categorized settings, onboarding/contextual help, and consistent copy/context menus. | **Partial.** Encyclopedia is a primary sidebar destination; Settings now group appearance/layout, PCSX2, scanning, recognition, fingerprinting, gallery behavior, performance, storage, backups, and community sharing. Page size and PCSX2 paths persist, with toolbar synchronization covered by Tk tests. The guided setup provides explicit first-scan onboarding and keeps saved manual paths when reopening the selected installation profile. The image inspector separates prominent image/source details from collapsible documentation and advanced identifiers. Contextual tooltips explain compact controls and navigation actions. Standard application tables, including the Review Center queue, support cell/row copying by context menu and selected-row copying with Ctrl+C/Cmd+C; specialized texture and correction tables retain their existing menus. Native Windows layout and systematic all-workspace usability remain open. |
-| 3. Folder recognition | Recognize common dump/replacement spellings and nesting; distinguish backup/WIP and active/inactive locations; reclassify without full rescans. | **Partial.** Exact folder evidence can now be persisted as suggested local-version workflow state and explicitly confirmed or corrected in local-version review. Organized/unorganized dumps and backup, WIP, active, or inactive replacement locations are supported; uncertain and conflicting evidence is not silently confirmed. Broader real folder-tree coverage, bulk decisions, reusable workflow-state rules, and real-catalog acceptance remain open. |
+| 3. Folder recognition | Recognize common dump/replacement spellings and nesting; distinguish backup/WIP and active/inactive locations; reclassify without full rescans. | **Partial.** Reusable local folder-name rules can suggest organized/unorganized dumps and active/inactive, backup, or WIP replacements on already-linked versions without a rescan. Confirmed classifications and source-kind evidence are preserved; each operation is limited to 1,000 versions and can be undone. Suggestions still require review; broader bulk confirmation, UI cancellation, real folder-tree coverage, and real-catalog acceptance remain open. |
 | 4. Intelligent classification | Turn nested folders and image evidence into reviewable semantic category/entity/role/usage suggestions with reusable rules and persistent rejection. | **Partial.** Folder evidence suggests categories, exact-release entities, roles, and distinct usage contexts; visual classification now ranks review-only category suggestions using local fingerprint structure, color/alpha/pattern evidence, dimensions, exact folder labels, and bounded confirmed examples from the same release. Human/entity hints remain folder-derived evidence, not visual identity claims. Explicit folder-suggestion acceptance creates/reuses only exact-release entities and associations; image-content categories require separate explicit confirmation. Both decision types preserve rejection and support catalog undo/redo. Ambiguous/typo-heavy real paths, reusable rule coverage, classifier confidence on a real catalog, and the reported real hierarchy remain unvalidated. |
 | 5. Texture identity | Group local file versions by release-scoped PCSX2 target; retain original/replacement/backup versions and surface conflicts without hash-only merging. | **Partial.** The paginated candidate review now supports transactional consolidation only when release, replacement identifier, and normalized target filename match. Conflicting record/metadata values require explicit choices; versions, fingerprints, atlas data, associations, categories, LOD relationships, search terms, hashes, and contribution revisions are preserved, with catalog undo/redo. Hash or visual similarity is never sufficient identity evidence. Large-catalog performance and real-catalog identity validation remain open. |
 | 6. Visual recognition | Generate decoded-pixel/RGB/alpha/perceptual fingerprints; provide offline, evidence-based suggestions with confidence, confirmation, and rejection. | **Partial.** Fingerprint generation remains opt-in, bounded, and cancellable. Review-only category suggestions can use release-scoped confirmed examples and exact folder evidence. The Review Center preserves the best matching confirmed example's exact texture/target, image role, heuristic match score and explanation, and can navigate to that source without inferring entity identity. Confirmation revalidates both candidate and matched-example fingerprints and confirmed category status. Paginated review, local previews, confidence/evidence, persistent decisions, and undo/redo remain in place. Real-catalog confidence/performance, native Windows UI, and default high-distance perceptual-search latency remain open. |

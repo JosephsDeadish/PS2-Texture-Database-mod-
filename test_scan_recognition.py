@@ -6,7 +6,7 @@ import hashlib
 import json
 from unittest.mock import patch
 
-from database import ScanCancelled, SQLiteCatalog
+from database import SCHEMA_VERSION, ScanCancelled, SQLiteCatalog
 from scan_staging import ScanStagingStore
 
 
@@ -727,6 +727,96 @@ class SQLiteScanRecognitionTests(unittest.TestCase):
             self.assertEqual(
                 reopened.scan_recognition_review_page(query="1.png")[1], 1,
             )
+
+    def test_archived_history_scope_uses_only_current_linked_texture_release(self):
+        first = self.record(id="first", revision="1.00")
+        second = self.record(id="second", revision="1.01")
+        self.catalog.import_records([first, second])
+        first_release = self.catalog._record_by_id("first")["game_id"]
+        second_release = self.catalog._record_by_id("second")["game_id"]
+        self.assertNotEqual(first_release, second_release)
+        archived = []
+        links = (
+            ("first", "recognized"), ("first", "imported"), ("second", "recognized"),
+            ("", "recognized"), ("missing", "recognized"),
+            ("first", "conflict"), ("first", "ambiguous"),
+            ("first", "manually_linked"), ("first", ""),
+        )
+        for sequence, (texture_id, action) in enumerate(links, 1):
+            record = self.record(id=f"scan-{sequence}", file_name=f"{sequence}.png")
+            suggestion = {"status": "known_target", "release_id": first_release}
+            signature = ScanStagingStore.record_signature(sequence, record)
+            archived.append({
+                "sequence": sequence, "record": record, "suggestion": suggestion,
+                "record_signature": signature,
+                "evidence_signature": ScanStagingStore.evidence_signature(signature, suggestion),
+                "status": "confirmed" if sequence == 1 else "suggested",
+                "texture_id": texture_id, "integration_action": action,
+            })
+        self.catalog.archive_scan_recognition_reviews("b" * 32, archived)
+        page1, total = self.catalog.scan_recognition_review_page(
+            release_id=first_release, limit=1, offset=0,
+        )
+        page2, _ = self.catalog.scan_recognition_review_page(
+            release_id=first_release, limit=1, offset=1,
+        )
+        self.assertEqual(total, 2)
+        self.assertEqual({row["sequence"] for row in page1 + page2}, {1, 2})
+        self.assertEqual(self.catalog.scan_recognition_review_page(
+            release_id=first_release, status="confirmed",
+        )[1], 1)
+        self.assertEqual(self.catalog.scan_recognition_review_page(
+            release_id=first_release, query="2.png",
+        )[1], 1)
+        self.assertEqual(self.catalog.scan_recognition_review_page(
+            release_id=second_release,
+        )[1], 1)
+        self.assertEqual(self.catalog.scan_recognition_review_page(
+            release_id="unknown",
+        )[1], 0)
+        self.assertEqual(self.catalog.scan_recognition_review_page()[1], len(links))
+
+    def test_v22_history_migrates_with_index_and_reader_preserves_rows(self):
+        with tempfile.TemporaryDirectory(dir=".") as temporary:
+            path = Path(temporary) / "catalog.sqlite"
+            with SQLiteCatalog(path) as catalog:
+                record = self.record(id="target")
+                catalog.import_records([record])
+                release_id = catalog._record_by_id("target")["game_id"]
+                suggestion = {"status": "known_target"}
+                signature = ScanStagingStore.record_signature(1, record)
+                catalog.archive_scan_recognition_reviews("c" * 32, [{
+                    "sequence": 1, "record": record, "suggestion": suggestion,
+                    "record_signature": signature,
+                    "evidence_signature": ScanStagingStore.evidence_signature(
+                        signature, suggestion,
+                    ),
+                    "status": "suggested", "texture_id": "target",
+                    "integration_action": "recognized",
+                }])
+                catalog.connection.execute("DROP INDEX scan_recognition_reviews_texture_idx")
+                catalog.connection.execute("PRAGMA user_version=22")
+                catalog.connection.commit()
+            with SQLiteCatalog(path) as migrated:
+                self.assertEqual(migrated.connection.execute(
+                    "PRAGMA user_version",
+                ).fetchone()[0], SCHEMA_VERSION)
+                plan = migrated.connection.execute(
+                    """EXPLAIN QUERY PLAN
+                       SELECT r.scan_id FROM textures t
+                       CROSS JOIN scan_recognition_reviews r
+                       INDEXED BY scan_recognition_reviews_texture_idx
+                       WHERE t.game_id=? AND r.texture_id=t.id
+                         AND r.integration_action IN ('recognized','imported')""",
+                    (release_id,),
+                ).fetchall()
+                detail = " ".join(row[3] for row in plan)
+                self.assertIn("textures_game_idx", detail)
+                self.assertIn("scan_recognition_reviews_texture_idx", detail)
+            with SQLiteCatalog.open_reader(path) as reader:
+                rows, total = reader.scan_recognition_review_page(release_id=release_id)
+                self.assertEqual(total, 1)
+                self.assertEqual(rows[0]["texture_id"], "target")
 
     def test_confirmed_staged_documentation_applies_to_new_exact_release_and_undoes(self):
         scanned = self._scan_record_with_file(

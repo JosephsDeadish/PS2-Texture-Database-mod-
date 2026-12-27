@@ -23,13 +23,32 @@ separately.
 
 ## Current checkpoint follow-up
 
+- Release overview description counts and the linked description-review
+  filter now include folder/filename-generated suggestions as requiring review,
+  rather than treating generated text as an authored description. The count
+  explicitly says it includes suggestions. Synthetic SQLite and rendered
+  Linux/Xvfb regressions cover release isolation and navigation.
+- Reusable local folder workflow-state rules suggest organized/unorganized
+  dumps and active/inactive, backup, or WIP replacements on linked versions
+  without rescanning. Confirmed reviews and stored source-kind evidence are
+  preserved, and application is undoable. Each operation is limited to 1,000
+  versions; bulk confirmation and a cancellable background UI remain open.
 - The game overview links to the existing Review Center with the exact release
   selected. Its queues and optional counts cover documentation, classification
   and image suggestions, missing preferred images, duplicates and file-version
-  conflicts using existing review queries. Folder suggestions and durable scan
-  recognition history remain catalog-wide and are explicitly excluded from
-  release-scoped results; they must not be interpreted as zero pending items.
+  conflicts using existing review queries. Folder suggestions can be scoped to
+  the release and selected root. Archived scan-recognition history is scoped
+  only when successful integration links it to a current texture in the
+  release; unresolved history remains accessible in the catalog-wide view.
   Review navigation preserves the scope, queue, search, page and selection.
+- Schema v23 adds an index for release-scoped recognition history. Opening a
+  v22 catalog upgrades it; older application versions may not open the upgraded
+  catalog. Back up the catalog before upgrading.
+- Focused synthetic checks passed: 124 release-review and rendered GUI tests,
+  156 migration and backup tests, 53 staging/integration tests, and two rendered
+  folder-rule creation/apply/undo/redo tests. The folder-rule combined run had
+  one failure; a broader coverage run also had one failure. Native Windows,
+  real-catalog acceptance, and the full suite remain unverified.
 - Gallery actions connect selected textures directly to the existing inspector,
   quick documentation, local-version review and LOD workflows. The inspector
   exposes version classification and review actions while retaining exact

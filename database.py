@@ -164,7 +164,7 @@ def _reviewable_folder_suggestions(
     return suggestions
 
 
-SCHEMA_VERSION = 22
+SCHEMA_VERSION = 23
 MANIFEST_VERSION = 1
 FINGERPRINT_SEARCH_CACHE_MAX_BYTES = 512 * 1024 * 1024
 HASH_FIELDS = (
@@ -179,6 +179,7 @@ VERSION_EVIDENCE_FIELDS = (
     "source_kind", "classification", "classification_status", "dump_organization",
     "replacement_location", "workflow_status",
 )
+FOLDER_WORKFLOW_RULE_VERSION_LIMIT = 1000
 HASH_FINGERPRINT_ALGORITHMS = {
     "file_sha256": "file_sha256",
     "decoded_pixel_hash": "rgba_sha256",
@@ -1453,6 +1454,9 @@ class SQLiteCatalog:
         if version == 21:
             self._migrate_v21_to_v22()
             version = 22
+        if version == 22:
+            self._migrate_v22_to_v23()
+            version = 23
         if version == SCHEMA_VERSION:
             self._validate_schema()
             self.fts5_available = self._enable_fts and self._has_fts()
@@ -1590,6 +1594,7 @@ class SQLiteCatalog:
         self._migrate_v19_to_v20()
         self._migrate_v20_to_v21()
         self._migrate_v21_to_v22()
+        self._migrate_v22_to_v23()
         self.fts5_available = self._create_fts() if self._enable_fts else False
 
     def _migrate_v1_to_v2(self) -> None:
@@ -2327,6 +2332,22 @@ class SQLiteCatalog:
                 "Could not migrate SQLite catalog schema version 21 to 22."
             ) from error
 
+    def _migrate_v22_to_v23(self) -> None:
+        try:
+            self._validate_schema(schema_version=22)
+            with self.transaction() as connection:
+                connection.execute(
+                    """CREATE INDEX IF NOT EXISTS scan_recognition_reviews_texture_idx
+                       ON scan_recognition_reviews(
+                           texture_id,integration_action,created_at DESC,scan_id,sequence
+                       )"""
+                )
+                connection.execute("PRAGMA user_version=23")
+        except sqlite3.Error as error:
+            raise ValueError(
+                "Could not migrate SQLite catalog schema version 22 to 23."
+            ) from error
+
     def _set_catalog_identity(self, identity: str) -> None:
         if not isinstance(identity, str) or not re.fullmatch(
             r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-"
@@ -2672,6 +2693,13 @@ class SQLiteCatalog:
                     raise ValueError(
                         f"SQLite catalog schema is missing the {index_name} index."
                     )
+        if schema_version >= 23 and not self.connection.execute(
+            """SELECT 1 FROM sqlite_master
+               WHERE type='index' AND name='scan_recognition_reviews_texture_idx'"""
+        ).fetchone():
+            raise ValueError(
+                "SQLite catalog schema is missing the scan recognition texture index."
+            )
         if schema_version == 1:
             expected["textures"].discard("local_path_key")
         if schema_version < 4:
@@ -3051,6 +3079,7 @@ class SQLiteCatalog:
     def scan_recognition_review_page(
         self, *, query: str = "", status: str = "all",
         limit: int = 100, offset: int = 0,
+        release_id: str | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
         """Read bounded, durable scan-recognition review history from SQLite."""
         if not isinstance(query, str) or len(query) > 200:
@@ -3063,22 +3092,34 @@ class SQLiteCatalog:
             raise ValueError("Recognition review offset must be non-negative.")
         clauses: list[str] = []
         parameters: list[Any] = []
+        if release_id is not None:
+            source = (
+                "textures t CROSS JOIN scan_recognition_reviews r "
+                "INDEXED BY scan_recognition_reviews_texture_idx"
+            )
+            clauses.extend((
+                "t.game_id=?", "r.texture_id=t.id",
+                "r.integration_action IN ('recognized','imported')",
+            ))
+            parameters.append(release_id)
+        else:
+            source = "scan_recognition_reviews r"
         if status != "all":
-            clauses.append("status=?")
+            clauses.append("r.status=?")
             parameters.append(status)
         normalized_query = query.strip().casefold()
         if normalized_query:
-            clauses.append("search_text LIKE ? ESCAPE '\\'")
+            clauses.append("r.search_text LIKE ? ESCAPE '\\'")
             escaped = normalized_query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             parameters.append(escaped + "%")
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         count = int(self.connection.execute(
-            "SELECT COUNT(*) FROM scan_recognition_reviews" + where, parameters,
+            "SELECT COUNT(*) FROM " + source + where, parameters,
         ).fetchone()[0])
         result = []
         for row in self.connection.execute(
-            """SELECT * FROM scan_recognition_reviews"""
-            + where + " ORDER BY created_at DESC,scan_id,sequence LIMIT ? OFFSET ?",
+            "SELECT r.* FROM " + source + where
+            + " ORDER BY r.created_at DESC,r.scan_id,r.sequence LIMIT ? OFFSET ?",
             (*parameters, limit, offset),
         ):
             record = json.loads(row["record_json"])
@@ -5085,6 +5126,155 @@ class SQLiteCatalog:
                 ),
             )
 
+    def apply_folder_workflow_rules(
+        self, root: str | Path, rules: Iterable[dict[str, Any]], *,
+        cancel_event: Any | None = None, progress_callback: Any = None,
+    ) -> dict[str, int]:
+        """Apply reusable folder-state rules as suggestions to linked local versions.
+
+        This reads only indexed local-path metadata and updates at most one bounded
+        page. It does not scan or hash source files, change texture identity, or
+        replace confirmed classifications.
+        """
+        try:
+            root_value = os.fspath(root)
+        except TypeError as error:
+            raise ValueError("Choose a local folder to apply workflow rules.") from error
+        if not isinstance(root_value, str) or not root_value.strip() or "\x00" in root_value:
+            raise ValueError("Choose a local folder to apply workflow rules.")
+        root_value = posixpath.normpath(root_value.replace("\\", "/"))
+        windows_root = bool(re.match(r"^[a-zA-Z]:/", root_value))
+        if not root_value.startswith("/") and not windows_root:
+            raise ValueError("Choose an absolute local folder to apply workflow rules.")
+        root_parts = [part for part in root_value.split("/") if part]
+        if len(root_parts) < (2 if windows_root else 1):
+            raise ValueError("Choose a specific folder, not a filesystem root.")
+        prefix = _path_key(root_value).rstrip("/") + "/"
+
+        raw_rules = list(rules)
+        if len(raw_rules) > 100:
+            raise ValueError("At most 100 folder workflow rules can be applied.")
+        allowed_states = {
+            "original": {"organized", "unorganized"},
+            "replacement": {"active", "inactive", "backup", "work in progress"},
+        }
+        rules_by_name: dict[str, tuple[str, str]] = {}
+        for rule in raw_rules:
+            if not isinstance(rule, dict):
+                raise ValueError("A folder workflow rule is malformed.")
+            name = rule.get("name")
+            classification = rule.get("classification")
+            state = rule.get("workflow_state")
+            if (
+                not isinstance(name, str) or not name.strip() or len(name) > 120
+                or any(char in name for char in "/\\\x00")
+                or not isinstance(classification, str)
+                or classification not in allowed_states
+                or not isinstance(state, str)
+                or state not in allowed_states[classification]
+            ):
+                raise ValueError("A folder workflow rule is invalid.")
+            normalized = normalize_folder_component(name)
+            if not normalized or normalized in rules_by_name:
+                raise ValueError("Folder workflow rules must have distinct folder names.")
+            rules_by_name[normalized] = (classification, state)
+
+        if not rules_by_name:
+            return {
+                "processed": 0, "matched": 0, "updated": 0,
+                "protected": 0, "unchanged": 0,
+            }
+
+        counts = {
+            "processed": 0, "matched": 0, "updated": 0,
+            "protected": 0, "unchanged": 0,
+        }
+
+        def check_cancelled() -> None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Folder workflow rule application was cancelled.")
+
+        with self.transaction() as connection:
+            cursor = connection.execute(
+                """SELECT id,local_path_key,classification,classification_status,
+                          workflow_status,dump_organization,replacement_location
+                   FROM texture_file_versions
+                   WHERE local_path_key>=? AND local_path_key<?
+                   ORDER BY local_path_key,id LIMIT ?""",
+                (
+                    prefix, prefix + chr(0x10ffff),
+                    FOLDER_WORKFLOW_RULE_VERSION_LIMIT + 1,
+                ),
+            )
+            rows = cursor.fetchmany(FOLDER_WORKFLOW_RULE_VERSION_LIMIT + 1)
+            if len(rows) > FOLDER_WORKFLOW_RULE_VERSION_LIMIT:
+                raise ValueError(
+                    "This folder contains more than 1,000 linked local versions. "
+                    "Choose a narrower folder for this bounded bulk update."
+                )
+            cursor.close()
+            offset = 0
+            while offset < len(rows):
+                check_cancelled()
+                batch = rows[offset:offset + 500]
+                offset += len(batch)
+                updates = []
+                for row in batch:
+                    counts["processed"] += 1
+                    relative_parts = row["local_path_key"][len(prefix):].split("/")
+                    folder_names = [
+                        normalize_folder_component(part)
+                        for part in relative_parts[:-1]
+                    ]
+                    matched_rule = next(
+                        (
+                            rules_by_name[name]
+                            for name in reversed(folder_names)
+                            if name in rules_by_name
+                        ),
+                        None,
+                    )
+                    if matched_rule is None:
+                        continue
+                    counts["matched"] += 1
+                    if (
+                        row["classification_status"] == "confirmed"
+                        or row["workflow_status"] == "confirmed"
+                    ):
+                        counts["protected"] += 1
+                        continue
+                    classification, state = matched_rule
+                    organization = state if classification == "original" else "unknown"
+                    location = state if classification == "replacement" else "unknown"
+                    if (
+                        (
+                            row["classification"], row["dump_organization"],
+                            row["replacement_location"],
+                        ) == (classification, organization, location)
+                        and row["classification_status"] == "suggested"
+                        and row["workflow_status"] == "suggested"
+                    ):
+                        counts["unchanged"] += 1
+                        continue
+                    updates.append((
+                        classification, organization, location, row["id"],
+                    ))
+                check_cancelled()
+                for values in updates:
+                    connection.execute(
+                        """UPDATE texture_file_versions
+                           SET classification=?,classification_status='suggested',
+                               dump_organization=?,replacement_location=?,workflow_status='suggested',
+                               classification_revision=classification_revision+1
+                           WHERE id=?""",
+                        values,
+                    )
+                    counts["updated"] += 1
+                if callable(progress_callback):
+                    progress_callback(counts["processed"])
+                check_cancelled()
+        return counts
+
     def duplicate_target_page(
         self, *, release_id: str | None = None, query: str = "",
         limit: int = 100, offset: int = 0,
@@ -6090,6 +6280,7 @@ class SQLiteCatalog:
     def semantic_folder_suggestions_page(
         self, root: str | Path, *, cursor: tuple[str, str] | None = None,
         limit: int = 100, rules: Iterable[dict[str, str]] = (), query: str = "",
+        release_id: str | None = None,
     ) -> tuple[list[dict[str, str]], tuple[str, str] | None]:
         """Review at most one page of local versions under a root.
 
@@ -6107,6 +6298,11 @@ class SQLiteCatalog:
         )
         prefix = _path_key(root_path).rstrip("/") + "/"
         after = cursor or ("", "")
+        release_filter = " AND t.game_id=?" if release_id is not None else ""
+        parameters = [prefix, prefix + chr(0x10ffff), after[0], after[0], after[1]]
+        if release_id is not None:
+            parameters.append(release_id)
+        parameters.append(limit + 1)
         rows = list(self.connection.execute(
             """SELECT v.id,v.texture_id,v.local_path,v.local_path_key,
                       t.game_id,g.disc_serial
@@ -6115,8 +6311,8 @@ class SQLiteCatalog:
                JOIN games g ON g.id=t.game_id
                WHERE v.local_path_key>=? AND v.local_path_key<?
                  AND (v.local_path_key>? OR (v.local_path_key=? AND v.id>?))
-               ORDER BY v.local_path_key,v.id LIMIT ?""",
-            (prefix, prefix + chr(0x10ffff), after[0], after[0], after[1], limit + 1),
+               """ + release_filter + " ORDER BY v.local_path_key,v.id LIMIT ?",
+            parameters,
         ))
         more = len(rows) > limit
         rows = rows[:limit]
@@ -6327,6 +6523,7 @@ class SQLiteCatalog:
     def semantic_folder_suggestion_count(
         self, root: str | Path, *, rules: Iterable[dict[str, str]] = (),
         query: str = "", cancel_event: Any | None = None,
+        release_id: str | None = None,
     ) -> int:
         """Count semantic suggestions with bounded memory by walking keyset pages."""
         rules = tuple(rules)
@@ -6337,6 +6534,7 @@ class SQLiteCatalog:
                 raise InterruptedError("Folder suggestion counting was cancelled.")
             page, cursor = self.semantic_folder_suggestions_page(
                 root, cursor=cursor, limit=200, rules=rules, query=query,
+                release_id=release_id,
             )
             count += len(page)
             if cursor is None:
@@ -6379,6 +6577,8 @@ class SQLiteCatalog:
                 ).fetchone()
                 if version is None:
                     raise ValueError("A selected local version changed; refresh the review.")
+                if item.get("game_id") != version["game_id"]:
+                    raise ValueError("The texture release changed; refresh the review.")
                 if (
                     item.get("folder_label") is not None
                     and item["folder_label"] != version["folder"]
@@ -6576,7 +6776,7 @@ class SQLiteCatalog:
                 component = str(item["folder_component"])
                 path_key = str(item["path_key"])
                 version = connection.execute(
-                    """SELECT v.local_path_key,v.local_path,t.folder
+                    """SELECT v.local_path_key,v.local_path,t.folder,t.game_id
                        FROM texture_file_versions v
                        JOIN textures t ON t.id=v.texture_id
                        WHERE v.id=? AND v.texture_id=?""",
@@ -6584,6 +6784,8 @@ class SQLiteCatalog:
                 ).fetchone()
                 if version is None or version["local_path_key"] != path_key:
                     raise ValueError("A selected local version changed; refresh the review.")
+                if item.get("game_id") != version["game_id"]:
+                    raise ValueError("The texture release changed; refresh the review.")
                 if (
                     item.get("folder_label") is not None
                     and item["folder_label"] != version["folder"]
@@ -14599,7 +14801,11 @@ class SQLiteCatalog:
             "name": (
                 "COALESCE(json_extract(t.metadata_json,'$.display_name'),'')=''"
             ),
-            "description": "TRIM(t.description)=''",
+            "description": (
+                "TRIM(t.description)='' OR COALESCE(json_extract("
+                "t.metadata_json,'$.description_origin'),'')="
+                "'folder_filename_suggestion'"
+            ),
             "category": (
                 "NOT EXISTS(SELECT 1 FROM texture_categories tc "
                 "WHERE tc.texture_id=t.id)"

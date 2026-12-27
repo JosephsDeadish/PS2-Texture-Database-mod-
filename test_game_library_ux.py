@@ -139,6 +139,15 @@ class GameLibraryUXTests(unittest.TestCase):
                 "file_name": "other.png",
                 "related": [],
             },
+            {
+                "id": "suggested-description",
+                "game": "Navigation Test Game",
+                "game_serial": "SLUS-12345",
+                "file_name": "suggested.png",
+                "description": "Folder / filename",
+                "metadata": {"description_origin": "folder_filename_suggestion"},
+                "related": [],
+            },
         ])
         release_id = catalog.get_texture("missing-description")["game_id"]
         self.window.open_game_overview(release_id)
@@ -149,7 +158,7 @@ class GameLibraryUXTests(unittest.TestCase):
         )
         button = self.window._game_overview_review_descriptions_button
         self.assertIn(
-            "Missing descriptions: 1",
+            "Missing descriptions: 2 (includes suggestions)",
             self.window._game_overview_missing_descriptions.get(),
         )
         for dark in (False, True):
@@ -173,7 +182,9 @@ class GameLibraryUXTests(unittest.TestCase):
         self._pump_until(
             lambda: (
                 self.window._sqlite_query_task is None
-                and set(self.window.table.get_children()) == {"missing-description"}
+                and set(self.window.table.get_children()) == {
+                    "missing-description", "suggested-description",
+                }
             ),
         )
         self.assertEqual(

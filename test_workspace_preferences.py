@@ -122,6 +122,54 @@ class WorkspacePreferenceTests(unittest.TestCase):
             },
         )
 
+    def test_folder_workflow_rules_are_validated_and_keep_only_unique_states(self):
+        self.path.write_text(json.dumps({
+            "version": 1,
+            "folder_workflow_rules": [
+                {
+                    "name": "Backups",
+                    "classification": "replacement",
+                    "workflow_state": "backup",
+                },
+                {
+                    "name": " backups ",
+                    "classification": "replacement",
+                    "workflow_state": "active",
+                },
+                {
+                    "name": "Organized",
+                    "classification": "original",
+                    "workflow_state": "organized",
+                },
+                {
+                    "name": "Wrong state",
+                    "classification": "original",
+                    "workflow_state": "backup",
+                },
+                {
+                    "name": "../unsafe",
+                    "classification": "replacement",
+                    "workflow_state": "inactive",
+                },
+            ],
+        }))
+
+        self.assertEqual(
+            app._read_workspace_preferences()["folder_workflow_rules"],
+            [
+                {
+                    "name": "Backups",
+                    "classification": "replacement",
+                    "workflow_state": "backup",
+                },
+                {
+                    "name": "Organized",
+                    "classification": "original",
+                    "workflow_state": "organized",
+                },
+            ],
+        )
+
     def test_pcsx2_paths_and_page_size_are_validated_and_restored(self):
         self.path.write_text(json.dumps({
             "version": 1,

@@ -40,6 +40,62 @@ class SemanticFolderReviewTests(unittest.TestCase):
         result = self.catalog.integrate_scanned_records([entry])
         return result.decisions[0].texture_id
 
+    def test_release_scope_filters_before_pagination_and_counting(self):
+        first = self.scan("characters/a.png", "red", revision="1.00")
+        second = self.scan("characters/b.png", "blue", revision="1.01")
+        third = self.scan("characters/c.png", "green", revision="1.00")
+        release = self.catalog._record_by_id(first)["game_id"]
+        other_release = self.catalog._record_by_id(second)["game_id"]
+        self.assertNotEqual(release, other_release)
+        cursor = None
+        rows = []
+        while True:
+            page, cursor = self.catalog.semantic_folder_suggestions_page(
+                self.root, release_id=release, cursor=cursor, limit=1,
+            )
+            rows.extend(page)
+            if cursor is None:
+                break
+        self.assertEqual({row["texture_id"] for row in rows}, {first, third})
+        self.assertEqual(
+            self.catalog.semantic_folder_suggestion_count(self.root, release_id=release),
+            len(rows),
+        )
+        self.assertEqual(
+            self.catalog.semantic_folder_suggestion_count(self.root, release_id=other_release),
+            1,
+        )
+        self.assertEqual(
+            self.catalog.semantic_folder_suggestion_count(self.root, release_id="unknown"),
+            0,
+        )
+        all_rows, _ = self.catalog.semantic_folder_suggestions_page(self.root)
+        self.assertEqual({row["texture_id"] for row in all_rows}, {first, second, third})
+
+    def test_decisions_reject_stale_texture_release_without_entity_suggestion(self):
+        first = self.scan("characters/a.png", "red", revision="1.00")
+        second = self.scan("characters/b.png", "blue", revision="1.01")
+        page, _ = self.catalog.semantic_folder_suggestions_page(self.root)
+        item = next(row for row in page if row["texture_id"] == first)
+        self.assertNotIn("entity_name", item)
+        other_release = self.catalog._record_by_id(second)["game_id"]
+        self.catalog.connection.execute(
+            "UPDATE textures SET game_id=? WHERE id=?", (other_release, first),
+        )
+        self.catalog.connection.commit()
+        for operation in (
+            self.catalog.accept_semantic_folder_suggestions,
+            self.catalog.reject_semantic_folder_suggestions,
+        ):
+            with self.assertRaisesRegex(ValueError, "release changed"):
+                operation([item])
+        self.assertEqual(self.catalog.connection.execute(
+            "SELECT COUNT(*) FROM texture_categories WHERE texture_id=?", (first,),
+        ).fetchone()[0], 0)
+        self.assertEqual(self.catalog.connection.execute(
+            "SELECT COUNT(*) FROM semantic_folder_rejections WHERE texture_id=?", (first,),
+        ).fetchone()[0], 0)
+
     def test_sly_nested_folders_are_reviewable_without_canonical_guesses(self):
         examples = (
             ("characters/Sly/Head/a.png", "builtin:characters", "Sly", "Head", "head"),

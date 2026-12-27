@@ -714,6 +714,39 @@ def _read_workspace_preferences() -> dict[str, Any]:
             seen.add(normalized)
             rules.append({"name": name.strip(), "source_kind": source_kind})
         preferences["folder_classification_rules"] = rules
+    raw_workflow_rules = payload.get("folder_workflow_rules")
+    if isinstance(raw_workflow_rules, list):
+        rules = []
+        seen = set()
+        allowed_states = {
+            "original": {"organized", "unorganized"},
+            "replacement": {"active", "inactive", "backup", "work in progress"},
+        }
+        for rule in raw_workflow_rules[:100]:
+            if not isinstance(rule, dict):
+                continue
+            name = rule.get("name")
+            classification = rule.get("classification")
+            workflow_state = rule.get("workflow_state")
+            if (
+                not isinstance(name, str) or not name.strip() or len(name) > 120
+                or any(char in name for char in "/\\\x00")
+                or not isinstance(classification, str)
+                or classification not in allowed_states
+                or not isinstance(workflow_state, str)
+                or workflow_state not in allowed_states[classification]
+            ):
+                continue
+            normalized = normalize_folder_component(name)
+            if not normalized or normalized in seen:
+                continue
+            seen.add(normalized)
+            rules.append({
+                "name": name.strip(),
+                "classification": classification,
+                "workflow_state": workflow_state,
+            })
+        preferences["folder_workflow_rules"] = rules
     raw_semantic_rules = payload.get("semantic_folder_rules")
     if isinstance(raw_semantic_rules, list):
         rules = []
@@ -1894,6 +1927,9 @@ class TextureDatabaseApp:
         self._workspace_preferences = _read_workspace_preferences()
         self._folder_classification_rules = list(
             self._workspace_preferences.get("folder_classification_rules", ())
+        )
+        self._folder_workflow_rules = list(
+            self._workspace_preferences.get("folder_workflow_rules", ())
         )
         self._semantic_folder_rules = list(
             self._workspace_preferences.get("semantic_folder_rules", ())
@@ -4734,6 +4770,14 @@ class TextureDatabaseApp:
             command=self._manage_folder_classification_rules,
         )
         scanning_menu.add_command(
+            label="Folder workflow-state rules…",
+            command=self._manage_folder_workflow_rules,
+        )
+        scanning_menu.add_command(
+            label="Apply folder workflow-state rules to linked versions…",
+            command=self._apply_folder_workflow_rules,
+        )
+        scanning_menu.add_command(
             label="Semantic folder rules…", command=self._manage_semantic_folder_rules,
         )
         settings_menu.add_cascade(label="Scanning", menu=scanning_menu)
@@ -4916,6 +4960,19 @@ class TextureDatabaseApp:
             folder_rules_button,
             "Review exact folder-name rules used to classify scanned files.",
         )
+        workflow_rules_button = ttk.Button(
+            self._texture_actions_options, text="Workflow rules…",
+            command=self._manage_folder_workflow_rules,
+        )
+        workflow_rules_button.pack(side="left", padx=(2, 2))
+        self._attach_tooltip(
+            workflow_rules_button,
+            "Create reusable folder-state rules for linked local file versions.",
+        )
+        ttk.Button(
+            self._texture_actions_options, text="Apply workflow rules…",
+            command=self._apply_folder_workflow_rules,
+        ).pack(side="left", padx=(2, 2))
         ttk.Button(
             self._texture_actions_options, text="Review folder categories…",
             command=self._review_semantic_folder_categories,
@@ -6093,7 +6150,7 @@ class TextureDatabaseApp:
         self._game_overview_review_descriptions_button.pack(side="left", anchor="n")
         self._attach_tooltip(
             self._game_overview_review_descriptions_button,
-            "Review catalog records with an empty description for this release.",
+            "Review empty or folder/filename-suggested descriptions for this release.",
         )
         self._universal_results.bind(
             "<Double-1>", lambda _event: self.open_universal_result()
@@ -7160,6 +7217,9 @@ class TextureDatabaseApp:
                 ),
                 "folder_classification_rules": list(
                     getattr(self, "_folder_classification_rules", ())
+                ),
+                "folder_workflow_rules": list(
+                    getattr(self, "_folder_workflow_rules", ())
                 ),
                 "semantic_folder_rules": list(
                     getattr(self, "_semantic_folder_rules", ())
@@ -8373,6 +8433,258 @@ class TextureDatabaseApp:
         except tk.TclError:
             pass
 
+    def _manage_folder_workflow_rules(self) -> None:
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Folder workflow-state rules")
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        frame = ttk.Frame(dialog, padding=12)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(
+            frame,
+            text=(
+                "Match an exact folder name anywhere below a chosen root. The deepest "
+                "matching rule wins. Applying rules adds suggestions to already-linked "
+                "local versions; it does not scan files or replace confirmed reviews. "
+                "It preserves stored source-kind evidence, updates at most 1,000 versions "
+                "per operation, and can be narrowed to a smaller root. Use each texture's "
+                "Local file versions → Review versions… to confirm."
+            ),
+            wraplength=520,
+        ).pack(fill="x", pady=(0, 8))
+        rules = [dict(rule) for rule in self._folder_workflow_rules]
+        listing = tk.Listbox(frame, height=8, width=66, exportselection=False)
+        listing.pack(fill="x", expand=True)
+
+        fields = ttk.Frame(frame)
+        fields.pack(fill="x", pady=(8, 0))
+        ttk.Label(fields, text="Folder name").grid(row=0, column=0, sticky="w")
+        name_var = tk.StringVar(master=dialog)
+        name_entry = ttk.Entry(fields, textvariable=name_var, width=28)
+        name_entry.grid(row=1, column=0, sticky="ew", padx=(0, 8))
+        ttk.Label(fields, text="Classify as").grid(row=0, column=1, sticky="w")
+        classification_var = tk.StringVar(master=dialog, value="Replacement")
+        classification_select = ttk.Combobox(
+            fields, textvariable=classification_var,
+            values=("Original dump", "Replacement"), state="readonly", width=16,
+        )
+        classification_select.grid(row=1, column=1, sticky="ew", padx=(0, 8))
+        ttk.Label(fields, text="Workflow state").grid(row=0, column=2, sticky="w")
+        state_var = tk.StringVar(master=dialog, value="Backup")
+        state_select = ttk.Combobox(
+            fields, textvariable=state_var, state="readonly", width=18,
+        )
+        state_select.grid(row=1, column=2, sticky="ew")
+        fields.columnconfigure(0, weight=1)
+
+        state_options = {
+            "Original dump": ("Organized", "Unorganized"),
+            "Replacement": ("Active", "Inactive", "Backup", "Work in progress"),
+        }
+        state_values = {
+            "Organized": "organized", "Unorganized": "unorganized",
+            "Active": "active", "Inactive": "inactive", "Backup": "backup",
+            "Work in progress": "work in progress",
+        }
+        classification_values = {
+            "Original dump": "original", "Replacement": "replacement",
+        }
+
+        def refresh_rules(selected: int | None = None) -> None:
+            listing.delete(0, "end")
+            for rule in rules:
+                label = (
+                    "Original dump" if rule["classification"] == "original"
+                    else "Replacement"
+                )
+                listing.insert(
+                    "end", f"{rule['name']}  →  {label}: {rule['workflow_state'].title()}"
+                )
+            if selected is not None and selected < len(rules):
+                listing.selection_set(selected)
+
+        def update_state_options(_event: Any = None) -> None:
+            options = state_options.get(classification_var.get(), ())
+            state_select.configure(values=options)
+            if state_var.get() not in options:
+                state_var.set(options[0] if options else "")
+
+        def select_rule(_event: Any = None) -> None:
+            selection = listing.curselection()
+            if not selection:
+                return
+            rule = rules[selection[0]]
+            classification_label = (
+                "Original dump" if rule["classification"] == "original"
+                else "Replacement"
+            )
+            classification_var.set(classification_label)
+            update_state_options()
+            name_var.set(rule["name"])
+            state_var.set(next(
+                (label for label, value in state_values.items()
+                 if value == rule["workflow_state"]),
+                state_options[classification_label][0],
+            ))
+
+        listing.bind("<<ListboxSelect>>", select_rule)
+        classification_select.bind("<<ComboboxSelected>>", update_state_options)
+        update_state_options()
+
+        def save_rule() -> None:
+            name = name_var.get().strip()
+            classification_label = classification_var.get()
+            state_label = state_var.get()
+            normalized = normalize_folder_component(name)
+            selection = listing.curselection()
+            current_index = selection[0] if selection else None
+            if (
+                not name or len(name) > 120
+                or any(char in name for char in "/\\\x00")
+                or classification_label not in classification_values
+                or state_label not in state_options.get(classification_label, ())
+                or not normalized
+            ):
+                messagebox.showerror(
+                    "Invalid workflow rule",
+                    "Enter one folder name and choose a matching classification and state.",
+                    parent=dialog,
+                )
+                return
+            duplicate = next(
+                (
+                    index for index, rule in enumerate(rules)
+                    if index != current_index
+                    and normalize_folder_component(rule["name"]) == normalized
+                ),
+                None,
+            )
+            if duplicate is not None:
+                messagebox.showerror(
+                    "Duplicate folder rule",
+                    "Each exact folder name can have only one workflow-state rule.",
+                    parent=dialog,
+                )
+                return
+            updated = {
+                "name": name,
+                "classification": classification_values[classification_label],
+                "workflow_state": state_values[state_label],
+            }
+            if current_index is not None:
+                rules[current_index] = updated
+                refresh_rules(current_index)
+            else:
+                if len(rules) >= 100:
+                    messagebox.showerror(
+                        "Folder rule limit",
+                        "Remove a rule before adding another.",
+                        parent=dialog,
+                    )
+                    return
+                rules.append(updated)
+                refresh_rules(len(rules) - 1)
+
+        def remove_rule() -> None:
+            selection = listing.curselection()
+            if not selection:
+                return
+            index = selection[0]
+            rules.pop(index)
+            refresh_rules(min(index, len(rules) - 1) if rules else None)
+
+        def save_and_close() -> None:
+            self._folder_workflow_rules = rules
+            self._save_workspace_preferences()
+            dialog.destroy()
+
+        def save_and_apply() -> None:
+            self._folder_workflow_rules = rules
+            self._save_workspace_preferences()
+            dialog.destroy()
+            self._apply_folder_workflow_rules()
+
+        actions = ttk.Frame(frame)
+        actions.pack(fill="x", pady=(8, 0))
+        ttk.Button(actions, text="Add / update", command=save_rule).pack(side="left")
+        ttk.Button(actions, text="Remove", command=remove_rule).pack(side="left", padx=6)
+        ttk.Button(
+            actions, text="Save and apply…", command=save_and_apply,
+        ).pack(side="left", padx=6)
+        ttk.Button(actions, text="Save", command=save_and_close).pack(side="right")
+        ttk.Button(actions, text="Cancel", command=dialog.destroy).pack(
+            side="right", padx=(0, 6),
+        )
+        refresh_rules()
+        name_entry.focus_set()
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+        try:
+            dialog.grab_set()
+        except tk.TclError:
+            pass
+
+    def _apply_folder_workflow_rules(self) -> None:
+        database = self._active_sqlite_catalog()
+        if database is None:
+            messagebox.showinfo(
+                "Folder workflow rules",
+                "Open a SQLite catalog before applying folder workflow rules.",
+                parent=self.root,
+            )
+            return
+        rules = [
+            dict(rule) for rule in getattr(self, "_folder_workflow_rules", ())
+            if isinstance(rule, dict)
+        ]
+        if not rules:
+            messagebox.showinfo(
+                "Folder workflow rules",
+                "Create at least one folder workflow-state rule first.",
+                parent=self.root,
+            )
+            return
+        folder = filedialog.askdirectory(
+            title="Choose a root for linked local versions",
+            initialdir=self._preferred_local_directory(
+                *getattr(self, "_recent_local_locations", ()),
+            ),
+            parent=self.root,
+        )
+        if not folder:
+            return
+        if not messagebox.askyesno(
+            "Apply folder workflow-state rules",
+            (
+                "Apply the deepest exact-folder-name rule to linked local versions "
+                "under this folder (up to 1,000 versions)?\n\nOnly stored path metadata "
+                "is used; source files are not rescanned or changed. Stored source-kind "
+                "evidence is preserved. Results remain suggestions, and any "
+                "confirmed classification or workflow state is preserved."
+            ),
+            parent=self.root,
+        ):
+            return
+        self._remember_recent_local_location(folder)
+        token = database.create_catalog_undo_capture()
+        try:
+            result = database.apply_folder_workflow_rules(folder, rules)
+        except (OSError, ValueError, InterruptedError, sqlite3.Error) as error:
+            database.discard_catalog_undo_capture(token)
+            messagebox.showerror(
+                "Could not apply folder workflow rules", str(error), parent=self.root,
+            )
+            return
+        if result["updated"]:
+            self._push_sqlite_catalog_capture("Apply folder workflow rules", token)
+            self.refresh()
+        else:
+            database.discard_catalog_undo_capture(token)
+        self.status.set(
+            f"Folder workflow rules: {result['updated']:,} suggestion(s) updated; "
+            f"{result['protected']:,} confirmed version(s) preserved; "
+            f"{result['unchanged']:,} already current."
+        )
+
     def _restore_workspace_split(self) -> None:
         width = self._workspace_preferences.get("inspector_width")
         if width and self._workspace_inspector_visible and self._workspace_pane.panes():
@@ -8697,11 +9009,6 @@ class TextureDatabaseApp:
             self.status.set("Review Center · open a SQLite catalog to see available counts")
             return
         if self._review_center_source_key(self._review_center_filter.get()) == "semantic":
-            if release_id:
-                self._review_center_queue_status.set(
-                    "Folder suggestions are catalog-wide only; switch to Entire catalog."
-                )
-                return
             root = self._review_center_semantic_root.get().strip()
             if not root:
                 self._review_center_cancel_task("_review_center_count_task")
@@ -8717,6 +9024,7 @@ class TextureDatabaseApp:
             def count_semantic(reader: SQLiteCatalog) -> int:
                 return reader.semantic_folder_suggestion_count(
                     root, rules=rules, query=query, cancel_event=cancel_event,
+                    **({"release_id": release_id} if release_id else {}),
                 )
 
             def display_semantic_count(result: Any, error: Exception | None) -> None:
@@ -8760,7 +9068,8 @@ class TextureDatabaseApp:
                 self._review_center_aux_counts.set(
                     f"Duplicate targets: {result['duplicate_targets']:,} · "
                     f"File-version conflicts: {result['conflicts']:,} · "
-                    "Open these types in the queue selector. Scan history is not counted."
+                    "Open these types in the queue selector. "
+                    "Scan history is not included in the summary counts."
                 )
                 self._review_center_aux_counts_label.pack(fill="x")
             self.status.set(
@@ -9183,7 +9492,7 @@ class TextureDatabaseApp:
 
     @staticmethod
     def _review_center_unscoped_sources() -> frozenset[str]:
-        return frozenset(("semantic", "scan_recognition"))
+        return frozenset()
 
     def _review_center_fetch_source(
         self, database: SQLiteCatalog, source: str, query: str,
@@ -9207,7 +9516,7 @@ class TextureDatabaseApp:
             ], result["count"]
         if source == "scan_recognition":
             return database.scan_recognition_review_page(
-                query=query, limit=limit, offset=offset,
+                query=query, limit=limit, offset=offset, **scope,
             )
         if source == "corrections":
             return database.catalog_correction_page(
@@ -9451,6 +9760,7 @@ class TextureDatabaseApp:
             ) -> tuple[list[dict[str, Any]], tuple[str, str] | None, dict[str, str]]:
                 suggestions, next_cursor = reader.semantic_folder_suggestions_page(
                     root, cursor=cursor, limit=page_size, rules=rules, query=query,
+                    **({"release_id": release_id} if release_id else {}),
                 )
                 category_names = {
                     str(row["id"]): str(row["name"]) for row in reader.categories()
@@ -10003,6 +10313,8 @@ class TextureDatabaseApp:
                         limit=semantic_scope["limit"],
                         rules=semantic_scope["rules"],
                         query=semantic_scope["query"],
+                        **({"release_id": semantic_scope["release_id"]}
+                           if semantic_scope.get("release_id") else {}),
                     )
                     current = {
                         (row["version_id"], row["category_id"]): row
@@ -10260,11 +10572,15 @@ class TextureDatabaseApp:
         suggestions = self._review_center_selected_rows()
         source = suggestions[0].get("review_source") if suggestions else None
         database = self._active_sqlite_catalog()
+        release_id = getattr(self, "_review_center_release_id", None)
         if (
             database is None or database is not self._review_center_database
             or not suggestions
             or source not in ("semantic", "image_content")
             or any(item["review_source"] != source for item in suggestions)
+            or (source == "semantic" and release_id and any(
+                item.get("game_id") != release_id for item in suggestions
+            ))
         ):
             return
         verb = "confirm" if decision == "confirm" else "reject"
@@ -10276,7 +10592,10 @@ class TextureDatabaseApp:
             parent=self.root,
         ):
             return
-        if self._active_sqlite_catalog() is not database:
+        if (
+            self._active_sqlite_catalog() is not database
+            or getattr(self, "_review_center_release_id", None) != release_id
+        ):
             return
         semantic_scope: dict[str, Any] = {}
         if source == "semantic":
@@ -10290,6 +10609,7 @@ class TextureDatabaseApp:
                 "limit": page_size,
                 "rules": tuple(getattr(self, "_semantic_folder_rules", ())),
                 "query": self._review_center_search.get().strip(),
+                "release_id": release_id,
             }
         if database.filename != ":memory:":
             self._start_review_classification_worker(
@@ -13174,7 +13494,11 @@ class TextureDatabaseApp:
         connection = database.connection
         counts = connection.execute(
             """SELECT COUNT(*) AS known,
-                      SUM(CASE WHEN TRIM(description)='' THEN 1 ELSE 0 END)
+                      SUM(CASE WHEN TRIM(description)=''
+                                OR COALESCE(json_extract(
+                                    metadata_json,'$.description_origin'),'')
+                                    ='folder_filename_suggestion'
+                               THEN 1 ELSE 0 END)
                           AS missing_descriptions,
                       SUM(CASE WHEN (TRIM(description)!=''
                                  AND COALESCE(json_extract(
@@ -13264,7 +13588,8 @@ class TextureDatabaseApp:
             known = result["known"]
             documented = result["documented"]
             self._game_overview_missing_descriptions.set(
-                f"Missing descriptions: {result['missing_descriptions']:,}\n"
+                f"Missing descriptions: {result['missing_descriptions']:,} "
+                "(includes suggestions)\n"
                 f"Missing preferred images: {result['missing_images']:,} · "
                 f"Pending image evidence: {result['pending_images']:,}\n"
                 "Review this release for scoped queues and optional counts. "
