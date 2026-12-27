@@ -394,8 +394,8 @@ class FileVersionClassificationTests(unittest.TestCase):
         progress = []
         cancellation = threading.Event()
 
-        def cancel_after_batch(count):
-            progress.append(count)
+        def cancel_after_batch(count, total):
+            progress.append((count, total))
             cancellation.set()
 
         before = self.version()
@@ -409,7 +409,7 @@ class FileVersionClassificationTests(unittest.TestCase):
                 cancel_event=cancellation,
                 progress_callback=cancel_after_batch,
             )
-        self.assertEqual(progress, [1])
+        self.assertEqual(progress, [(1, 1)])
         after = self.version()
         self.assertEqual(
             (
@@ -436,41 +436,43 @@ class FileVersionClassificationTests(unittest.TestCase):
             with self.subTest(root=root, rules=rules), self.assertRaises(ValueError):
                 self.catalog.apply_folder_workflow_rules(root, rules)
 
-    def test_folder_workflow_rule_limit_refuses_partial_bulk_changes(self):
-        nested_path = self.root / "replacements" / "backups" / "second.png"
-        nested_path.parent.mkdir(parents=True, exist_ok=True)
-        nested_path.write_bytes(b"second version")
-        self.catalog.attach_file_versions([(
-            "target",
-            self.record(
-                path=str(nested_path),
-                file_sha256=hashlib.sha256(nested_path.read_bytes()).hexdigest(),
-            ),
-        )])
-        before = {
-            item["id"]: (
-                item["classification"], item["classification_status"],
-                item["replacement_location"], item["workflow_status"],
-            )
-            for item in self.catalog.file_versions("target")
-        }
-        with patch("database.FOLDER_WORKFLOW_RULE_VERSION_LIMIT", 1):
-            with self.assertRaisesRegex(ValueError, "narrower folder"):
-                self.catalog.apply_folder_workflow_rules(
-                    self.root,
-                    [{
-                        "name": "Backups", "classification": "replacement",
-                        "workflow_state": "inactive",
-                    }],
-                )
-        after = {
-            item["id"]: (
-                item["classification"], item["classification_status"],
-                item["replacement_location"], item["workflow_status"],
-            )
-            for item in self.catalog.file_versions("target")
-        }
-        self.assertEqual(after, before)
+    def test_folder_workflow_rules_process_more_than_one_thousand_indexed_versions(self):
+        from database import _path_key
+
+        rows = []
+        for index in range(1205):
+            path = self.root / "replacements" / "backups" / f"extra-{index:04}.png"
+            rows.append((
+                f"synthetic-version-{index:04}", "target", str(path), _path_key(str(path)),
+            ))
+        self.catalog.connection.executemany(
+            """INSERT INTO texture_file_versions(
+                   id,texture_id,local_path,local_path_key
+               ) VALUES(?,?,?,?)""",
+            rows,
+        )
+        progress = []
+        result = self.catalog.apply_folder_workflow_rules(
+            self.root / "replacements",
+            [{
+                "name": "Backups", "classification": "replacement",
+                "workflow_state": "inactive",
+            }],
+            progress_callback=lambda processed, total: progress.append((processed, total)),
+        )
+        self.assertEqual(result["processed"], 1206)
+        self.assertEqual(result["updated"], 1206)
+        self.assertEqual(progress[-1], (1206, 1206))
+        self.assertGreaterEqual(len(progress), 3)
+        self.assertEqual(
+            self.catalog.connection.execute(
+                """SELECT COUNT(*) FROM texture_file_versions
+                   WHERE local_path_key LIKE ? AND replacement_location='inactive'
+                     AND workflow_status='suggested'""",
+                (_path_key(str(self.root / "replacements")) + "/%",),
+            ).fetchone()[0],
+            1206,
+        )
 
     def test_rescan_without_source_evidence_clears_only_unconfirmed_suggestions(self):
         result = self.catalog.integrate_scanned_records([self.record(source_kind="")])

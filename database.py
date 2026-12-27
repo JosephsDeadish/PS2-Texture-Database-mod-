@@ -6714,7 +6714,19 @@ class SQLiteCatalog:
                     related_changes += 1
                     self._refresh_entity_search(connection, entity_id)
 
-                role = suggestion["role"]
+                role = suggestion.get("role")
+                if not role:
+                    existing_roles = [
+                        str(row["name"]) for row in connection.execute(
+                            """SELECT DISTINCT r.name
+                               FROM texture_entity_associations a
+                               JOIN texture_roles r ON r.id=a.role_id
+                               WHERE a.texture_id=? AND a.entity_id=?
+                               ORDER BY r.name COLLATE NOCASE""",
+                            (suggestion["texture_id"], entity_id),
+                        )
+                    ]
+                    role = existing_roles[0] if len(existing_roles) == 1 else "Unspecified"
                 role_row = connection.execute(
                     "SELECT id FROM texture_roles WHERE name=? COLLATE NOCASE", (role,),
                 ).fetchone()

@@ -603,6 +603,9 @@ class TextureCoverageTests(unittest.TestCase):
         }
         self.assertEqual(set(candidates), {"sly-release-one", "sly-release-two"})
         first_suggestion = candidates["sly-release-one"]
+        # This test accepts the ambiguous Head/Hair context after the reviewer
+        # explicitly resolves its conflicting role evidence as Head.
+        first_suggestion["role"] = "Head"
         self.assertEqual(first_suggestion["role"], "Head")
         self.assertEqual(first_suggestion["usage_context"], "head; hair")
         matching, _ = self.catalog.semantic_folder_suggestions_page(

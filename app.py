@@ -8447,8 +8447,8 @@ class TextureDatabaseApp:
                 "folders are not considered. The deepest matching rule wins. Applying "
                 "rules adds suggestions to already-linked "
                 "local versions; it does not scan files or replace confirmed reviews. "
-                "It preserves stored source-kind evidence, updates at most 1,000 versions "
-                "per operation, and can be narrowed to a smaller root. Use each texture's "
+                "It preserves stored source-kind evidence and uses indexed background "
+                "batches without a total-version cap. Use each texture's "
                 "Local file versions → Review versions… to confirm."
             ),
             wraplength=520,
@@ -8657,7 +8657,7 @@ class TextureDatabaseApp:
             "Apply folder workflow-state rules",
             (
                 "Apply the deepest exact-folder-name rule matching this folder or its "
-                "descendants to linked local versions (up to 1,000 versions)? Parent "
+                "descendants to linked local versions? Parent "
                 "folders are not considered.\n\nOnly stored path metadata "
                 "is used; source files are not rescanned or changed. Stored source-kind "
                 "evidence is preserved. Results remain suggestions, and any "
@@ -8666,25 +8666,25 @@ class TextureDatabaseApp:
             parent=self.root,
         ):
             return
-        self._remember_recent_local_location(folder)
-        token = database.create_catalog_undo_capture()
-        try:
-            result = database.apply_folder_workflow_rules(folder, rules)
-        except (OSError, ValueError, InterruptedError, sqlite3.Error) as error:
-            database.discard_catalog_undo_capture(token)
-            messagebox.showerror(
-                "Could not apply folder workflow rules", str(error), parent=self.root,
+        if (
+            str(database.filename) == ":memory:"
+            or "mode=memory" in str(database.filename).casefold()
+        ):
+            messagebox.showinfo(
+                "Folder workflow rules",
+                "Background bulk updates require a file-backed SQLite catalog.",
+                parent=self.root,
             )
             return
-        if result["updated"]:
-            self._push_sqlite_catalog_capture("Apply folder workflow rules", token)
-            self.refresh()
-        else:
-            database.discard_catalog_undo_capture(token)
-        self.status.set(
-            f"Folder workflow rules: {result['updated']:,} suggestion(s) updated; "
-            f"{result['protected']:,} confirmed version(s) preserved; "
-            f"{result['unchanged']:,} already current."
+        self._remember_recent_local_location(folder)
+        scope = {"root": folder, "rules": tuple(rules)}
+        self._start_review_classification_worker(
+            database, "workflow_rules", "apply", [], scope,
+            scope_is_current=lambda: (
+                self._active_sqlite_catalog() is database
+                and tuple(getattr(self, "_folder_workflow_rules", ()))
+                == scope["rules"]
+            ),
         )
 
     def _restore_workspace_split(self) -> None:
@@ -10287,20 +10287,21 @@ class TextureDatabaseApp:
         error = None
         committed = False
 
-        def report(count: int) -> None:
+        def report(count: int, total: int | None = None) -> None:
             try:
-                progress.put_nowait(count)
+                progress.put_nowait((count, total))
             except queue.Full:
                 try:
                     progress.get_nowait()
                 except queue.Empty:
                     pass
                 try:
-                    progress.put_nowait(count)
+                    progress.put_nowait((count, total))
                 except queue.Full:
                     pass
 
         writer = None
+        operation_result: dict[str, int] = {}
         try:
             writer = SQLiteCatalog(filename)
             writer.connection.set_progress_handler(
@@ -10308,7 +10309,13 @@ class TextureDatabaseApp:
             )
             token = writer.create_catalog_undo_capture()
             with writer.transaction() as connection:
-                if source == "semantic":
+                if source == "workflow_rules":
+                    operation_result = writer.apply_folder_workflow_rules(
+                        semantic_scope["root"], semantic_scope["rules"],
+                        cancel_event=cancellation, progress_callback=report,
+                    )
+                    changed = operation_result["updated"]
+                elif source == "semantic":
                     current_rows, _ = writer.semantic_folder_suggestions_page(
                         semantic_scope["root"],
                         cursor=semantic_scope["cursor"],
@@ -10414,7 +10421,7 @@ class TextureDatabaseApp:
                 except Exception as caught:
                     if error is None and not committed:
                         error = caught
-        messages.put(("done", token, changed, error))
+        messages.put(("done", token, changed, error, operation_result))
 
     def _start_review_classification_worker(
         self, database: SQLiteCatalog, source: str, decision: str,
@@ -10438,10 +10445,18 @@ class TextureDatabaseApp:
         messages: queue.Queue = queue.Queue(maxsize=3)
         progress: queue.Queue = queue.Queue(maxsize=1)
         self._bulk_edit_active = True
-        label = "folder" if source == "semantic" else "image"
+        label = {
+            "semantic": "folder",
+            "image_content": "image",
+            "workflow_rules": "linked folder workflow",
+        }.get(source, "image")
         self._set_fingerprint_activity(
             "review-classification",
-            f"Reviewing 0 of {len(rows):,} {label} suggestions…",
+            (
+                f"Applying folder rules · 0 versions processed…"
+                if source == "workflow_rules"
+                else f"Reviewing 0 of {len(rows):,} {label} suggestions…"
+            ),
             cancellation.set, cancel_label="Cancel review",
         )
         worker = threading.Thread(
@@ -10459,18 +10474,34 @@ class TextureDatabaseApp:
             return
         import_error: Exception | None = None
         latest = 0
+        total: int | None = None
 
         def poll() -> None:
-            nonlocal import_error, latest
+            nonlocal import_error, latest, total
             while True:
                 try:
-                    latest = progress.get_nowait()
+                    progress_value = progress.get_nowait()
                 except queue.Empty:
                     break
+                if isinstance(progress_value, tuple):
+                    latest, total = progress_value
+                else:
+                    latest = progress_value
             self._set_fingerprint_activity(
                 "review-classification",
-                f"{'Canceling' if cancellation.is_set() else 'Reviewing'} "
-                f"{latest:,} of {len(rows):,} {label} suggestions…",
+                (
+                    f"{'Canceling' if cancellation.is_set() else 'Applying'} "
+                    f"folder rules · {latest:,} of {total:,} versions processed…"
+                    if source == "workflow_rules" and total is not None
+                    else (
+                        f"{'Canceling' if cancellation.is_set() else 'Applying'} "
+                        f"folder rules · {latest:,} versions processed…"
+                        if source == "workflow_rules"
+                        else
+                        f"{'Canceling' if cancellation.is_set() else 'Reviewing'} "
+                        f"{latest:,} of {len(rows):,} {label} suggestions…"
+                    )
+                ),
                 None if cancellation.is_set() else cancellation.set,
                 cancel_label="Cancel review",
             )
@@ -10517,7 +10548,8 @@ class TextureDatabaseApp:
             else:
                 self._bulk_edit_active = False
                 self._set_fingerprint_activity("review-classification", "", None)
-                changed, error = message[2:]
+                changed, error = message[2:4]
+                operation_result = message[4] if len(message) > 4 else {}
                 error = import_error or error
                 if on_complete is not None:
                     if error is None and changed:
@@ -10531,6 +10563,36 @@ class TextureDatabaseApp:
                     elif token:
                         database.discard_catalog_undo_capture(token)
                     on_complete(changed, error)
+                    return
+                if source == "workflow_rules":
+                    if error is not None or not changed:
+                        if token:
+                            database.discard_catalog_undo_capture(token)
+                        if error is not None and not isinstance(error, InterruptedError):
+                            messagebox.showerror(
+                                "Folder workflow update not applied",
+                                str(error), parent=self.root,
+                            )
+                        self.status.set(
+                            "Folder workflow update canceled; no classifications were saved."
+                            if isinstance(error, InterruptedError)
+                            else "No folder workflow classifications needed updating."
+                            if error is None else "Folder workflow update failed."
+                        )
+                    else:
+                        self._register_sqlite_catalog_capture(
+                            database, "Apply folder workflow rules", token,
+                        )
+                        self.refresh()
+                        self.status.set(
+                            f"Folder workflow rules: {changed:,} suggestion(s) updated; "
+                            f"{operation_result.get('protected', 0):,} confirmed "
+                            "version(s) preserved; "
+                            f"{operation_result.get('unchanged', 0):,} already current. "
+                            "Use Undo or Redo to reverse or restore."
+                        )
+                    if hasattr(self, "_review_center_refresh_history_buttons"):
+                        self._review_center_refresh_history_buttons()
                     return
                 if error is not None or not changed:
                     if token:

@@ -1,5 +1,6 @@
 import hashlib
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -92,7 +93,7 @@ class FolderWorkflowRuleGuiTests(unittest.TestCase):
         source = directory / "replacements" / "backups" / "texture.png"
         source.parent.mkdir(parents=True)
         source.write_bytes(b"local source bytes")
-        database = SQLiteCatalog(":memory:")
+        database = SQLiteCatalog(directory / "catalog.sqlite")
         self.addCleanup(database.close)
         database.import_records([{
             "id": "target",
@@ -120,6 +121,8 @@ class FolderWorkflowRuleGuiTests(unittest.TestCase):
         window._sqlite_undo_history = []
         window._sqlite_redo_history = []
         window._sqlite_dirty = False
+        window._bulk_edit_active = False
+        window._set_fingerprint_activity = Mock()
         with patch("app._workspace_preferences_path", return_value=directory / "prefs.json"):
             window._save_workspace_preferences = lambda: app._write_workspace_preferences({
                 "folder_workflow_rules": list(window._folder_workflow_rules),
@@ -159,6 +162,11 @@ class FolderWorkflowRuleGuiTests(unittest.TestCase):
         with patch("app.filedialog.askdirectory", return_value=str(source.parent)), \
                 patch("app.messagebox.askyesno", return_value=True):
             window._apply_folder_workflow_rules()
+        deadline = time.monotonic() + 5
+        while window._bulk_edit_active and time.monotonic() < deadline:
+            root.update()
+            time.sleep(0.005)
+        self.assertFalse(window._bulk_edit_active)
         version = database.file_versions("target")[0]
         self.assertEqual(
             (
