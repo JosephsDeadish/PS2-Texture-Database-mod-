@@ -17,7 +17,7 @@ import weakref
 import zlib
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, mock_open, patch
+from unittest.mock import ANY, Mock, mock_open, patch
 
 from PIL import Image
 
@@ -5876,6 +5876,10 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
 
         with (
             patch("app.FileVersionReviewWindow") as review_window,
+            patch.object(self.window, "_confirm_local_file_version") as confirm_one,
+            patch.object(self.window, "_confirm_local_file_versions") as confirm_many,
+            patch.object(self.window, "_decide_local_file_version_suggestions") as decide,
+            patch.object(self.window, "_start_local_version_suggestion_decision") as decide_async,
             patch.object(self.window, "open_lod_review") as lod_review,
         ):
             self.window._encyclopedia_review_versions_button.invoke()
@@ -5883,7 +5887,41 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
 
         review_window.assert_called_once_with(
             self.root, database, "linked-review-texture",
+            classification_callback=ANY,
+            bulk_classification_callback=ANY,
+            suggestion_decision_callback=ANY,
+            suggestion_decision_async_callback=ANY,
+            bulk_review_async_callback=ANY,
         )
+        callbacks = review_window.call_args.kwargs
+        callback_args = ("linked-review-texture", "version-1")
+        callbacks["classification_callback"](*callback_args, classification="replacement")
+        callbacks["bulk_classification_callback"](
+            "linked-review-texture", [{"version_id": "version-1"}],
+        )
+        callbacks["suggestion_decision_callback"](
+            "linked-review-texture", [], "reject",
+        )
+        callbacks["suggestion_decision_async_callback"](
+            "linked-review-texture", [], "reject",
+        )
+        callbacks["bulk_review_async_callback"](
+            "linked-review-texture", [], "reject",
+        )
+        confirm_one.assert_called_once_with(
+            database, "linked-review-texture", "version-1", classification="replacement",
+        )
+        confirm_many.assert_called_once_with(
+            database, "linked-review-texture", [{"version_id": "version-1"}],
+        )
+        self.assertEqual(decide.call_count, 1)
+        self.assertEqual(decide.call_args.args[:3], (database, "linked-review-texture", []))
+        self.assertEqual(decide.call_args.args[3], "reject")
+        self.assertEqual(decide_async.call_count, 2)
+        for call in decide_async.call_args_list:
+            self.assertEqual(
+                call.args[:3], (database, "linked-review-texture", [], "reject"),
+            )
         lod_review.assert_called_once_with("linked-review-texture")
 
     def test_encyclopedia_evidence_preview_documentation_and_status(self):
