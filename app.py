@@ -14570,6 +14570,7 @@ class TextureDatabaseApp:
         for child in self._encyclopedia_gallery_contents.winfo_children():
             child.destroy()
         self._encyclopedia_summary.set("Choose a category or entity to browse.")
+        self._encyclopedia_set_entity_details(None)
         self._encyclopedia_collection_status.set("Select an entity to see its textures.")
         self._encyclopedia_inspector_active = False
         self.clear_details()
@@ -15426,7 +15427,11 @@ class TextureDatabaseApp:
         )
         game_actions = ttk.Frame(self._game_browse_header)
         self._game_browse_actions = game_actions
-        game_actions.pack(fill="x", pady=(4, 0))
+        self._game_browse_actions_button = ttk.Button(
+            game_heading, text="Game actions",
+            command=self._encyclopedia_toggle_game_actions,
+        )
+        self._game_browse_actions_button.pack(side="right", before=game_details)
         ttk.Button(
             game_actions, text="All textures",
             command=lambda: self.open_game_texture_collection(
@@ -15805,15 +15810,13 @@ class TextureDatabaseApp:
         summary = ttk.Frame(right)
         summary.pack(fill="x")
         self._encyclopedia_summary = tk.StringVar(value="Select an entity to explore.")
-        ttk.Label(summary, textvariable=self._encyclopedia_summary, wraplength=680).pack(
-            fill="x", expand=True
-        )
-        summary_actions = ttk.Frame(summary)
-        summary_actions.pack(fill="x", pady=(3, 0))
         self._encyclopedia_edit_button = ttk.Button(
-            summary_actions, text="Edit entity", command=self._encyclopedia_toggle_edit
+            summary, text="Edit entity", command=self._encyclopedia_toggle_edit
         )
-        self._encyclopedia_edit_button.pack(side="right")
+        self._encyclopedia_edit_button.pack(side="right", padx=(4, 0))
+        ttk.Label(summary, textvariable=self._encyclopedia_summary, wraplength=680).pack(
+            side="left", fill="x", expand=True
+        )
         self._encyclopedia_editing = False
 
         fields = ttk.LabelFrame(right, text="Entity", padding=8)
@@ -15942,18 +15945,23 @@ class TextureDatabaseApp:
         history_navigation = ttk.Frame(navigation)
         history_navigation.pack(fill="x")
         self._encyclopedia_back_button = ttk.Button(
-            history_navigation, text="← Back",
+            history_navigation, text="← Back", width=8,
             command=self._encyclopedia_go_back,
         )
         self._encyclopedia_back_button.pack(side="left")
         self._encyclopedia_forward_button = ttk.Button(
-            history_navigation, text="Forward →",
+            history_navigation, text="Forward →", width=8,
             command=self._encyclopedia_go_forward,
             state="disabled",
         )
         self._encyclopedia_forward_button.pack(side="left", padx=(3, 0))
+        self._encyclopedia_navigation_toggle = ttk.Button(
+            history_navigation, text="Related & parents", width=16,
+            command=self._encyclopedia_toggle_navigation,
+        )
+        self._encyclopedia_navigation_toggle.pack(side="left", padx=(3, 0))
         related_navigation = ttk.Frame(navigation)
-        related_navigation.pack(fill="x", pady=(4, 0))
+        self._encyclopedia_related_navigation = related_navigation
         related_heading = ttk.Frame(related_navigation)
         related_heading.pack(fill="x")
         ttk.Label(related_heading, text="Related entities").pack(side="left")
@@ -15986,7 +15994,7 @@ class TextureDatabaseApp:
             "Choose a related location, character, or other entity to open its collection.",
         )
         parent_navigation = ttk.Frame(right)
-        parent_navigation.pack(fill="x", pady=(4, 0))
+        self._encyclopedia_parent_navigation = parent_navigation
         parent_heading = ttk.Frame(parent_navigation)
         parent_heading.pack(fill="x")
         ttk.Label(parent_heading, text="Navigate to parent").pack(side="left")
@@ -16024,6 +16032,7 @@ class TextureDatabaseApp:
             "Choose any hierarchical parent. The path below shows one parent chain.",
         )
         breadcrumb_container = ttk.Frame(right)
+        self._encyclopedia_breadcrumb_container = breadcrumb_container
         breadcrumb_container.pack(fill="x", pady=(4, 0))
         breadcrumb_canvas = tk.Canvas(
             breadcrumb_container, height=32, highlightthickness=0, borderwidth=0,
@@ -16056,7 +16065,7 @@ class TextureDatabaseApp:
         collection_toolbar = ttk.Frame(collection_frame)
         collection_toolbar.pack(fill="x")
         collection_toolbar_filters = ttk.Frame(collection_toolbar)
-        collection_toolbar_filters.pack(fill="x")
+        self._encyclopedia_collection_filters = collection_toolbar_filters
         collection_toolbar_navigation = ttk.Frame(collection_toolbar)
         collection_toolbar_navigation.pack(fill="x", pady=(3, 0))
         self._encyclopedia_nested = tk.BooleanVar(value=False)
@@ -16092,51 +16101,50 @@ class TextureDatabaseApp:
         self._encyclopedia_collection_view_button = ttk.Button(
             collection_toolbar_navigation,
             text="Table view" if self._gallery_entity_view else "Gallery view",
+            width=11,
             command=self._encyclopedia_toggle_gallery,
         )
-        self._encyclopedia_collection_view_button.pack(side="left", padx=(8, 0))
+        self._encyclopedia_collection_view_button.pack(side="left")
         self._attach_tooltip(
             self._encyclopedia_collection_view_button,
             "Switch linked textures between the table and thumbnail gallery.",
         )
         self._encyclopedia_collection_status = tk.StringVar(value="No entity selected")
+        collection_paging = ttk.Frame(collection_toolbar)
+        collection_paging.pack(fill="x", pady=(3, 0))
         ttk.Button(
-            collection_toolbar_navigation, text="←",
+            collection_paging, text="←", width=3,
             command=lambda: self._encyclopedia_collection_page(-1),
-        ).pack(side="left", padx=(8, 0))
+        ).pack(side="left")
         ttk.Button(
-            collection_toolbar_navigation, text="→",
+            collection_paging, text="→", width=3,
             command=lambda: self._encyclopedia_collection_page(1),
         ).pack(side="left", padx=(3, 0))
-        ttk.Button(
-            collection_toolbar_navigation, text="Document selected…",
-            command=self._encyclopedia_document_selected_texture,
-        ).pack(side="left", padx=(8, 0))
-        self._encyclopedia_review_versions_button = ttk.Button(
-            collection_toolbar_navigation, text="Review versions…",
-            command=self._encyclopedia_review_selected_versions,
-        )
-        self._encyclopedia_review_versions_button.pack(side="left", padx=(4, 0))
-        self._attach_tooltip(
-            self._encyclopedia_review_versions_button,
-            "Review and confirm original/replacement classifications for this texture's local files.",
-        )
-        self._encyclopedia_compare_lods_button = ttk.Button(
-            collection_toolbar_navigation, text="Compare LODs…",
-            command=self._encyclopedia_compare_selected_lods,
-        )
-        self._encyclopedia_compare_lods_button.pack(side="left", padx=(4, 0))
-        self._attach_tooltip(
-            self._encyclopedia_compare_lods_button,
-            "Compare review-only LOD candidates for the selected linked texture.",
-        )
         ttk.Label(
-            collection_toolbar_navigation,
+            collection_paging,
             textvariable=self._encyclopedia_collection_status,
-        ).pack(side="right", padx=(8, 0))
-        self._bind_responsive_toolbar(
-            collection_toolbar_navigation, minimum_cell_width=145,
+        ).pack(side="left", padx=(8, 0))
+        texture_actions = ttk.Menubutton(
+            collection_toolbar_navigation, text="Texture actions", width=13,
         )
+        texture_actions.pack(side="left", padx=(4, 0))
+        texture_actions_menu = tk.Menu(texture_actions, tearoff=False)
+        self._theme_menus = (*self._theme_menus, texture_actions_menu)
+        texture_actions_menu.add_command(
+            label="Document selected…", command=self._encyclopedia_document_selected_texture,
+        )
+        texture_actions_menu.add_command(
+            label="Review versions…", command=self._encyclopedia_review_selected_versions,
+        )
+        texture_actions_menu.add_command(
+            label="Compare LODs…", command=self._encyclopedia_compare_selected_lods,
+        )
+        texture_actions.configure(menu=texture_actions_menu)
+        self._encyclopedia_filters_button = ttk.Button(
+            collection_paging, text="Filters",
+            command=self._encyclopedia_toggle_collection_filters,
+        )
+        self._encyclopedia_filters_button.pack(side="right")
         self._encyclopedia_role_filter_label = ttk.Label(
             self._encyclopedia_collection_filter_choices, text="Role",
         )
@@ -16159,8 +16167,84 @@ class TextureDatabaseApp:
         collection_toolbar_filters.bind(
             "<Configure>", self._resize_encyclopedia_collection_filters, add="+",
         )
-        collection_pane = ttk.Panedwindow(collection_frame, orient="horizontal")
-        collection_pane.pack(fill="both", expand=True, pady=(5, 0))
+        collection_tabs = ttk.Notebook(collection_frame)
+        collection_tabs.pack(fill="both", expand=True, pady=(5, 0))
+        self._encyclopedia_collection_tabs = collection_tabs
+        collection_tab = ttk.Frame(collection_tabs)
+        evidence_tab = ttk.Frame(collection_tabs)
+        details_tab = ttk.Frame(collection_tabs)
+        collection_tabs.add(collection_tab, text="Textures")
+        collection_tabs.add(evidence_tab, text="Evidence & linking")
+        collection_tabs.add(details_tab, text="Entity details")
+        self._encyclopedia_collection_tab = collection_tab
+        self._encyclopedia_evidence_tab = evidence_tab
+        self._encyclopedia_entity_details_tab = details_tab
+        details_scroll = ttk.Scrollbar(details_tab, orient="vertical")
+        details_scroll.pack(side="right", fill="y")
+        self._encyclopedia_entity_details = tk.Text(
+            details_tab, width=1, height=1, wrap="word", state="disabled",
+            yscrollcommand=details_scroll.set,
+        )
+        self._encyclopedia_entity_details.pack(side="left", fill="both", expand=True)
+        details_scroll.configure(command=self._encyclopedia_entity_details.yview)
+        self._encyclopedia_set_entity_details(None)
+        evidence_canvas = tk.Canvas(
+            evidence_tab, width=1, height=1, highlightthickness=0, borderwidth=0,
+            background=self.style.lookup("TFrame", "background"),
+        )
+        self._encyclopedia_evidence_canvas = evidence_canvas
+        evidence_vertical = ttk.Scrollbar(
+            evidence_tab, orient="vertical", command=evidence_canvas.yview,
+        )
+        evidence_horizontal = ttk.Scrollbar(
+            evidence_tab, orient="horizontal", command=evidence_canvas.xview,
+        )
+        evidence_canvas.configure(
+            yscrollcommand=evidence_vertical.set,
+            xscrollcommand=evidence_horizontal.set,
+        )
+        evidence_tab.rowconfigure(0, weight=1)
+        evidence_tab.columnconfigure(0, weight=1)
+        evidence_canvas.grid(row=0, column=0, sticky="nsew")
+        evidence_vertical.grid(row=0, column=1, sticky="ns")
+        evidence_horizontal.grid(row=1, column=0, sticky="ew")
+        evidence_content = ttk.Frame(evidence_canvas)
+        evidence_actions = ttk.Frame(evidence_content)
+        evidence_actions.pack(fill="x")
+        self._encyclopedia_review_versions_button = ttk.Button(
+            evidence_actions, text="Review versions…",
+            command=self._encyclopedia_review_selected_versions,
+        )
+        self._encyclopedia_review_versions_button.pack(side="left")
+        self._encyclopedia_compare_lods_button = ttk.Button(
+            evidence_actions, text="Compare LODs…",
+            command=self._encyclopedia_compare_selected_lods,
+        )
+        self._encyclopedia_compare_lods_button.pack(side="left", padx=(4, 0))
+        evidence_window = evidence_canvas.create_window(
+            0, 0, anchor="nw", window=evidence_content,
+        )
+
+        def resize_evidence(_event: Any = None) -> None:
+            evidence_canvas.itemconfigure(
+                evidence_window,
+                width=max(evidence_canvas.winfo_width(), evidence_content.winfo_reqwidth()),
+            )
+            evidence_canvas.configure(scrollregion=evidence_canvas.bbox("all"))
+
+        evidence_canvas.bind("<Configure>", resize_evidence)
+        evidence_content.bind("<Configure>", resize_evidence)
+        evidence_canvas.bind(
+            "<MouseWheel>", lambda event: self._gallery_mousewheel(event, evidence_canvas),
+        )
+        evidence_canvas.bind(
+            "<Button-4>", lambda _event: evidence_canvas.yview_scroll(-1, "units"),
+        )
+        evidence_canvas.bind(
+            "<Button-5>", lambda _event: evidence_canvas.yview_scroll(1, "units"),
+        )
+        collection_pane = ttk.Panedwindow(collection_tab, orient="horizontal")
+        collection_pane.pack(fill="both", expand=True)
         self._encyclopedia_collection_pane = collection_pane
         self._encyclopedia_preview_auto_hidden = False
         collection_frame.bind(
@@ -16265,15 +16349,18 @@ class TextureDatabaseApp:
             self._encyclopedia_preview, "Select a linked texture."
         )
         self._encyclopedia_preview_button = ttk.Button(
-            collection_toolbar_navigation, text="Show preview",
+            collection_toolbar_navigation, text="Show preview", width=12,
             command=self._encyclopedia_toggle_preview,
         )
         self._encyclopedia_preview_button.pack(side="left", padx=(4, 0))
+        self._bind_responsive_toolbar(
+            collection_toolbar_navigation, minimum_cell_width=105,
+        )
         self._attach_tooltip(
             self._encyclopedia_preview_button,
             "Show the local preview when space allows; it collapses automatically in a narrow layout.",
         )
-        evidence = ttk.Frame(collection_frame)
+        evidence = ttk.Frame(evidence_content)
         evidence.pack(fill="x", pady=(4, 0))
         ttk.Label(evidence, text="Entity evidence").pack(side="left")
         self._encyclopedia_evidence_picker = ttk.Combobox(
@@ -16300,7 +16387,7 @@ class TextureDatabaseApp:
         self._encyclopedia_evidence_rows = []
         self._encyclopedia_evidence_texture_id = None
         recognition = ttk.LabelFrame(
-            collection_frame, text="Recognition evidence", padding=5,
+            evidence_content, text="Recognition evidence", padding=5,
         )
         recognition.pack(fill="x", pady=(5, 0))
         self._encyclopedia_folder_evidence = tk.StringVar(value="No texture selected.")
@@ -16344,8 +16431,10 @@ class TextureDatabaseApp:
             recognition, text="Folder classification suggestions", padding=4,
         )
         folder_review.pack(fill="x", pady=(5, 0))
+        folder_tree_frame = ttk.Frame(folder_review)
+        folder_tree_frame.pack(fill="x")
         self._encyclopedia_folder_suggestion_tree = ttk.Treeview(
-            folder_review,
+            folder_tree_frame,
             columns=("category", "evidence", "associations"),
             show="headings", selectmode="extended", height=3,
         )
@@ -16359,7 +16448,7 @@ class TextureDatabaseApp:
                 column, width=width, minwidth=70, stretch=True,
             )
         folder_tree_scroll = ttk.Scrollbar(
-            folder_review, orient="vertical",
+            folder_tree_frame, orient="vertical",
             command=self._encyclopedia_folder_suggestion_tree.yview,
         )
         self._encyclopedia_folder_suggestion_tree.configure(
@@ -16463,7 +16552,7 @@ class TextureDatabaseApp:
         self._encyclopedia_folder_suggestion_rows = []
         self._encyclopedia_role = tk.StringVar(value="Unspecified")
         self._encyclopedia_usage = tk.StringVar()
-        association_tools = ttk.Frame(collection_frame)
+        association_tools = ttk.Frame(evidence_content)
         association_tools.pack(fill="x", pady=(5, 0))
         ttk.Label(association_tools, text="Role").pack(side="left")
         role_picker = ttk.Combobox(
@@ -16560,6 +16649,58 @@ class TextureDatabaseApp:
         self._universal_search_frame.pack(
             fill="both", expand=True, padx=10, pady=8, before=self.status_label,
         )
+
+    def _encyclopedia_set_entity_details(self, entity: dict[str, Any] | None) -> None:
+        details = self._encyclopedia_entity_details
+        if entity is None:
+            text = "Select an entity to read its documentation."
+        else:
+            categories = ", ".join(item["name"] for item in entity["categories"])
+            aliases = ", ".join(entity["aliases"])
+            text = (
+                f"{entity['name']} · {entity['entity_type']}\n\n"
+                f"{entity['description'] or 'No description recorded.'}\n\n"
+                f"Aliases: {aliases or 'none'}\n"
+                f"Categories: {categories or 'none'}"
+            )
+        details.configure(state="normal")
+        details.delete("1.0", "end")
+        details.insert("1.0", text)
+        details.configure(state="disabled")
+        details.yview_moveto(0)
+
+    def _encyclopedia_toggle_game_actions(self) -> None:
+        if self._game_browse_actions.winfo_manager():
+            self._game_browse_actions.pack_forget()
+            self._game_browse_actions_button.configure(text="Game actions")
+        else:
+            self._game_browse_actions.pack(fill="x", pady=(4, 0))
+            self._game_browse_actions_button.configure(text="Hide actions")
+
+    def _encyclopedia_toggle_navigation(self) -> None:
+        related = self._encyclopedia_related_navigation
+        parent = self._encyclopedia_parent_navigation
+        if related.winfo_manager():
+            related.pack_forget()
+            parent.pack_forget()
+            self._encyclopedia_navigation_toggle.configure(text="Related & parents")
+        else:
+            related.pack(fill="x", pady=(4, 0))
+            parent.pack(
+                fill="x", pady=(4, 0), before=self._encyclopedia_breadcrumb_container,
+            )
+            self._encyclopedia_navigation_toggle.configure(text="Hide navigation")
+
+    def _encyclopedia_toggle_collection_filters(self) -> None:
+        filters = self._encyclopedia_collection_filters
+        if filters.winfo_manager():
+            filters.pack_forget()
+            self._encyclopedia_filters_button.configure(text="Filters")
+        else:
+            filters.pack(
+                fill="x", before=self._encyclopedia_collection_view_button.master,
+            )
+            self._encyclopedia_filters_button.configure(text="Hide filters")
 
     def _encyclopedia_toggle_edit(self) -> None:
         self._encyclopedia_editing = not self._encyclopedia_editing
@@ -18030,9 +18171,9 @@ class TextureDatabaseApp:
                 self._encyclopedia_game.set(label)
         category_names = ", ".join(item["name"] for item in entity["categories"])
         self._encyclopedia_summary.set(
-            f"{entity['name']} · {entity['entity_type']}\n"
-            f"{entity['description']}\nCategories: {category_names or 'none'}"
+            f"{entity['name']} · {entity['entity_type']}"
         )
+        self._encyclopedia_set_entity_details(entity)
         self._encyclopedia_entity_info.set(
             f"{entity['confirmation_status']} · Categories: {category_names or 'none'}"
         )
@@ -22363,7 +22504,7 @@ class TextureDatabaseApp:
         dialog.bind("<Destroy>", lambda event: close_search()
                     if event.widget is dialog else None, add="+")
 
-        path_row = ttk.Frame(dialog, padding=10)
+        path_row = ttk.Frame(dialog, padding=(10, 4))
         path_row.grid(row=0, column=0, sticky="ew")
         path_row.columnconfigure(0, weight=1)
         path_entry = ttk.Entry(path_row, textvariable=path_var)
@@ -22449,9 +22590,8 @@ class TextureDatabaseApp:
             path_entry,
             "Choose a local image, or use the selected texture's available local version.",
         )
-        filters = ttk.Frame(dialog, padding=(10, 0, 10, 8))
+        filters = ttk.Frame(dialog, padding=(10, 0, 10, 2))
         filters.grid(row=1, column=0, sticky="ew")
-        filters.columnconfigure(1, weight=1)
         ttk.Label(filters, text="Game serial").grid(row=0, column=0, sticky="w")
         serial_var = tk.StringVar()
         ttk.Entry(filters, textvariable=serial_var, width=14).grid(
@@ -22467,24 +22607,26 @@ class TextureDatabaseApp:
         ttk.Entry(filters, textvariable=revision_var, width=10).grid(
             row=0, column=5, sticky="w", padx=(5, 10)
         )
-        ttk.Label(filters, text="Image").grid(row=0, column=6, sticky="w")
+        ttk.Label(filters, text="Image").grid(row=1, column=0, sticky="w", pady=(5, 0))
         role_var = tk.StringVar(value="any")
         role_picker = ttk.Combobox(
             filters, textvariable=role_var, state="readonly", width=12,
             values=("any", "original", "replacement"),
         )
-        role_picker.grid(row=0, column=7, sticky="w", padx=(5, 10))
-        ttk.Label(filters, text="Max visual distance").grid(row=0, column=8, sticky="w")
+        role_picker.grid(row=1, column=1, sticky="w", padx=(5, 10), pady=(5, 0))
+        ttk.Label(filters, text="Max visual distance").grid(
+            row=1, column=2, columnspan=2, sticky="w", pady=(5, 0)
+        )
         distance_var = tk.StringVar(value="14")
         ttk.Spinbox(
             filters, from_=0, to=64, textvariable=distance_var, width=4,
-        ).grid(row=0, column=9, sticky="w", padx=(5, 0))
+        ).grid(row=1, column=4, sticky="w", padx=(5, 0), pady=(5, 0))
         self._attach_tooltip(
             role_picker, "Filter candidate fingerprints by original or replacement image role."
         )
 
         status_var = tk.StringVar(value="Search uses local fingerprints only.")
-        fingerprint_help = ttk.Frame(dialog, padding=(10, 0, 10, 6))
+        fingerprint_help = ttk.Frame(dialog, padding=(10, 0, 10, 2))
         fingerprint_help.grid(row=2, column=0, sticky="ew")
         fingerprint_help.columnconfigure(0, weight=1)
         ttk.Label(
@@ -22493,8 +22635,8 @@ class TextureDatabaseApp:
         ttk.Label(
             fingerprint_help,
             text=(
-                "Only locally fingerprinted images can match. Generate fingerprints "
-                "for a game, folder, or catalog scope, then this search will rerun."
+                "Only locally fingerprinted images can match; generate fingerprints "
+                "to expand the search."
             ),
             style="Hint.TLabel", wraplength=700, justify="left",
         ).grid(row=1, column=0, sticky="w", pady=(2, 0))
@@ -22514,14 +22656,19 @@ class TextureDatabaseApp:
         }
         for column, (heading, width) in headings.items():
             table.heading(column, text=heading)
-            table.column(column, width=width, minwidth=70, stretch=column in ("game", "target", "evidence"))
+            table.column(
+                column, width=width, minwidth=width,
+                stretch=column in ("game", "target", "evidence"),
+            )
         table.grid(row=0, column=0, sticky="nsew")
         self._bind_copy_menu(table)
         scrollbar = ttk.Scrollbar(results_frame, orient="vertical", command=table.yview)
         scrollbar.grid(row=0, column=1, sticky="ns")
-        table.configure(yscrollcommand=scrollbar.set)
+        horizontal = ttk.Scrollbar(results_frame, orient="horizontal", command=table.xview)
+        horizontal.grid(row=1, column=0, sticky="ew")
+        table.configure(yscrollcommand=scrollbar.set, xscrollcommand=horizontal.set)
 
-        preview_frame = ttk.Frame(dialog, padding=(10, 4, 10, 8))
+        preview_frame = ttk.Frame(dialog, padding=(10, 2, 10, 4))
         preview_frame.grid(row=4, column=0, sticky="ew")
         for index in range(2):
             preview_frame.columnconfigure(index, weight=1)
@@ -22529,12 +22676,12 @@ class TextureDatabaseApp:
         ttk.Label(preview_frame, text="Selected match").grid(row=0, column=1)
         reference_preview_label = ttk.Label(
             preview_frame, text="Choose an image to begin", anchor="center",
-            relief="groove", width=42,
+            relief="groove",
         )
         reference_preview_label.grid(row=1, column=0, sticky="ew", padx=(0, 6))
         match_preview_label = ttk.Label(
             preview_frame, text="No local match image", anchor="center",
-            relief="groove", width=42,
+            relief="groove",
         )
         match_preview_label.grid(row=1, column=1, sticky="ew", padx=(6, 0))
         reference_info_var = tk.StringVar(value="Resolution: unknown")
@@ -22542,18 +22689,32 @@ class TextureDatabaseApp:
         ttk.Label(preview_frame, textvariable=reference_info_var).grid(row=2, column=0)
         ttk.Label(preview_frame, textvariable=match_info_var).grid(row=2, column=1)
         evidence_var = tk.StringVar(value="Similarity is evidence only; it never merges records.")
-        ttk.Label(dialog, textvariable=evidence_var, padding=(10, 0, 10, 4)).grid(
-            row=5, column=0, sticky="ew"
+        evidence_frame = ttk.Frame(dialog, padding=(10, 0, 10, 4))
+        evidence_frame.grid(row=5, column=0, sticky="ew")
+        evidence_frame.columnconfigure(0, weight=1)
+        evidence_text = tk.Text(evidence_frame, height=2, width=1, wrap="word")
+        evidence_text.grid(row=0, column=0, sticky="ew")
+        evidence_scroll = ttk.Scrollbar(
+            evidence_frame, orient="vertical", command=evidence_text.yview,
         )
-        footer = ttk.Frame(dialog, padding=10)
+        evidence_scroll.grid(row=0, column=1, sticky="ns")
+        evidence_text.configure(yscrollcommand=evidence_scroll.set)
+
+        def update_evidence(*_args: Any) -> None:
+            evidence_text.configure(state="normal")
+            evidence_text.delete("1.0", "end")
+            evidence_text.insert("1.0", evidence_var.get())
+            evidence_text.configure(state="disabled")
+
+        _trace_owned_variable(dialog, evidence_var, "write", update_evidence)
+        update_evidence()
+        footer = ttk.Frame(dialog, padding=(10, 2, 10, 4))
         footer.grid(row=6, column=0, sticky="ew")
         footer.columnconfigure(0, weight=1)
-        footer_status = ttk.Label(footer, text="")
-        footer_status.grid(row=0, column=0, sticky="w")
         buttons = ttk.Frame(footer)
-        buttons.grid(row=1, column=0, sticky="w")
+        buttons.grid(row=0, column=0, sticky="w")
         navigation = ttk.Frame(footer)
-        navigation.grid(row=2, column=0, sticky="e", pady=(6, 0))
+        navigation.grid(row=1, column=0, sticky="e", pady=(4, 0))
         def generate_search_fingerprints() -> None:
             if self._fingerprint_generation_running:
                 self.generate_missing_fingerprints()
@@ -23025,6 +23186,7 @@ class TextureDatabaseApp:
             return
         self._encyclopedia_entity_id = None
         self._encyclopedia_summary.set("New entity")
+        self._encyclopedia_set_entity_details(None)
         if not self._encyclopedia_editing:
             self._encyclopedia_toggle_edit()
         self._encyclopedia_name.set("")
@@ -23091,11 +23253,10 @@ class TextureDatabaseApp:
             self._push_sqlite_catalog_capture("Save entity", token)
             self._encyclopedia_search(reset=True)
             entity = database.get_entity(entity_id)
-            category_names = ", ".join(item["name"] for item in entity["categories"])
             self._encyclopedia_summary.set(
-                f"{entity['name']} · {entity['entity_type']}\n"
-                f"{entity['description']}\nCategories: {category_names or 'none'}"
+                f"{entity['name']} · {entity['entity_type']}"
             )
+            self._encyclopedia_set_entity_details(entity)
             self._encyclopedia_entity_info.set(
                 f"{entity['confirmation_status']} · Entity saved. "
                 "Search results updated from SQLite."

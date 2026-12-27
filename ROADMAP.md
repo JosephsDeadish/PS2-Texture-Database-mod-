@@ -23,6 +23,21 @@ separately.
 
 ## Current checkpoint follow-up
 
+- The corrected overview-queue regression passed under Linux/Xvfb with the
+  isolated Tk/Pillow environment: it exercised four queues at 900×650 and
+  1280×900 in both themes. All 19 release-review tests also passed, including
+  release-scoped navigation and queue collapse. Native Windows/DPI remains open.
+- A populated synthetic game-to-gallery/inspector journey passed at 900×650
+  and 1600×1000 under Xvfb. Initial captures exposed cramped narrow-window
+  layouts, including overview clipping and an oversized standalone inspector;
+  broader native and real-catalog acceptance remains open.
+- Reverse-image search now keeps long evidence readable in a scrollable panel,
+  adds horizontal result-table scrolling and improves the compact layout.
+  Seven rendered Tk tests passed; native Windows and high-DPI remain unverified.
+- Encyclopedia navigation, game actions and collection filters can collapse;
+  texture evidence and entity details have separate scrollable tabs to leave
+  more room for the gallery. Six focused rendered Tk tests passed, including a
+  populated 900×650 gallery; additional review-button verification is pending.
 - Local-version review supports filtered Select All beyond 10,000 using
   disk-backed frozen evidence and asynchronous transactional decisions with
   cancellation and undo/redo. Eighty-seven version-review, classification and
@@ -32,7 +47,10 @@ separately.
   lease is unlocked, the database identity is verified, and no SQLite sidecars
   are present. Older unleased files and databases with sidecars remain for
   manual cleanup. Cancellation waits for current file hashing, and undo remains
-  synchronous because its capture is connection-local.
+  synchronous because its capture is connection-local. Investigation did not
+  establish safe cancellation, shutdown and concurrent-history handling for
+  worker replay; no asynchronous undo was added. Four focused undo/redo tests
+  passed.
 - Review Center missing-image and alternate-version details now count local
   availability in bounded SQLite batches on a cancellable background reader.
   Seventy-two focused GUI regressions passed. Exact counts still check each
@@ -47,7 +65,7 @@ separately.
   Windows/DPI and real-catalog acceptance remain open. The 15 overview-queue
   subtest failures were fixture state carryover: selecting a queue intentionally
   collapses the overview. The regression now reopens it for each action and
-  verifies both visibility transitions; rendered execution remains pending.
+  verifies both visibility transitions; the rendered follow-up is noted above.
 - Automatic and pre-merge backup failures now retain the latest bounded chained
   traceback in a local `backup-failure.log` beside backup settings. It may
   contain private paths and should be reviewed before sharing. The original

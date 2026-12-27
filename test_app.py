@@ -3626,6 +3626,78 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         )
         self.assertNotIn(str(preview), pane.panes())
 
+    def test_encyclopedia_gallery_and_scrollable_evidence_share_selection(self):
+        self.root.geometry("900x650")
+        database = self.window.sqlite_catalog
+        database.import_records([self.record(id="layout-texture", related=[])])
+        building = database.create_entity(
+            "Layout Mill", "Building", game_identity=("serial", "SLUS-12345"),
+            description="A documented mill with a hidden room.",
+        )
+        room = database.create_entity("Layout Room", "Room")
+        database.add_entity_relationship(room, building, "part of")
+        database.associate_texture("layout-texture", room, role="Wall")
+        game_id = database.connection.execute("SELECT id FROM games LIMIT 1").fetchone()[0]
+        self.window.open_game_encyclopedia(game_id)
+        if self.window._workspace_inspector_visible:
+            self.window._toggle_workspace_inspector()
+        self.window._encyclopedia_open_entity(building)
+        self.window._encyclopedia_filters_button.invoke()
+        self.window._encyclopedia_nested.set(True)
+        self.window._encyclopedia_load_collection(reset=True)
+        self.window._encyclopedia_filters_button.invoke()
+        self.assertTrue(self.window._encyclopedia_nested.get())
+        self.window._encyclopedia_toggle_gallery()
+        self.root.update()
+
+        tabs = self.window._encyclopedia_collection_tabs
+        gallery = self.window._encyclopedia_gallery_canvas
+        self.assertEqual(tabs.select(), str(self.window._encyclopedia_collection_tab))
+        self.assertTrue(gallery.winfo_ismapped())
+        self.assertGreater(gallery.winfo_height(), 80)
+        tabs.select(self.window._encyclopedia_entity_details_tab)
+        self.root.update()
+        self.assertIn(
+            "A documented mill with a hidden room.",
+            self.window._encyclopedia_entity_details.get("1.0", "end"),
+        )
+        tabs.select(self.window._encyclopedia_collection_tab)
+        self.window._encyclopedia_navigation_toggle.invoke()
+        self.assertTrue(self.window._encyclopedia_parent_navigation.winfo_manager())
+        self.window._encyclopedia_navigation_toggle.invoke()
+        self.window._gallery_card_click("entity", "layout-texture", SimpleNamespace(state=0))
+        self.root.update()
+        self.assertEqual(self.window._detail_id, "layout-texture")
+        self.assertEqual(self.window._encyclopedia_evidence_texture_id, "layout-texture")
+
+        tabs.select(self.window._encyclopedia_evidence_tab)
+        self.root.update()
+        evidence = self.window._encyclopedia_evidence_canvas
+        self.assertTrue(evidence.winfo_ismapped())
+        self.assertGreater(evidence.winfo_height(), 80)
+        self.assertLess(evidence.yview()[1], 1.0)
+        evidence.yview_moveto(1.0)
+        self.root.update()
+        self.assertGreater(evidence.yview()[0], 0.0)
+        labels = self.window._encyclopedia_evidence_picker.cget("values")
+        self.window._encyclopedia_evidence_picker.current(
+            next(index for index, label in enumerate(labels) if "Layout Room" in label)
+        )
+        self.window._encyclopedia_open_evidence_entity()
+        self.assertEqual(self.window._encyclopedia_entity_id, room)
+        self.assertNotIn(
+            "A documented mill", self.window._encyclopedia_entity_details.get("1.0", "end"),
+        )
+        self.window._encyclopedia_go_back()
+        self.assertEqual(self.window._encyclopedia_entity_id, building)
+        self.assertIn(
+            "A documented mill", self.window._encyclopedia_entity_details.get("1.0", "end"),
+        )
+        tabs.select(self.window._encyclopedia_collection_tab)
+        self.root.update()
+        self.assertTrue(gallery.winfo_ismapped())
+        self.assertIn("layout-texture", self.window._encyclopedia_collection.get_children())
+
     def test_library_navigation_and_game_browse_keep_releases_distinct(self):
         if os.environ.get("PS2TDB_ACCEPTANCE_GEOMETRY"):
             self.root.geometry(os.environ["PS2TDB_ACCEPTANCE_GEOMETRY"] + "+0+0")

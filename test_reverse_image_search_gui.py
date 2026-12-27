@@ -399,9 +399,11 @@ class ReverseImageSearchGuiTests(unittest.TestCase):
 
             def search_status():
                 return " ".join(
-                    str(root.getvar(str(item.cget("textvariable"))))
+                    (item.get("1.0", "end-1c") if isinstance(item, app.tk.Text)
+                     else str(root.getvar(str(item.cget("textvariable")))))
                     for item in widgets(dialog)
-                    if isinstance(item, app.ttk.Label) and item.cget("textvariable")
+                    if isinstance(item, app.tk.Text)
+                    or (isinstance(item, app.ttk.Label) and item.cget("textvariable"))
                 )
 
             self.assertIn("Resolution: 18 × 18 · Transparency: none", search_status())
@@ -520,6 +522,107 @@ class ReverseImageSearchGuiTests(unittest.TestCase):
                 self.assertFalse(dialog.winfo_exists())
                 open_texture.assert_called_once_with("candidate")
                 self.assertEqual(window._detail_id, "candidate")
+
+    def test_populated_reverse_search_remains_usable_when_resized(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "reference.png"
+            Image.new("RGBA", (160, 160), (30, 100, 170, 255)).save(path)
+            try:
+                root = app.tk.Tk()
+            except app.tk.TclError as error:
+                self.skipTest(f"Tk display is unavailable: {error}")
+            root.withdraw()
+            window = app.TextureDatabaseApp(root)
+            self.addCleanup(root.destroy)
+            self.addCleanup(window._stop_thumbnail_workers)
+            self.addCleanup(window._sqlite_working_directory.cleanup)
+            self.addCleanup(window.sqlite_catalog.close)
+            long_game = "Very long game title " * 18
+            window.sqlite_catalog.import_records([
+                {
+                    "id": texture_id, "game": game,
+                    "game_serial": "SLUS-12345" if texture_id == "reference" else "SLUS-12346",
+                    "file_name": texture_id + ".png",
+                    "pcsx2_identifier": texture_id + "-target",
+                    "pcsx2_identifier_explicit": True, "source_kind": "replacement",
+                    "path": str(path),
+                }
+                for texture_id, game in (("reference", "Example"), ("candidate", long_game))
+            ])
+            window.sqlite_catalog.generate_missing_fingerprints()
+            window._selected_texture_ids = {"reference"}
+            window.open_reverse_image_search()
+            dialog = next(
+                child for child in root.winfo_children()
+                if isinstance(child, app.tk.Toplevel)
+                and child.title() == "Local reverse image search"
+            )
+
+            def widgets(parent):
+                for child in parent.winfo_children():
+                    yield child
+                    yield from widgets(child)
+
+            controls = list(widgets(dialog))
+            buttons = {
+                item.cget("text"): item for item in controls
+                if isinstance(item, app.ttk.Button)
+            }
+            table = next(item for item in controls if isinstance(item, app.ttk.Treeview))
+            evidence = next(item for item in controls if isinstance(item, app.tk.Text))
+            horizontal = next(
+                item for item in controls if isinstance(item, app.ttk.Scrollbar)
+                and str(item.cget("orient")) == "horizontal"
+            )
+            root.deiconify()
+            dialog.deiconify()
+            buttons["Use selected texture"].invoke()
+            buttons["Search"].invoke()
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                root.update()
+                if table.get_children() and long_game in evidence.get("1.0", "end-1c"):
+                    break
+                time.sleep(0.01)
+            self.assertEqual(len(table.get_children()), 1)
+            self.assertIn(long_game, evidence.get("1.0", "end-1c"))
+            previews = [
+                item for item in controls
+                if isinstance(item, app.ttk.Label) and item.cget("image")
+            ]
+            self.assertEqual(len(previews), 2)
+            for geometry in ("800x560", "1020x690", "1200x800", "800x560"):
+                dialog.geometry(geometry)
+                root.update()
+                self.assertGreaterEqual(
+                    table.master.grid_bbox(0, 0)[3], 60,
+                    f"{geometry}: {[(str(child), child.winfo_height(), child.winfo_reqheight()) for child in dialog.winfo_children()]}",
+                )
+                self.assertGreaterEqual(min(p.winfo_height() for p in previews), 160, geometry)
+                for widget in (table, horizontal, evidence, *previews, *buttons.values()):
+                    description = (
+                        f"{geometry}: {widget}; dialog {dialog.winfo_width()}, "
+                        f"parent {widget.master.winfo_width()}, "
+                        f"widget {widget.winfo_width()}, grid {widget.master.grid_bbox()}"
+                    )
+                    self.assertGreaterEqual(widget.winfo_rootx(), dialog.winfo_rootx(), description)
+                    self.assertGreaterEqual(widget.winfo_rooty(), dialog.winfo_rooty(), description)
+                    self.assertLessEqual(
+                        widget.winfo_rootx() + widget.winfo_width(),
+                        dialog.winfo_rootx() + dialog.winfo_width(), description,
+                    )
+                    self.assertLessEqual(
+                        widget.winfo_rooty() + widget.winfo_height(),
+                        dialog.winfo_rooty() + dialog.winfo_height(), description,
+                    )
+                self.assertLess(evidence.yview()[1], 1.0)
+                evidence.yview_moveto(1)
+                self.assertAlmostEqual(evidence.yview()[1], 1.0)
+                evidence.yview_moveto(0)
+            self.assertLess(table.xview()[1], 1.0)
+            table.xview_moveto(1)
+            self.assertAlmostEqual(table.xview()[1], 1.0)
+            dialog.destroy()
 
     def test_lod_reference_pages_large_version_sets_without_full_materialization(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -649,8 +752,8 @@ class ReverseImageSearchGuiTests(unittest.TestCase):
                     break
                 time.sleep(0.01)
             self.assertTrue(any(
-                isinstance(item, app.ttk.Label)
-                and "Generate fingerprints" in item.cget("text")
+                isinstance(item, app.tk.Text)
+                and "Generate fingerprints" in item.get("1.0", "end-1c")
                 for item in widgets(search_dialog)
             ))
             next(

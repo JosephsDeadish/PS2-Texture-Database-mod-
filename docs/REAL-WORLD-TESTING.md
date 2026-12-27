@@ -7,6 +7,29 @@ scope, not release readiness.
 
 ## Current checkpoint follow-up
 
+The previously unverified overview-queue regression now passes with rendered
+Tk under Linux/Xvfb in light and dark themes at 900×650 and 1280×900.
+The separate release-review suite passed all 19 tests, including scoped queue
+navigation and the overview-collapse behavior. Native Windows/DPI remains
+unverified.
+
+The populated synthetic game-to-entity/gallery/inspector journey also passed
+at 900×650 and 1600×1000 under Xvfb; screenshots included both themes.
+Before the current layout changes, at 900×650 the linked collection had almost no
+visible gallery space, and the game overview's lower explanation was clipped.
+The standalone inspector window exceeded the 900-pixel-wide test window.
+These captures are not a substitute for native Windows and DPI testing.
+
+Reverse-image search now has scrollable long evidence and a horizontally
+scrollable results table, with a more compact populated layout. Seven rendered
+Tk tests passed, including repeated resizing; native Windows/high-DPI remains
+unverified.
+
+Encyclopedia game actions, relationship navigation and collection filters now
+collapse, with separate scrollable texture-evidence and entity-details tabs.
+Six focused rendered Tk tests passed, including a populated 900×650 gallery.
+Additional review-button verification is pending.
+
 Filtered local-version Select All now exceeds 10,000 using disk-backed frozen
 evidence and asynchronous transactional decisions with cancellation and
 undo/redo. Eighty-seven version-review, classification and inspector tests
@@ -16,7 +39,9 @@ conservatively removes old app-owned review databases only when a valid lease
 is unlocked, the SQLite application identity is verified, and no sidecars are
 present. Older unleased files and files with sidecars remain for manual cleanup.
 Cancellation waits for the current hash and undo replay remains synchronous
-because captures are connection-local.
+because captures are connection-local. Investigation did not establish safe
+worker transfer, cancellation, shutdown and concurrent-history handling, so
+no asynchronous replay was added. Four focused undo/redo tests passed.
 
 Review Center missing-image and alternate-version details now count local
 availability in bounded SQLite batches on a cancellable background reader.
@@ -34,7 +59,7 @@ catalogs still need acceptance testing. The 15 overview-queue subtest failures
 were fixture state carryover: selecting a queue intentionally collapses its
 overview. The test now reopens the overview before each case and asserts that
 selection collapses it, preserving the queue and visibility checks. It compiled,
-but the rendered run remains unverified in this headless environment.
+and the rendered follow-up passed as described above.
 
 Automatic and pre-merge backup failures retain the latest bounded chained
 traceback locally in `backup-failure.log` beside backup settings. This file may
