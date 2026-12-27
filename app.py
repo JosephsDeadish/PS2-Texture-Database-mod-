@@ -8443,8 +8443,9 @@ class TextureDatabaseApp:
         ttk.Label(
             frame,
             text=(
-                "Match an exact folder name anywhere below a chosen root. The deepest "
-                "matching rule wins. Applying rules adds suggestions to already-linked "
+                "Match an exact folder name at the chosen root or below it; parent "
+                "folders are not considered. The deepest matching rule wins. Applying "
+                "rules adds suggestions to already-linked "
                 "local versions; it does not scan files or replace confirmed reviews. "
                 "It preserves stored source-kind evidence, updates at most 1,000 versions "
                 "per operation, and can be narrowed to a smaller root. Use each texture's "
@@ -8655,8 +8656,9 @@ class TextureDatabaseApp:
         if not messagebox.askyesno(
             "Apply folder workflow-state rules",
             (
-                "Apply the deepest exact-folder-name rule to linked local versions "
-                "under this folder (up to 1,000 versions)?\n\nOnly stored path metadata "
+                "Apply the deepest exact-folder-name rule matching this folder or its "
+                "descendants to linked local versions (up to 1,000 versions)? Parent "
+                "folders are not considered.\n\nOnly stored path metadata "
                 "is used; source files are not rescanned or changed. Stored source-kind "
                 "evidence is preserved. Results remain suggestions, and any "
                 "confirmed classification or workflow state is preserved."

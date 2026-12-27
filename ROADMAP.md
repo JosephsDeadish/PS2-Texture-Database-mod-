@@ -33,6 +33,8 @@ separately.
   without rescanning. Confirmed reviews and stored source-kind evidence are
   preserved, and application is undoable. Each operation is limited to 1,000
   versions; bulk confirmation and a cancellable background UI remain open.
+  Matching includes the selected root itself, with deeper rules taking
+  precedence; 33 focused tests, including rendered GUI tests, passed.
 - The game overview links to the existing Review Center with the exact release
   selected. Its queues and optional counts cover documentation, classification
   and image suggestions, missing preferred images, duplicates and file-version
@@ -47,8 +49,9 @@ separately.
 - Focused synthetic checks passed: 124 release-review and rendered GUI tests,
   156 migration and backup tests, 53 staging/integration tests, and two rendered
   folder-rule creation/apply/undo/redo tests. The folder-rule combined run had
-  one failure; a broader coverage run also had one failure. Native Windows,
-  real-catalog acceptance, and the full suite remain unverified.
+  one failure and a broader coverage run also had one failure; both reproduce
+  on the unchanged baseline. Native Windows, real-catalog acceptance, and the
+  full suite remain unverified.
 - Gallery actions connect selected textures directly to the existing inspector,
   quick documentation, local-version review and LOD workflows. The inspector
   exposes version classification and review actions while retaining exact

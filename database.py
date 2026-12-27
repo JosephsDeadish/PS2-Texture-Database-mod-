@@ -5132,9 +5132,10 @@ class SQLiteCatalog:
     ) -> dict[str, int]:
         """Apply reusable folder-state rules as suggestions to linked local versions.
 
-        This reads only indexed local-path metadata and updates at most one bounded
-        page. It does not scan or hash source files, change texture identity, or
-        replace confirmed classifications.
+        Match the selected root's name and its descendant folders, preferring the
+        deepest match. This reads only indexed local-path metadata and updates at
+        most one bounded page. It does not scan or hash source files, change
+        texture identity, or replace confirmed classifications.
         """
         try:
             root_value = os.fspath(root)
@@ -5222,7 +5223,7 @@ class SQLiteCatalog:
                 for row in batch:
                     counts["processed"] += 1
                     relative_parts = row["local_path_key"][len(prefix):].split("/")
-                    folder_names = [
+                    folder_names = [normalize_folder_component(root_parts[-1])] + [
                         normalize_folder_component(part)
                         for part in relative_parts[:-1]
                     ]

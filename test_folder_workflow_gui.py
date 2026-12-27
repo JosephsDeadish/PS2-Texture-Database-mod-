@@ -156,7 +156,7 @@ class FolderWorkflowRuleGuiTests(unittest.TestCase):
             buttons["Add / update"].invoke()
             buttons["Save"].invoke()
 
-        with patch("app.filedialog.askdirectory", return_value=str(directory)), \
+        with patch("app.filedialog.askdirectory", return_value=str(source.parent)), \
                 patch("app.messagebox.askyesno", return_value=True):
             window._apply_folder_workflow_rules()
         version = database.file_versions("target")[0]

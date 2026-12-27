@@ -31,8 +31,15 @@ catalogs on open. Older application versions may not open upgraded catalogs;
 back up first. Synthetic checks passed 124 release-review/rendered GUI tests,
 156 migration/backup tests, 53 staging/integration tests, and two rendered
 folder-rule creation/apply/undo/redo tests. A broader coverage run and a
-folder-rule combined run each had one failure; no full-suite pass is claimed.
+folder-rule combined run each had one failure, both reproduced on unchanged
+baseline `27a8a19`: a conflicting semantic role raises `KeyError: 'role'` in
+`test_accept_folder_hints_creates_release_entities_and_preserves_contexts`,
+and `test_rescan_without_source_evidence_clears_only_unconfirmed_suggestions`
+expects an empty source kind where the confirmed version retains
+`replacement`. No full-suite pass is claimed.
 The folder-rule UI has a 1,000-version limit and no cancellation control.
+An additional 33 focused tests, including rendered GUI tests, passed after
+including the selected root in folder-rule matching.
 Live Monitoring now exposes the existing game overview for a uniquely matched
 record, after checking active-catalog, revision, and exact event-release
 identity. The Community databases action row uses the shared responsive

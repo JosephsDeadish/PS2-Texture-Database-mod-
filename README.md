@@ -601,6 +601,12 @@ because their historical normalization cannot be established.
   catalogs or community exports. Scans can suggest source types for nested
   folder names containing unambiguous dump/replacement terms; review and accept
   suggestions explicitly. Accepted suggestions apply to future scans.
+- **Folder workflow-state rules…** separately saves local rules for organized
+  and unorganized dumps and active, inactive, backup, or WIP replacements.
+  Apply them to already-linked versions without rescanning; the deepest matching
+  folder wins. Results are suggestions, confirmed reviews and source-kind
+  evidence are preserved, and the operation supports undo/redo. Each operation
+  is limited to 1,000 versions; select a narrower root when needed.
 - After scanning into SQLite, **Review folder categories…** reviews local file
   versions under a selected folder in pages of 100. Exact semantic folder
   labels at multiple depths suggest encyclopedia categories with confidence,

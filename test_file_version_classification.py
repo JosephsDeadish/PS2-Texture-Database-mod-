@@ -177,6 +177,81 @@ class FileVersionClassificationTests(unittest.TestCase):
         self.catalog.undo_scanned_import(result.undo_token)
         self.assertEqual(self.version()["replacement_location"], "backup")
 
+    def test_folder_workflow_rules_match_selected_root_and_prefer_nested_rule(self):
+        nested_path = self.path.parent / "active" / "nested.png"
+        sibling_path = self.path.parent.parent / "backups-other" / "sibling.png"
+        for path in (nested_path, sibling_path):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"other version")
+            self.catalog.attach_file_versions([(
+                "target",
+                self.record(
+                    path=str(path),
+                    file_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                ),
+            )])
+        before = {
+            version["local_path"]: version
+            for version in self.catalog.file_versions("target")
+        }
+        result = self.catalog.apply_folder_workflow_rules(
+            str(self.path.parent) + "/",
+            [
+                {"name": "replacements", "classification": "original",
+                 "workflow_state": "organized"},
+                {"name": "BACKUPS", "classification": "replacement",
+                 "workflow_state": "inactive"},
+                {"name": "Active", "classification": "replacement",
+                 "workflow_state": "active"},
+            ],
+        )
+        self.assertEqual(
+            (result["processed"], result["matched"], result["updated"]),
+            (2, 2, 2),
+        )
+        after = {
+            version["local_path"]: version
+            for version in self.catalog.file_versions("target")
+        }
+        self.assertEqual(after[str(self.path)]["replacement_location"], "inactive")
+        self.assertEqual(after[str(nested_path)]["replacement_location"], "active")
+        self.assertEqual(
+            after[str(sibling_path)]["classification_revision"],
+            before[str(sibling_path)]["classification_revision"],
+        )
+        self.assertEqual(
+            after[str(sibling_path)]["replacement_location"],
+            before[str(sibling_path)]["replacement_location"],
+        )
+        self.assertEqual(
+            self.catalog.apply_folder_workflow_rules(
+                self.path.parent,
+                [{"name": "replacements", "classification": "original",
+                  "workflow_state": "organized"}],
+            )["matched"],
+            0,
+        )
+        self.confirm(
+            after[str(self.path)],
+            classification="original", dump_organization="organized",
+        )
+        protected = self.catalog.apply_folder_workflow_rules(
+            self.path.parent,
+            [{"name": "Backups", "classification": "replacement",
+              "workflow_state": "backup"}],
+        )
+        self.assertEqual(protected["protected"], 1)
+        current = {
+            version["local_path"]: version
+            for version in self.catalog.file_versions("target")
+        }
+        self.assertEqual(
+            (current[str(self.path)]["classification"],
+             current[str(self.path)]["dump_organization"],
+             current[str(self.path)]["workflow_status"]),
+            ("original", "organized", "confirmed"),
+        )
+
     def test_folder_workflow_rules_bulk_suggest_without_overwriting_confirmed_data(self):
         nested_path = self.root / "replacements" / "backups" / "active" / "second.png"
         nested_path.parent.mkdir(parents=True)
