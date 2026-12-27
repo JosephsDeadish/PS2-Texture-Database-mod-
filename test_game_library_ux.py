@@ -244,6 +244,7 @@ class GameLibraryUXTests(unittest.TestCase):
             release_id,
         )
         self.window._workspace_back()
+        self.root.update_idletasks()
         self.assertTrue(self.window._game_overview_frame.winfo_ismapped())
         self.window._workspace_forward()
         self.assertEqual(self.window._encyclopedia_type_var.get(), "LOD family")
