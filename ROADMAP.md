@@ -718,6 +718,12 @@ real-catalog and application-wide acceptance remain open.
   inspected; the 900×650 summary and review action fit above the status bar.
   `test_game_library_ux` passed all 17 rendered tests, including the overview
   visibility assertions at all six size/theme combinations.
+- [x] LOD comparison implementation: at the 680-pixel minimum width, version
+  names and SHA-256 evidence reflow onto separate rows instead of overflowing
+  the comparison window; wider layouts retain the compact side-by-side rows.
+- [x] LOD comparison visual verification: inspected 680×480 light/dark captures.
+  Seven rendered inspector-UX tests passed at 680×480 and 1400×900 in both
+  themes, alongside 21 inspector GUI regressions.
 - [x] Main SQLite GUI workflows: 128 Linux/Xvfb tests passed, including game
   overview, encyclopedia, gallery/inspector, Review Center, scan staging, and
   deferred staging/review cleanup.

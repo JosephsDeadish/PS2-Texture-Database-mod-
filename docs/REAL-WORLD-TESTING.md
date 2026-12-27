@@ -18,6 +18,15 @@ passed at each geometry; its screenshots were inspected, including both
 overview themes. This is Linux/Xvfb synthetic verification, not native
 Windows/DPI or real-catalog acceptance.
 
+The local-version comparison's evidence panel now stacks each version name
+and SHA-256 field below its identity label when the dialog is narrower than
+900 pixels, avoiding the measured 7-pixel overflow at its 680-pixel minimum.
+Implementation verification: all seven `test_inspector_ux` tests passed with
+the comparison rendered at 680×480 and 1400×900 in both themes; all 21
+`test_texture_inspector_gui` tests also passed. Light and dark 680×480 captures
+were inspected. This synthetic Linux/Xvfb check does not establish native
+Windows/DPI acceptance.
+
 The previously unverified overview-queue regression now passes with rendered
 Tk under Linux/Xvfb in light and dark themes at 900×650 and 1280×900.
 The separate release-review suite passed all 19 tests, including scoped queue

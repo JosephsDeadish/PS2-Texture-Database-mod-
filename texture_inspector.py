@@ -1061,9 +1061,12 @@ class TextureComparisonWindow:
         _show_documentation(self.window, texture)
         evidence = ttk.LabelFrame(self.window, text="Compared local versions", padding=4)
         evidence.pack(fill="x", padx=8)
+        self.evidence_frame = evidence
         evidence.columnconfigure(1, weight=3)
         evidence.columnconfigure(3, weight=2)
         self._evidence_vars = []
+        self._evidence_rows = []
+        self._evidence_compact = None
         for row, (side, version) in enumerate(zip(("Left", "Right"), self.versions)):
             name = tk.StringVar(master=self.window, value=_label(version))
             digest = tk.StringVar(master=self.window, value=version.get("file_sha256") or "unavailable")
@@ -1073,12 +1076,22 @@ class TextureComparisonWindow:
             side_label = f"{classification} · {side}"
             if workflow != "Workflow unspecified":
                 side_label += f" · {workflow}"
-            ttk.Label(evidence, text=side_label).grid(
+            side_label_widget = ttk.Label(evidence, text=side_label)
+            side_label_widget.grid(
                 row=row, column=0, sticky="w", padx=(0, 5),
             )
-            ttk.Entry(evidence, state="readonly", textvariable=name).grid(row=row, column=1, sticky="ew")
-            ttk.Label(evidence, text="SHA-256").grid(row=row, column=2, padx=5)
-            ttk.Entry(evidence, state="readonly", textvariable=digest).grid(row=row, column=3, sticky="ew")
+            name_entry = ttk.Entry(evidence, state="readonly", textvariable=name)
+            name_entry.grid(row=row, column=1, sticky="ew")
+            digest_label = ttk.Label(evidence, text="SHA-256")
+            digest_label.grid(row=row, column=2, padx=5)
+            digest_entry = ttk.Entry(
+                evidence, state="readonly", textvariable=digest,
+            )
+            digest_entry.grid(row=row, column=3, sticky="ew")
+            self._evidence_rows.append(
+                (side_label_widget, name_entry, digest_label, digest_entry),
+            )
+        evidence.bind("<Configure>", self._layout_evidence, add="+")
         self._traces = (
             (self.mode, self.mode.trace_add("write", lambda *_args: self._layout_changed())),
             (self.background, self.background.trace_add("write", lambda *_args: self._draw())),
@@ -1119,6 +1132,46 @@ class TextureComparisonWindow:
         )
         self._load_thread.start()
         self._schedule_load_poll()
+
+    def _layout_evidence(self, event: Any = None) -> None:
+        width = event.width if event is not None else self.evidence_frame.winfo_width()
+        compact = width < 900
+        if compact == self._evidence_compact:
+            return
+        self._evidence_compact = compact
+        for column in range(4):
+            self.evidence_frame.columnconfigure(
+                column, weight=0, minsize=0,
+            )
+        if compact:
+            self.evidence_frame.columnconfigure(1, weight=1)
+            for index, (side_label, name_entry, digest_label, digest_entry) in enumerate(
+                self._evidence_rows,
+            ):
+                name_row = index * 2
+                digest_row = name_row + 1
+                side_label.grid(row=name_row, column=0)
+                name_entry.grid(
+                    row=name_row, column=1, columnspan=3, sticky="ew",
+                )
+                digest_label.grid(row=digest_row, column=0, sticky="w")
+                digest_entry.grid(
+                    row=digest_row, column=1, columnspan=3, sticky="ew",
+                )
+        else:
+            self.evidence_frame.columnconfigure(1, weight=3)
+            self.evidence_frame.columnconfigure(3, weight=2)
+            for row, (side_label, name_entry, digest_label, digest_entry) in enumerate(
+                self._evidence_rows,
+            ):
+                side_label.grid(row=row, column=0, columnspan=1)
+                name_entry.grid(
+                    row=row, column=1, columnspan=1, sticky="ew",
+                )
+                digest_label.grid(row=row, column=2, columnspan=1)
+                digest_entry.grid(
+                    row=row, column=3, columnspan=1, sticky="ew",
+                )
 
     @staticmethod
     def _load(

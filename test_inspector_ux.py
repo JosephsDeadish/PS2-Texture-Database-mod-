@@ -256,7 +256,8 @@ class InspectorUxTests(unittest.TestCase):
                         self.root.update()
                         for widget in (
                             comparison.layout_picker, comparison.background_picker,
-                            comparison.opacity_scale, comparison.status_label,
+                            comparison.opacity_scale, comparison.evidence_frame,
+                            comparison.status_label,
                             comparison.help_label, *comparison.canvases,
                         ):
                             self.assertTrue(widget.winfo_ismapped())
@@ -270,6 +271,21 @@ class InspectorUxTests(unittest.TestCase):
                                 widget.winfo_rooty() + widget.winfo_height(),
                                 comparison.window.winfo_rooty() + comparison.window.winfo_height(),
                             )
+                        if geometry == "680x480":
+                            self.assertTrue(comparison._evidence_compact)
+                            self.assertGreaterEqual(
+                                comparison.evidence_frame.winfo_width(),
+                                comparison.evidence_frame.winfo_reqwidth(),
+                            )
+                            for widgets in comparison._evidence_rows:
+                                for widget in widgets:
+                                    self.assertLessEqual(
+                                        widget.winfo_rootx() + widget.winfo_width(),
+                                        comparison.evidence_frame.winfo_rootx()
+                                        + comparison.evidence_frame.winfo_width(),
+                                    )
+                        else:
+                            self.assertFalse(comparison._evidence_compact)
                         self.assertGreater(comparison.canvases[0].winfo_height(), 60)
                         comparison.mode.set("Overlay")
                         self.root.update()
