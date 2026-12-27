@@ -27635,13 +27635,18 @@ class TextureDatabaseApp:
                 (1, "Incoming", "incoming_documentation"),
             ):
                 document = conflict.get(key, {})
+                metadata = document.get("metadata")
+                tags = metadata.get("tags", []) if isinstance(metadata, dict) else []
+                if not isinstance(tags, (list, tuple)):
+                    tags = []
+                tags = [tag for tag in tags if isinstance(tag, str)]
                 ttk.Label(docs, text=label, style="Card.TLabel").grid(
                     row=0, column=column, sticky="w", padx=5, pady=(4, 0),
                 )
                 details = "\n".join((
                     f"Name: {document.get('name', '')}",
                     f"Description: {document.get('description', '') or '(none)'}",
-                    "Tags: " + ", ".join(document.get("metadata", {}).get("tags", [])),
+                    "Tags: " + ", ".join(tags),
                 ))
                 ttk.Label(
                     docs, text=details, wraplength=510, justify="left",
@@ -27825,7 +27830,7 @@ class TextureDatabaseApp:
 
             order_frame = ttk.LabelFrame(frame, text="Resolution")
             order_frame.pack(fill="x", pady=(8, 0))
-            resolution = tk.StringVar(value="")
+            resolution = tk.StringVar(window, value="")
             resolution_picker = ttk.Combobox(
                 order_frame, textvariable=resolution, state="readonly", width=30,
                 values=(

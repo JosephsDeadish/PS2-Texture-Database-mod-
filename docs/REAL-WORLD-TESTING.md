@@ -41,13 +41,20 @@ update behavior and preservation of manager-owned settings must still be
 verified against the actual separate manager. The five fixture tests now pass
 after regeneration. The separate manager was not tested.
 
-Interactive LOD-order conflict review remains open. Safe resolution must
-compare and revalidate the entire family using the merge transaction's actual
-texture/entity mappings; choosing per-association values can produce duplicate
-ranks or overwrite different documentation. Existing divergent metadata
-continues to be rejected rather than silently replaced. The existing
-`python -m unittest test_database.SQLiteCatalogTests -k merge` regression
-selection passed **23 tests**; it does not test the separate manager.
+Interactive LOD-family merge review now compares the full existing/incoming
+membership, order, shared documentation, and member annotations. Reviewers can
+keep either family or manually compose and order mapped members; local image
+previews load on demand and are size-bounded. Shared documentation remains in
+the existing entity-field review. The merge validates current and incoming
+family signatures and mapped release/target identity inside the transaction;
+stale evidence or invalid membership rolls back without partial writes. With
+temporary Tk 8.6/Pillow 13.0.0 and Linux/Xvfb, the rendered dialog test verified
+both local previews and manual ordering. `python -m unittest -v
+test_community_encyclopedia` passed **14 tests**,
+`python -m unittest -v test_database.SQLiteCatalogTests` passed **129 tests**,
+and the scan evidence/recognition suites passed **43 tests**. These synthetic
+and focused tests do not establish native Windows acceptance or interoperability
+with the separate Mod Manager; both remain open.
 
 LOD-family editing now allows annotations for each selected member's role and
 usage context in that family. These are stored on its family association,
@@ -63,7 +70,14 @@ native Windows acceptance. After the preceding layout change, the focused
 preview regression also passed independently.
 Folder recognition adds exact aliases and explains descendant roles;
 conflicting role evidence stays unresolved rather than selecting the first
-match.
+match. Staged scan review now also offers an explicit visual-category
+suggestion action for a selected newly discovered replacement target. It
+fingerprints only after exact game/release identity is uniquely resolved,
+compares to a bounded set of confirmed examples from that same release, and
+returns transient review-only hints; ambiguous releases, missing local images,
+paths, and image bytes do not enter the suggestion result. The scan evidence
+and recognition tests exercise exact-release scope, ambiguity, and unavailable
+files. No real-catalog or native Windows acceptance has been completed.
 
 The final combined CodeQL review could not start because its tool budget was
 exhausted. An earlier recognition review reported no alerts, but that is not

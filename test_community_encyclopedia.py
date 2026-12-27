@@ -1101,6 +1101,7 @@ class EncyclopediaMergeDialogTests(unittest.TestCase):
         window.root = root
         window._bind_copy_menu = Mock()
         callback_errors = []
+        dialog_state = {"configured": False, "preview_waits": 0}
 
         def drive_dialog():
             try:
@@ -1138,6 +1139,19 @@ class EncyclopediaMergeDialogTests(unittest.TestCase):
                     widget.cget("text"): widget for widget in descendants
                     if isinstance(widget, ttk.Button)
                 }
+                previews = dialog_state.get("previews")
+                if previews is None:
+                    visual_comparison = next(
+                        widget for widget in descendants
+                        if isinstance(widget, ttk.LabelFrame)
+                        and widget.cget("text") == "Visual comparison"
+                    )
+                    previews = [
+                        widget for widget in visual_comparison.winfo_children()
+                        if isinstance(widget, ttk.Label)
+                    ]
+                    dialog_state["previews"] = previews
+                self.assertEqual(len(previews), 2)
                 self.assertIn(
                     "Visual comparison",
                     [
@@ -1145,15 +1159,23 @@ class EncyclopediaMergeDialogTests(unittest.TestCase):
                         if isinstance(widget, ttk.LabelFrame)
                     ],
                 )
-                resolution.set("Manually assemble and order")
-                table.selection_set("current-b")
-                root.update()
-                buttons["Use incoming member"].invoke()
-                order_list.selection_clear(0, "end")
-                order_list.selection_set(2)
-                buttons["Move up"].invoke()
-                root.update()
-                buttons["Continue merge"].invoke()
+                if not dialog_state["configured"]:
+                    resolution.set("Manually assemble and order")
+                    table.selection_set("current-b")
+                    root.update()
+                    buttons["Use incoming member"].invoke()
+                    order_list.selection_clear(0, "end")
+                    order_list.selection_set(2)
+                    buttons["Move up"].invoke()
+                    root.update()
+                    dialog_state["configured"] = True
+                if all(widget.cget("image") for widget in previews):
+                    buttons["Continue merge"].invoke()
+                    return
+                dialog_state["preview_waits"] += 1
+                if dialog_state["preview_waits"] >= 40:
+                    self.fail("Local previews did not render in the LOD comparison dialog")
+                root.after(50, drive_dialog)
             except BaseException as error:
                 callback_errors.append(error)
                 for child in root.winfo_children():

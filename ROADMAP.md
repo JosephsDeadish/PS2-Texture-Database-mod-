@@ -52,11 +52,15 @@ separately.
   tag provenance/confidence are now representable without inferring
   confirmation from the entity-level status. The actual Mod Manager consumer
   and reviewed update flow remain unimplemented and unverified.
-- Interactive LOD-order conflict review remains unimplemented: resolving a
-  complete family requires the merge transaction's actual texture/entity
-  mappings, exact reviewed arrangement choices and stale-evidence checks.
-  Divergent membership, order and annotation metadata continues to fail rather
-  than silently overwrite documentation.
+- Community merges now offer complete LOD-family conflict review: compare
+  existing/incoming membership, order, shared documentation and member
+  annotations; choose either side or manually compose and order mapped members.
+  Local previews are loaded on demand and bounded. The merge transaction
+  validates both family signatures, exact release/mapped target identities,
+  and the reviewed membership before applying all choices atomically; stale or
+  invalid evidence rolls back the merge. Linux/Xvfb rendered-dialog coverage,
+  all 129 SQLite catalog tests, and the scan/recognition suites passed. Native
+  Windows and separate Mod Manager acceptance remain open.
 - LOD family review now supports editable per-member role and usage-context
   annotations, distinct from shared family notes and individual texture
   documentation. Existing member associations and their metadata are retained,
@@ -65,10 +69,12 @@ separately.
   another family is not silently removed when adding a member. The comparison
   layout gives local previews more room and separates overlapping actions.
   Family-only notes do not change the association's classification fields.
-  Interactive resolution of conflicting family orders during community merges
-  remains open; conflicting metadata is not silently overwritten. A populated
-  1120×992 light-theme LOD view was inspected under Linux/Xvfb with both local
-  previews. The subsequent responsive layout work is described below.
+  Interactive resolution of conflicting family orders during community
+  merges now uses the reviewed mapped texture identities and the transactional
+  safeguards described above; conflicting metadata is never silently
+  overwritten. A populated 1120×992 light-theme LOD view was inspected under
+  Linux/Xvfb with both local previews. The subsequent responsive layout work
+  is described below.
 - The LOD candidate table and comparison previews remain visible at 720px
   height, while shared documentation is independently scrollable and follows
   keyboard focus during resizing and toolbar reflow. Shared notes are now
@@ -77,15 +83,20 @@ separately.
   vertical scrollbars, and spinboxes follow the active light/dark theme.
   Populated 1120×720 LOD views were inspected in both themes under Linux/Xvfb;
   the 850×640 minimum layout and focus visibility were also exercised.
-  Interactive resolution of divergent LOD orders during community merges
-  remains unfinished: existing conflicts are still rejected, never silently
-  overwritten. A safe resolver needs to use the merge transaction's reviewed
-  texture/entity identity mappings rather than infer identity from filenames or
-  visual hashes.
+  Divergent LOD orders during community merges are now resolved through the
+  complete-family review using the merge transaction's reviewed texture/entity
+  identity mappings; matching filenames or visual hashes alone never establish
+  membership.
 - Hierarchical folder suggestions recognize additional exact aliases and
   explain their descendant role evidence. Conflicting descendant roles no
   longer produce an arbitrary single-role suggestion. These remain unconfirmed
   hints, not visual identification of a character or location.
+- Staged scan review now offers an explicit visual-category suggestion action
+  for a selected newly discovered replacement target. It fingerprints only
+  after the exact game/release is uniquely resolved, compares against a
+  bounded set of confirmed examples from that same release, and returns
+  transient review-only category hints without paths or image data. Ambiguous
+  releases and unavailable local images yield no suggestions.
 - Synthetic manifest-v1 tests now exercise distinct release/target identities
   with matching hashes, category and role associations, unknown optional
   fields, path/byte exclusion, and rollback on invalid metadata. This is not
