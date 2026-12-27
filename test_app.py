@@ -7554,6 +7554,67 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             self._scroll_gallery_to_id(texture_id)
             self._pump_until(lambda: "Preview unavailable" in preview_text(texture_id))
 
+    def test_gallery_shows_filenames_and_local_version_workflows_in_both_themes(self):
+        texture_id = self._import_gallery_records(1)[0]
+        target = self.window.sqlite_catalog.get_texture(texture_id)
+        version_paths = (
+            ("organized dumps", "original.png", "dump"),
+            ("replacements/active", "active.png", "replacement"),
+            ("replacements/backups", "backup.png", "replacement"),
+            ("replacements/work in progress", "wip.png", "replacement"),
+        )
+        versions = []
+        for folder, filename, source_kind in version_paths:
+            path = Path(self.temporary.name) / folder / filename
+            write_test_png(path)
+            version = {
+                **target,
+                "path": str(path),
+                "file_name": target["file_name"],
+                "source_kind": source_kind,
+                "file_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            }
+            versions.append((texture_id, version))
+        self.window.sqlite_catalog.attach_file_versions(versions)
+        self.window.refresh()
+        self._pump_until(
+            lambda: self.window._sqlite_query_task is None
+            and self.window._sqlite_query_pending is None
+        )
+        self.window._toggle_gallery_view()
+        self._pump_until(
+            lambda: texture_id in self.window._gallery_entries.get("main", {})
+            and ("main", texture_id) in self.window._gallery_cards
+        )
+
+        for dark, size, expected_background in (
+            (False, 128, "#f5f7fb"),
+            (True, 320, "#202733"),
+        ):
+            with self.subTest(theme="dark" if dark else "light", size=size):
+                self.window.dark_mode.set(dark)
+                self.window._apply_theme()
+                self.window.thumbnail_size = size
+                row = self.window._gallery_entries["main"][texture_id]
+                self.window._render_gallery(
+                    "main", self.window.main_gallery_contents, [row],
+                )
+                self.root.update()
+                card = self.window._gallery_cards[("main", texture_id)]
+                self.assertEqual(int(card["canvas"]["width"]), size + 24)
+                self.assertEqual(card["canvas"].cget("background"), expected_background)
+                self.assertTrue(card["file_label"].winfo_ismapped())
+                self.assertEqual(card["file_label"].cget("text"), target["file_name"])
+                workflow = card["workflow"].cget("text")
+                for expected in (
+                    "Original dump · organized · suggested",
+                    "Replacement · active · suggested",
+                    "Replacement · backup · suggested",
+                    "Replacement · work in progress · suggested",
+                ):
+                    self.assertIn(expected, workflow)
+                self.assertIn(target["file_name"], card["file_label"].cget("text"))
+
     def test_entity_collection_gallery_keeps_shared_uses_and_context_filters(self):
         records = self._import_gallery_records(2, png_ids={0, 1})
         database = self.window.sqlite_catalog

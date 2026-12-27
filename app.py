@@ -3747,6 +3747,7 @@ class TextureDatabaseApp:
             card["status"] = status
             card["role"] = role_label
             card["name"] = name_label
+            card["file_label"] = file_label
             card["source"] = source
             card["workflow"] = workflow_label
             self._gallery_cards[(context, texture_id)] = card

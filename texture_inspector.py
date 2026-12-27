@@ -824,6 +824,8 @@ class TextureComparisonWindow:
         self.zoom_text = tk.StringVar(value="Zoom: —")
         self.scale = 1.0
         self.fit = True
+        self._preserve_fit_on_layout_change = False
+        self._fit_window_size: tuple[int, int] | None = None
         self.offset = [0.0, 0.0]
         self._closed = False
         self._load_generation = 0
@@ -998,6 +1000,7 @@ class TextureComparisonWindow:
             )
 
     def _layout_changed(self) -> None:
+        self._preserve_fit_on_layout_change = True
         self._draw()
         if self.fit:
             self.window.after_idle(self._canvas_resized)
@@ -1015,14 +1018,25 @@ class TextureComparisonWindow:
                       if self.mode.get() == "Overlay" else self.canvases[0])
             if canvas is None or canvas.winfo_width() <= 1 or canvas.winfo_height() <= 1:
                 return
-            width = max(image.width for image in self.images)
-            height = max(image.height for image in self.images)
-            self.scale = min(max(1, canvas.winfo_width() - 24) / width,
-                             max(1, canvas.winfo_height() - 24) / height)
+            window_size = (self.window.winfo_width(), self.window.winfo_height())
+            window_resized = (
+                self._fit_window_size is not None
+                and window_size != self._fit_window_size
+            )
+            if self._fit_window_size is None or window_resized:
+                self._fit_window_size = window_size
+                self._preserve_fit_on_layout_change = False
+            if not self._preserve_fit_on_layout_change:
+                width = max(image.width for image in self.images)
+                height = max(image.height for image in self.images)
+                self.scale = min(max(1, canvas.winfo_width() - 24) / width,
+                                 max(1, canvas.winfo_height() - 24) / height)
         self._draw()
 
     def fit_to_view(self) -> None:
         self.fit = True
+        self._preserve_fit_on_layout_change = False
+        self._fit_window_size = None
         self.offset = [0.0, 0.0]
         self._canvas_resized()
 
