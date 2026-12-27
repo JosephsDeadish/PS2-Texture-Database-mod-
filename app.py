@@ -28467,7 +28467,7 @@ class TextureDatabaseApp:
                     task["cancel_event"].set()
             messagebox.showinfo(
                 "Bulk operation in progress",
-                "Cancel the active bulk operation and wait for its transaction to roll back before closing.",
+                "Cancel the active bulk operation and wait for it to finish before closing.",
                 parent=self.root,
             )
             return

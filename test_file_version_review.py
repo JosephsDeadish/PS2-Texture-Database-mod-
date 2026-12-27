@@ -543,6 +543,21 @@ class FileVersionReviewTests(unittest.TestCase):
         self.catalog.apply_catalog_undo_capture(token, undo=True)
         self.assertTrue(all(not v["rejections"] for v in self.catalog.file_versions("target")))
 
+    def test_application_close_cancels_active_version_review_and_waits(self):
+        owner = object.__new__(TextureDatabaseApp)
+        owner.root = self.root
+        owner._bulk_edit_active = True
+        cancellation = threading.Event()
+        owner._sqlite_background_tasks = [{
+            "kind": "local_version_suggestion", "cancel_event": cancellation,
+            "closed": False,
+        }]
+        with patch("app.messagebox.showinfo") as info:
+            owner.close()
+        self.assertTrue(cancellation.is_set())
+        self.assertTrue(self.root.winfo_exists())
+        self.assertIn("wait for it to finish", info.call_args.args[1])
+
     def test_catalog_switch_keeps_live_worker_tracked_until_exit(self):
         owner = object.__new__(TextureDatabaseApp)
         owner.root = tk.Toplevel(self.root)
