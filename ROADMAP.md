@@ -35,14 +35,28 @@ separately.
   the former 1,000-version ceiling. The existing background review worker
   provides progress and cancellation; one transaction makes cancellation
   rollback-safe and captures undo/redo. Matching includes the selected root
-  itself, with deeper rules taking precedence. Folder-rule outcomes remain
-  suggestions; bulk confirmation, correction, and persistent rejection are
-  still open.
-- Gallery cards now distinguish Confirmed, Suggested, Partially documented,
-  and Undocumented using authored descriptions, confirmation status, names,
-  and tags. This taxonomy is not yet shared by library filters/statistics,
-  release overview, encyclopedia, inspector, Review Center, and scan results;
-  their counts and filters still need a consistent cross-workspace model.
+  itself, with deeper rules taking precedence. A local-version review can now
+  confirm or correct the role/workflow fields for up to 500 selected versions:
+  file fingerprints are checked in a cancellable background worker, catalog
+  snapshots are revalidated, and one atomic catalog capture supports undo/redo.
+  Per-version notes, confidence, and provenance remain independent. Dedicated
+  bulk rejection/reconsideration of local-version decisions and reviewable
+  bulk decisions for folder-rule suggestions remain open.
+- A shared Python/SQLite documentation-status model now distinguishes
+  Confirmed, Suggested, Partially documented, and Undocumented. The game
+  library exposes matching per-release counts and status filters; the overview
+  shows the same counts; gallery, inspector, Review Center, encyclopedia
+  texture collections, and staged scan-discovery details display the shared
+  per-texture status. Generated descriptions and unconfirmed categories or
+  associations remain suggestions, not confirmed documentation. Broad
+  per-workspace status filters/aggregates and committed scan-result reporting
+  remain open; native Windows and real-catalog acceptance are unverified.
+- Focused current-snapshot checks passed for rendered game-library/overview,
+  gallery, Review Center, inspector, and local-version review behavior, plus
+  SQLite status, encyclopedia-query, bulk rollback, and undo/redo coverage.
+  The detailed test counts and temporary Linux/Xvfb command context are in
+  `docs/REAL-WORLD-TESTING.md`; these checks do not constitute a full-suite or
+  native Windows acceptance run.
 - The game overview links to the existing Review Center with the exact release
   selected. Its queues and optional counts cover documentation, classification
   and image suggestions, missing preferred images, duplicates and file-version

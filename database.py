@@ -5141,8 +5141,14 @@ class SQLiteCatalog:
         cancel_event: Any | None = None,
     ) -> int:
         """Confirm a bounded set of version states atomically after evidence checks."""
-        entries = list(classifications)
-        if not entries or len(entries) > 500:
+        entries = []
+        for item in classifications:
+            if len(entries) == 500:
+                raise ValueError("Select between 1 and 500 local versions.")
+            if not isinstance(item, dict):
+                raise ValueError("Each local-version review must be a record.")
+            entries.append(item)
+        if not entries:
             raise ValueError("Select between 1 and 500 local versions.")
         version_ids = [str(item.get("version_id") or "") for item in entries]
         if any(not version_id for version_id in version_ids) or (

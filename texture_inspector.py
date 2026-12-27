@@ -1280,6 +1280,8 @@ class FileVersionReviewWindow:
         self._classification_pending = False
         self._classification_cancel_event: threading.Event | None = None
         self._classification_after_id: str | None = None
+        self._classification_result_selection: tuple[str, ...] = ()
+        self._classification_result_message: str | None = None
         self.comparisons: list[TextureComparisonWindow] = []
 
         container = ttk.Frame(self.window, padding=8)
@@ -1421,7 +1423,8 @@ class FileVersionReviewWindow:
             ))
         self._selection_changed()
         self.status.set(
-            "Select exactly two records." if texture else "Texture not found in the catalog."
+            "Select versions to review; comparison requires exactly two records."
+            if texture else "Texture not found in the catalog."
         )
 
     def _selected_ids(self) -> list[str]:
@@ -1436,6 +1439,12 @@ class FileVersionReviewWindow:
 
     def _selection_changed(self, _event: Any = None) -> None:
         selected = self._selected_ids()
+        preserve_status = (
+            tuple(selected) == self._classification_result_selection
+            and self._classification_result_message is not None
+        )
+        if not preserve_status:
+            self._classification_result_message = None
         if selected:
             version = self.versions[selected[0]]
             self.review_role.set(version.get("classification") or "unknown")
@@ -1456,8 +1465,28 @@ class FileVersionReviewWindow:
             if index < len(selected):
                 widget.insert("1.0", self._evidence(self.versions[selected[index]]))
             widget.configure(state="disabled")
-        if len(selected) > 2:
+        if preserve_status:
+            self.status.set(self._classification_result_message)
+        elif len(selected) > 500:
+            self.status.set(
+                "Bulk confirmation is limited to 500 versions; comparison requires exactly two."
+            )
+        elif len(selected) > 2:
             self.status.set("Comparison requires exactly two records.")
+        elif len(selected) == 1:
+            self.status.set(
+                "One version selected. Review its classification or select up to 500 "
+                "versions for a shared role/workflow decision."
+            )
+        elif selected:
+            self.status.set(
+                f"{len(selected):,} versions selected. Shared role/workflow fields "
+                "apply to all; comparison requires exactly two."
+            )
+        else:
+            self.status.set(
+                "Select versions to review; comparison requires exactly two records."
+            )
 
     @staticmethod
     def _evidence(version: dict[str, Any]) -> str:
@@ -1542,6 +1571,7 @@ class FileVersionReviewWindow:
         verify_version = self.database.verify_file_version_for_classification
         cancel_event = threading.Event()
         self._classification_pending = True
+        self._classification_result_message = None
         self._classification_cancel_event = cancel_event
         self.cancel_classification_button.configure(state="normal")
         self.status.set(
@@ -1601,11 +1631,12 @@ class FileVersionReviewWindow:
                 self.status.set(f"Could not confirm classification: {error}")
                 return
             self.refresh()
-            self.table.selection_set(*selected)
-            self._selection_changed()
-            self.status.set(
+            self._classification_result_selection = tuple(selected)
+            self._classification_result_message = (
                 f"Classification confirmed for {len(selected):,} local version(s)."
             )
+            self.table.selection_set(*selected)
+            self._selection_changed()
 
         threading.Thread(target=verify, daemon=True).start()
         self._classification_after_id = self.window.after(50, finish)

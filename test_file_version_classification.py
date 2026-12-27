@@ -168,6 +168,18 @@ class FileVersionClassificationTests(unittest.TestCase):
             for item in self.catalog.file_versions("target")
         ))
 
+    def test_bulk_classification_bounds_iterable_consumption(self):
+        consumed = []
+
+        def entries():
+            for index in range(10_000):
+                consumed.append(index)
+                yield {}
+
+        with self.assertRaisesRegex(ValueError, "1 and 500"):
+            self.catalog.set_file_version_classifications("target", entries())
+        self.assertEqual(len(consumed), 501)
+
     def test_independent_version_documentation_is_persisted_and_validated(self):
         version = self.version()
         self.confirm(
