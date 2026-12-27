@@ -375,6 +375,19 @@ real-catalog and application-wide acceptance remain open.
 - [x] Surface SQLite scan discoveries through a separate disposable staging
   store and non-modal paginated browser with local lazy previews, live
   statistics, exact folder-state evidence, and unconfirmed semantic hints.
+- [x] Index root-relative observed scan folders in staging and browse them as
+  SQLite-paginated facets. Folder filtering composes with release, source, and
+  text filters, includes nested descendants without prefix collisions, and is
+  kept distinct from catalog folder labels and semantic suggestions.
+- [x] Extend exact folder aliases for dungeon/area locations, interior and
+  exterior contexts, additional materials, texture-map roles, and body-part
+  roles. These remain medium-confidence review hints and do not overwrite
+  authored classifications or infer exact entity/target identity.
+- [x] Run 141 focused backend recognition/staging tests (9 skipped) and all
+  9 populated Linux/Xvfb live-scan GUI tests. The folder browser was exercised
+  with 65 staged files, nested paths, release composition, and light/dark
+  themes; native Windows, real-catalog, and broad workspace acceptance remain
+  open.
 - [ ] Continue the remaining encyclopedia, gallery/inspector, Review Center,
   monitoring, reverse-image search, community-sharing and Settings UI work;
   validate populated workflows in both themes and at narrow window sizes.

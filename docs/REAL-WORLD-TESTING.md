@@ -7,6 +7,33 @@ scope, not release readiness.
 
 ## Current checkpoint follow-up
 
+Observed-folder browsing is now available in the live scan discoveries
+workspace. The disposable staging SQLite store indexes root-relative folder
+facets and supports paginated selection of a folder with nested descendants;
+release/source/text filters compose with it. The UI labels these observed
+paths separately from catalog folder context and semantic guesses. Exact
+recognition aliases now include dungeon/area locations, interior/exterior
+contexts, additional materials, texture-map roles, and body-part roles. These
+are medium-confidence review suggestions only; they do not replace confirmed
+documentation or establish exact entity/replacement identity.
+
+Validation with temporary Tk 8.6/Pillow 13.0.0 and Linux/Xvfb:
+
+- `xvfb-run -a env PYTHONPATH="/tmp/ps2tdb-tk-runtime/usr/lib/python3.12:/tmp/ps2tdb-tk-runtime/usr/lib/python3.12/lib-dynload:$PWD" LD_LIBRARY_PATH="/tmp/ps2tdb-tk-runtime-blt/usr/lib:${LD_LIBRARY_PATH}" python -m unittest -v test_live_scan_gallery`
+  — **9 tests passed**. The populated synthetic scan contains 65 files and
+  checks nested folder selection, release-filter composition, paging, selection
+  retention, active-scan refresh and cleanup. The folder workflow was rendered
+  in both light and dark themes.
+- `python -m unittest -v test_scan_staging test_game_identity test_semantic_folder_review test_scan_recognition test_scan_streaming test_scan_evidence`
+  — **141 tests run, 9 skipped**, no failures. Skips are reported by the
+  suites; this is focused regression coverage, not a full-suite result.
+
+The observed-folder facet is a navigation/filter aid, not automatic
+classification of directory purpose. Larger recognition coverage, reviewable
+entity/role/material/location/LOD suggestions, broader application workflows,
+real-catalog acceptance, native Windows/DPI testing, and application-wide Tk
+lifecycle validation remain open.
+
 ### Responsive visual workspace follow-up
 
 - Guided setup uses responsive profile, scan-option and footer action rows,
