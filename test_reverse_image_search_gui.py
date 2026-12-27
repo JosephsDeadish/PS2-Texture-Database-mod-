@@ -1,3 +1,4 @@
+import os
 import tempfile
 import time
 import threading
@@ -88,6 +89,64 @@ class ReverseImageSearchGuiTests(unittest.TestCase):
             self.assertEqual(len(previews), 2)
             self.assertGreaterEqual(min(item.winfo_height() for item in previews), 100)
             self.assertGreaterEqual(table.winfo_height(), 60)
+            dialog.geometry("1120x720")
+            root.update()
+            self.assertGreaterEqual(table.winfo_height(), 60)
+            self.assertGreaterEqual(min(item.winfo_height() for item in previews), 100)
+            self.assertGreaterEqual(table.winfo_rooty(), dialog.winfo_rooty())
+            self.assertLessEqual(
+                table.winfo_rooty() + table.winfo_height(),
+                dialog.winfo_rooty() + dialog.winfo_height(),
+            )
+            family_canvas = next(
+                item for item in controls if isinstance(item, app.tk.Canvas)
+                and any(
+                    isinstance(child, app.ttk.LabelFrame)
+                    for child in item.winfo_children()
+                )
+            )
+            save_button = next(
+                item for item in controls if isinstance(item, app.ttk.Button)
+                and item.cget("text") == "Save family"
+            )
+            save_button.focus_force()
+            root.update()
+            self.assertGreater(family_canvas.yview()[0], 0)
+            self.assertLessEqual(
+                save_button.winfo_rooty() + save_button.winfo_height(),
+                family_canvas.winfo_rooty() + family_canvas.winfo_height(),
+            )
+            family_canvas.yview_moveto(0)
+            table.selection_set("surface-low")
+            table.event_generate("<<TreeviewSelect>>")
+            deadline = time.monotonic() + 8
+            while not all(str(item.cget("image")) for item in previews) and time.monotonic() < deadline:
+                root.update()
+                time.sleep(0.01)
+            self.assertTrue(all(str(item.cget("image")) for item in previews))
+            screenshot_directory = os.environ.get("PS2TDB_ACCEPTANCE_SCREENSHOTS")
+            for dark in (False, True):
+                window.dark_mode.set(dark)
+                window._apply_theme()
+                root.update()
+                self.assertEqual(
+                    family_canvas.cget("background"),
+                    "#171c24" if dark else "#f4f6fa",
+                )
+                self.assertEqual(
+                    window.style.lookup("TSpinbox", "fieldbackground"),
+                    "#252e3a" if dark else "#ffffff",
+                )
+                if screenshot_directory:
+                    from PIL import ImageGrab
+
+                    with ImageGrab.grab() as screenshot:
+                        screenshot.save(
+                            Path(screenshot_directory)
+                            / f"lod-720-{'dark' if dark else 'light'}.png"
+                        )
+            window.dark_mode.set(False)
+            window._apply_theme()
             dialog.geometry("1120x850")
             root.update()
             self.assertGreaterEqual(min(item.winfo_height() for item in previews), 100)
@@ -120,8 +179,12 @@ class ReverseImageSearchGuiTests(unittest.TestCase):
             }
             entries[(0, 2)].delete(0, "end")
             entries[(0, 2)].insert(0, "Stone arch family")
-            entries[(1, 2)].delete(0, "end")
-            entries[(1, 2)].insert(0, "Shared arch surface documentation")
+            description = next(
+                item for item in controls if isinstance(item, app.tk.Text)
+                and item.master.winfo_class() == "TLabelframe"
+            )
+            description.delete("1.0", "end")
+            description.insert("1.0", "Shared arch surface documentation\nSecond line")
             entries[(5, 1)].insert(0, "stone arch, exterior")
             member_list.selection_clear(0, "end")
             member_list.selection_set(0)
@@ -163,7 +226,7 @@ class ReverseImageSearchGuiTests(unittest.TestCase):
             )
             self.assertEqual(
                 window.sqlite_catalog.get_entity(family_id)["description"],
-                "Shared arch surface documentation",
+                "Shared arch surface documentation\nSecond line",
             )
             family_doc = window.sqlite_catalog.get_entity(family_id)
             self.assertEqual(family_doc["metadata"]["tags"], ["stone arch", "exterior"])

@@ -19168,9 +19168,10 @@ class TextureDatabaseApp:
         dialog.minsize(850, 640)
         dialog.transient(self.root)
         dialog.columnconfigure(0, weight=1)
-        dialog.rowconfigure(2, weight=1)
+        dialog.rowconfigure(2, weight=1, minsize=95)
         dialog.rowconfigure(3, weight=1)
-        dialog.rowconfigure(4, minsize=70)
+        dialog.rowconfigure(4, minsize=50)
+        dialog.rowconfigure(5, weight=2, minsize=140)
         alive = threading.Event()
         alive.set()
         cancel_event = threading.Event()
@@ -19209,7 +19210,7 @@ class TextureDatabaseApp:
             candidate_frame, columns=columns, show="headings", selectmode="extended", height=4,
         )
         for column, title, width in (
-            ("confidence", "Confidence", 90), ("resolution", "Resolution", 100),
+            ("confidence", "Confidence", 120), ("resolution", "Resolution", 115),
             ("scale", "Scale", 65), ("target", "Replacement target / file", 250),
             ("explanation", "Evidence and cautions", 480),
         ):
@@ -19223,7 +19224,14 @@ class TextureDatabaseApp:
             candidate_frame, orient="vertical", command=candidate_table.yview,
         )
         candidate_scroll.grid(row=0, column=1, sticky="ns")
-        candidate_table.configure(yscrollcommand=candidate_scroll.set)
+        candidate_horizontal = ttk.Scrollbar(
+            candidate_frame, orient="horizontal", command=candidate_table.xview,
+        )
+        candidate_horizontal.grid(row=1, column=0, sticky="ew")
+        candidate_table.configure(
+            yscrollcommand=candidate_scroll.set,
+            xscrollcommand=candidate_horizontal.set,
+        )
         results_by_id: dict[str, dict[str, Any]] = {}
 
         comparison = ttk.Frame(dialog, padding=(10, 2, 10, 8))
@@ -19258,12 +19266,47 @@ class TextureDatabaseApp:
             comparison, from_=1, to=4, increment=1, textvariable=zoom_var, width=5,
         ).grid(row=4, column=1, sticky="w")
         evidence_var = tk.StringVar(value="Similar appearance is evidence only, not proof of an LOD.")
-        ttk.Label(dialog, textvariable=evidence_var, padding=(10, 0, 10, 6),
-                  wraplength=1060).grid(row=4, column=0, sticky="ew")
+        evidence_label = ttk.Label(
+            dialog, textvariable=evidence_var, padding=(10, 0, 10, 6), wraplength=1060,
+        )
+        evidence_label.grid(row=4, column=0, sticky="ew")
+        dialog.bind(
+            "<Configure>",
+            lambda event: evidence_label.configure(wraplength=max(200, event.width - 30))
+            if event.widget is dialog else None,
+            add="+",
+        )
 
-        family_panel = ttk.LabelFrame(dialog, text="LOD family · shared documentation", padding=8)
-        family_panel.grid(row=5, column=0, sticky="ew", padx=10, pady=(0, 8))
+        family_view = ttk.Frame(dialog)
+        family_view.grid(row=5, column=0, sticky="nsew", padx=10, pady=(0, 8))
+        family_view.columnconfigure(0, weight=1)
+        family_view.rowconfigure(0, weight=1)
+        family_canvas = tk.Canvas(
+            family_view, height=140, highlightthickness=0,
+            background=self.style.lookup("TFrame", "background"),
+        )
+        family_canvas.grid(row=0, column=0, sticky="nsew")
+        family_scroll = ttk.Scrollbar(
+            family_view, orient="vertical", command=family_canvas.yview,
+        )
+        family_scroll.grid(row=0, column=1, sticky="ns")
+        family_canvas.configure(yscrollcommand=family_scroll.set)
+        family_panel = ttk.LabelFrame(
+            family_canvas, text="LOD family · shared documentation", padding=8,
+        )
+        family_window = family_canvas.create_window(
+            (0, 0), window=family_panel, anchor="nw",
+        )
+        family_panel.bind(
+            "<Configure>",
+            lambda _event: family_canvas.configure(scrollregion=family_canvas.bbox("all")),
+        )
+        family_canvas.bind(
+            "<Configure>",
+            lambda event: family_canvas.itemconfigure(family_window, width=event.width),
+        )
         family_panel.columnconfigure(1, weight=1)
+        family_panel.columnconfigure(2, weight=1)
         family_label_to_id: dict[str, str | None] = {"Create new family": None}
         family_var = tk.StringVar(value="Create new family")
         family_picker = ttk.Combobox(
@@ -19272,13 +19315,13 @@ class TextureDatabaseApp:
         )
         family_picker.grid(row=0, column=0, sticky="w", padx=(0, 8))
         name_var = tk.StringVar(value=f"{Path(reference['file_name']).stem} LOD family")
-        description_var = tk.StringVar(value="")
         ttk.Label(family_panel, text="Family name").grid(row=0, column=1, sticky="w")
         ttk.Entry(family_panel, textvariable=name_var).grid(
             row=0, column=2, sticky="ew", padx=(5, 0),
         )
         ttk.Label(family_panel, text="Shared description").grid(row=1, column=1, sticky="w")
-        ttk.Entry(family_panel, textvariable=description_var).grid(
+        description_text = tk.Text(family_panel, height=3, width=28, wrap="word")
+        description_text.grid(
             row=1, column=2, sticky="ew", padx=(5, 0),
         )
         ttk.Label(family_panel, text="Members").grid(row=2, column=0, sticky="nw", pady=(6, 0))
@@ -19286,6 +19329,11 @@ class TextureDatabaseApp:
         member_list = tk.Listbox(family_panel, height=3, exportselection=False)
         member_list.grid(row=2, column=1, sticky="ew", pady=(6, 0))
         member_controls.grid(row=2, column=2, sticky="ns", pady=(6, 0))
+        member_scroll = ttk.Scrollbar(
+            member_controls, orient="vertical", command=member_list.yview,
+        )
+        member_scroll.pack(side="right", fill="y")
+        member_list.configure(yscrollcommand=member_scroll.set)
         family_panel.columnconfigure(1, weight=1)
         ttk.Label(
             family_panel,
@@ -19311,8 +19359,13 @@ class TextureDatabaseApp:
             family_panel, height=3, selectmode="extended", exportselection=False,
         )
         family_category_list.grid(
-            row=4, column=1, columnspan=2, sticky="ew", pady=(6, 0),
+            row=4, column=1, sticky="ew", pady=(6, 0),
         )
+        category_scroll = ttk.Scrollbar(
+            family_panel, orient="vertical", command=family_category_list.yview,
+        )
+        category_scroll.grid(row=4, column=2, sticky="nsw", pady=(6, 0))
+        family_category_list.configure(yscrollcommand=category_scroll.set)
         for label in category_labels:
             family_category_list.insert("end", label)
         ttk.Label(family_panel, text="Shared tags").grid(
@@ -19389,7 +19442,7 @@ class TextureDatabaseApp:
             if family_id is None:
                 family_members.extend(manual_members)
                 name_var.set(f"{Path(reference['file_name']).stem} LOD family")
-                description_var.set("")
+                description_text.delete("1.0", "end")
                 family_category_list.selection_clear(0, "end")
                 tags_var.set("")
             else:
@@ -19406,7 +19459,8 @@ class TextureDatabaseApp:
                             )
                         }
                     name_var.set(family["name"])
-                    description_var.set(family["description"])
+                    description_text.delete("1.0", "end")
+                    description_text.insert("1.0", family["description"])
                     family_category_list.selection_clear(0, "end")
                     selected_categories = {
                         item["id"] for item in family["categories"]
@@ -19495,7 +19549,7 @@ class TextureDatabaseApp:
             token = database.create_catalog_undo_capture()
             try:
                 saved_id = database.save_lod_family(
-                    family_members, name_var.get(), description_var.get(),
+                    family_members, name_var.get(), description_text.get("1.0", "end-1c"),
                     family_id=family_id,
                     category_ids=[
                         category_labels[family_category_list.get(index)]
@@ -19566,6 +19620,7 @@ class TextureDatabaseApp:
             family_actions, text="Remove selected member", command=remove_selected_members,
         ).pack(side="left", padx=(6, 0))
         ttk.Button(family_actions, text="Save family", command=save_family).pack(side="right")
+        self._bind_responsive_toolbar(family_actions, minimum_cell_width=300)
         ttk.Button(
             family_panel, text="Reject selected suggestion(s)", command=reject_selected,
         ).grid(row=8, column=0, sticky="w", pady=(6, 0))
@@ -19573,6 +19628,48 @@ class TextureDatabaseApp:
             family_panel, text="Open family documentation in Encyclopedia",
             command=open_family_documentation,
         ).grid(row=9, column=0, columnspan=3, sticky="w", pady=(6, 0))
+
+        def reveal_family_focus(event: Any) -> None:
+            top = family_canvas.canvasy(0)
+            height = family_canvas.winfo_height()
+            widget_top = event.widget.winfo_rooty() - family_panel.winfo_rooty()
+            widget_bottom = widget_top + event.widget.winfo_height()
+            content_height = family_panel.winfo_height()
+            if content_height <= height:
+                return
+            if widget_top < top:
+                family_canvas.yview_moveto(max(0, widget_top / content_height))
+            elif widget_bottom > top + height:
+                family_canvas.yview_moveto(
+                    max(0, (widget_bottom - height) / content_height),
+                )
+
+        def scroll_family(event: Any) -> str:
+            units = -1 if event.num == 4 or (
+                event.num != 5 and event.delta > 0
+            ) else 1
+            family_canvas.yview_scroll(units, "units")
+            return "break"
+
+        pending = [family_panel]
+        while pending:
+            widget = pending.pop()
+            pending.extend(widget.winfo_children())
+            widget.bind("<FocusIn>", reveal_family_focus, add="+")
+            if not isinstance(widget, (tk.Listbox, tk.Text, ttk.Scrollbar)):
+                for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                    widget.bind(sequence, scroll_family, add="+")
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            family_canvas.bind(sequence, scroll_family, add="+")
+        dark = self.dark_mode.get()
+        for widget in (member_list, family_category_list, description_text):
+            widget.configure(
+                background="#252e3a" if dark else "#ffffff",
+                foreground="#e8edf5" if dark else "#1c2430",
+                selectbackground="#314a66" if dark else "#dce9fa",
+                selectforeground="#e8edf5" if dark else "#1c2430",
+            )
+        description_text.configure(insertbackground="#e8edf5" if dark else "#1c2430")
 
         candidate_table.bind("<<TreeviewSelect>>", lambda _event: show_candidate())
         family_picker.bind("<<ComboboxSelected>>", load_family_members)
@@ -21699,6 +21796,10 @@ class TextureDatabaseApp:
             "TEntry", fieldbackground=field, foreground=foreground, padding=(6, 4),
         )
         self.style.map("TEntry", fieldbackground=[("readonly", field)])
+        self.style.configure(
+            "TSpinbox", fieldbackground=field, foreground=foreground,
+            background=background, arrowcolor=foreground,
+        )
         self.style.configure("TCombobox", fieldbackground=field, foreground=foreground)
         self.style.map(
             "TCombobox",
