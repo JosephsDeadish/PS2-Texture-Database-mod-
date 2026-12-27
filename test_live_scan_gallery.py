@@ -308,6 +308,59 @@ class LiveScanGalleryTests(unittest.TestCase):
             self.assertEqual(ScanStagingStore.statistics(self.filename), before)
             self.assertIsNone(self.dialog._scan_image_content_cancel)
 
+    def test_visual_suggestion_batch_can_be_cancelled_explicitly(self):
+        self.window._close_scan_discoveries_dialog()
+        self.window._scan_cache_filename = "catalog-for-mocked-explicit-cancel.sqlite"
+        image_started = threading.Event()
+        release_image_worker = threading.Event()
+        finished_image_worker = threading.Event()
+
+        def evidence(_filename, cards, *, include_image_content=False,
+                     progress_callback=None, cancel_event, **_kwargs):
+            if include_image_content:
+                if progress_callback:
+                    progress_callback(1, len(cards))
+                image_started.set()
+                release_image_worker.wait(3)
+                finished_image_worker.set()
+                return [{
+                    "sequence": card["sequence"],
+                    "image_content_status": "no_candidates",
+                    "image_content_suggestions": [],
+                } for card in cards]
+            return [{
+                "sequence": card["sequence"],
+                "status": "new_target", "reason": "exact",
+                "release_id": "exact-release",
+                "textures": [], "local_versions": [],
+                "competing_replacements": [],
+            } for card in cards]
+
+        self.addCleanup(release_image_worker.set)
+        with patch.object(app, "inspect_catalog_evidence", side_effect=evidence):
+            self.window.open_scan_discoveries()
+            self.dialog = self.window._scan_staging_window
+            state = self.dialog._scan_discovery_state
+            self.wait_for(lambda: len(state.get("evidence", {})) == 50)
+            before = ScanStagingStore.statistics(self.filename)
+            button = self.dialog._scan_image_content_button
+            button.invoke()
+            self.wait_for(image_started.is_set)
+            token = self.dialog._scan_image_content_cancel
+            self.assertEqual(button.cget("text"), "Cancel category batch (50)")
+            button.invoke()
+            self.assertTrue(token.is_set())
+            self.assertIn(
+                "batch cancelled",
+                self.dialog._scan_image_content_status.get().casefold(),
+            )
+            release_image_worker.set()
+            self.wait_for(finished_image_worker.is_set)
+            self.root.update()
+            self.assertFalse(state["image_content_results"])
+            self.assertEqual(ScanStagingStore.statistics(self.filename), before)
+            self.assertIsNone(self.dialog._scan_image_content_cancel)
+
     def test_slow_page_query_does_not_block_or_replace_new_filter(self):
         self.window._close_scan_discoveries_dialog()
         original = ScanStagingStore.read_page

@@ -379,6 +379,11 @@ real-catalog and application-wide acceptance remain open.
   SQLite-paginated facets. Folder filtering composes with release, source, and
   text filters, includes nested descendants without prefix collisions, and is
   kept distinct from catalog folder labels and semantic suggestions.
+- [x] Generate image-category suggestions for the current filtered staged page
+  (maximum 50), limited to provisional exact-release new targets. Keep confidence
+  and evidence per item, report per-record progress, allow cancellation, and
+  invalidate in-flight/results when the browse scope changes; suggestions stay
+  transient and do not modify staged or confirmed catalog data.
 - [x] Extend exact folder aliases for dungeon/area locations, interior and
   exterior contexts, additional materials, texture-map roles, and body-part
   roles. These remain medium-confidence review hints and do not overwrite
@@ -388,6 +393,11 @@ real-catalog and application-wide acceptance remain open.
   with 65 staged files, nested paths, release composition, and light/dark
   themes; native Windows, real-catalog, and broad workspace acceptance remain
   open.
+- [x] Verify the later batch-recognition increment with 11 rendered live-scan
+  tests, 59 scan staging/evidence/recognition tests, 94 fingerprint/recognition/
+  staging tests, and 112 application SQLite GUI integration tests under
+  Linux/Xvfb. Broader suggestion types and durable decisions for staged
+  suggestions remain open.
 - [ ] Continue the remaining encyclopedia, gallery/inspector, Review Center,
   monitoring, reverse-image search, community-sharing and Settings UI work;
   validate populated workflows in both themes and at narrow window sizes.

@@ -17,6 +17,16 @@ contexts, additional materials, texture-map roles, and body-part roles. These
 are medium-confidence review suggestions only; they do not replace confirmed
 documentation or establish exact entity/replacement identity.
 
+The scan browser now offers **Suggest categories for page** for the current
+filtered, paginated staged results. The batch is capped at 50 and includes only
+records with provisional exact-release/new-target evidence; each record's
+confidence and evidence remains available when selected. Progress is reported
+per item, and the batch can be canceled or is canceled when search, release,
+folder, or page scope changes. Suggestions remain transient: neither staging
+records nor the authoritative catalog are modified. This improves batch
+inspection, but does not yet provide confirmation/correction/rejection of
+uncommitted suggestions or new visual entity/LOD identity claims.
+
 Validation with temporary Tk 8.6/Pillow 13.0.0 and Linux/Xvfb:
 
 - `xvfb-run -a env PYTHONPATH="/tmp/ps2tdb-tk-runtime/usr/lib/python3.12:/tmp/ps2tdb-tk-runtime/usr/lib/python3.12/lib-dynload:$PWD" LD_LIBRARY_PATH="/tmp/ps2tdb-tk-runtime-blt/usr/lib:${LD_LIBRARY_PATH}" python -m unittest -v test_live_scan_gallery`
@@ -27,12 +37,24 @@ Validation with temporary Tk 8.6/Pillow 13.0.0 and Linux/Xvfb:
 - `python -m unittest -v test_scan_staging test_game_identity test_semantic_folder_review test_scan_recognition test_scan_streaming test_scan_evidence`
   — **141 tests run, 9 skipped**, no failures. Skips are reported by the
   suites; this is focused regression coverage, not a full-suite result.
+- Current batch-recognition verification: `test_live_scan_gallery` — **11
+  rendered tests passed**; `test_scan_staging test_scan_evidence
+  test_scan_recognition` — **59 tests passed**; combined fingerprint,
+  recognition and staging backend run — **94 tests passed**; and
+  `test_app.SQLiteWorkingGuiIntegrationTests` — **112 tests passed**. Rendered
+  coverage checks page eligibility, confidence/evidence display, per-item
+  progress, scope-change cancellation, stale-result rejection and unchanged
+  staging statistics. These use synthetic records (with mocked page-evidence
+  generation for interactive cancellation); they do not establish real-catalog
+  suggestion quality or Windows/DPI acceptance.
 
 The observed-folder facet is a navigation/filter aid, not automatic
 classification of directory purpose. Larger recognition coverage, reviewable
-entity/role/material/location/LOD suggestions, broader application workflows,
-real-catalog acceptance, native Windows/DPI testing, and application-wide Tk
-lifecycle validation remain open.
+entity/location/material/texture-role suggestions combining multiple
+independent evidence sources, reviewable LOD relationships, durable decisions
+for uncommitted suggestions, broader application workflows, real-catalog
+acceptance, native Windows/DPI testing, and application-wide Tk lifecycle
+validation remain open.
 
 ### Responsive visual workspace follow-up
 

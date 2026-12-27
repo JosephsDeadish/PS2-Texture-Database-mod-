@@ -30209,10 +30209,10 @@ class TextureDatabaseApp:
             active_token = getattr(dialog, "_scan_image_content_cancel", None)
             if active_token is not None and not active_token.is_set():
                 cancel_image_content()
+                update_evidence_label()
                 set_image_content_text(
                     "Category suggestion batch cancelled; no catalog data was changed."
                 )
-                update_evidence_label()
                 return
             cancel_image_content()
             eligible = [
