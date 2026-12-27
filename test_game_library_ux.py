@@ -258,6 +258,15 @@ class GameLibraryUXTests(unittest.TestCase):
         )
         self.assertEqual(table_row[-1], "C 1 · S 1 · P 1 · U 1")
 
+        self.window.open_game_overview(game["id"])
+        self._pump_until(
+            lambda: not self.window._game_overview_summary.get().startswith("Loading"),
+        )
+        overview = self.window._game_overview_summary.get()
+        for label in ("Confirmed 1", "Suggested 1", "Partially documented 1",
+                      "Undocumented 1"):
+            self.assertIn(label, overview)
+
         self.window._game_documentation_var.set("Suggested")
         self.window._change_game_documentation_filter()
         self._pump_until(
