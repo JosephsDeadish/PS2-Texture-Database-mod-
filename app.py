@@ -29483,6 +29483,7 @@ class TextureDatabaseApp:
             "folder_page": 0, "folder_page_size": 50, "folder_path": "",
             "folder_choices": {},
             "release_signature": None, "image_content_for": None,
+            "image_content_results": {}, "image_content_progress": None,
         }
         dialog._scan_discovery_state = state
         self._scan_staging_gallery_targets = {}
@@ -29670,6 +29671,9 @@ class TextureDatabaseApp:
         )
         image_details.grid(row=6, column=0, sticky="ew")
         self._bind_copy_menu(image_details)
+        dialog._scan_image_content_button = image_button
+        dialog._scan_image_content_status = image_var
+        dialog._scan_image_content_details = image_details
         ttk.Label(
             detail_frame, textvariable=image_var, style="Hint.TLabel",
             wraplength=250, justify="left",
@@ -29959,6 +29963,7 @@ class TextureDatabaseApp:
         evidence_results: queue.Queue = queue.Queue(maxsize=1)
         image_requests: queue.Queue = queue.Queue(maxsize=1)
         image_results: queue.Queue = queue.Queue(maxsize=1)
+        image_progress: queue.Queue = queue.Queue(maxsize=1)
         lod_requests: queue.Queue = queue.Queue(maxsize=1)
         lod_results: queue.Queue = queue.Queue(maxsize=1)
         stop_queries = threading.Event()
@@ -29968,6 +29973,7 @@ class TextureDatabaseApp:
         def evidence_worker(
             work: queue.Queue, output: queue.Queue, include_lod: bool,
             include_image_content: bool = False,
+            progress_output: queue.Queue | None = None,
         ) -> None:
             while not stop_queries.is_set():
                 try:
@@ -29975,10 +29981,28 @@ class TextureDatabaseApp:
                 except queue.Empty:
                     continue
                 try:
+                    def report_progress(processed: int, total: int) -> None:
+                        if progress_output is None:
+                            return
+                        try:
+                            progress_output.put_nowait((token, processed, total))
+                        except queue.Full:
+                            try:
+                                progress_output.get_nowait()
+                            except queue.Empty:
+                                pass
+                            try:
+                                progress_output.put_nowait((token, processed, total))
+                            except queue.Full:
+                                pass
+
                     evidence = inspect_catalog_evidence(
                         catalog_filename, cards, page_size=50, include_lod=include_lod,
                         include_image_content=include_image_content,
                         cancel_event=token,
+                        progress_callback=(
+                            report_progress if progress_output is not None else None
+                        ),
                     )
                     error = False
                 except ScanEvidenceCancelled:
@@ -30012,32 +30036,48 @@ class TextureDatabaseApp:
             ):
                 evidence_thread = threading.Thread(
                     target=evidence_worker,
-                    args=(work, output, include_lod, include_image_content),
+                    args=(
+                        work, output, include_lod, include_image_content,
+                        image_progress if include_image_content else None,
+                    ),
                     name=name, daemon=True,
                 )
                 self._scan_evidence_workers.append((catalog_filename, evidence_thread))
                 evidence_thread.start()
 
         def update_evidence_label() -> None:
+            eligible = [
+                sequence for sequence, evidence in state.get("evidence", {}).items()
+                if evidence.get("status") == "new_target" and evidence.get("release_id")
+                and sequence in state["rows"]
+            ]
+            batch_key = (
+                state.get("evidence_key"), tuple(eligible),
+            )
+            active_token = getattr(dialog, "_scan_image_content_cancel", None)
+            is_generating = (
+                active_token is not None and not active_token.is_set()
+                and state.get("image_content_for") == batch_key
+            )
+            image_button.configure(
+                text=(
+                    f"Cancel category batch ({len(eligible)})"
+                    if is_generating else
+                    f"Suggest categories for page ({len(eligible)})"
+                    if eligible else "Suggest visual categories"
+                ),
+                state="normal" if is_generating or eligible else "disabled",
+            )
             if not state["selected"]:
                 evidence_var.set("Catalog evidence: select a staged discovery.")
-                image_button.configure(state="disabled")
                 return
             if not catalog_filename:
                 evidence_var.set("Catalog evidence unavailable; staged identity remains unconfirmed.")
-                image_button.configure(state="disabled")
                 return
             evidence = state.get("evidence", {}).get(state["selected"])
             if evidence is None:
                 evidence_var.set("Catalog evidence pending or unavailable; staged identity remains unconfirmed.")
-                image_button.configure(state="disabled")
                 return
-            image_button.configure(
-                state=(
-                    "normal" if evidence.get("status") == "new_target"
-                    and evidence.get("release_id") else "disabled"
-                )
-            )
             status = str(evidence.get("status", "unconfirmed")).replace("_", " ")
             reason = str(evidence.get("reason", "")).replace("_", " ")
             local_status = str(evidence.get("local_version_status", "unknown")).replace("_", " ")
@@ -30049,12 +30089,7 @@ class TextureDatabaseApp:
                 f"{'Candidate evidence truncated. ' if evidence.get('candidate_inspection_truncated') else ''}"
                 "Staged discovery is not a committed record."
             )
-            key = (state.get("evidence_key"), state["selected"])
-            if state.get("image_content_for") != key:
-                cancel_image_content()
-                set_image_content_text(
-                    "Select Suggest visual categories to inspect this local image."
-                )
+            show_selected_image_content()
 
         def request_evidence(rows: list[dict[str, Any]]) -> None:
             old = getattr(dialog, "_scan_evidence_cancel", None)
@@ -30128,39 +30163,95 @@ class TextureDatabaseApp:
                 token.set()
             dialog._scan_image_content_cancel = None
             state["image_content_for"] = None
+            state["image_content_progress"] = None
+            while True:
+                try:
+                    image_progress.get_nowait()
+                except queue.Empty:
+                    break
 
-        def request_selected_image_content() -> None:
+        def show_selected_image_content() -> None:
             sequence = state["selected"]
-            key = (state.get("evidence_key"), sequence)
-            if state.get("image_content_for") == key:
+            result = state.get("image_content_results", {}).get(sequence)
+            if result is not None:
+                status = result.get("image_content_status")
+                if status == "candidates":
+                    set_image_content_text(
+                        "Possible image categories — unconfirmed; review before documenting.",
+                        result.get("image_content_suggestions", []),
+                    )
+                elif status == "no_candidates":
+                    set_image_content_text(
+                        "No image category suggestions; no classification was changed."
+                    )
+                elif status == "local_image_unavailable":
+                    set_image_content_text(
+                        "The staged local image is unavailable or exceeds safe fingerprint limits."
+                    )
+                else:
+                    set_image_content_text(
+                        "Visual category suggestions are unavailable for this discovery."
+                    )
                 return
-            cancel_image_content()
-            evidence = state.get("evidence", {}).get(sequence)
-            if not sequence or evidence is None or evidence.get("status") != "new_target":
+            token = getattr(dialog, "_scan_image_content_cancel", None)
+            if token is not None and not token.is_set():
+                processed, total = state.get("image_content_progress") or (0, 0)
                 set_image_content_text(
-                    "Visual category suggestions require one exact release and a new target."
+                    f"Generating review-only suggestions for the filtered page: "
+                    f"{processed} of {total} eligible discoveries checked."
                 )
                 return
-            row = state["rows"].get(sequence)
-            if not catalog_filename or row is None:
+            set_image_content_text(
+                "Select Suggest categories for page to inspect exact-release new targets."
+            )
+
+        def request_page_image_content() -> None:
+            active_token = getattr(dialog, "_scan_image_content_cancel", None)
+            if active_token is not None and not active_token.is_set():
+                cancel_image_content()
+                set_image_content_text(
+                    "Category suggestion batch cancelled; no catalog data was changed."
+                )
+                update_evidence_label()
+                return
+            cancel_image_content()
+            eligible = [
+                state["rows"][sequence]
+                for sequence, evidence in state.get("evidence", {}).items()
+                if evidence.get("status") == "new_target"
+                and evidence.get("release_id") and sequence in state["rows"]
+            ]
+            if not eligible:
+                set_image_content_text(
+                    "Page suggestions require provisional exact-release new-target evidence."
+                )
+                return
+            if not catalog_filename:
                 set_image_content_text("Visual category suggestions are unavailable.")
                 return
             token = threading.Event()
             dialog._scan_image_content_cancel = token
-            state["image_content_for"] = key
+            state["image_content_for"] = (
+                state.get("evidence_key"),
+                tuple(str(row["sequence"]) for row in eligible),
+            )
+            state["image_content_results"] = {}
+            state["image_content_progress"] = (0, len(eligible))
             set_image_content_text(
-                "Checking the selected local image and bounded confirmed examples; review only."
+                f"Checking {len(eligible)} exact-release new target(s) from the current "
+                "filtered page; suggestions remain review-only."
             )
             try:
-                image_requests.put_nowait((token, [row]))
+                image_requests.put_nowait((token, eligible))
             except queue.Full:
                 try:
                     image_requests.get_nowait()
                 except queue.Empty:
                     pass
-                image_requests.put_nowait((token, [row]))
+                image_requests.put_nowait((token, eligible))
+            update_evidence_label()
 
-        image_button.configure(command=request_selected_image_content)
+        image_button.configure(command=request_page_image_content)
 
         def set_lod_text(message: str, candidates: Iterable[dict[str, Any]] = ()) -> None:
             lod_var.set(message)
@@ -30335,37 +30426,45 @@ class TextureDatabaseApp:
                 pass
             try:
                 while True:
+                    token, processed, total = image_progress.get_nowait()
+                    if (
+                        token is getattr(dialog, "_scan_image_content_cancel", None)
+                        and not token.is_set()
+                        and (state.get("image_content_for") or (None,))[0]
+                        == state.get("evidence_key")
+                    ):
+                        state["image_content_progress"] = (processed, total)
+                        show_selected_image_content()
+            except queue.Empty:
+                pass
+            try:
+                while True:
                     token, evidence, error = image_results.get_nowait()
                     if (token is not getattr(dialog, "_scan_image_content_cancel", None)
                             or token.is_set()
-                            or state.get("evidence_key") != query_key()):
+                            or state.get("evidence_key") != query_key()
+                            or (state.get("image_content_for") or (None,))[0]
+                            != state.get("evidence_key")):
                         continue
                     if error or not evidence:
+                        dialog._scan_image_content_cancel = None
+                        state["image_content_for"] = None
+                        state["image_content_progress"] = None
                         set_image_content_text(
-                            "Visual category suggestions unavailable; the local image could not be read."
+                            "Page suggestions unavailable; local images could not be read."
                         )
+                        update_evidence_label()
                         continue
-                    result = evidence[0]
-                    if str(result.get("sequence")) != state["selected"]:
-                        continue
-                    status = result.get("image_content_status")
-                    if status == "candidates":
-                        set_image_content_text(
-                            "Possible image categories — unconfirmed; review before documenting.",
-                            result.get("image_content_suggestions", []),
-                        )
-                    elif status == "no_candidates":
-                        set_image_content_text(
-                            "No image category suggestions; no classification was changed."
-                        )
-                    elif status == "local_image_unavailable":
-                        set_image_content_text(
-                            "The staged local image is unavailable or exceeds safe fingerprint limits."
-                        )
-                    else:
-                        set_image_content_text(
-                            "Visual category suggestions are unavailable for this discovery."
-                        )
+                    state["image_content_results"] = {
+                        str(item["sequence"]): item for item in evidence
+                    }
+                    dialog._scan_image_content_cancel = None
+                    state["image_content_for"] = None
+                    state["image_content_progress"] = (
+                        len(evidence), len(evidence),
+                    )
+                    show_selected_image_content()
+                    update_evidence_label()
             except queue.Empty:
                 pass
             try:
@@ -30417,6 +30516,7 @@ class TextureDatabaseApp:
                 if token is not None:
                     token.set()
                 cancel_image_content()
+                state["image_content_results"] = {}
                 set_image_content_text("Visual category suggestions are not requested.")
                 cancel_lod()
                 set_lod_text("LOD candidates: waiting for provisional catalog evidence.")

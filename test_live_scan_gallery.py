@@ -229,6 +229,85 @@ class LiveScanGalleryTests(unittest.TestCase):
             self.assertTrue(all(call[0] == "scan-catalog-evidence" for call in calls))
             self.assertEqual(set(state["evidence"]), set(state["rows"]))
 
+    def test_page_scoped_visual_suggestions_report_progress_and_cancel_when_scope_changes(self):
+        self.window._close_scan_discoveries_dialog()
+        self.window._scan_cache_filename = "catalog-for-mocked-page-suggestions.sqlite"
+        image_started = threading.Event()
+        release_image_worker = threading.Event()
+        finished_image_worker = threading.Event()
+        image_calls = []
+
+        def evidence(_filename, cards, *, include_image_content=False,
+                     progress_callback=None, cancel_event, **_kwargs):
+            if include_image_content:
+                image_calls.append((list(cards), cancel_event))
+                if progress_callback:
+                    for index in range(1, len(cards) + 1):
+                        progress_callback(index, len(cards))
+                if len(image_calls) == 2:
+                    image_started.set()
+                    release_image_worker.wait(3)
+                    finished_image_worker.set()
+                return [{
+                    "sequence": card["sequence"],
+                    "image_content_status": "candidates",
+                    "image_content_suggestions": [{
+                        "category_id": "builtin:character",
+                        "confidence": 0.72,
+                        "evidence": ["Combined confirmed example and folder evidence."],
+                        "status": "suggested",
+                    }],
+                } for card in cards]
+            return [{
+                "sequence": card["sequence"],
+                "status": "new_target" if card["sequence"] <= 3 else "known_target",
+                "reason": "exact",
+                "release_id": "exact-release" if card["sequence"] <= 3 else None,
+                "textures": [], "local_versions": [],
+                "competing_replacements": [],
+            } for card in cards]
+
+        self.addCleanup(release_image_worker.set)
+        with patch.object(app, "inspect_catalog_evidence", side_effect=evidence):
+            self.window.open_scan_discoveries()
+            self.dialog = self.window._scan_staging_window
+            state = self.dialog._scan_discovery_state
+            self.wait_for(lambda: len(state.get("evidence", {})) == 50)
+            button = self.dialog._scan_image_content_button
+            self.assertEqual(button.cget("text"), "Suggest categories for page (3)")
+            before = ScanStagingStore.statistics(self.filename)
+            button.invoke()
+            self.wait_for(lambda: len(state["image_content_results"]) == 3)
+            self.assertEqual([len(cards) for cards, _token in image_calls], [3])
+            table = next(
+                widget for widget in self.widgets()
+                if isinstance(widget, app.ttk.Treeview)
+            )
+            table.selection_set("1")
+            table.event_generate("<<TreeviewSelect>>")
+            self.wait_for(lambda: "Combined confirmed example" in
+                          self.dialog._scan_image_content_details.get("1.0", "end"))
+            self.assertIn("72% confidence", self.dialog._scan_image_content_details.get(
+                "1.0", "end",
+            ))
+            self.assertIn("unconfirmed", self.dialog._scan_image_content_status.get())
+
+            button.invoke()
+            self.wait_for(image_started.is_set)
+            self.wait_for(lambda: "3 of 3 eligible discoveries checked"
+                          in self.dialog._scan_image_content_status.get())
+            cancelled = image_calls[1][1]
+            self.button("Second").invoke()
+            self.assertTrue(cancelled.is_set())
+            self.wait_for(lambda: state["total"] == 5
+                          and set(state.get("evidence", {})) == {"61", "62", "63", "64", "65"})
+            release_image_worker.set()
+            self.wait_for(finished_image_worker.is_set)
+            self.root.update()
+            self.assertFalse(state["image_content_results"])
+            self.assertEqual(ScanStagingStore.statistics(self.filename), before)
+            self.assertIsNone(self.dialog._scan_image_content_cancel)
+
     def test_slow_page_query_does_not_block_or_replace_new_filter(self):
         self.window._close_scan_discoveries_dialog()
         original = ScanStagingStore.read_page

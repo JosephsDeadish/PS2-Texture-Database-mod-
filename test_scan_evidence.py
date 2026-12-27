@@ -339,6 +339,18 @@ class ScanCatalogEvidenceTests(unittest.TestCase):
         )
         self.assertIsNotNone(self.catalog.get_texture("target-a"))
 
+    def test_page_progress_reports_completed_records(self):
+        progress = []
+        results = ScanCatalogEvidence(self.catalog_path).inspect_page(
+            [self._card(30), self._card(31)],
+            progress_callback=lambda processed, total: progress.append(
+                (processed, total)
+            ),
+        )
+
+        self.assertEqual(len(results), 2)
+        self.assertEqual(progress, [(1, 2), (2, 2)])
+
 
 if __name__ == "__main__":
     unittest.main()

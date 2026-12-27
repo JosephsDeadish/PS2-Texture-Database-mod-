@@ -69,6 +69,7 @@ class ScanCatalogEvidence:
         include_image_content: bool = False,
         lod_limit: int | None = None,
         cancel_event: Any = None,
+        progress_callback: Any = None,
     ) -> list[dict[str, Any]]:
         """Return evidence for at most ``max_page_size`` staging read-page cards."""
         lod_limit = min(20, self.max_candidates) if lod_limit is None else lod_limit
@@ -101,13 +102,19 @@ class ScanCatalogEvidence:
             )
         try:
             try:
-                return [
-                    self._inspect_card(
+                evidence = []
+                for index, card in enumerate(cards, 1):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise ScanEvidenceCancelled(
+                            "Catalog evidence request cancelled."
+                        )
+                    evidence.append(self._inspect_card(
                         catalog, card, include_lod, include_image_content,
                         lod_limit, cancel_event,
-                    )
-                    for card in cards
-                ]
+                    ))
+                    if progress_callback is not None:
+                        progress_callback(index, len(cards))
+                return evidence
             except Exception as error:
                 if cancel_event is not None and cancel_event.is_set():
                     raise ScanEvidenceCancelled("Catalog evidence request cancelled.") from error
@@ -454,6 +461,7 @@ def inspect_catalog_evidence(
     page_size: int = _MAX_PAGE_SIZE,
     candidate_limit: int = 20,
     cancel_event: Any = None,
+    progress_callback: Any = None,
 ) -> list[dict[str, Any]]:
     """Convenience function for one bounded worker request."""
     return ScanCatalogEvidence(
@@ -465,4 +473,5 @@ def inspect_catalog_evidence(
         include_image_content=include_image_content,
         lod_limit=candidate_limit,
         cancel_event=cancel_event,
+        progress_callback=progress_callback,
     )
