@@ -528,6 +528,7 @@ class MonitoringGuiTests(unittest.TestCase):
         self.assertIn("Directory source: replacement", state["details"].cget("text"))
         self.assertIn("Catalog target: target", state["details"].cget("text"))
         self.assertIn("Entity links: 1", state["details"].cget("text"))
+        self.assertEqual(str(state["overview_button"].cget("state")), "normal")
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and not state["preview"].cget("image"):
             self.root.update()
@@ -555,6 +556,9 @@ class MonitoringGuiTests(unittest.TestCase):
             self.window._open_monitored_entity()
         open_encyclopedia.assert_called_once()
         open_entity.assert_called_once_with(entity_id)
+        with patch.object(self.window, "open_game_overview") as open_overview:
+            self.window._open_monitored_game_overview()
+        open_overview.assert_called_once_with(record["game_id"])
         self.assertEqual(image.read_bytes(), self.png_bytes())
 
     def test_monitor_lod_navigation_requires_fresh_unique_catalog_identity(self):

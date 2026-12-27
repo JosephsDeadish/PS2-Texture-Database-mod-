@@ -20,6 +20,11 @@ class CommunityWorkflowGuiTests(unittest.TestCase):
             merge_database=Mock(),
             export_contribution=Mock(),
         )
+        self.workflow._bind_responsive_toolbar = (
+            lambda toolbar, **options: TextureDatabaseApp._bind_responsive_toolbar(
+                self.workflow, toolbar, **options,
+            )
+        )
 
     @staticmethod
     def descendants(widget):
@@ -67,6 +72,29 @@ class CommunityWorkflowGuiTests(unittest.TestCase):
         self.workflow.compare_database.assert_called_once_with()
         self.workflow.merge_database.assert_called_once_with()
         self.workflow.export_contribution.assert_called_once_with()
+
+    def test_hub_reflows_action_buttons_without_clipping_at_compact_width(self):
+        self.root.deiconify()
+        self.root.update()
+        TextureDatabaseApp.open_community_databases(self.workflow)
+        window = self.workflow._community_databases_window
+        window.geometry("520x390+0+0")
+        window.update()
+
+        actions = next(
+            widget for widget in self.descendants(window)
+            if isinstance(widget, ttk.Frame)
+            and len(widget.winfo_children()) == 3
+            and all(isinstance(child, ttk.Button) for child in widget.winfo_children())
+        )
+        buttons = actions.winfo_children()
+        self.assertTrue(all(button.winfo_manager() == "grid" for button in buttons))
+        self.assertEqual(len({button.winfo_y() for button in buttons}), 2)
+        self.assertTrue(all(
+            button.winfo_x() >= 0
+            and button.winfo_x() + button.winfo_width() <= actions.winfo_width()
+            for button in buttons
+        ))
 
     def test_hub_reuses_window_and_reopens_after_destroy(self):
         self.root.deiconify()

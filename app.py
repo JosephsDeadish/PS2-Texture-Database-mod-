@@ -14270,6 +14270,7 @@ class TextureDatabaseApp:
         ttk.Button(
             actions, text="Export portable contribution…", command=self.export_contribution,
         ).pack(side="left", fill="x", expand=True)
+        self._bind_responsive_toolbar(actions, minimum_cell_width=180)
         ttk.Button(body, text="Close", command=window.destroy).pack(anchor="e", pady=(16, 0))
 
     def open_encyclopedia(self) -> None:
@@ -17019,6 +17020,12 @@ class TextureDatabaseApp:
             details_frame, text="Open catalog record",
             command=lambda: self._open_monitored_event(events),
         ).pack(anchor="w", pady=(6, 0))
+        overview_button = ttk.Button(
+            details_frame, text="Open game overview",
+            command=self._open_monitored_game_overview, state="disabled",
+        )
+        overview_button.pack(anchor="w", pady=(4, 0))
+        state["overview_button"] = overview_button
         ttk.Button(
             details_frame, text="Open selected entity",
             command=lambda: self._open_monitored_entity(),
@@ -17799,6 +17806,7 @@ class TextureDatabaseApp:
         state["texture_id"] = None
         state["lod_button"].configure(state="disabled")
         state["versions_button"].configure(state="disabled")
+        state["overview_button"].configure(state="disabled")
         previous_entity = state["entity_var"].get()
         state["entity_choices"] = {}
         state["entity_var"].set("")
@@ -17840,6 +17848,7 @@ class TextureDatabaseApp:
         if texture_id:
             state["lod_button"].configure(state="normal")
             state["versions_button"].configure(state="normal")
+            state["overview_button"].configure(state="normal")
             lines.extend((
                 f"Catalog target: {record.get('pcsx2_identifier') or '(not specified)'}",
                 f"Saved version: {version['classification']} · source "
@@ -17918,6 +17927,34 @@ class TextureDatabaseApp:
         if entity_id:
             self.open_encyclopedia()
             self._encyclopedia_open_entity(entity_id)
+
+    def _open_monitored_game_overview(self) -> None:
+        state = self._monitor_workspace or {}
+        table = state.get("events")
+        selection = table.selection() if table is not None else ()
+        event = state.get("selected_events", {}).get(selection[0]) if selection else None
+        database = self._active_sqlite_catalog()
+        self._update_monitor_details()
+        if (
+            event is None or database is None or database is not state.get("database")
+            or not state.get("texture_id") or not event.game_id
+        ):
+            return
+        current_revision = (
+            database.connection.total_changes,
+            database.connection.execute("PRAGMA data_version").fetchone()[0],
+        )
+        if current_revision != state.get("catalog_revision"):
+            self._update_monitor_details()
+            return
+        record = database.connection.execute(
+            "SELECT game_id FROM textures WHERE id=?",
+            (state["texture_id"],),
+        ).fetchone()
+        if record is None or record["game_id"] != event.game_id:
+            self._update_monitor_details()
+            return
+        self.open_game_overview(event.game_id)
 
     def _open_monitored_versions(self) -> None:
         state = self._monitor_workspace or {}
