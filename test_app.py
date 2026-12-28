@@ -5983,9 +5983,17 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.window.open_encyclopedia()
         self.window._encyclopedia_open_entity(entity_id)
         self.root.update()
+        self.assertEqual(
+            str(self.window._encyclopedia_document_button["state"]), "disabled"
+        )
         self.window._encyclopedia_collection.selection_set("linked-review-texture")
+        self.window._encyclopedia_texture_selected()
+        self.assertEqual(
+            str(self.window._encyclopedia_document_button["state"]), "normal"
+        )
 
         with (
+            patch.object(self.window, "open_quick_documentation") as document,
             patch("app.FileVersionReviewWindow") as review_window,
             patch.object(self.window, "_confirm_local_file_version") as confirm_one,
             patch.object(self.window, "_confirm_local_file_versions") as confirm_many,
@@ -5993,6 +6001,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             patch.object(self.window, "_start_local_version_suggestion_decision") as decide_async,
             patch.object(self.window, "open_lod_review") as lod_review,
         ):
+            self.window._encyclopedia_document_button.invoke()
             self.window._encyclopedia_review_versions_button.invoke()
             self.window._encyclopedia_compare_lods_button.invoke()
             callbacks = review_window.call_args.kwargs
@@ -6013,6 +6022,7 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
                 "linked-review-texture", [], "reject",
             )
 
+        document.assert_called_once_with(texture_ids=["linked-review-texture"])
         review_window.assert_called_once_with(
             self.root, database, "linked-review-texture",
             classification_callback=ANY,

@@ -16882,6 +16882,17 @@ class TextureDatabaseApp:
             self._encyclopedia_collection_view_button,
             "Switch linked textures between the table and thumbnail gallery.",
         )
+        self._encyclopedia_document_button = ttk.Button(
+            collection_toolbar_navigation,
+            text="Document selected…",
+            command=self._encyclopedia_document_selected_texture,
+            state="disabled",
+        )
+        self._encyclopedia_document_button.pack(side="left", padx=(4, 0))
+        self._attach_tooltip(
+            self._encyclopedia_document_button,
+            "Add or update documentation for the selected linked texture.",
+        )
         self._encyclopedia_collection_status = tk.StringVar(value="No entity selected")
         collection_paging = ttk.Frame(collection_toolbar)
         collection_paging.pack(fill="x", pady=(3, 0))
@@ -16909,9 +16920,6 @@ class TextureDatabaseApp:
         texture_actions.pack(side="left", padx=(4, 0))
         texture_actions_menu = tk.Menu(texture_actions, tearoff=False)
         self._theme_menus = (*self._theme_menus, texture_actions_menu)
-        texture_actions_menu.add_command(
-            label="Document selected…", command=self._encyclopedia_document_selected_texture,
-        )
         texture_actions_menu.add_command(
             label="Review versions…", command=self._encyclopedia_review_selected_versions,
         )
@@ -25102,6 +25110,11 @@ class TextureDatabaseApp:
     def _encyclopedia_texture_selected(self, _event: Any = None) -> None:
         self._encyclopedia_preview_selected()
         selection = self._encyclopedia_collection.selection()
+        document_button = getattr(self, "_encyclopedia_document_button", None)
+        if document_button is not None:
+            document_button.configure(
+                state="normal" if self._encyclopedia_selected_texture_id() else "disabled"
+            )
         if not selection or not self._encyclopedia_window.winfo_manager():
             self._encyclopedia_set_evidence_texture(None)
             return
