@@ -102,12 +102,12 @@ class GameLibraryUXTests(unittest.TestCase):
         self.window._toggle_game_library_table()
         self.assertEqual(
             str(self.window._game_library_open_selected_button.cget("state")),
-            "disabled",
+            "normal",
         )
         self.window._toggle_game_library_table()
         self.assertEqual(
             str(self.window._game_library_open_selected_button.cget("state")),
-            "disabled",
+            "normal",
         )
 
         table.selection_set(release_id)
@@ -119,6 +119,130 @@ class GameLibraryUXTests(unittest.TestCase):
         self.assertEqual(self.window._game_overview_release_id, release_id)
         self.root.update()
         self.assertTrue(self.window._game_overview_frame.winfo_ismapped())
+
+    def test_gallery_selection_feedback_and_actions_work_across_views_and_themes(self):
+        self.window.sqlite_catalog.import_records([
+            {
+                "id": "library-selection-revision",
+                "game": "Navigation Test Game",
+                "game_serial": "SLUS-12345",
+                "revision": "1.01",
+                "path": "revision.png",
+                "file_name": "revision.png",
+                "related": [],
+            },
+            {
+                "id": "library-selection-other",
+                "game": "Other Selection Game",
+                "game_serial": "SLES-54321",
+                "path": "other.png",
+                "file_name": "other.png",
+                "related": [],
+            },
+        ])
+        self.window._game_library_table_mode = False
+        self.window.open_game_library()
+        self._pump_until(lambda: len(self.window._game_library_card_frames) == 3)
+        first_id, second_id, third_id = [
+            str(game["id"]) for game in self.window._game_library_rows
+        ]
+        for dark in (False, True):
+            with self.subTest(dark=dark):
+                self.window.dark_mode.set(dark)
+                self.window._apply_theme()
+                first = self.window._game_library_card_frames[first_id]
+                first.event_generate("<Button-1>", x=8, y=8)
+                self.root.update()
+                self.assertEqual(self.window._game_library_selected_ids, {first_id})
+                self.assertEqual(
+                    self.window._game_library_selection_labels[first_id].winfo_manager(),
+                    "pack",
+                )
+                self.assertEqual(
+                    str(self.window._game_library_open_selected_button.cget("state")),
+                    "normal",
+                )
+                self.assertEqual(
+                    self.window._game_library_open_selected_button.cget("text"),
+                    "Open selected (1)",
+                )
+                self.assertEqual(
+                    str(self.window._download_selected_game_covers_button.cget("state")),
+                    "normal",
+                )
+
+                self.window._game_library_card_frames[second_id].event_generate(
+                    "<Button-1>", x=8, y=8, state=0x0004,
+                )
+                self.root.update()
+                self.assertEqual(
+                    self.window._game_library_selected_ids, {first_id, second_id},
+                )
+                self.assertEqual(
+                    self.window._game_library_selection_labels[second_id].winfo_manager(),
+                    "pack",
+                )
+                self.window._game_library_card_frames[third_id].event_generate(
+                    "<Button-1>", x=8, y=8, state=0x0001,
+                )
+                self.root.update()
+                self.assertEqual(
+                    self.window._game_library_selected_ids,
+                    {first_id, second_id, third_id},
+                )
+
+        with patch.object(self.window, "_start_cover_downloads") as start_downloads:
+            self.window._download_selected_game_covers_button.invoke()
+            self.assertEqual(
+                {game["id"] for game in start_downloads.call_args.args[0]},
+                {first_id, second_id, third_id},
+            )
+
+        for release_id in (first_id, second_id, third_id):
+            self.window._game_library_card_frames[release_id].event_generate(
+                "<Button-1>", x=8, y=8, state=0x0004,
+            )
+            self.root.update()
+        self.assertFalse(self.window._game_library_selected_ids)
+        self.assertEqual(
+            str(self.window._game_library_open_selected_button.cget("state")),
+            "disabled",
+        )
+        self.assertEqual(
+            str(self.window._download_selected_game_covers_button.cget("state")),
+            "disabled",
+        )
+        self.window._game_library_card_frames[first_id].event_generate(
+            "<Button-1>", x=8, y=8,
+        )
+        self.root.update()
+        self.window._game_library_card_frames[second_id].event_generate(
+            "<Button-1>", x=8, y=8, state=0x0004,
+        )
+        self.root.update()
+        self.window._game_library_card_frames[third_id].event_generate(
+            "<Button-1>", x=8, y=8, state=0x0001,
+        )
+        self.root.update()
+
+        self.window._toggle_game_library_table()
+        self.assertEqual(
+            set(self.window._game_library_table.selection()),
+            {first_id, second_id, third_id},
+        )
+        self.window._game_library_table.focus(second_id)
+        self.window._game_library_selection_changed()
+        self.window._toggle_game_library_table()
+        self.assertEqual(
+            self.window._game_library_selected_ids,
+            {first_id, second_id, third_id},
+        )
+        self.assertEqual(self.window._game_library_focus_id, second_id)
+        card = self.window._game_library_card_frames[second_id]
+        card.focus_force()
+        self.root.update()
+        card.event_generate("<KeyPress-Return>", when="now")
+        self.assertEqual(self.window._game_overview_release_id, second_id)
 
     def test_overview_description_review_is_release_scoped_and_restores_state(self):
         catalog = self.window.sqlite_catalog

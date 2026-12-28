@@ -417,13 +417,14 @@ and view RGBA, RGB, alpha, or an individual color channel. The inspector
 supports checkerboard, black, white, and custom backgrounds; fit/actual-size
 views, zooming, panning, pixel RGBA readout, dimensions, format, alpha
 statistics, file hashes, and available decoded-image fingerprints. Decoding
-reads at most 8 MiB and 4 million pixels per image. Comparison uses the linked
-original dump and replacement versions, keeps zoom and pan synchronized, and
+reads at most 8 MiB and 4 million pixels per image. Comparison uses any two
+available linked versions, keeps zoom and pan synchronized, and
 offers an overlay without changing either source file.
 
 Use **◀** and **▶** to browse local-version pages. To compare versions
-on different pages, select one and choose **Pin version**, then navigate to
-and inspect the other and choose **Compare versions**.
+on different pages, select one and choose **Pin for comparison**, then navigate to
+and inspect the other and choose **Compare versions**. **Clear pin** returns
+to choosing a version on the current page.
 
 The inspector keeps source/version, dimensions, format, and transparency in
 the main view. Expand **Documentation and classification** to review names,
@@ -450,8 +451,11 @@ checkerboard, black, and white backgrounds. Hashes describe the recorded scan
 and may be stale; review does not modify files or save a conflict decision.
 Use **Previous** and **Next** to browse review pages; selected versions remain
 selected across pages, and bulk decisions apply to the entire selection.
-**Select all** is available for up to 10,000 versions; for larger collections,
-select the desired versions across pages instead.
+**Select all** also supports larger or filtered selections by freezing their
+evidence in a temporary local review file. Changing the filter or explicit
+selection clears that frozen selection. Individual notes, confidence and
+evidence source can be edited for one selected version; bulk classification
+retains those details for each version.
 Select one or more versions to reject their current role and workflow
 suggestions together or reconsider a rejection. Rejections are local to the
 exact file version and persist across rescans; confirmed metadata is protected.

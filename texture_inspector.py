@@ -204,6 +204,7 @@ class TextureInspectorWindow:
         self.background = tk.StringVar(value="Checkerboard")
         self.version = tk.StringVar()
         self.compare_version = tk.StringVar()
+        self.pin_hint = tk.StringVar(value="Choose a version to compare on this page.")
         self._advanced_values: dict[str, tk.StringVar] = {}
         self._compare_indices: list[int] = []
         self.fit = True
@@ -256,7 +257,7 @@ class TextureInspectorWindow:
         )
         self.next_version_page_button.pack(side="left")
         self.pin_version_button = ttk.Button(
-            versions, text="Pin version", width=14,
+            versions, text="Pin for comparison", width=18,
             command=self._toggle_pinned_version,
         )
         self.pin_version_button.grid(row=0, column=3, sticky="e", padx=(8, 0))
@@ -269,6 +270,11 @@ class TextureInspectorWindow:
         self.compare_picker.grid(row=1, column=1, sticky="ew", pady=(4, 0))
         self.compare_button = ttk.Button(versions, text="Compare versions", command=self.compare)
         self.compare_button.grid(row=1, column=2, padx=(6, 0), pady=(4, 0))
+        self.pin_hint_label = ttk.Label(versions, textvariable=self.pin_hint)
+        self.pin_hint_label.grid(
+            row=2, column=1, columnspan=3, sticky="w", pady=(3, 0),
+        )
+        self.pin_hint_label.grid_remove()
 
         controls = ttk.Frame(self.window, padding=(8, 4))
         controls.grid(row=1, column=0, sticky="ew")
@@ -568,14 +574,34 @@ class TextureInspectorWindow:
             self.status.set("Select a local version before pinning it.")
             return
         version = self.versions[selected]
-        if self._pinned_version and self._pinned_version.get("id") == version.get("id"):
+        if self._pinned_version:
             self._pinned_version = None
-            self.pin_version_button.configure(text="Pin version")
+            self.pin_version_button.configure(text="Pin for comparison")
         else:
             self._pinned_version = dict(version)
-            self.pin_version_button.configure(
-                text=f"Unpin: {local_file_name(version['local_path'])}"
+            self.pin_version_button.configure(text="Clear pin")
+        self._update_comparison_controls()
+
+    def _update_comparison_controls(self) -> None:
+        selected = self.version_picker.current()
+        current = self.versions[selected] if 0 <= selected < len(self.versions) else None
+        if self._pinned_version is not None:
+            name = local_file_name(self._pinned_version.get("local_path") or "")
+            self.pin_hint.set(f"Pinned: {name} · Select a different version, including on another page.")
+            self.pin_hint_label.grid()
+            self.compare_version.set(f"Pinned: {name}")
+            self.compare_picker.configure(state="disabled")
+            self.compare_button.configure(
+                state="normal" if current and current.get("id") != self._pinned_version.get("id")
+                else "disabled",
             )
+        else:
+            self.pin_hint.set("Choose a version on this page, or pin one to compare across pages.")
+            self.pin_hint_label.grid_remove()
+            self.compare_picker.configure(state="readonly" if self._compare_indices else "disabled")
+            if self._compare_indices and self.compare_picker.current() < 0:
+                self.compare_picker.current(0)
+            self.compare_button.configure(state="normal" if self._compare_indices else "disabled")
 
     def _refresh_documentation(self, *, fetch: bool = True) -> None:
         if fetch and self.on_refresh_documentation:
@@ -614,12 +640,9 @@ class TextureInspectorWindow:
                     self._compare_indices[0],
                 )
             self.compare_picker.current(self._compare_indices.index(previous_index))
-            self.compare_picker.configure(state="readonly")
-            self.compare_button.configure(state="normal")
         else:
             self.compare_version.set("")
-            self.compare_picker.configure(state="disabled")
-            self.compare_button.configure(state="disabled")
+        self._update_comparison_controls()
         self._load_version()
 
     def _set_advanced_values(self, version: dict[str, Any]) -> None:
@@ -940,6 +963,12 @@ class TextureInspectorWindow:
 
     def compare(self) -> None:
         selected = self.version_picker.current()
+        if self._pinned_version is not None and (
+            selected < 0 or selected >= len(self.versions)
+            or self.versions[selected].get("id") == self._pinned_version.get("id")
+        ):
+            self.status.set("Select a different local version to compare with the pinned version.")
+            return
         if 0 <= selected < len(self.versions):
             current = self.versions[selected]
             pinned = self._pinned_version
@@ -992,6 +1021,7 @@ class TextureInspectorWindow:
             return
         TextureComparisonWindow(
             self.window, *comparison_versions,
+            **({"texture": self.texture} if self.texture else {}),
         )
 
 
@@ -1502,7 +1532,7 @@ class FileVersionReviewWindow:
         self._page_offset = 0
         self._page_total = 0
         self.window = tk.Toplevel(parent)
-        self.window.title("Local file-version review")
+        self.window.title("Review local versions")
         self.window.geometry("1100x700")
         self.versions: dict[str, dict[str, Any]] = {}
         self._selected_version_ids: list[str] = []
@@ -1520,63 +1550,76 @@ class FileVersionReviewWindow:
 
         container = ttk.Frame(self.window, padding=8)
         container.pack(fill="both", expand=True)
-        self.documentation_frame = ttk.Frame(container)
+        documentation_section = CollapsibleSection(container, "Texture documentation")
+        self.documentation_frame = documentation_section.content
         ttk.Label(container, textvariable=self.identity, wraplength=1050).pack(
             fill="x", pady=(0, 5),
         )
         ttk.Label(
             container,
-            text="Select two version records to compare. Recorded hashes and roles are "
-                 "evidence, not proof of identity; files may have changed since scanning. "
-                 "Folder states are exact-name hints, not confirmed workflow status. "
-                 "Scan source is historical evidence; a confirmed role may differ. "
-                 "Reject clears the selected role/workflow suggestions together, not "
-                 "confirmed metadata. Reconsider restores unchanged suggestions. "
-                 "Selections are retained across pages; bulk decisions affect only "
-                 "selected versions. Large filtered selections freeze evidence on disk; "
-                 "changing filters or explicit selection clears Select all. "
-                 "Private-path review files require a writable catalog directory and "
-                 "are removed on completion/cancel/close. On catalog open, old abandoned "
-                 "review files with a recognized lease are cleaned up when safe. Older "
-                 "files without a lease must be removed manually when no review is running.",
+            text="Select versions to review; select exactly two available versions to compare. "
+                 "Selections stay across pages.",
             wraplength=1050,
         ).pack(fill="x")
-        self.documentation_frame.pack(fill="x")
+        help_section = CollapsibleSection(container, "About evidence and bulk review")
+        help_section.pack(fill="x")
+        ttk.Label(
+            help_section.content,
+            text="Hashes, scan source and folder names are evidence, not proof. Files may "
+                 "have changed since scanning. Reject suggestions clears suggested role and "
+                 "workflow together, not confirmed metadata; reconsider restores unchanged "
+                 "suggestions. Filtered or large Select all freezes evidence on disk; changing "
+                 "filters or the selection clears it. Review files contain private paths, "
+                 "require a writable catalog directory and are removed on completion, cancel "
+                 "or close. Abandoned files with a recognized lease are cleaned on catalog "
+                 "open; older files without a lease need manual removal when no review runs.",
+            wraplength=1050,
+        ).pack(fill="x")
+        documentation_section.pack(fill="x")
         page_controls = ttk.Frame(container)
         page_controls.pack(fill="x", pady=(5, 0))
+        navigation = ttk.Frame(page_controls)
+        navigation.pack(fill="x")
+        filters = ttk.Frame(page_controls)
+        filters.pack(fill="x", pady=(4, 0))
         self.previous_page_button = ttk.Button(
-            page_controls, text="Previous", command=lambda: self._navigate_page(-1),
+            navigation, text="Previous", command=lambda: self._navigate_page(-1),
         )
         self.previous_page_button.pack(side="left")
         self.page_label = tk.StringVar(value="Page 1 of 1")
-        ttk.Label(page_controls, textvariable=self.page_label).pack(side="left", padx=8)
+        ttk.Label(navigation, textvariable=self.page_label).pack(side="left", padx=8)
         self.next_page_button = ttk.Button(
-            page_controls, text="Next", command=lambda: self._navigate_page(1),
+            navigation, text="Next", command=lambda: self._navigate_page(1),
         )
         self.next_page_button.pack(side="left")
         self.select_all_button = ttk.Button(
-            page_controls, text="Select all versions", command=self.select_all_versions,
+            navigation, text="Select all versions", command=self.select_all_versions,
         )
         self.select_all_button.pack(side="right")
         self.role_filter = tk.StringVar()
         self.status_filter = tk.StringVar()
+        self.filter_pickers = []
         for label, variable, choices in (
             ("Role filter", self.role_filter, ("", "unknown", "original", "replacement")),
             ("Review filter", self.status_filter, ("", "unverified", "suggested", "confirmed")),
         ):
-            ttk.Label(page_controls, text=label).pack(side="left", padx=4)
-            picker = ttk.Combobox(page_controls, textvariable=variable, values=choices,
+            ttk.Label(filters, text=label).pack(side="left", padx=4)
+            picker = ttk.Combobox(filters, textvariable=variable, values=choices,
                                   state="readonly", width=12)
             picker.pack(side="left")
             picker.bind("<<ComboboxSelected>>", self._filter_changed)
-        ttk.Button(page_controls, text="Clear selection", command=self.clear_selection).pack(
-            side="right", padx=4,
+            self.filter_pickers.append(picker)
+        self.clear_selection_button = ttk.Button(
+            navigation, text="Clear selection", command=self.clear_selection,
         )
+        self.clear_selection_button.pack(side="right", padx=4)
+        self.selection_summary = tk.StringVar(value="No versions selected")
+        ttk.Label(container, textvariable=self.selection_summary).pack(anchor="w", pady=(4, 0))
         table_frame = ttk.Frame(container)
         table_frame.pack(fill="both", expand=True, pady=6)
         self.table = ttk.Treeview(
             table_frame, columns=("role", "location", "workflow", "status", "preferred", "path"),
-            show="headings", selectmode="extended", height=7,
+            show="headings", selectmode="extended", height=3,
         )
         for column, title, width in (
             ("role", "Role", 120), ("status", "Availability", 100),
@@ -1600,7 +1643,10 @@ class FileVersionReviewWindow:
         for label in ("Left evidence", "Right evidence"):
             pane = ttk.LabelFrame(details_frame, text=label, padding=4)
             pane.pack(side="left", fill="both", expand=True, padx=3)
-            text = tk.Text(pane, height=13, wrap="word", state="disabled")
+            text = tk.Text(pane, height=3, wrap="word", state="disabled")
+            scrollbar = ttk.Scrollbar(pane, orient="vertical", command=text.yview)
+            text.configure(yscrollcommand=scrollbar.set)
+            scrollbar.pack(side="right", fill="y")
             text.pack(fill="both", expand=True)
             self.details.append(text)
         review = ttk.LabelFrame(container, text="Confirm classification for selected version(s)")
@@ -1611,6 +1657,7 @@ class FileVersionReviewWindow:
         self.review_confidence = tk.StringVar()
         self.review_provenance_source = tk.StringVar()
         self._review_role_trace = self.review_role.trace_add("write", self._review_role_changed)
+        self.role_pickers = {}
         for label, variable, choices in (
             ("Role", self.review_role, ("unknown", "original", "replacement")),
             ("Dump organization", self.review_organization,
@@ -1619,50 +1666,60 @@ class FileVersionReviewWindow:
              ("unknown", "active", "inactive", "backup", "work in progress")),
         ):
             ttk.Label(review, text=label).pack(side="left", padx=(5, 2))
-            ttk.Combobox(review, textvariable=variable, values=choices,
-                         state="readonly", width=16).pack(side="left")
+            picker = ttk.Combobox(review, textvariable=variable, values=choices,
+                                  state="readonly", width=16)
+            picker.pack(side="left")
+            self.role_pickers[label] = picker
         documentation = ttk.LabelFrame(container, text="Version documentation", padding=5)
         documentation.pack(fill="x", pady=(5, 0))
         ttk.Label(documentation, text="Evidence source").grid(
             row=0, column=0, sticky="w", padx=(0, 5),
         )
-        ttk.Entry(documentation, textvariable=self.review_provenance_source).grid(
+        self.provenance_entry = ttk.Entry(documentation, textvariable=self.review_provenance_source)
+        self.provenance_entry.grid(
             row=0, column=1, sticky="ew",
         )
         ttk.Label(documentation, text="Confidence (%)").grid(
             row=0, column=2, sticky="w", padx=(8, 5),
         )
-        ttk.Entry(documentation, textvariable=self.review_confidence, width=8).grid(
+        self.confidence_entry = ttk.Entry(documentation, textvariable=self.review_confidence, width=8)
+        self.confidence_entry.grid(
             row=0, column=3, sticky="w",
         )
         ttk.Label(documentation, text="Version notes").grid(
             row=1, column=0, sticky="nw", padx=(0, 5), pady=(4, 0),
         )
-        self.review_notes = tk.Text(documentation, height=3, wrap="word")
+        self.review_notes = tk.Text(documentation, height=2, wrap="word")
         self.review_notes.grid(row=1, column=1, columnspan=3, sticky="ew", pady=(4, 0))
+        notes_scroll = ttk.Scrollbar(documentation, orient="vertical", command=self.review_notes.yview)
+        notes_scroll.grid(row=1, column=4, sticky="ns", pady=(4, 0))
+        self.review_notes.configure(yscrollcommand=notes_scroll.set)
         documentation.columnconfigure(1, weight=1)
-        ttk.Button(review, text="Confirm classification",
-                   command=self.confirm_classification).pack(side="left", padx=8)
+        actions = ttk.Frame(container)
+        actions.pack(fill="x", pady=(6, 0), before=table_frame)
+        ttk.Button(actions, text="Refresh", command=self.refresh).pack(side="left")
+        self.confirm_button = ttk.Button(
+            actions, text="Confirm classification", command=self.confirm_classification,
+        )
+        self.confirm_button.pack(side="left", padx=4)
+        self.reject_button = ttk.Button(
+            actions, text="Reject suggestions", command=lambda: self.decide_suggestions("reject"),
+        )
+        self.reject_button.pack(side="left", padx=4)
+        self.reconsider_button = ttk.Button(
+            actions, text="Reconsider rejections", command=lambda: self.decide_suggestions("reconsider"),
+        )
+        self.reconsider_button.pack(side="left")
         self.cancel_classification_button = ttk.Button(
-            review, text="Cancel verification", command=self.cancel_classification,
+            actions, text="Cancel review", command=self.cancel_classification,
             state="disabled",
         )
-        self.cancel_classification_button.pack(side="left")
-        ttk.Label(
-            review,
-            text="For multiple selections, the role and workflow fields apply to all; "
-                 "version notes and evidence details are retained individually.",
-            wraplength=520,
-        ).pack(side="left", padx=5)
-        actions = ttk.Frame(container)
-        actions.pack(fill="x", pady=(6, 0))
-        ttk.Button(actions, text="Refresh", command=self.refresh).pack(side="left")
-        ttk.Button(actions, text="Reject suggestions",
-                   command=lambda: self.decide_suggestions("reject")).pack(side="left", padx=4)
-        ttk.Button(actions, text="Reconsider rejections",
-                   command=lambda: self.decide_suggestions("reconsider")).pack(side="left")
-        ttk.Button(actions, text="Compare selected", command=self.compare).pack(side="right")
-        ttk.Label(container, textvariable=self.status, wraplength=1050).pack(fill="x")
+        self.cancel_classification_button.pack(side="left", padx=4)
+        self.compare_button = ttk.Button(actions, text="Compare selected", command=self.compare)
+        self.compare_button.pack(side="right")
+        ttk.Label(container, textvariable=self.status, wraplength=1050).pack(
+            fill="x", before=table_frame,
+        )
         self.window.protocol("WM_DELETE_WINDOW", self.close)
         self.window.bind("<Destroy>", self._on_destroy, add="+")
         self.refresh()
@@ -1764,10 +1821,10 @@ class FileVersionReviewWindow:
             f"Page {current_page} of {page_count} · {self._page_total:,} versions"
         )
         self.previous_page_button.configure(
-            state="normal" if self._page_offset > 0 else "disabled",
+            state="normal" if self._page_offset > 0 and not self._classification_pending else "disabled",
         )
         self.next_page_button.configure(
-            state="normal" if current_page < page_count else "disabled",
+            state="normal" if current_page < page_count and not self._classification_pending else "disabled",
         )
         self.select_all_button.configure(
             text=f"Select all {self._page_total:,} versions",
@@ -1775,6 +1832,8 @@ class FileVersionReviewWindow:
         )
 
     def _navigate_page(self, direction: int) -> None:
+        if self._classification_pending:
+            return
         page_count = max(1, (self._page_total + self.page_size - 1) // self.page_size)
         page = self._page_offset // self.page_size + 1
         target = min(page_count, max(1, page + direction))
@@ -1846,6 +1905,7 @@ class FileVersionReviewWindow:
         self._classification_pending = True
         self._classification_cancel_event = cancel
         self.cancel_classification_button.configure(state="normal")
+        self._sync_review_controls()
         self.status.set(f"Freezing evidence for {self._page_total:,} filtered versions…")
         self._update_page_controls()
 
@@ -1882,10 +1942,12 @@ class FileVersionReviewWindow:
                 if not self._closed:
                     self.cancel_classification_button.configure(state="disabled")
                     self._update_page_controls()
+                    self._sync_review_controls()
                     self.status.set("Local-version selection was cancelled.")
                 return
             self.cancel_classification_button.configure(state="disabled")
             self._update_page_controls()
+            self._sync_review_controls()
             if error:
                 self.status.set(f"Could not select local versions: {error}")
                 return
@@ -1925,6 +1987,38 @@ class FileVersionReviewWindow:
             self.review_organization.set("unknown")
         if self.review_role.get() != "replacement":
             self.review_location.set("unknown")
+        if hasattr(self, "confirm_button"):
+            self._sync_review_controls()
+
+    def _sync_review_controls(self) -> None:
+        count = (self._all_selection.count if self._all_selection is not None
+                 else len(self._selected_version_ids))
+        busy = self._classification_pending
+        self.selection_summary.set(
+            f"{count:,} version{'s' if count != 1 else ''} selected"
+            + (" · frozen filtered selection" if self._all_selection is not None else "")
+            + (" · individual notes and evidence are retained" if count > 1 else "")
+        )
+        for button in (self.confirm_button, self.reject_button, self.reconsider_button,
+                       self.clear_selection_button):
+            button.configure(state="normal" if count and not busy else "disabled")
+        self.compare_button.configure(
+            state="normal" if count == 2 and self._all_selection is None and not busy
+            and all(self._selected_versions[item].get("available")
+                    for item in self._selected_version_ids) else "disabled",
+        )
+        self.table.state(["disabled"] if busy else ["!disabled"])
+        for picker in self.filter_pickers:
+            picker.configure(state="disabled" if busy else "readonly")
+        for name, picker in self.role_pickers.items():
+            relevant = (name == "Role" or
+                        name == "Dump organization" and self.review_role.get() == "original" or
+                        name == "Replacement state" and self.review_role.get() == "replacement")
+            picker.configure(state="readonly" if count and not busy and relevant else "disabled")
+        state = "normal" if count == 1 and self._all_selection is None and not busy else "disabled"
+        self.provenance_entry.configure(state=state)
+        self.confidence_entry.configure(state=state)
+        self.review_notes.configure(state=state)
 
     def _selection_changed(self, _event: Any = None) -> None:
         if self._all_selection is not None:
@@ -1936,12 +2030,23 @@ class FileVersionReviewWindow:
                 self._all_selection.close()
                 self._all_selection = None
             else:
+                self._sync_review_controls()
+                self.review_provenance_source.set("")
+                self.review_confidence.set("")
+                self.review_notes.configure(state="normal")
+                self.review_notes.delete("1.0", "end")
+                self.review_notes.configure(state="disabled")
+                for widget in self.details:
+                    widget.configure(state="normal")
+                    widget.delete("1.0", "end")
+                    widget.configure(state="disabled")
                 self.status.set(
                     f"All {self._all_selection.count:,} filtered versions selected (frozen evidence). "
                     "Bulk review retains individual notes; clear selection to compare."
                 )
                 return
         selected = self._selected_ids()
+        self._sync_review_controls()
         preserve_status = (
             tuple(selected) == self._classification_result_selection
             and self._classification_result_message is not None
@@ -1953,15 +2058,24 @@ class FileVersionReviewWindow:
             self.review_role.set(version.get("classification") or "unknown")
             self.review_organization.set(version.get("dump_organization") or "unknown")
             self.review_location.set(version.get("replacement_location") or "unknown")
-            confidence = version.get("confidence")
+            confidence = version.get("confidence") if len(selected) == 1 else None
             self.review_confidence.set(
                 "" if confidence is None else f"{confidence * 100:g}"
             )
             self.review_provenance_source.set(
-                str(version.get("provenance", {}).get("source", ""))
+                str(version.get("provenance", {}).get("source", "")) if len(selected) == 1 else ""
             )
+            self.review_notes.configure(state="normal")
             self.review_notes.delete("1.0", "end")
-            self.review_notes.insert("1.0", version.get("notes", ""))
+            if len(selected) == 1:
+                self.review_notes.insert("1.0", version.get("notes", ""))
+            self._sync_review_controls()
+        else:
+            self.review_confidence.set("")
+            self.review_provenance_source.set("")
+            self.review_notes.configure(state="normal")
+            self.review_notes.delete("1.0", "end")
+            self.review_notes.configure(state="disabled")
         for index, widget in enumerate(self.details):
             widget.configure(state="normal")
             widget.delete("1.0", "end")
@@ -2112,6 +2226,8 @@ class FileVersionReviewWindow:
         self._classification_pending = True
         self._classification_cancel_event = cancel
         self.cancel_classification_button.configure(state="normal")
+        self._sync_review_controls()
+        self._update_page_controls()
         self.status.set(f"Verifying and applying {decision} to {selection.count:,} versions…")
 
         def complete(error: Exception | None = None) -> None:
@@ -2122,6 +2238,7 @@ class FileVersionReviewWindow:
             if self._closed:
                 return
             self.cancel_classification_button.configure(state="disabled")
+            self._sync_review_controls()
             self.refresh()
             self._classification_result_selection = tuple(self._selected_ids())
             self._classification_result_message = (
@@ -2148,6 +2265,8 @@ class FileVersionReviewWindow:
         self._classification_result_message = None
         self._classification_cancel_event = cancel_event
         self.cancel_classification_button.configure(state="normal")
+        self._sync_review_controls()
+        self._update_page_controls()
         self.status.set(
             f"Checking local evidence for {len(items):,} version(s) before review…"
         )
@@ -2172,6 +2291,8 @@ class FileVersionReviewWindow:
             self._classification_pending = False
             self._classification_cancel_event = None
             self.cancel_classification_button.configure(state="disabled")
+            self._sync_review_controls()
+            self._update_page_controls()
             if error is not None:
                 text = str(error)
                 self.status.set(

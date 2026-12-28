@@ -23,6 +23,30 @@ separately.
 
 ## Current checkpoint follow-up
 
+- Local-version review now shows selection counts and context-sensitive action
+  states, disables individual documentation fields for bulk selections, and
+  scrolls evidence and notes. Comparison clarifies pinning and clearing a
+  cross-page version, includes texture documentation, and retains visible
+  review actions at the default size. Sixty inspector, review and comparison
+  tests passed under Linux/Xvfb; populated captures were inspected in both
+  themes. Native Windows/DPI and real-catalog acceptance remain open.
+- Game-library cards now show selection, support Ctrl/Shift multi-selection and
+  keyboard opening, and share selection with the table, Open selected and cover
+  actions. Eighteen rendered game-library tests passed under Linux/Xvfb;
+  populated light and dark screenshots were inspected. Native Windows and
+  real-catalog acceptance remain open. A pre-existing stale library-state flag
+  can prevent external cover changes from refreshing a visible game overview.
+- Home now scrolls and reflows its cards and actions, keeps focused controls
+  visible, and offers catalog-aware next steps and empty-catalog onboarding.
+  Guidance explains documentation states, release/target identity and
+  metadata-only sharing; the Encyclopedia sidebar highlight is corrected.
+  Thirty-four workspace, setup and preferences tests passed under Linux/Xvfb;
+  populated 900×650 captures were inspected in both themes.
+- Guided setup now describes the effective first-scan scope and caching as
+  options change, including the precedence of Dumps only over replacement
+  inclusion. The existing choices and scan callback are unchanged. Eight
+  rendered wizard tests passed under Linux/Xvfb, including option interactions
+  at 610×470 and 900×690. Native Windows/DPI remains unverified.
 - The corrected overview-queue regression passed under Linux/Xvfb with the
   isolated Tk/Pillow environment: it exercised four queues at 900×650 and
   1280×900 in both themes. All 19 release-review tests also passed, including

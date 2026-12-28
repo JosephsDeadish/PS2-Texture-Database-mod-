@@ -1993,6 +1993,11 @@ class TextureDatabaseApp:
         self._game_library_rows: list[dict[str, Any]] = []
         self._game_library_filtered_rows: list[dict[str, Any]] = []
         self._game_library_page_rows: list[dict[str, Any]] = []
+        self._game_library_selected_ids: set[str] = set()
+        self._game_library_selection_anchor: str | None = None
+        self._game_library_focus_id: str | None = None
+        self._game_library_card_frames: dict[str, Any] = {}
+        self._game_library_selection_labels: dict[str, Any] = {}
         try:
             cover_size = int(self._workspace_preferences.get("game_cover_size", 144))
         except (TypeError, ValueError):
@@ -6838,27 +6843,65 @@ class TextureDatabaseApp:
         self._browsing_collections = False
         self._browsing_game_library = False
         self._collection_game_id: str | None = None
-        self._workspace_overview = ttk.Frame(self.root, padding=(28, 22))
+        self._workspace_overview = ttk.Frame(self.root)
+        self._overview_canvas = tk.Canvas(
+            self._workspace_overview, highlightthickness=0, borderwidth=0,
+            takefocus=True,
+        )
+        overview_scroll = ttk.Scrollbar(
+            self._workspace_overview, orient="vertical",
+            command=self._overview_canvas.yview,
+        )
+        overview_scroll.pack(side="right", fill="y")
+        self._overview_canvas.pack(side="left", fill="both", expand=True)
+        self._overview_canvas.configure(yscrollcommand=overview_scroll.set)
+        overview_content = ttk.Frame(self._overview_canvas, padding=(20, 14))
+        overview_window = self._overview_canvas.create_window(
+            (0, 0), window=overview_content, anchor="nw",
+        )
+        overview_content.bind(
+            "<Configure>",
+            lambda _event: self._overview_canvas.configure(
+                scrollregion=self._overview_canvas.bbox("all")
+            ),
+            add="+",
+        )
+        self._overview_canvas.bind(
+            "<Configure>",
+            lambda event: self._overview_canvas.itemconfigure(
+                overview_window, width=event.width,
+            ),
+            add="+",
+        )
+        self._overview_canvas.bind(
+            "<Configure>",
+            lambda event: self._overview_wrap_text(overview_content, event.width),
+            add="+",
+        )
+        for sequence, amount in (("<Prior>", -1), ("<Next>", 1)):
+            self._overview_canvas.bind(
+                sequence,
+                lambda _event, delta=amount: self._overview_scroll(delta, "pages"),
+            )
         ttk.Label(
-            self._workspace_overview, text="Your texture library",
+            overview_content, text="Your texture library",
             font=("TkDefaultFont", 23, "bold"),
         ).pack(anchor="w", pady=(0, 4))
         ttk.Label(
-            self._workspace_overview,
+            overview_content,
             text="Browse, identify, and document your local PS2 texture catalog.",
             style="Hint.TLabel",
-        ).pack(anchor="w", pady=(0, 18))
+        ).pack(anchor="w", pady=(0, 10))
         self._overview_stats: dict[str, tk.StringVar] = {}
-        stats = ttk.Frame(self._workspace_overview)
-        stats.pack(fill="x", pady=(0, 20))
+        stats = ttk.Frame(overview_content)
+        stats.pack(fill="x", pady=(0, 8))
         for key, title, caption in (
             ("games", "Games", "Distinct game releases"),
             ("textures", "Textures", "Cataloged records"),
             ("documented", "Confirmed", "Confirmed documentation"),
             ("review", "Needs documentation", "Suggested, partial, or undocumented"),
         ):
-            card = ttk.Frame(stats, style="Card.TFrame", padding=(16, 13))
-            card.pack(side="left", fill="x", expand=True, padx=(0, 10))
+            card = ttk.Frame(stats, style="Card.TFrame", padding=(10, 8))
             value = tk.StringVar(value="—")
             self._overview_stats[key] = value
             ttk.Label(
@@ -6872,70 +6915,102 @@ class TextureDatabaseApp:
                 anchor="w", pady=(3, 0),
             )
             ttk.Label(card, text=caption, style="CardHint.TLabel").pack(anchor="w")
+        self._bind_responsive_toolbar(stats, minimum_cell_width=250)
 
         self._overview_documentation_status = tk.StringVar(value="")
         ttk.Label(
-            self._workspace_overview,
+            overview_content,
             textvariable=self._overview_documentation_status,
             style="Hint.TLabel", wraplength=900, justify="left",
-        ).pack(anchor="w", pady=(0, 12))
+        ).pack(anchor="w", pady=(0, 4))
 
-        overview_body = ttk.Frame(self._workspace_overview)
-        overview_body.pack(fill="both", expand=True)
-        quick_actions = ttk.Frame(overview_body, style="Card.TFrame", padding=18)
-        quick_actions.pack(side="left", fill="both", expand=True, padx=(0, 10))
+        self._overview_next_step = tk.StringVar(value="Loading catalog guidance…")
         ttk.Label(
-            quick_actions, text="Get started", font=("TkDefaultFont", 14, "bold"),
-            style="Card.TLabel",
-        ).pack(anchor="w", pady=(0, 10))
-        for label, action, title in (
-            ("Browse texture gallery", self._navigate_gallery, "Gallery"),
-            ("Explore games", self.open_game_library, "Game library"),
-            ("Open encyclopedia", self.open_encyclopedia, "Encyclopedia"),
-            ("Open Review Center", self._open_review_center, "Review Center"),
-        ):
-            ttk.Button(
-                quick_actions, text=label,
-                style="Accent.TButton",
-                command=lambda callback=action, page=title: self._workspace_navigate(
-                    callback, page
-                ),
-            ).pack(anchor="w", fill="x", pady=3)
+            overview_content, textvariable=self._overview_next_step,
+            style="Hint.TLabel", justify="left", wraplength=800,
+        ).pack(anchor="w", pady=(0, 8))
+
         self._overview_onboarding = ttk.Frame(
-            quick_actions, style="Card.TFrame", padding=(0, 12, 0, 0),
+            overview_content, style="Card.TFrame", padding=10,
         )
-        self._overview_onboarding.pack(fill="x", pady=(6, 0))
+        ttk.Label(
+            self._overview_onboarding, text="Start with local data",
+            font=("TkDefaultFont", 12, "bold"), style="Card.TLabel",
+        ).pack(anchor="w")
         ttk.Label(
             self._overview_onboarding,
-            text="No catalog data yet. Start by scanning a local texture folder, opening "
-            "a catalog, or importing a portable community database.",
-            style="CardHint.TLabel", wraplength=460, justify="left",
-        ).pack(anchor="w", pady=(0, 8))
+            text="Choose guided setup for a first scan, or open an existing catalog. "
+            "Community contributions can be imported locally.",
+            style="CardHint.TLabel", wraplength=700, justify="left",
+        ).pack(anchor="w", pady=(3, 5))
+        onboarding_actions = ttk.Frame(self._overview_onboarding, style="Card.TFrame")
+        onboarding_actions.pack(fill="x")
+        self._overview_onboarding_buttons = {}
         for label, action in (
             ("Guided setup and first scan…", self.open_guided_setup),
             ("Scan a local folder…", self.scan_folder),
             ("Open a catalog…", self.open_database),
             ("Community databases…", self.open_community_databases),
         ):
-            ttk.Button(
-                self._overview_onboarding, text=label, style="Accent.TButton",
-                command=action,
-            ).pack(side="left", padx=(0, 6))
+            button = ttk.Button(onboarding_actions, text=label, command=action)
+            self._overview_onboarding_buttons[label] = button
+        self._bind_responsive_toolbar(onboarding_actions, minimum_cell_width=215)
 
-        recent_frame = ttk.Frame(overview_body, style="Card.TFrame", padding=18)
-        recent_frame.pack(side="left", fill="both", expand=True)
+        quick_actions = self._overview_quick_actions = ttk.Frame(
+            overview_content, style="Card.TFrame", padding=10,
+        )
+        quick_actions.pack(fill="x", pady=(0, 8))
+        ttk.Label(
+            quick_actions, text="Explore your catalog",
+            font=("TkDefaultFont", 12, "bold"), style="Card.TLabel",
+        ).pack(anchor="w")
+        ttk.Label(
+            quick_actions,
+            text="Games keeps releases separate; the gallery shows texture records. "
+            "Use the encyclopedia for meaning and Review Center for uncertain work.",
+            style="CardHint.TLabel", wraplength=700, justify="left",
+        ).pack(anchor="w", pady=(3, 5))
+        action_row = ttk.Frame(quick_actions, style="Card.TFrame")
+        action_row.pack(fill="x")
+        self._overview_action_buttons = {}
+        for label, action, title, explanation in (
+            ("Browse texture gallery", self._navigate_gallery, "Gallery",
+             "Browse local texture records and their available previews."),
+            ("Explore games", self.open_game_library, "Game library",
+             "Choose a specific game release before browsing its textures."),
+            ("Open encyclopedia", self.open_encyclopedia, "Encyclopedia",
+             "Explore documented entities and their texture associations."),
+            ("Open Review Center", self._open_review_center, "Review Center",
+             "Review suggestions, documentation gaps and local file evidence."),
+        ):
+            button = ttk.Button(
+                action_row, text=label,
+                command=lambda callback=action, page=title: self._workspace_navigate(
+                    callback, page
+                ),
+            )
+            self._overview_action_buttons[label] = button
+            self._attach_tooltip(button, explanation)
+        self._bind_responsive_toolbar(action_row, minimum_cell_width=190)
+
+        recent_frame = ttk.Frame(overview_content, style="Card.TFrame", padding=10)
+        recent_frame.pack(fill="x", pady=(0, 8))
         ttk.Label(
             recent_frame, text="Recently explored games",
             font=("TkDefaultFont", 14, "bold"),
             style="Card.TLabel",
         ).pack(anchor="w", pady=(0, 10))
         self._overview_recent_games = ttk.Frame(recent_frame, style="Card.TFrame")
-        self._overview_recent_games.pack(fill="both", expand=True)
+        self._overview_recent_games.pack(fill="x")
         ttk.Label(
-            self._workspace_overview,
-            text="Everything stays on this device. Community sharing uses portable metadata files.",
-            style="Hint.TLabel",
+            overview_content,
+            text="Confirmed means an authored description or confirmed category or entity "
+            "association. Suggestions and partial records need attention. Matching images "
+            "do not establish a shared replacement target or release. Sharing uses local "
+            "portable files and omits private paths by default.",
+            style="Hint.TLabel", wraplength=700, justify="left",
         ).pack(anchor="w", pady=(15, 0))
+        self._overview_bind_scrolling(overview_content)
 
         self._review_center_frame = ttk.Frame(self.root, padding=(16, 10))
         self._review_center_release_id: str | None = None
@@ -7714,7 +7789,7 @@ class TextureDatabaseApp:
             "Gallery": "Textures",
             "Game library": "Games",
             "Game overview": "Games",
-            "Encyclopedia": "Games",
+            "Encyclopedia": "Encyclopedia",
             "Collections": "Collections",
             "Review queue": "Review Queue",
         }.get(title, title)
@@ -9684,6 +9759,48 @@ class TextureDatabaseApp:
         self._encyclopedia_context_picker.configure(width=context_width)
         self._encyclopedia_role_filter_picker.configure(width=role_width)
 
+    def _overview_scroll(self, amount: int, units: str = "units") -> str:
+        self._overview_canvas.yview_scroll(amount, units)
+        return "break"
+
+    def _overview_wrap_text(self, widget: Any, width: int) -> None:
+        if isinstance(widget, ttk.Label) and int(widget.cget("wraplength") or 0):
+            widget.configure(wraplength=max(100, min(700, width - 80)))
+        for child in widget.winfo_children():
+            self._overview_wrap_text(child, width)
+
+    def _overview_bind_scrolling(self, widget: Any) -> None:
+        def wheel(event: Any) -> str:
+            if getattr(event, "num", None) == 4:
+                amount = -1
+            elif getattr(event, "num", None) == 5:
+                amount = 1
+            else:
+                amount = -1 if event.delta > 0 else 1
+            return self._overview_scroll(amount)
+
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            widget.bind(sequence, wheel, add="+")
+        if isinstance(widget, ttk.Button):
+            widget.bind("<FocusIn>", self._overview_reveal_focus, add="+")
+        for child in widget.winfo_children():
+            self._overview_bind_scrolling(child)
+
+    def _overview_reveal_focus(self, event: Any) -> None:
+        canvas = self._overview_canvas
+        bounds = canvas.bbox("all")
+        if not bounds or bounds[3] <= 0:
+            return
+        top = event.widget.winfo_rooty() - canvas.winfo_rooty()
+        bottom = top + event.widget.winfo_height()
+        visible_top = canvas.canvasy(0)
+        if top < 0:
+            canvas.yview_moveto(max(0, (visible_top + top) / bounds[3]))
+        elif bottom > canvas.winfo_height():
+            canvas.yview_moveto(
+                (visible_top + bottom - canvas.winfo_height()) / bounds[3]
+            )
+
     @staticmethod
     def _workspace_overview_counts(
         database: SQLiteCatalog, recent_games: tuple[dict[str, str], ...],
@@ -9727,6 +9844,7 @@ class TextureDatabaseApp:
         for value in self._overview_stats.values():
             value.set("…")
         self._overview_documentation_status.set("Loading documentation status…")
+        self._overview_next_step.set("Loading catalog guidance…")
         self._overview_onboarding.pack_forget()
         self._review_center_run_reader(
             "workspace_overview_counts", database,
@@ -9752,6 +9870,9 @@ class TextureDatabaseApp:
             self._overview_documentation_status.set(
                 "Documentation totals unavailable. Reopen Overview to retry."
             )
+            self._overview_next_step.set(
+                "You can still browse your catalog or open another local database."
+            )
             self.status.set(f"Overview · counts unavailable: {error}")
             return
         stats, recent = result
@@ -9766,8 +9887,17 @@ class TextureDatabaseApp:
         )
         if stats["textures"]:
             self._overview_onboarding.pack_forget()
+            self._overview_next_step.set(
+                "Next: explore a game release or browse textures; use Review Center "
+                "to check suggestions and documentation gaps."
+                if stats["review"] else
+                "Next: explore a game release or browse your documented textures."
+            )
         else:
-            self._overview_onboarding.pack(fill="x", pady=(6, 0))
+            self._overview_next_step.set("Your catalog has no textures yet.")
+            self._overview_onboarding.pack(
+                fill="x", pady=(0, 8), before=self._overview_quick_actions,
+            )
 
         for child in self._overview_recent_games.winfo_children():
             child.destroy()
@@ -9795,6 +9925,7 @@ class TextureDatabaseApp:
                     release_id
                 ),
             ).pack(side="left", fill="x", expand=True)
+            self._overview_bind_scrolling(row)
             self._queue_game_cover_preview(dict(release), generation, size=48)
         if not visible_recent:
             ttk.Label(
@@ -13411,10 +13542,18 @@ class TextureDatabaseApp:
         self._game_library_rows = games
         self._game_library_filtered_rows = games
         self._game_library_page_rows = games
+        visible_ids = {str(game["id"]) for game in games}
+        self._game_library_selected_ids.intersection_update(visible_ids)
+        if self._game_library_selection_anchor not in visible_ids:
+            self._game_library_selection_anchor = None
+        if self._game_library_focus_id not in visible_ids:
+            self._game_library_focus_id = None
         for child in self._game_library_cards.winfo_children():
             child.destroy()
+        self._game_library_card_frames.clear()
+        self._game_library_selection_labels.clear()
         if not self._game_library_table_mode:
-            self._game_library_selection_changed()
+            self._update_game_library_selection_feedback()
         self._cover_thumbnail_generation += 1
         generation = self._cover_thumbnail_generation
         self._cover_card_images.clear()
@@ -13474,7 +13613,6 @@ class TextureDatabaseApp:
             self._game_library_scrollbar.pack_forget()
             self._game_library_table.pack(fill="both", expand=True)
             self._game_library_table.delete(*self._game_library_table.get_children())
-            self._game_library_selection_changed()
             for game in games:
                 self._game_library_table.insert(
                     "", "end", iid=str(game["id"]),
@@ -13492,6 +13630,18 @@ class TextureDatabaseApp:
                         ),
                     ),
                 )
+            selected = tuple(
+                release_id for release_id in self._game_library_selected_ids
+                if release_id in visible_ids
+            )
+            if selected:
+                self._game_library_table.selection_set(selected)
+                if self._game_library_focus_id in selected:
+                    self._game_library_table.focus(self._game_library_focus_id)
+                else:
+                    self._game_library_focus_id = selected[0]
+                    self._game_library_table.focus(selected[0])
+            self._update_game_library_selection_feedback()
             return
         self._game_library_table.pack_forget()
         self._game_library_table_xscrollbar.pack_forget()
@@ -13504,7 +13654,16 @@ class TextureDatabaseApp:
             ).grid(row=0, column=0, sticky="w")
             return
         for index, game in enumerate(games):
-            card = ttk.Frame(self._game_library_cards, style="Card.TFrame", padding=10)
+            game_id = str(game["id"])
+            chosen = game_id in self._game_library_selected_ids
+            card = ttk.Frame(
+                self._game_library_cards,
+                style=(
+                    "GameLibrary.Selected.TFrame" if chosen else "Card.TFrame"
+                ),
+                padding=10,
+                takefocus=True,
+            )
             card.grid(
                 row=index // columns, column=index % columns,
                 sticky="nsew", padx=6, pady=6,
@@ -13532,6 +13691,13 @@ class TextureDatabaseApp:
                 style="CardHint.TLabel", wraplength=card_width - 20,
             )
             release_label.pack(anchor="w", fill="x", pady=(0, 4))
+            selection_label = ttk.Label(
+                card, text="✓ Selected", style="GameLibrary.Selected.TLabel",
+            )
+            if chosen:
+                selection_label.pack(anchor="w", pady=(0, 4))
+            self._game_library_card_frames[game_id] = card
+            self._game_library_selection_labels[game_id] = selection_label
             art = ttk.Label(
                 card, text=COVER_PLACEHOLDER_TEXT,
                 width=max(18, self._cover_size // 7),
@@ -13577,11 +13743,24 @@ class TextureDatabaseApp:
             ).place(relx=1.0, x=-4, y=2, anchor="ne")
             for widget in (card, art, title_label, release_label, details_label, coverage):
                 widget.bind(
+                    "<Button-1>",
+                    lambda event, release_id=game_id:
+                        self._select_game_library_card(release_id, event),
+                )
+                widget.bind(
                     "<Double-1>",
-                    lambda _event, release_id=str(game["id"]): self.open_game_overview(
+                    lambda _event, release_id=game_id: self.open_game_overview(
                         release_id
                     ),
                 )
+            card.bind(
+                "<Return>", lambda _event: self._open_selected_game_library_key(),
+            )
+            card.bind(
+                "<KP_Enter>", lambda _event: self._open_selected_game_library_key(),
+            )
+            card.bind("<space>", lambda event, release_id=game_id:
+                      self._select_game_library_card(release_id, event))
             actions = ttk.Frame(card, style="Card.TFrame")
             actions.pack(anchor="w", fill="x", side="bottom")
             ttk.Button(
@@ -13816,6 +13995,8 @@ class TextureDatabaseApp:
         self._render_game_library_cards(self._game_library_rows)
 
     def _toggle_game_library_table(self) -> None:
+        if self._game_library_table_mode:
+            self._game_library_selection_changed()
         self._game_library_table_mode = not self._game_library_table_mode
         self._update_game_library_action_labels()
         self._save_workspace_preferences()
@@ -13867,21 +14048,88 @@ class TextureDatabaseApp:
         self.run_universal_search(reset=True, game_library=True)
 
     def _open_selected_game_library_row(self) -> None:
-        selected = self._game_library_table.selection()
-        focused = self._game_library_table.focus()
-        release_id = focused if focused in selected else (selected[0] if selected else "")
+        selected = self._game_library_selected_ids
+        focused = (
+            self._game_library_table.focus()
+            if self._game_library_table_mode
+            else self._game_library_focus_id
+        )
+        release_id = focused if focused in selected else next(iter(selected), "")
         if release_id:
             self.open_game_overview(release_id)
 
     def _game_library_selection_changed(self, _event: Any = None) -> None:
-        selected = self._game_library_table.selection()
+        if self._game_library_table_mode:
+            selected = set(self._game_library_table.selection())
+            self._game_library_selected_ids = selected
+            focused = self._game_library_table.focus()
+            if focused in selected:
+                self._game_library_focus_id = focused
+            elif selected:
+                self._game_library_focus_id = next(iter(selected))
+            else:
+                self._game_library_focus_id = None
+        self._update_game_library_selection_feedback()
+
+    def _update_game_library_selection_feedback(self) -> None:
+        selected = self._game_library_selected_ids
         self._game_library_open_selected_button.configure(
-            state=(
-                "normal"
-                if self._game_library_table_mode and selected
-                else "disabled"
+            state="normal" if selected else "disabled",
+            text=(
+                f"Open selected ({len(selected):,})" if selected
+                else "Open selected"
             ),
         )
+        self._download_selected_game_covers_button.configure(
+            state="normal" if selected else "disabled",
+        )
+        for game_id, card in self._game_library_card_frames.items():
+            chosen = game_id in selected
+            card.configure(
+                style=(
+                    "GameLibrary.Selected.TFrame" if chosen else "Card.TFrame"
+                ),
+            )
+            label = self._game_library_selection_labels.get(game_id)
+            if label is None:
+                continue
+            if chosen and not label.winfo_manager():
+                label.pack(anchor="w", pady=(0, 4), before=card.pack_slaves()[2])
+            elif not chosen and label.winfo_manager():
+                label.pack_forget()
+
+    def _select_game_library_card(self, release_id: str, event: Any = None) -> str:
+        visible = [str(game["id"]) for game in self._game_library_rows]
+        if release_id not in visible:
+            return "break"
+        state = int(getattr(event, "state", 0) or 0)
+        shift, control = bool(state & 0x0001), bool(state & 0x0004)
+        selected = set(self._game_library_selected_ids)
+        anchor = self._game_library_selection_anchor
+        if shift and anchor in visible:
+            first, last = visible.index(anchor), visible.index(release_id)
+            range_ids = set(visible[min(first, last):max(first, last) + 1])
+            self._game_library_selected_ids = selected | range_ids if control else range_ids
+        elif control:
+            if release_id in selected:
+                selected.remove(release_id)
+            else:
+                selected.add(release_id)
+            self._game_library_selected_ids = selected
+            if anchor not in selected:
+                self._game_library_selection_anchor = (
+                    release_id if release_id in selected
+                    else next(iter(selected), None)
+                )
+        else:
+            self._game_library_selected_ids = {release_id}
+            self._game_library_selection_anchor = release_id
+        self._game_library_focus_id = release_id
+        card = self._game_library_card_frames.get(release_id)
+        if card is not None:
+            card.focus_set()
+        self._update_game_library_selection_feedback()
+        return "break"
 
     def _open_selected_game_library_key(self, _event: Any = None) -> str:
         self._open_selected_game_library_row()
@@ -14352,7 +14600,7 @@ class TextureDatabaseApp:
         self._start_cover_downloads(games)
 
     def _download_selected_library_covers(self) -> None:
-        selected_ids = set(self._game_library_table.selection())
+        selected_ids = self._game_library_selected_ids
         games = [dict(game) for game in self._game_library_rows
                  if str(game["id"]) in selected_ids]
         if games:
@@ -25256,6 +25504,14 @@ class TextureDatabaseApp:
         )
         self.style.map("NavActive.TButton", background=[("active", selected)])
         self.style.configure("Card.TFrame", background=surface, borderwidth=0)
+        self.style.configure(
+            "GameLibrary.Selected.TFrame",
+            background=surface, borderwidth=2, bordercolor=accent, relief="solid",
+        )
+        self.style.configure(
+            "GameLibrary.Selected.TLabel", background=surface, foreground=accent,
+            font=("TkDefaultFont", 9, "bold"),
+        )
         self.style.configure("Card.TLabel", background=surface, foreground=foreground)
         self.style.configure("CardHint.TLabel", background=surface, foreground=muted)
         self.style.configure("Gallery.TLabel", background=surface, foreground=foreground)

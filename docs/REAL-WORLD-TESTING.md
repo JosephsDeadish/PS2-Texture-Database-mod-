@@ -7,6 +7,37 @@ scope, not release readiness.
 
 ## Current checkpoint follow-up
 
+Local-version review now explains selection and action availability, disables
+individual documentation fields for bulk selections, and provides scrollbars
+for evidence and notes. Comparison clarifies cross-page pinning and displays
+texture documentation. Sixty inspector, review and comparison tests passed
+under Linux/Xvfb; populated captures were inspected in simulated light and
+dark themes. The review was tested at 1100×700, the inspector at 680×480 and
+1000×760, and comparison at 680×480 and 1400×900. Native Windows/DPI and
+real-catalog acceptance remain open.
+
+Game-library gallery cards now show selection, support Ctrl/Shift selection
+and keyboard opening, and retain selection when switching to the table.
+Open selected and cover actions use the same selection. Eighteen rendered
+game-library tests passed under Linux/Xvfb; populated light and dark captures
+were inspected. Native Windows and real-catalog behavior remain unverified.
+A pre-existing stale library-state flag can prevent external cover changes
+from refreshing the visible game overview.
+
+Home now offers catalog-aware next steps and empty-catalog onboarding, explains
+documentation states and release/target identity, and points users to
+metadata-only sharing. Its cards and actions reflow in a keyboard-scrollable
+workspace; the Encyclopedia sidebar highlight now follows navigation. Thirty-four
+workspace, setup and preferences tests passed under Linux/Xvfb, and populated
+900×650 captures were inspected in both themes. Native Windows/high-DPI and
+real-catalog acceptance remain open.
+
+Guided setup now updates its first-scan plan as users select options, explaining
+that Dumps only overrides replacement inclusion and whether cached scan results
+may be used. The existing callback retains the user's actual choices. Eight
+wizard tests passed under Linux/Xvfb, including interactions at 610×470 and
+900×690. This does not establish native Windows/DPI or real-catalog acceptance.
+
 The game overview's lower review guidance was condensed to two lines, with
 description-review, missing-image, pending-evidence, and catalog-wide scan
 scope still visible. Outer padding was reduced to keep the summary and its

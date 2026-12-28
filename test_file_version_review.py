@@ -153,6 +153,48 @@ class FileVersionReviewTests(unittest.TestCase):
             comparison.assert_not_called()
             self.assertIn("removed", self.review.status.get())
 
+    def test_rendered_selection_and_comparison_controls_in_both_themes(self):
+        review = self.review
+        review.window.geometry("1100x700")
+        style = ttk.Style(review.window)
+        style.theme_use("clam")
+        for background, foreground in (("#ffffff", "#111111"), ("#252e3a", "#e8edf5")):
+            with self.subTest(background=background):
+                for name in ("TFrame", "TLabel", "TLabelframe", "TLabelframe.Label"):
+                    style.configure(name, background=background, foreground=foreground)
+                style.configure("TEntry", fieldbackground=background, foreground=foreground)
+                review.clear_selection()
+                self.root.update()
+                self.assertEqual(str(review.compare_button["state"]), "disabled")
+                ids = list(review.versions)
+                review.table.selection_set(ids[0])
+                review._selection_changed()
+                self.root.update()
+                self.assertEqual(review.selection_summary.get(), "1 version selected")
+                self.assertEqual(str(review.review_notes["state"]), "normal")
+                review.table.selection_set(ids[:2])
+                review._selection_changed()
+                self.root.update()
+                self.assertIn("2 versions selected", review.selection_summary.get())
+                self.assertEqual(str(review.review_notes["state"]), "disabled")
+                self.assertEqual(str(review.confidence_entry["state"]), "disabled")
+                self.assertEqual(str(review.compare_button["state"]), "normal")
+                for widget in (review.table, review.confirm_button, review.compare_button,
+                               review.cancel_classification_button, review.review_notes):
+                    self.assertTrue(widget.winfo_ismapped(), str(widget))
+                    self.assertLessEqual(widget.winfo_rooty() + widget.winfo_height(),
+                                         review.window.winfo_rooty() + review.window.winfo_height())
+                    if widget not in (review.table, review.review_notes):
+                        self.assertGreaterEqual(widget.winfo_width(), widget.winfo_reqwidth())
+                review.compare_button.invoke()
+                comparison = review.comparisons[-1]
+                self.wait_for(lambda: all(comparison.images))
+                self.assertEqual([item["id"] for item in comparison.versions], ids[:2])
+                comparison.close()
+                review.table.selection_set(ids[0])
+                review._selection_changed()
+                self.assertEqual(str(review.review_notes["state"]), "normal")
+
     def test_review_pages_without_full_materialization_and_refreshes_selection(self):
         self.review.close()
         self.review = FileVersionReviewWindow(

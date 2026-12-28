@@ -226,18 +226,24 @@ class TextureInspectorGuiTests(unittest.TestCase):
             self.assertIn("Page 2 of 2", inspector.version_page_label.get())
             self.assertEqual(len(inspector.versions), 1)
             inspector._toggle_pinned_version()
+            self.assertEqual(str(inspector.compare_button["state"]), "disabled")
             inspector._navigate_version_page(-1)
             self._pump_until(lambda: inspector.image is not None)
             self.assertIn("Page 1 of 2", inspector.version_page_label.get())
             self.assertEqual(len(inspector.versions), 1)
             current_id = inspector.versions[inspector.version_picker.current()]["id"]
             self.assertNotEqual(current_id, first_id)
+            self.assertEqual(str(inspector.compare_button["state"]), "normal")
+            self.assertEqual(str(inspector.compare_picker["state"]), "disabled")
+            self.assertIn("Pinned:", inspector.compare_picker.get())
             with patch("texture_inspector.TextureComparisonWindow") as compare:
-                inspector.compare()
+                inspector.compare_button.invoke()
             self.assertEqual(
                 [item["id"] for item in compare.call_args.args[1:3]],
                 [first_id, current_id],
             )
+            inspector._toggle_pinned_version()
+            self.assertEqual(str(inspector.compare_button["state"]), "disabled")
 
     def test_database_backed_inspector_keeps_stale_rows_visible(self):
         missing = min(self.versions, key=lambda item: item["id"])

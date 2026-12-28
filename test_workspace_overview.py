@@ -128,6 +128,86 @@ class WorkspaceOverviewTests(unittest.TestCase):
         self.assertEqual(self.window._overview_stats["textures"].get(), "—")
         self.assertIn("unavailable", self.window._overview_documentation_status.get())
 
+    def test_populated_home_navigation_and_scrolling_in_both_themes(self):
+        errors = []
+        self.root.report_callback_exception = lambda *error: errors.append(error)
+        for dark in (False, True):
+            self.window.dark_mode.set(dark)
+            self.window._apply_theme()
+            for geometry in ("900x650", "1280x900"):
+                with self.subTest(dark=dark, geometry=geometry):
+                    self.root.geometry(geometry)
+                    self.window.workspace_home_button.invoke()
+                    self.pump(lambda: self.window._workspace_overview_count_task is None)
+                    self.root.update()
+                    self.assertIn("explore a game release", self.window._overview_next_step.get())
+                    self.assertFalse(self.window._overview_onboarding.winfo_manager())
+                    for button in self.window._overview_action_buttons.values():
+                        self.assertEqual(button.winfo_manager(), "grid")
+                        self.assertLessEqual(
+                            button.winfo_x() + button.winfo_width(),
+                            button.master.winfo_width(),
+                        )
+                    self.window._overview_action_buttons["Open encyclopedia"].invoke()
+                    self.root.update()
+                    self.assertTrue(self.window._encyclopedia_window.winfo_ismapped())
+                    self.assertEqual(
+                        self.window._workspace_nav_buttons["Encyclopedia"].cget("style"),
+                        "NavActive.TButton",
+                    )
+                    self.window.workspace_back_button.invoke()
+                    self.pump(lambda: self.window._workspace_overview_count_task is None)
+                    self.assertTrue(self.window._workspace_overview.winfo_ismapped())
+                    self.window.workspace_forward_button.invoke()
+                    self.root.update()
+                    self.assertTrue(self.window._encyclopedia_window.winfo_ismapped())
+                    self.window.workspace_home_button.invoke()
+                    self.pump(lambda: self.window._workspace_overview_count_task is None)
+                    self.window._overview_action_buttons["Browse texture gallery"].invoke()
+                    self.root.update()
+                    self.assertTrue(self.window._workspace_pane.winfo_ismapped())
+                    with patch.object(self.window, "_confirm_detail_draft", return_value=False):
+                        self.window.workspace_home_button.invoke()
+                    self.assertTrue(self.window._workspace_pane.winfo_ismapped())
+        self.assertEqual(errors, [])
+
+    def test_empty_home_guided_setup_and_keyboard_access_in_both_themes(self):
+        for texture_id in ("confirmed", "suggested", "partial", "missing"):
+            self.catalog.delete_texture(texture_id)
+        errors = []
+        self.root.report_callback_exception = lambda *error: errors.append(error)
+        for dark in (False, True):
+            with self.subTest(dark=dark):
+                self.window.dark_mode.set(dark)
+                self.window._apply_theme()
+                self.root.geometry("900x650")
+                self.window.workspace_home_button.invoke()
+                self.pump(lambda: self.window._workspace_overview_count_task is None)
+                self.root.update()
+                self.assertIn("no textures", self.window._overview_next_step.get())
+                self.assertTrue(self.window._overview_onboarding.winfo_ismapped())
+                for button in self.window._overview_onboarding_buttons.values():
+                    self.assertEqual(button.winfo_manager(), "grid")
+                    self.assertLessEqual(
+                        button.winfo_x() + button.winfo_width(),
+                        button.master.winfo_width(),
+                    )
+                canvas = self.window._overview_canvas
+                canvas.yview_moveto(0)
+                self.assertLess(canvas.yview()[1], 1)
+                canvas.focus_force()
+                canvas.event_generate("<Next>")
+                self.root.update()
+                self.assertGreater(canvas.yview()[0], 0)
+                button = self.window._overview_onboarding_buttons["Guided setup and first scan…"]
+                button.invoke()
+                self.root.update()
+                dialogs = [child for child in self.root.winfo_children()
+                           if isinstance(child, app.tk.Toplevel) and child.winfo_ismapped()]
+                self.assertTrue(dialogs)
+                dialogs[-1].destroy()
+        self.assertEqual(errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()

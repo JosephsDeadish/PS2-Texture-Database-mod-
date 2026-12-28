@@ -51,11 +51,18 @@ class GuidedSetupWizard:
         self.dumps_only = tk.BooleanVar(value=False)
         self.force_rescan = tk.BooleanVar(value=False)
         self.diagnostics = tk.StringVar(value="")
+        self.scan_plan = tk.StringVar()
         self._wrapping_labels: list[ttk.Label] = []
         self._action_rows: list[ttk.Frame] = []
         self._build()
+        self._scan_plan_traces = [
+            (variable, variable.trace_add("write", self._update_scan_plan))
+            for variable in (self.include_replacements, self.dumps_only, self.force_rescan)
+        ]
+        self._update_scan_plan()
         self._refresh_profiles()
         self.window.protocol("WM_DELETE_WINDOW", self.window.destroy)
+        self.window.bind("<Destroy>", self._cleanup_scan_plan_traces)
         self.window.bind("<Escape>", self._cancel)
         self.window.bind("<Control-Return>", self._start_scan_key)
         self.window.bind("<Control-s>", self._save_key)
@@ -189,18 +196,14 @@ class GuidedSetupWizard:
         )
         self._responsive_actions(options)
         self._help_label(
-            scan_frame,
-            text="Include replacement folders scans PCSX2 replacement textures; "
-                 "Dumps only skips replacement folders. Force rescan bypasses cached "
-                 "scan results. Leave all three off for the recommended first scan.",
-            justify="left",
+            scan_frame, textvariable=self.scan_plan, justify="left",
         ).pack(anchor="w", pady=(6, 0))
         self._help_label(
             scan_frame,
-            text="Recommended first scan: leave these optional filters off. Scanning "
-                 "does not modify source images; fingerprinting and classification "
-                 "suggestions remain separate, reviewable actions.",
-        ).pack(anchor="w", pady=(6, 0))
+            text="For a first scan, leave these options off unless needed. "
+                 "Scanning never modifies source images. Fingerprinting and "
+                 "classification suggestions are separate reviewable actions.",
+        ).pack(anchor="w", pady=(4, 0))
 
         diagnostic_frame = ttk.LabelFrame(body, text="Path validation", padding=8)
         diagnostic_frame.pack(fill="both", expand=True, pady=(0, 8))
@@ -240,6 +243,27 @@ class GuidedSetupWizard:
             command=self._start_scan,
         ).pack(side="right", padx=(0, 6))
         self._responsive_actions(buttons)
+
+    def _update_scan_plan(self, *_args: Any) -> None:
+        if self.dumps_only.get():
+            scope = "Only recognized dump folders will be scanned."
+            if self.include_replacements.get():
+                scope += " Dumps only takes precedence over Include replacement folders."
+        elif self.include_replacements.get():
+            scope = "Dump, replacement, and other eligible folders will be scanned."
+        else:
+            scope = "Eligible folders will be scanned; recognized replacement folders are excluded."
+        cache = (
+            "Cached scan results will be bypassed."
+            if self.force_rescan.get() else "Unchanged files may use cached scan results."
+        )
+        self.scan_plan.set(f"Scan plan: {scope} {cache}")
+
+    def _cleanup_scan_plan_traces(self, event: tk.Event) -> None:
+        if event.widget is self.window:
+            for variable, trace in self._scan_plan_traces:
+                variable.trace_remove("write", trace)
+            self._scan_plan_traces.clear()
 
     def _responsive_actions(self, frame: ttk.Frame) -> None:
         self._action_rows.append(frame)

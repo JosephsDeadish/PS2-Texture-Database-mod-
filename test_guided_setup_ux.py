@@ -176,6 +176,54 @@ class GuidedSetupUxTests(unittest.TestCase):
         )])
         self.assertFalse(wizard.window.winfo_exists())
 
+    def test_scan_plan_explains_effective_options_and_preserves_choices(self):
+        scans = []
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        folder = Path(temporary.name)
+        source = folder / "dump.png"
+        source.write_bytes(b"local texture")
+        for geometry in ("610x470", "900x690"):
+            with self.subTest(geometry=geometry):
+                wizard = self.make_wizard(
+                    on_start_scan=lambda *values: scans.append(values),
+                )
+                try:
+                    wizard.scan_folder.set(str(folder))
+                    wizard.window.geometry(geometry)
+                    wizard.window.update()
+                    self.assertIn("replacement folders are excluded", wizard.scan_plan.get())
+                    options = {
+                        child.cget("text"): child
+                        for frame in wizard._action_rows
+                        for child in frame.winfo_children()
+                    }
+                    options["Include replacement folders"].invoke()
+                    self.assertIn("replacement, and other", wizard.scan_plan.get())
+                    options["Dumps only"].invoke()
+                    options["Force rescan"].invoke()
+                    wizard.window.update()
+                    self.assertIn("takes precedence", wizard.scan_plan.get())
+                    self.assertIn("bypassed", wizard.scan_plan.get())
+                    if geometry == "900x690":
+                        options["Dumps only"].invoke()
+                        self.assertTrue(wizard.include_replacements.get())
+                        self.assertIn("replacement, and other", wizard.scan_plan.get())
+                    wizard._start_scan()
+                    self.assertFalse(wizard.window.winfo_exists())
+                    self.assertEqual(wizard.include_replacements.trace_info(), [])
+                    self.assertEqual(wizard.dumps_only.trace_info(), [])
+                    self.assertEqual(wizard.force_rescan.trace_info(), [])
+                    self.assertEqual(scans[-1][2], {
+                        "include_replacements": True,
+                        "dumps_only": geometry == "610x470",
+                        "force_rescan": True,
+                    })
+                    self.assertEqual(source.read_bytes(), b"local texture")
+                finally:
+                    if wizard.window.winfo_exists():
+                        wizard.window.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()
