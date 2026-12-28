@@ -113,17 +113,33 @@ Encyclopedia parent and related-entity navigation now has labeled pickers and
 correct paging-button states, horizontally scrollable breadcrumbs, and an
 inspector toggle. Five focused GUI tests passed. Populated screenshots were
 inspected in both themes at 860×700, 1280×800 and 1600×1000; at the narrowest
-size the texture table remains cramped even after hiding side panels. A broader
-run had 18 passes and one `Backup failed catalog schema validation` error
-during concurrent database changes. The affected merge/save/reopen test passed
-on the stable snapshot; the broader run is not claimed as passing.
+size the texture table can still look dense after hiding side panels, but its
+horizontal scrollbar keeps every column reachable. A broader run had 18 passes
+and one `Backup failed catalog schema validation` error during concurrent
+database changes. The affected merge/save/reopen test passed on the stable
+snapshot; the broader run is not claimed as passing.
 
 The linked-texture table now exposes a horizontal scrollbar, and its local
 preview automatically collapses at narrow detail-pane widths and restores on
 widening if it was automatically hidden. Explicit preview hiding is retained.
-A populated rendered GUI regression passed in light and dark themes. The full
-multi-size rendered acceptance matrix has not yet been repeated after this
-change.
+A populated rendered GUI regression passed in light and dark themes. The
+populated entity-card journey has since been rendered and inspected at
+900×650, 1280×720 and 1920×1080 in both themes. This does not establish that
+every linked-texture-table or dialog layout is readable at every size.
+
+The game-library table now keeps its configured columns from shrinking into
+unreadable headings: a horizontal scrollbar appears when the viewport is too
+narrow and hides again when the columns fit. Its action toolbar reflows to
+three columns at 900×650. The Review Center queue similarly puts texture and
+game identity first and uses narrower column widths in its compact table. The
+populated library, entity-card, and Review Center layouts were captured and
+inspected at 900×650, 1280×720 and 1920×1080 in both themes. Seventeen
+game-library/encyclopedia tests and 53 Review Center tests passed; four
+gallery/inspector integration tests and two inspector/atlas tests also passed.
+The focused Review Center geometry/theme test passed and asserted that its
+selection, preview, queue actions and compact identity columns remain usable.
+These are Linux/Xvfb synthetic-catalog checks; real catalogs, native
+Windows/DPI, and all secondary workspace/dialog layouts remain unverified.
 
 The schema-validation failure had no saved traceback, so its original cause
 cannot be identified from the report. A new barrier-synchronized regression

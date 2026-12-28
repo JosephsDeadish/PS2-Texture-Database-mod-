@@ -93,10 +93,11 @@ separately.
 - Encyclopedia navigation now labels parent and related-entity pickers, disables
   unavailable paging controls, provides horizontally scrollable breadcrumbs,
   and exposes an inspector toggle. Five focused rendered tests passed in both
-  themes; at 860×700 the texture table remains cramped even with side panels
-  hidden. A broader run encountered a schema-validation error during concurrent
-  database changes; the affected integration test passed on a stable snapshot,
-  but the broader run is not claimed as passing.
+  themes. At 860×700 the linked-texture table can remain visually dense even
+  with side panels hidden, but its horizontal scrollbar keeps every column
+  reachable. A broader run encountered a schema-validation error during
+  concurrent database changes; the affected integration test passed on a
+  stable snapshot, but the broader run is not claimed as passing.
 - The linked-texture table now has horizontal scrolling so every column remains
   reachable, and its local preview collapses below the detail-pane width
   threshold and restores after widening when it was automatically hidden.
@@ -730,6 +731,19 @@ real-catalog and application-wide acceptance remain open.
 - [x] Specialized GUI workflows: 99 tests passed across monitoring, inspector,
   version/LOD review, reverse-image search, community sharing, and folder
   rules; 7 guided-setup tests and 25 backup/integrity tests also passed.
+- [x] Game-library table and controls were rechecked at 900×650, 1280×720, and
+  1920×1080 in both themes. Its toolbar uses three columns in the compact
+  layout, and its table exposes a horizontal scrollbar only while columns
+  overflow. The populated entity-card journey was also rendered and inspected
+  at all six size/theme combinations.
+- [x] Review Center queue layout now prioritizes texture and game identity and
+  narrows column widths with the available table space. Populated light/dark
+  captures were inspected at all three target sizes; the full set of columns
+  remains reachable by horizontal scrolling. The focused acceptance test also
+  checks queue details, preview, count and action visibility.
+- [x] Current focused regressions passed: 17 game-library/encyclopedia tests,
+  53 Review Center tests, 4 gallery/inspector integration tests, and 2
+  inspector/atlas tests, plus the populated Review Center six-layout matrix.
 - [ ] Run native Windows/DPI and real-catalog acceptance; inspect all
   secondary workspaces at each target geometry and rerun the complete suite.
   The historical Tk cross-thread/finalizer root cause remains unproven.
@@ -741,7 +755,7 @@ real-catalog and application-wide acceptance remain open.
   across workspaces, dialogs and classic widgets.
 - [ ] Make navigation, game/release/category/entity browsing, gallery cards,
   comparisons and inspector details cohesive and responsive.
-- [ ] Improve Review Center layout, contextual actions, keyboard access,
+- [ ] Continue improving Review Center contextual actions, keyboard access,
   onboarding, settings and empty/error guidance.
 - [x] Put game-library release titles and serial/region/revision/CRC ahead of
   cover art; wrap coverage metrics and size cards for the selected portrait
