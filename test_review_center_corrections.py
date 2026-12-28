@@ -322,12 +322,12 @@ class ReviewCenterCorrectionTests(unittest.TestCase):
         self.assertIn("0.720 visual match score", details)
         window._review_center_example_button.configure.assert_any_call(state="normal")
 
-        window.open_texture_by_id = Mock()
+        window._review_center_navigate_texture = Mock()
         window._review_center_selected_row = Mock(
             return_value=window._review_center_rows["candidate"],
         )
         window._review_center_open_visual_example()
-        window.open_texture_by_id.assert_called_once_with("beta")
+        window._review_center_navigate_texture.assert_called_once_with("beta")
 
     def test_changed_rules_and_catalog_reject_stale_selection(self):
         rows = self.rows()

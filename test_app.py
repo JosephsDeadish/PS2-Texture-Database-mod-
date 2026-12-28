@@ -1642,11 +1642,7 @@ class BackgroundScanTests(unittest.TestCase):
             Path("/pcsx2/covers"), "SLUS-21306", "/tmp/selected-cover.png",
             crc="AB12CD34",
         )
-        self.assertEqual(self.window._cover_thumbnail_generation, 5)
-        self.assertEqual(self.window._cover_card_labels, {"release-id": self.window._game_overview_cover})
-        self.assertNotIn("release-id", self.window._cover_thumbnail_pending)
-        self.assertIsNone(self.window._game_library_dir_signature)
-        preview.assert_called_once_with(release, 5)
+        preview.assert_not_called()
         refresh.assert_called_once_with()
         showinfo.assert_called_once()
 
@@ -8540,6 +8536,131 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         ))
         self.window._encyclopedia_collection_page(1)
         self.assertLessEqual(len(self.window._gallery_entries["entity"]), MAX_GALLERY_ITEMS)
+
+    def test_collection_pages_and_view_switch_preserve_selected_texture(self):
+        records = self._import_gallery_records(53, png_ids={30})
+        database = self.window.sqlite_catalog
+        character = database.create_entity("Hero", "Character")
+        for index, texture_id in enumerate(records):
+            database.associate_texture(
+                texture_id, character, role="Wall" if index == 0 else "Body",
+            )
+        self.window.open_encyclopedia()
+        self.window._encyclopedia_open_entity(character)
+        self.root.update()
+
+        table = self.window._encyclopedia_collection
+        texture_id = table.get_children()[30]
+        table.selection_set(texture_id)
+        self.window._encyclopedia_texture_selected()
+        self.window._encyclopedia_toggle_gallery()
+        self.root.update()
+        self.assertEqual(self.window._encyclopedia_collection_offset, 24)
+        self.assertEqual(table.selection(), (texture_id,))
+        self.assertEqual(self.window._encyclopedia_evidence_texture_id, texture_id)
+        with patch.object(self.window, "open_quick_documentation") as document:
+            self.window._encyclopedia_document_selected_texture()
+        document.assert_called_once_with(texture_ids=[texture_id])
+
+        with patch.object(self.window, "_confirm_detail_draft", return_value=False):
+            self.window._encyclopedia_toggle_gallery()
+        self.assertTrue(self.window._gallery_entity_view)
+        self.assertEqual(table.selection(), (texture_id,))
+
+        self.window._encyclopedia_collection_next.invoke()
+        self.assertEqual(self.window._encyclopedia_collection_offset, 48)
+        self.assertEqual(str(self.window._encyclopedia_collection_next["state"]), "disabled")
+        self.window._encyclopedia_collection_page(1)
+        self.assertEqual(self.window._encyclopedia_collection_offset, 48)
+        self.assertEqual(self.window._encyclopedia_collection_status.get(), "49–53 of 53 textures")
+        self.window._encyclopedia_role_filter.set("Wall")
+        self.window._encyclopedia_load_collection()
+        self.assertEqual(self.window._encyclopedia_collection_offset, 0)
+        self.assertEqual(self.window._encyclopedia_collection_status.get(), "1–1 of 1 textures")
+        self.assertEqual(str(self.window._encyclopedia_collection_next["state"]), "disabled")
+        self.window._encyclopedia_role_filter.set("All roles")
+        self.window._encyclopedia_load_collection()
+        self.window._encyclopedia_collection_page(1)
+        self.window._encyclopedia_collection_page(1)
+        self.window._encyclopedia_toggle_gallery()
+        self.assertEqual(self.window._encyclopedia_collection_offset, 0)
+        self.assertEqual(str(self.window._encyclopedia_collection_next["state"]), "normal")
+
+    def test_focus_collection_keeps_connected_workflow_available(self):
+        records = self._import_gallery_records(2, png_ids={0, 1})
+        write_test_png(Path(self.temporary.name) / f"{records[0]}.png", alpha=False)
+        database = self.window.sqlite_catalog
+        character = database.create_entity("Hero", "Character")
+        building = database.create_entity("Mill", "Building")
+        room = database.create_entity("Mill room", "Location")
+        release_id = database.get_texture(records[1])["game_id"]
+        family = database.create_entity(
+            "Hero body LOD", "LOD family",
+            metadata={"lod_release_game_id": release_id},
+        )
+        database.add_entity_relationship(room, building, "part of")
+        database.associate_texture(records[0], room, role="Wall")
+        database.associate_texture(records[1], character, role="Body")
+        database.associate_texture(records[1], family, role="Body")
+        self.window.open_game_encyclopedia(release_id)
+        if self.window._workspace_inspector_visible:
+            self.window._toggle_workspace_inspector()
+        self.window._encyclopedia_open_entity(building)
+        self.window._encyclopedia_nested.set(True)
+        self.window._encyclopedia_load_collection(reset=True)
+        self.window._encyclopedia_toggle_gallery()
+        for width, height in ((900, 650), (1280, 800)):
+            self.root.geometry(f"{width}x{height}+0+0")
+            for dark in (False, True):
+                with self.subTest(width=width, dark=dark):
+                    self.window.dark_mode.set(dark)
+                    self.window._apply_theme()
+                    self.root.update()
+                    before = self.window._encyclopedia_gallery_canvas.winfo_height()
+                    self.window._encyclopedia_focus_button.invoke()
+                    self.root.update()
+                    if width == 900:
+                        if os.environ.get("PS2TDB_ACCEPTANCE_SCREENSHOTS"):
+                            print(
+                                f"900x650 {'dark' if dark else 'light'} gallery viewport: "
+                                f"{before}px → "
+                                f"{self.window._encyclopedia_gallery_canvas.winfo_height()}px",
+                                flush=True,
+                            )
+                        self._acceptance_screenshot(
+                            f"focused-collection-{'dark' if dark else 'light'}",
+                        )
+                    self.assertGreater(
+                        self.window._encyclopedia_gallery_canvas.winfo_height(), before + 50,
+                    )
+                    self.assertFalse(self.window._encyclopedia_searchbar.winfo_ismapped())
+                    self.assertTrue(self.window._encyclopedia_navigation_toggle.winfo_viewable())
+                    self.assertIn(records[0], self.window._gallery_entries["entity"])
+                    self.window._encyclopedia_focus_button.invoke()
+                    self.root.update()
+                    self.assertTrue(self.window._encyclopedia_searchbar.winfo_ismapped())
+                    self.assertTrue(self.window._encyclopedia_breadcrumb_container.winfo_ismapped())
+        self.window._encyclopedia_open_entity(room)
+        self.window._encyclopedia_go_back()
+        self.assertEqual(self.window._encyclopedia_entity_id, building)
+        self.window._encyclopedia_open_entity(character)
+        self.window._encyclopedia_open_entity(family)
+        self.assertIn(records[1], self.window._gallery_entries["entity"])
+        self.window._gallery_card_click("entity", records[1], SimpleNamespace(state=0))
+        with patch.object(self.window, "open_quick_documentation") as document:
+            self.window._encyclopedia_document_selected_texture()
+        document.assert_called_once_with(texture_ids=[records[1]])
+        self.window._encyclopedia_focus_button.invoke()
+        self.window._show_texture_workspace()
+        self.window.open_game_encyclopedia(release_id)
+        self.root.update()
+        self.assertFalse(self.window._encyclopedia_collection_focused)
+        self.assertTrue(self.window._encyclopedia_searchbar.winfo_ismapped())
+        self.assertTrue(self.window._encyclopedia_breadcrumb_container.winfo_ismapped())
+        self.window._encyclopedia_open_entity(building)
+        self.root.update()
+        self.assertTrue(self.window._encyclopedia_breadcrumbs.winfo_children())
+        self.assertEqual(self.window._game_browse_release_id, release_id)
 
     def test_connected_entity_navigation_pages_and_restores_history(self):
         database = self.window.sqlite_catalog

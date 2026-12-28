@@ -7,6 +7,32 @@ scope, not release readiness.
 
 ## Current checkpoint follow-up
 
+Review Center selections and visual matches now open the texture workspace
+with navigation history, while selected local images can open directly in the
+inspector. Texture navigation retains exact release scope and reveals the
+selected gallery card. An earlier 78-test focused run passed; a later run had
+one gallery reveal failure, prompting a fix. After that fix, 15 focused tests
+and a separate rendered reveal check passed under Linux/Xvfb. The whole suite
+was not rerun after that fix. The formerly failing navigation test passed with
+an in-memory fixture, but its original file-backed form was not rerun.
+
+Encyclopedia collection focus hides search filters and the path temporarily,
+and reopening the workspace restores them. Table/gallery switching retains selection
+and page position; bounded paging handles unavailable pages and shrinking
+results. Eight focused rendered tests passed under Linux/Xvfb. Inspected
+900×650 captures in both themes showed the focused gallery viewport grow from
+100 to 276 pixels. Native Windows/DPI and real-catalog use remain unverified.
+
+Before these changes, populated synthetic character, building, location and
+LOD-family journeys passed at 900×650 and 1600×1000 under Linux/Xvfb. The
+unfocused compact gallery was visibly cramped; focus improves the viewport but
+does not establish complete acceptance on Windows or with real catalogs.
+
+External cover refresh now prioritizes the mapped game overview over a stale
+library flag. Exact-release refresh, unchanged navigation, hidden-overview
+behavior and manual cover assignment passed 21 rendered Linux/Xvfb tests.
+Actual PCSX2 covers and native Windows remain unverified.
+
 Local-version review now explains selection and action availability, disables
 individual documentation fields for bulk selections, and provides scrollbars
 for evidence and notes. Comparison clarifies cross-page pinning and displays
@@ -21,8 +47,6 @@ and keyboard opening, and retain selection when switching to the table.
 Open selected and cover actions use the same selection. Eighteen rendered
 game-library tests passed under Linux/Xvfb; populated light and dark captures
 were inspected. Native Windows and real-catalog behavior remain unverified.
-A pre-existing stale library-state flag can prevent external cover changes
-from refreshing the visible game overview.
 
 Home now offers catalog-aware next steps and empty-catalog onboarding, explains
 documentation states and release/target identity, and points users to

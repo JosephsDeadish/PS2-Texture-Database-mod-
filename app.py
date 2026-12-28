@@ -2471,7 +2471,9 @@ class TextureDatabaseApp:
             "page_size": self.page_size,
             "include_file_version_workflows": self.view_mode == "gallery",
             "debounce_ms": debounce_ms,
+            "navigation_target": getattr(self, "_pending_texture_navigation", None),
         }
+        self._pending_texture_navigation = None
         task = self._sqlite_query_task
         if task is not None:
             task["cancel"].set()
@@ -4158,6 +4160,16 @@ class TextureDatabaseApp:
         self.on_select()
 
     def _encyclopedia_toggle_gallery(self) -> None:
+        if (
+            getattr(self, "_encyclopedia_inspector_active", False)
+            and not self._confirm_detail_draft()
+        ):
+            return
+        selected = self._encyclopedia_collection.selection()
+        visible = self._encyclopedia_collection.get_children()
+        position = self._encyclopedia_collection_offset
+        if selected and selected[0] in visible:
+            position += visible.index(selected[0])
         pane = self._encyclopedia_collection_pane
         self._gallery_entity_view = not self._gallery_entity_view
         if self._gallery_entity_view:
@@ -4174,7 +4186,9 @@ class TextureDatabaseApp:
             else:
                 pane.add(self._encyclopedia_collection_table_frame, weight=2)
             self._encyclopedia_collection_view_button.configure(text="Gallery view")
-        self._encyclopedia_load_collection(reset=True)
+        page_size = MAX_GALLERY_ITEMS if self._gallery_entity_view else 50
+        self._encyclopedia_collection_offset = (position // page_size) * page_size
+        self._encyclopedia_load_collection(confirm_draft=False)
 
     def _encyclopedia_select_main_texture_id(self, texture_id: str) -> None:
         if self._encyclopedia_collection.exists(texture_id):
@@ -4873,6 +4887,26 @@ class TextureDatabaseApp:
         if texture_id in self._gallery_selection and texture_id in self._gallery_visible_ids:
             self.show_texture_inspector(texture_id=texture_id)
         return "break"
+
+    def _gallery_reveal_selected(self, texture_id: str) -> None:
+        layout = getattr(self, "_main_gallery_layout", None)
+        if (
+            self.view_mode != "gallery" or texture_id not in self._gallery_selection
+            or texture_id not in self._gallery_visible_ids
+            or not layout or not layout["offsets"]
+        ):
+            return
+        index = self._gallery_visible_ids.index(texture_id)
+        row = index // layout["columns"]
+        top, bottom = layout["offsets"][row:row + 2]
+        canvas = self.main_gallery_canvas
+        viewport_top = canvas.canvasy(0)
+        viewport_height = max(1, canvas.winfo_height())
+        total = layout["offsets"][-1] + 8
+        if bottom - top > viewport_height or top < viewport_top:
+            canvas.yview_moveto(top / total)
+        elif bottom > viewport_top + viewport_height:
+            canvas.yview_moveto(max(0, bottom - viewport_height) / total)
 
     def _gallery_move_selection(self, event: Any) -> str:
         if not self._gallery_visible_ids:
@@ -7399,6 +7433,12 @@ class TextureDatabaseApp:
             state="disabled",
         )
         self._review_center_open_button.pack(side="left")
+        self._review_center_inspect_button = ttk.Button(
+            queue_item_actions, text="Inspect local image…",
+            command=self._review_center_inspect_selected,
+            state="disabled",
+        )
+        self._review_center_inspect_button.pack(side="left", padx=(4, 0))
         self._review_center_example_button = ttk.Button(
             queue_item_actions, text="Open matched example…",
             command=self._review_center_open_visual_example,
@@ -7710,11 +7750,11 @@ class TextureDatabaseApp:
         self._review_center_lod_button.grid(
             row=2, column=0, sticky="ew", padx=3, pady=2,
         )
-        self._review_center_conflict_button = ttk.Button(
+        self._review_center_conflict_workflow_button = ttk.Button(
             review_workflows, text="Review local file conflicts…",
             command=self._open_conflict_review_workspace,
         )
-        self._review_center_conflict_button.grid(
+        self._review_center_conflict_workflow_button.grid(
             row=2, column=1, sticky="ew", padx=3, pady=2,
         )
         self._review_center_missing_files_button = ttk.Button(
@@ -10713,6 +10753,9 @@ class TextureDatabaseApp:
         self._review_center_confirm_button.configure(state="disabled")
         self._review_center_reject_button.configure(state="disabled")
         self._review_center_open_button.configure(state="disabled")
+        inspect_button = getattr(self, "_review_center_inspect_button", None)
+        if inspect_button is not None:
+            inspect_button.configure(state="disabled")
         example_button = getattr(self, "_review_center_example_button", None)
         if example_button is not None:
             example_button.configure(state="disabled")
@@ -11061,6 +11104,9 @@ class TextureDatabaseApp:
         self._review_center_use_folder_source_button.configure(state="disabled")
         self._review_center_reject_correction_button.configure(state="disabled")
         self._review_center_open_button.configure(state="disabled")
+        inspect_button = getattr(self, "_review_center_inspect_button", None)
+        if inspect_button is not None:
+            inspect_button.configure(state="disabled")
         self._review_center_versions_button.configure(state="disabled")
         self._review_center_document_selected_button.configure(state="disabled")
         self._review_center_item_lod_button.configure(state="disabled")
@@ -11082,7 +11128,10 @@ class TextureDatabaseApp:
         database = self._active_sqlite_catalog()
         if database is None:
             return
-        self._review_center_open_button.configure(state="normal")
+        if row.get("id"):
+            self._review_center_open_button.configure(state="normal")
+            if inspect_button is not None:
+                inspect_button.configure(state="normal")
         visual_matches = row.get("visual_matches")
         if not isinstance(visual_matches, (list, tuple)):
             visual_matches = ()
@@ -11961,10 +12010,22 @@ class TextureDatabaseApp:
     def _review_center_open_selected(self) -> None:
         row = self._review_center_selected_row()
         if (
-            row is not None
+            row is not None and row.get("id")
             and self._active_sqlite_catalog() is self._review_center_database
         ):
-            self.open_texture_by_id(row["id"])
+            self._review_center_navigate_texture(row["id"])
+
+    def _review_center_navigate_texture(self, texture_id: str) -> None:
+        title = "Gallery" if self.view_mode == "gallery" else "Textures"
+        self._workspace_navigate(lambda: self.open_texture_by_id(texture_id), title)
+
+    def _review_center_inspect_selected(self) -> None:
+        row = self._review_center_selected_row()
+        if (
+            row is not None and row.get("id")
+            and self._active_sqlite_catalog() is self._review_center_database
+        ):
+            self.show_texture_inspector(texture_id=row["id"])
 
     def _review_center_open_visual_example(self) -> None:
         row = self._review_center_selected_row()
@@ -11997,7 +12058,7 @@ class TextureDatabaseApp:
         ):
             self._review_center_load_page()
             return
-        self.open_texture_by_id(match["texture_id"])
+        self._review_center_navigate_texture(match["texture_id"])
 
     def _review_center_document_selected(self) -> None:
         database = self._active_sqlite_catalog()
@@ -13966,22 +14027,28 @@ class TextureDatabaseApp:
                 break
         if changed:
             self._cover_card_signatures.clear()
-            if in_library:
-                self._render_game_library_cards(self._game_library_rows)
-            elif self._game_overview_release_id:
+            if in_game_overview and self._game_overview_release_id:
                 self.open_game_overview(
                     self._game_overview_release_id, _record_navigation=False,
                 )
+            elif in_library:
+                self._render_game_library_cards(self._game_library_rows)
         else:
             self._schedule_game_library_artwork_refresh()
 
     def _refresh_game_library_artwork(self) -> None:
         clear_cover_directory_cache()
-        if not self._browsing_game_library:
-            return
         self._game_library_dir_signature = None
         self._cover_card_signatures.clear()
-        self._render_game_library_cards(self._game_library_rows)
+        if (
+            self._game_overview_release_id
+            and self._game_overview_frame.winfo_ismapped()
+        ):
+            self.open_game_overview(
+                self._game_overview_release_id, _record_navigation=False,
+            )
+        elif self._browsing_game_library:
+            self._render_game_library_cards(self._game_library_rows)
 
     def _change_game_cover_size(self, _event: Any = None) -> None:
         try:
@@ -14562,17 +14629,6 @@ class TextureDatabaseApp:
             )
             return
 
-        self._game_library_dir_signature = None
-        clear_cover_directory_cache()
-        self._cover_thumbnail_generation += 1
-        self._cover_card_labels = {release_id: self._game_overview_cover}
-        self._cover_card_images.clear()
-        self._cover_card_signatures.clear()
-        self._cover_thumbnail_pending.clear()
-        self._cover_thumbnail_deferred.clear()
-        self._queue_game_cover_preview(
-            dict(game), self._cover_thumbnail_generation,
-        )
         self._refresh_game_library_artwork()
         messagebox.showinfo(
             "Cover assigned",
@@ -15207,6 +15263,9 @@ class TextureDatabaseApp:
         self._encyclopedia_summary.set("Choose a category or entity to browse.")
         self._encyclopedia_set_entity_details(None)
         self._encyclopedia_collection_status.set("Select an entity to see its textures.")
+        self._encyclopedia_collection_total = 0
+        self._encyclopedia_collection_previous.configure(state="disabled")
+        self._encyclopedia_collection_next.configure(state="disabled")
         self._encyclopedia_inspector_active = False
         self.clear_details()
         self._game_browse_release_id = release_id
@@ -15225,9 +15284,10 @@ class TextureDatabaseApp:
         self._cover_thumbnail_deferred.clear()
         self._game_browse_cover.configure(image="", text=COVER_PLACEHOLDER_TEXT)
         self._queue_game_cover_preview(dict(release), self._cover_thumbnail_generation, size=72)
-        self._game_browse_header.pack(
-            fill="x", before=self._encyclopedia_searchbar,
-        )
+        if not self._encyclopedia_collection_focused:
+            self._game_browse_header.pack(
+                fill="x", before=self._encyclopedia_searchbar,
+            )
         self.workspace_title.set(release["title"])
         self._encyclopedia_search_var.set("")
         self._encyclopedia_type_var.set("All types")
@@ -15317,6 +15377,15 @@ class TextureDatabaseApp:
             (choice for choice, value in database.game_choices() if value == identity),
             "All games",
         )
+        releases = database.game_release_choices(identity)
+        self._sqlite_release_filters = {
+            release["label"]: release["id"] for release in releases
+        }
+        release_label = next(
+            (choice for choice, value in self._sqlite_release_filters.items()
+             if value == entry.get("game_id")),
+            "All releases",
+        )
         self._show_texture_workspace()
         self._suppress_search_refresh = True
         try:
@@ -15328,26 +15397,21 @@ class TextureDatabaseApp:
             self._unclassified_only = False
             self._review_missing_filters = ()
             self._virtual_collection_filter = None
-            self.release_filter.set("All releases")
+            self.release_filter["values"] = ("All releases", *self._sqlite_release_filters)
+            self.release_filter.set(release_label)
         finally:
             self._suppress_search_refresh = False
         self.sort_column = "file"
         self.sort_descending = False
-        self.current_page = 1
-        self.refresh()
-        release_label = next(
-            (choice for choice, value in self._sqlite_release_filters.items()
-             if value == entry.get("game_id")),
-            "All releases",
-        )
-        self.release_filter.set(release_label)
         offset = database.texture_file_order_offset(texture_id, entry.get("game_id"))
         page_size = self.page_size
         self.current_page = (offset // page_size + 1) if offset is not None else 1
+        self._selected_texture_ids = {texture_id}
+        self._gallery_selection.clear()
+        self.table.selection_remove(*self.table.selection())
+        self._gallery_last_selected_id = texture_id
+        self._pending_texture_navigation = texture_id
         self.refresh()
-        if self.table.exists(texture_id):
-            self._set_current_main_selection((texture_id,))
-            self.on_select()
 
     def open_collections(
         self, *, game_id: str | None = None, _record_navigation: bool = True,
@@ -16056,6 +16120,11 @@ class TextureDatabaseApp:
         existing = getattr(self, "_encyclopedia_window", None)
         if existing is not None and existing.winfo_exists():
             self._encyclopedia_database = database
+            if (
+                not existing.winfo_manager()
+                and self._encyclopedia_collection_focused
+            ):
+                self._encyclopedia_toggle_collection_focus()
             self._show_encyclopedia_workspace()
             return
 
@@ -16222,6 +16291,7 @@ class TextureDatabaseApp:
         self._refresh_encyclopedia_release_choices()
 
         results_controls = ttk.Frame(window, padding=(8, 0, 8, 3))
+        self._encyclopedia_results_controls = results_controls
         results_controls.pack(fill="x")
         panes = ttk.Panedwindow(window, orient="horizontal")
         panes.pack(fill="both", expand=True, padx=8, pady=(0, 8))
@@ -16248,6 +16318,16 @@ class TextureDatabaseApp:
             inspector_button, "Show or hide the texture inspector to make room for the encyclopedia.",
         )
         self._encyclopedia_inspector_toggle_button = inspector_button
+        self._encyclopedia_collection_focused = False
+        self._encyclopedia_focus_button = ttk.Button(
+            results_controls, text="Focus collection",
+            command=self._encyclopedia_toggle_collection_focus,
+        )
+        self._encyclopedia_focus_button.pack(side="left", padx=(4, 0))
+        self._attach_tooltip(
+            self._encyclopedia_focus_button,
+            "Hide the game header, entity search filters and path temporarily to give the collection more space.",
+        )
         listing_heading = ttk.Frame(listing)
         listing_heading.pack(fill="x", pady=(0, 4))
         self._encyclopedia_listing_heading_label = ttk.Label(
@@ -16753,6 +16833,7 @@ class TextureDatabaseApp:
         )
 
         collection_frame = ttk.LabelFrame(right, text="Linked texture collection", padding=8)
+        self._encyclopedia_collection_frame = collection_frame
         collection_frame.pack(fill="both", expand=True, pady=(8, 0))
         collection_toolbar = ttk.Frame(collection_frame)
         collection_toolbar.pack(fill="x")
@@ -16804,14 +16885,20 @@ class TextureDatabaseApp:
         self._encyclopedia_collection_status = tk.StringVar(value="No entity selected")
         collection_paging = ttk.Frame(collection_toolbar)
         collection_paging.pack(fill="x", pady=(3, 0))
-        ttk.Button(
+        self._encyclopedia_collection_previous = ttk.Button(
             collection_paging, text="←", width=3,
             command=lambda: self._encyclopedia_collection_page(-1),
-        ).pack(side="left")
-        ttk.Button(
+            state="disabled",
+        )
+        self._encyclopedia_collection_previous.pack(side="left")
+        self._encyclopedia_collection_next = ttk.Button(
             collection_paging, text="→", width=3,
             command=lambda: self._encyclopedia_collection_page(1),
-        ).pack(side="left", padx=(3, 0))
+            state="disabled",
+        )
+        self._encyclopedia_collection_next.pack(side="left", padx=(3, 0))
+        self._attach_tooltip(self._encyclopedia_collection_previous, "Previous textures")
+        self._attach_tooltip(self._encyclopedia_collection_next, "Next textures")
         ttk.Label(
             collection_paging,
             textvariable=self._encyclopedia_collection_status,
@@ -16953,7 +17040,7 @@ class TextureDatabaseApp:
         )
         for column, title, width in (
             ("game", "Game", 150), ("texture", "Texture", 190), ("role", "Role / context", 160),
-            ("documentation", "Documentation status", 145), ("source", "Linked to", 90),
+            ("documentation", "Documentation status", 145), ("source", "Link scope", 90),
         ):
             self._encyclopedia_collection.heading(column, text=title)
             self._encyclopedia_collection.column(column, width=width, minwidth=60)
@@ -17360,6 +17447,30 @@ class TextureDatabaseApp:
         details.insert("1.0", text)
         details.configure(state="disabled")
         details.yview_moveto(0)
+
+    def _encyclopedia_toggle_collection_focus(self) -> None:
+        self._encyclopedia_collection_focused = not self._encyclopedia_collection_focused
+        if self._encyclopedia_collection_focused:
+            self._game_browse_header.pack_forget()
+            self._encyclopedia_searchbar.pack_forget()
+            self._encyclopedia_game_filters_frame.pack_forget()
+            self._encyclopedia_breadcrumb_container.pack_forget()
+            self._encyclopedia_focus_button.configure(text="Show search & path")
+        else:
+            self._encyclopedia_searchbar.pack(
+                fill="x", before=self._encyclopedia_results_controls,
+            )
+            if getattr(self, "_game_browse_release_id", None) is not None:
+                self._game_browse_header.pack(
+                    fill="x", before=self._encyclopedia_searchbar,
+                )
+            self._encyclopedia_game_filters_frame.pack(
+                fill="x", before=self._encyclopedia_results_controls,
+            )
+            self._encyclopedia_breadcrumb_container.pack(
+                fill="x", pady=(4, 0), before=self._encyclopedia_collection_frame,
+            )
+            self._encyclopedia_focus_button.configure(text="Focus collection")
 
     def _encyclopedia_toggle_game_actions(self) -> None:
         if self._game_browse_actions.winfo_manager():
@@ -24191,6 +24302,9 @@ class TextureDatabaseApp:
         for child in self._encyclopedia_gallery_contents.winfo_children():
             child.destroy()
         self._encyclopedia_collection_status.set("Save the entity before linking textures.")
+        self._encyclopedia_collection_total = 0
+        self._encyclopedia_collection_previous.configure(state="disabled")
+        self._encyclopedia_collection_next.configure(state="disabled")
         self._encyclopedia_set_evidence_texture(None)
         self._cancel_thumbnail_requests("entity-detail")
         self._encyclopedia_preview_image = None
@@ -24827,13 +24941,15 @@ class TextureDatabaseApp:
                 "Could not link texture", str(error), parent=self.root
             )
 
-    def _encyclopedia_load_collection(self, *, reset: bool = False) -> None:
+    def _encyclopedia_load_collection(
+        self, *, reset: bool = False, confirm_draft: bool = True,
+    ) -> None:
         database = self._active_sqlite_catalog()
         entity_id = getattr(self, "_encyclopedia_entity_id", None)
         if database is None or entity_id is None:
             return
         if (
-            getattr(self, "_encyclopedia_inspector_active", False)
+            confirm_draft and getattr(self, "_encyclopedia_inspector_active", False)
             and not self._confirm_detail_draft()
         ):
             previous = getattr(self, "_encyclopedia_collection_filter_state", None)
@@ -24844,9 +24960,10 @@ class TextureDatabaseApp:
                 self._encyclopedia_role_filter.set(role)
                 self._encyclopedia_collection_offset = offset
             return
+        selection = self._encyclopedia_collection.selection()
         selected_id = (
             self._detail_id if getattr(self, "_encyclopedia_inspector_active", False)
-            else None
+            else (selection[0] if selection else None)
         )
         self._cancel_thumbnail_requests("entity-detail")
         self._encyclopedia_preview_image = None
@@ -24867,17 +24984,25 @@ class TextureDatabaseApp:
             self._encyclopedia_context.set(context)
         self._encyclopedia_context_picker["values"] = ["All uses", *contexts]
         collection_page_size = MAX_GALLERY_ITEMS if self._gallery_entity_view else 50
-        rows, count = database.query_entity_textures(
-            entity_id,
-            include_nested=self._encyclopedia_nested.get(),
-            usage_context=None if context == "All uses" else context,
-            role=(
-                None if self._encyclopedia_role_filter.get() == "All roles"
-                else self._encyclopedia_role_filter.get()
-            ),
-            limit=collection_page_size,
-            offset=self._encyclopedia_collection_offset,
-        )
+        def query_page() -> tuple[list[dict[str, Any]], int]:
+            return database.query_entity_textures(
+                entity_id,
+                include_nested=self._encyclopedia_nested.get(),
+                usage_context=None if context == "All uses" else context,
+                role=(
+                    None if self._encyclopedia_role_filter.get() == "All roles"
+                    else self._encyclopedia_role_filter.get()
+                ),
+                limit=collection_page_size,
+                offset=self._encyclopedia_collection_offset,
+            )
+
+        rows, count = query_page()
+        if self._encyclopedia_collection_offset and self._encyclopedia_collection_offset >= count:
+            self._encyclopedia_collection_offset = (
+                max(0, count - 1) // collection_page_size
+            ) * collection_page_size
+            rows, count = query_page()
         table = self._encyclopedia_collection
         table.delete(*table.get_children())
         for row in rows:
@@ -24896,6 +25021,14 @@ class TextureDatabaseApp:
             f"{start}–{min(self._encyclopedia_collection_offset + len(rows), count)} of "
             f"{count:,} textures"
         )
+        self._encyclopedia_collection_total = count
+        self._encyclopedia_collection_previous.configure(
+            state="normal" if self._encyclopedia_collection_offset else "disabled",
+        )
+        self._encyclopedia_collection_next.configure(
+            state="normal"
+            if self._encyclopedia_collection_offset + len(rows) < count else "disabled",
+        )
         self._encyclopedia_collection_rows = {row["id"]: row for row in rows}
         self._encyclopedia_collection_filter_state = (
             self._encyclopedia_nested.get(), self._encyclopedia_context.get(),
@@ -24903,7 +25036,7 @@ class TextureDatabaseApp:
         )
         if selected_id and table.exists(selected_id):
             table.selection_set(selected_id)
-        elif selected_id:
+        elif selected_id and getattr(self, "_encyclopedia_inspector_active", False):
             self.clear_details()
             self._encyclopedia_inspector_active = False
         self._encyclopedia_set_evidence_texture(
@@ -24940,7 +25073,10 @@ class TextureDatabaseApp:
             return
         page_size = MAX_GALLERY_ITEMS if self._gallery_entity_view else 50
         new_offset = max(0, self._encyclopedia_collection_offset + delta * page_size)
-        if new_offset == self._encyclopedia_collection_offset:
+        if (
+            new_offset == self._encyclopedia_collection_offset
+            or new_offset >= getattr(self, "_encyclopedia_collection_total", 0)
+        ):
             return
         self._encyclopedia_collection_offset = new_offset
         self._encyclopedia_load_collection()
@@ -25906,6 +26042,18 @@ class TextureDatabaseApp:
             self.current_page, self.page_size,
         )
         self._refreshing_table = False
+        navigation_target = request.get("navigation_target")
+        if navigation_target and self.table.exists(navigation_target):
+            self._gallery_last_selected_id = navigation_target
+            self._set_current_main_selection((navigation_target,))
+            if self.view_mode == "gallery":
+                _schedule_owned_callback(
+                    self.root, 0,
+                    lambda: self._gallery_reveal_selected(navigation_target),
+                )
+            else:
+                self.table.see(navigation_target)
+            self.on_select()
         self._update_selection_status(result_count)
 
     def _detail_values(self) -> tuple[str, ...]:

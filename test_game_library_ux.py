@@ -120,6 +120,86 @@ class GameLibraryUXTests(unittest.TestCase):
         self.root.update()
         self.assertTrue(self.window._game_overview_frame.winfo_ismapped())
 
+    def test_external_cover_refresh_updates_exact_overview_release_without_navigation(self):
+        self.window.sqlite_catalog.import_records([{
+            "id": "library-ux-second-release",
+            "game": "Navigation Test Game",
+            "game_serial": "SLUS-12345",
+            "executable_crc": "AB12CD34",
+            "revision": "1.01",
+            "path": "second-release.png",
+            "file_name": "second-release.png",
+            "related": [],
+        }])
+        self.window.open_game_library()
+        self._pump_until(lambda: len(self.window._game_library_rows) == 2)
+        release_id = next(
+            row["id"] for row in self.window._game_library_rows
+            if row["revision"] == "1.01"
+        )
+        with patch.object(self.window, "_queue_game_cover_preview") as queue_preview:
+            self.window.open_game_overview(release_id)
+            self.root.update()
+            self.assertTrue(self.window._browsing_game_library)
+            self.assertTrue(self.window._game_overview_frame.winfo_ismapped())
+
+            history = list(self.window._workspace_history)
+            current = self.window._workspace_current
+            generation = self.window._cover_thumbnail_generation
+            self.window._pcsx2_cover_directory = app.Path.cwd()
+            self.window._game_library_dir_signature = ("stale",)
+            with patch.object(
+                self.window, "_render_game_library_cards",
+            ) as render_library:
+                self.window._check_external_game_covers()
+                self.window._refresh_game_library_artwork()
+
+            render_library.assert_not_called()
+            self.assertEqual(queue_preview.call_count, 3)
+            self.assertEqual(queue_preview.call_args.args[0]["id"], release_id)
+            self.assertEqual(
+                self.window._cover_thumbnail_generation, generation + 2,
+            )
+            self.assertEqual(self.window._workspace_history, history)
+            self.assertEqual(self.window._workspace_current, current)
+            self.assertTrue(self.window._game_overview_frame.winfo_ismapped())
+            self.assertFalse(self.window._game_library_frame.winfo_ismapped())
+
+        self.window._workspace_back()
+        self._pump_until(
+            lambda: (
+                self.window._browsing_game_library
+                and self.window._game_library_frame.winfo_ismapped()
+            ),
+        )
+        self.assertEqual(self.window.workspace_title.get(), "Game library")
+
+    def test_external_cover_refresh_does_not_reopen_nonmapped_overview(self):
+        release_id = self.window._game_library_table.get_children()[0]
+        self.window.open_game_overview(release_id)
+        self.root.update()
+        self.window._workspace_back()
+        self._pump_until(
+            lambda: (
+                self.window._browsing_game_library
+                and self.window._game_library_frame.winfo_ismapped()
+            ),
+        )
+        history = list(self.window._workspace_history)
+        current = self.window._workspace_current
+        self.window._pcsx2_cover_directory = app.Path.cwd()
+        self.window._game_library_dir_signature = ("stale",)
+
+        with patch.object(self.window, "open_game_overview") as open_overview:
+            self.window._check_external_game_covers()
+
+        open_overview.assert_not_called()
+        self.assertEqual(self.window._workspace_history, history)
+        self.assertEqual(self.window._workspace_current, current)
+        self.assertFalse(self.window._game_overview_frame.winfo_ismapped())
+        self.assertTrue(self.window._game_library_frame.winfo_ismapped())
+        self.assertEqual(self.window.workspace_title.get(), "Game library")
+
     def test_gallery_selection_feedback_and_actions_work_across_views_and_themes(self):
         self.window.sqlite_catalog.import_records([
             {
