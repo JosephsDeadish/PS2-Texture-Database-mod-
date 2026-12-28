@@ -15662,7 +15662,8 @@ class TextureDatabaseApp:
         self._community_databases_window = window
         window.title("Community databases")
         window.transient(self.root)
-        window.minsize(520, 390)
+        window.geometry("760x540")
+        window.minsize(520, 320)
 
         def forget_window(event: Any) -> None:
             if (
@@ -15676,20 +15677,73 @@ class TextureDatabaseApp:
         body = ttk.Frame(window, padding=16)
         body.pack(fill="both", expand=True)
         body.columnconfigure(0, weight=1)
+        body.rowconfigure(1, weight=1)
         ttk.Label(
             body, text="Import, compare, and share",
             font=("TkDefaultFont", 14, "bold"),
         ).grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        content_frame = ttk.Frame(body)
+        content_frame.grid(row=1, column=0, sticky="nsew")
+        content_frame.columnconfigure(0, weight=1)
+        content_frame.rowconfigure(0, weight=1)
+        content_canvas = tk.Canvas(
+            content_frame, highlightthickness=0, takefocus=True,
+            borderwidth=0,
+        )
+        content_canvas.grid(row=0, column=0, sticky="nsew")
+        content_scroll = ttk.Scrollbar(
+            content_frame, orient="vertical", command=content_canvas.yview,
+        )
+        content_scroll.grid(row=0, column=1, sticky="ns")
+        content_canvas.configure(yscrollcommand=content_scroll.set)
+        content = ttk.Frame(content_canvas)
+        content_window = content_canvas.create_window(
+            (0, 0), window=content, anchor="nw",
+        )
+
+        def update_content_scrollregion(_event: Any = None) -> None:
+            content_canvas.configure(scrollregion=content_canvas.bbox("all"))
+
+        def resize_content(event: Any) -> None:
+            content_canvas.itemconfigure(content_window, width=event.width)
+
+        def scroll_content(event: Any) -> str:
+            if getattr(event, "num", None) == 4:
+                amount = -1
+            elif getattr(event, "num", None) == 5:
+                amount = 1
+            else:
+                amount = -1 if event.delta > 0 else 1
+            content_canvas.yview_scroll(amount, "units")
+            return "break"
+
+        content.bind("<Configure>", update_content_scrollregion, add="+")
+        content_canvas.bind("<Configure>", resize_content, add="+")
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            window.bind(sequence, scroll_content, add="+")
+        for sequence, amount in (("<Up>", -1), ("<Down>", 1),
+                                 ("<Prior>", -1), ("<Next>", 1)):
+            content_canvas.bind(
+                sequence,
+                lambda _event, delta=amount: (
+                    content_canvas.yview_scroll(
+                        delta * (5 if delta in (-1, 1) and _event.keysym in ("Prior", "Next")
+                                 else 1),
+                        "units",
+                    ),
+                    "break",
+                )[1],
+            )
         ttk.Label(
-            body,
+            content,
             text="Community files are handled locally. Portable contributions use the "
                  "existing manifest format and never include source images or private "
                  "local file paths.",
             wraplength=470, justify="left",
-        ).grid(row=1, column=0, sticky="ew", pady=(0, 10))
+        ).pack(fill="x", pady=(0, 10))
 
-        formats = ttk.LabelFrame(body, text="Choose the right file", padding=8)
-        formats.grid(row=2, column=0, sticky="ew", pady=(0, 10))
+        formats = ttk.LabelFrame(content, text="Choose the right file", padding=8)
+        formats.pack(fill="x", pady=(0, 10))
         ttk.Label(
             formats,
             text="Portable contribution (.ps2tdb.json): metadata for sharing. Texture "
@@ -15715,16 +15769,19 @@ class TextureDatabaseApp:
         ).pack(anchor="w")
 
         ttk.Label(
-            body,
+            content,
             text="Import and merge stages the source without changing it, previews "
                  "matches and conflicts, and asks before applying reviewed choices. "
                  "Contributor attribution and revision history travel with supported "
                  "metadata; unresolved conflicts are not silently overwritten.",
             wraplength=470, justify="left",
-        ).grid(row=3, column=0, sticky="ew", pady=(0, 12))
+        ).pack(fill="x", pady=(0, 12))
 
-        actions = ttk.Frame(body)
-        actions.grid(row=4, column=0, sticky="ew")
+        footer = ttk.Frame(body)
+        footer.grid(row=2, column=0, sticky="ew", pady=(10, 0))
+        footer.columnconfigure(0, weight=1)
+        actions = ttk.Frame(footer)
+        actions.grid(row=0, column=0, sticky="ew")
         ttk.Button(
             actions, text="Compare database…", command=self.compare_database,
         ).pack(side="left", fill="x", expand=True)
@@ -15735,8 +15792,8 @@ class TextureDatabaseApp:
             actions, text="Export portable contribution…", command=self.export_contribution,
         ).pack(side="left", fill="x", expand=True)
         self._bind_responsive_toolbar(actions, minimum_cell_width=180)
-        ttk.Button(body, text="Close", command=window.destroy).grid(
-            row=5, column=0, sticky="e", pady=(16, 0),
+        ttk.Button(footer, text="Close", command=window.destroy).grid(
+            row=1, column=0, sticky="e", pady=(8, 0),
         )
 
     def open_encyclopedia(self) -> None:

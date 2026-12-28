@@ -2340,7 +2340,10 @@ class AtlasAnnotationWindow:
         self.on_navigate_region = on_navigate_region
         self.window = tk.Toplevel(parent)
         self.window.title("Atlas regions")
-        self.window.geometry("1120x760")
+        self.window.geometry(
+            f"{min(1120, max(800, self.window.winfo_screenwidth() - 80))}x"
+            f"{min(760, max(560, self.window.winfo_screenheight() - 100))}"
+        )
         self.window.minsize(800, 560)
         self.image: Image.Image | None = None
         self.photo: ImageTk.PhotoImage | None = None
