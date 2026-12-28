@@ -496,24 +496,34 @@ class GameLibraryUXTests(unittest.TestCase):
         self.root.update()
         actions = self.window._game_library_table_toggle.master
 
-        for expected_mode in (True, False, True):
-            self.root.update()
-            self.assertEqual(self.window._game_library_table_mode, expected_mode)
-            for button in actions.winfo_children():
-                with self.subTest(button=button.cget("text"), mode=expected_mode):
-                    self.assertTrue(button.winfo_ismapped())
-                    self.assertGreaterEqual(
-                        button.winfo_width(), button.winfo_reqwidth(),
-                    )
-                    self.assertLessEqual(
-                        button.winfo_rootx() + button.winfo_width(),
-                        self.root.winfo_rootx() + self.root.winfo_width(),
-                    )
-                    self.assertLessEqual(
-                        button.winfo_rooty() + button.winfo_height(),
-                        self.root.winfo_rooty() + self.root.winfo_height(),
-                    )
-            self.window._game_library_table_toggle.invoke()
+        for width, height in ((900, 650), (1280, 720), (1920, 1080)):
+            self.root.geometry(f"{width}x{height}+0+0")
+            for dark in (False, True):
+                self.window.dark_mode.set(dark)
+                self.window._apply_theme()
+                for expected_mode in (True, False, True):
+                    if self.window._game_library_table_mode != expected_mode:
+                        self.window._game_library_table_toggle.invoke()
+                    self.root.update()
+                    self.assertEqual(self.window._game_library_table_mode, expected_mode)
+                    for button in actions.winfo_children():
+                        with self.subTest(
+                            width=width, height=height, dark=dark,
+                            button=button.cget("text"), mode=expected_mode,
+                        ):
+                            self.assertTrue(button.winfo_ismapped())
+                            self.assertGreaterEqual(
+                                button.winfo_width(), button.winfo_reqwidth(),
+                            )
+                            self.assertLessEqual(
+                                button.winfo_rootx() + button.winfo_width(),
+                                self.root.winfo_rootx() + self.root.winfo_width(),
+                            )
+                            self.assertLessEqual(
+                                button.winfo_rooty() + button.winfo_height(),
+                                self.root.winfo_rooty() + self.root.winfo_height(),
+                            )
+                    self.window._game_library_table_toggle.invoke()
 
     def test_review_summary_opens_matching_global_queues_in_both_themes(self):
         catalog = self.window.sqlite_catalog
@@ -553,7 +563,7 @@ class GameLibraryUXTests(unittest.TestCase):
             self.assertEqual(self.window._review_center_count_vars[key].get(), f"{total:,}")
 
         before = catalog.connection.total_changes
-        for width, height in ((900, 650), (1280, 900)):
+        for width, height in ((900, 650), (1280, 720), (1920, 1080)):
             self.root.geometry(f"{width}x{height}+0+0")
             for dark in (False, True):
                 self.window.dark_mode.set(dark)

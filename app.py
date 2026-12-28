@@ -7163,14 +7163,14 @@ class TextureDatabaseApp:
         queue_tree_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
         queue_tree_frame.columnconfigure(0, weight=1)
         queue_tree_frame.rowconfigure(0, weight=1)
-        queue_columns = ("kind", "game", "file", "folder", "reason", "documentation")
+        queue_columns = ("file", "game", "kind", "folder", "reason", "documentation")
         self._review_center_table = ttk.Treeview(
             queue_tree_frame, columns=queue_columns, show="headings",
             selectmode="extended", height=8,
         )
         for column, title, width in (
-            ("kind", "Review type", 145), ("game", "Game / serial", 190),
-            ("file", "Texture", 180), ("folder", "Folder", 130),
+            ("file", "Texture", 180), ("game", "Game / serial", 190),
+            ("kind", "Review type", 145), ("folder", "Folder", 130),
             ("reason", "Review hint", 180),
             ("documentation", "Documentation status", 145),
         ):
@@ -7220,6 +7220,20 @@ class TextureDatabaseApp:
             )
 
         queue_body.bind("<Configure>", reflow_review_body)
+
+        def reflow_review_columns(event: Any) -> None:
+            compact = event.width < 450
+            widths = (
+                {"file": 150, "game": 160, "kind": 130, "folder": 105,
+                 "reason": 130, "documentation": 125}
+                if compact else
+                {"file": 180, "game": 190, "kind": 145, "folder": 130,
+                 "reason": 180, "documentation": 145}
+            )
+            for column, width in widths.items():
+                self._review_center_table.column(column, width=width)
+
+        queue_tree_frame.bind("<Configure>", reflow_review_columns)
         details_canvas = tk.Canvas(
             queue_details_outer, highlightthickness=0, borderwidth=0,
             width=260, height=120,
@@ -10729,8 +10743,8 @@ class TextureDatabaseApp:
             self._review_center_table.insert(
                 "", "end", iid=iid,
                 values=(
-                    row["review_kind"], game_label,
                     row.get("file_name") or row.get("pcsx2_filename") or "",
+                    game_label, row["review_kind"],
                     row.get("folder") or "(root)", hint,
                     (
                         "Suggested" if row.get("review_source") == "semantic"

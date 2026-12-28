@@ -2851,8 +2851,6 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
             screenshot.save(Path(destination) / f"{name}.png")
 
     def test_review_center_populated_layout_and_global_scan_activity(self):
-        geometry = os.environ.get("PS2TDB_ACCEPTANCE_GEOMETRY", "1280x720")
-        self.root.geometry(geometry + "+0+0")
         database = self.window.sqlite_catalog
         image_path = Path(self.temporary.name) / "stone-wall.png"
         with Image.new("RGB", (128, 128), (148, 110, 75)) as image:
@@ -2870,32 +2868,49 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.window._review_center_table.selection_set(
             self.window._review_center_table.get_children()[0]
         )
-        self.window.dark_mode.set(False)
-        self.window._apply_theme()
-        self.root.update()
-        self.assertTrue(self.window._review_center_search_entry.winfo_viewable())
-        self.assertTrue(self.window._review_center_table.winfo_viewable())
-        self.assertTrue(self.window._review_center_preview.winfo_viewable())
-        self.assertTrue(self.window._review_center_tools_toggle.winfo_viewable())
-        self.assertLessEqual(
-            self.window._review_center_tools_toggle.winfo_rooty()
-            + self.window._review_center_tools_toggle.winfo_height(),
-            self.root.winfo_rooty() + self.root.winfo_height(),
-        )
-        if self.window._review_center_details_canvas.yview()[1] < 1:
-            self.window._review_center_details_canvas.yview_moveto(1)
-            self.root.update()
-            self.assertGreater(self.window._review_center_details_canvas.yview()[0], 0)
-            self.window._review_center_details_canvas.yview_moveto(0)
-        self.window._review_center_tools_toggle.invoke()
-        self.assertTrue(self.window._review_center_tools_frame.winfo_manager())
-        self.window._review_center_tools_toggle.invoke()
-        self.assertFalse(self.window._review_center_tools_frame.winfo_manager())
-        self._acceptance_screenshot("review-center-light")
-        self.window.dark_mode.set(True)
-        self.window._apply_theme()
-        self.root.update()
-        self._acceptance_screenshot("review-center-dark")
+        for width, height in ((900, 650), (1280, 720), (1920, 1080)):
+            self.root.geometry(f"{width}x{height}+0+0")
+            for dark in (False, True):
+                with self.subTest(width=width, height=height, dark=dark):
+                    self.window.dark_mode.set(dark)
+                    self.window._apply_theme()
+                    self.root.update()
+                    self.assertTrue(self.window._review_center_search_entry.winfo_viewable())
+                    self.assertTrue(self.window._review_center_table.winfo_viewable())
+                    self.assertTrue(self.window._review_center_preview.winfo_viewable())
+                    self.assertTrue(self.window._review_center_tools_toggle.winfo_viewable())
+                    self.assertLessEqual(
+                        self.window._review_center_tools_toggle.winfo_rooty()
+                        + self.window._review_center_tools_toggle.winfo_height(),
+                        self.root.winfo_rooty() + self.root.winfo_height(),
+                    )
+                    if width == 900:
+                        visible_columns = self.window._review_center_table["columns"]
+                        self.assertEqual(visible_columns[:2], ("file", "game"))
+                        self.assertLessEqual(
+                            sum(
+                                int(self.window._review_center_table.column(
+                                    column, "width",
+                                ))
+                                for column in visible_columns[:2]
+                            ),
+                            self.window._review_center_table.winfo_width(),
+                        )
+                    if self.window._review_center_details_canvas.yview()[1] < 1:
+                        self.window._review_center_details_canvas.yview_moveto(1)
+                        self.root.update()
+                        self.assertGreater(
+                            self.window._review_center_details_canvas.yview()[0], 0,
+                        )
+                        self.window._review_center_details_canvas.yview_moveto(0)
+                    self.window._review_center_tools_toggle.invoke()
+                    self.assertTrue(self.window._review_center_tools_frame.winfo_manager())
+                    self.window._review_center_tools_toggle.invoke()
+                    self.assertFalse(self.window._review_center_tools_frame.winfo_manager())
+                    self._acceptance_screenshot(
+                        f"review-center-{width}x{height}-"
+                        f"{'dark' if dark else 'light'}"
+                    )
 
         self.window._scan_active = True
         self.window._scan_phase = "scanning"
