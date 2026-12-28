@@ -751,6 +751,31 @@ real-catalog and application-wide acceptance remain open.
   cross-workspace journey does not establish complete acceptance for every
   workspace or dialog.
 
+### Workspace accessibility follow-up (2026-12-28)
+
+- [x] Community databases: make long privacy, format, and merge guidance
+  vertically scrollable while pinning the compare/import/export toolbar and
+  Close action. Keyboard and wheel scrolling work; the dialog now supports a
+  520×320 minimum. Rendered assertions cover 520×320 and 900×650, 1280×720,
+  and 1920×1080 in light and dark themes.
+- [x] Atlas annotation: size the initial dialog to available screen bounds,
+  wrap actions into two rows, and put metadata in a keyboard- and
+  wheel-scrollable panel. Region, category, and entity lists have independent
+  scrollbars. Tests verify drawing/region behavior and that bottom save
+  controls are reachable at 900×650; populated captures were inspected at all
+  three requested geometries in both themes.
+- [x] Live Monitoring: shorten the clipped directory table heading to
+  “Content type” and verify a selected activity's release/path details and
+  contextual controls at 900×650 in both themes. Populated captures were
+  inspected at all three requested geometries in both themes; directory/event
+  tables retain horizontal scrolling for long paths.
+- [x] The focused community, inspector/atlas, and monitoring GUI suites passed
+  62 tests under Linux/Xvfb after the changes; `compileall` and
+  `git diff --check` passed.
+- [ ] Native Windows/DPI, real-catalog, and remaining workspace acceptance
+  remain open; these synthetic Linux captures do not establish full
+  application-wide acceptance.
+
 - [ ] Establish consistent, accessible visual styles and light/dark themes
   across workspaces, dialogs and classic widgets.
 - [ ] Make navigation, game/release/category/entity browsing, gallery cards,

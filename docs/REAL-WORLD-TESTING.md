@@ -1632,11 +1632,20 @@ complete acceptance for the broader requirements above.
   inspector/atlas/comparison, local-version review, reverse-image search,
   community sharing, and folder workflows. Guided setup passed 7 tests;
   backup/integrity/Settings passed 25 tests.
+- [x] **Community, atlas, and monitoring follow-up:** 62 focused GUI tests
+  passed under Linux/Xvfb after making Community databases guidance scrollable
+  with pinned actions, fitting atlas controls to available screen height, and
+  verifying selected Live Monitoring details at 900×650. Populated captures
+  for all three workspaces were inspected at 900×650, 1280×720, and 1920×1080
+  in both application themes. The atlas panel and its region/category/entity
+  lists scroll independently; the directory table heading now reads “Content
+  type” to avoid clipping.
 - [ ] Native Windows/DPI and copied real-catalog acceptance are still required.
-  The requested all-workspace three-geometry review was completed only for
-  Organization; other workspace results are focused functional/rendered
-  regressions, not a full six-way geometry/theme matrix. The full repository
-  suite and historical Tk finalizer root cause remain outstanding.
+  The broader three-geometry matrix now covers Organization, Community
+  databases, atlas annotation, and Live Monitoring; other workspace results
+  remain focused functional/rendered regressions, not a full six-way
+  geometry/theme matrix. The full repository suite and historical Tk finalizer
+  root cause remain outstanding.
 
 ## Remaining limitations and next validation
 
