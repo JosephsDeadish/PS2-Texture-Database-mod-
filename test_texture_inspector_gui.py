@@ -198,7 +198,8 @@ class TextureInspectorGuiTests(unittest.TestCase):
         )
         inspector = self._track_window(TextureInspectorWindow(self.root, [version]))
         self._pump_until(lambda: inspector.image is not None)
-        self.assertIn("Replacement · Backup (confirmed)", inspector.version.get())
+        self.assertIn("Replacement · Classification confirmed", inspector.version.get())
+        self.assertIn("Backup (confirmed)", inspector.version.get())
         self.assertIn("Backup (confirmed) · Folder hint:", inspector.image_info.get())
         self.assertEqual(version["replacement_location"], "backup")
         self.assertEqual(_recorded_workflow({
@@ -390,7 +391,8 @@ class TextureInspectorGuiTests(unittest.TestCase):
             TextureInspectorWindow(self.root, self.versions + [extra])
         )
         self._pump_until(lambda: inspector.image is not None)
-        self.assertTrue(inspector.version_picker.get().startswith(self.original_path.name))
+        self.assertTrue(inspector.version_picker.get().startswith("Original · Classification"))
+        self.assertIn(self.original_path.name, inspector.version_picker.get())
         self.assertEqual(inspector._compare_indices[inspector.compare_picker.current()], 1)
         inspector.compare_picker.current(1)
         with patch("texture_inspector.TextureComparisonWindow") as comparison:

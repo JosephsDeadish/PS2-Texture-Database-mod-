@@ -176,6 +176,48 @@ class ReviewGalleryNavigationTests(unittest.TestCase):
         self.pump(lambda: window._review_center_query_task is None)
         self.assertEqual(window._review_center_search.get(), "29.png")
 
+    def test_entity_gallery_scroll_and_keyboard_navigation(self):
+        window = self.window
+        self.root.geometry("900x650")
+        entity = self.catalog.create_entity("Scrollable Character", "Character")
+        for index in range(30):
+            self.catalog.associate_texture(f"1.00-{index:02}", entity, role="Body")
+        window.open_encyclopedia()
+        window._encyclopedia_search_var.set("Scrollable Character")
+        window._encyclopedia_search(reset=True)
+        window._encyclopedia_open_entity(entity)
+        if not window._gallery_entity_view:
+            window._encyclopedia_toggle_gallery()
+        self.root.update()
+        canvas = window._encyclopedia_gallery_canvas
+        visible = list(window._gallery_entries["entity"])
+        self.assertEqual(len(visible), app.MAX_GALLERY_ITEMS)
+        first_card = window._gallery_cards[("entity", visible[0])]
+        first_card["name"].event_generate("<Button-5>")
+        self.root.update()
+        self.assertGreater(canvas.yview()[0], 0, (
+            canvas.winfo_ismapped(), canvas.winfo_height(), canvas.bbox("all"),
+            first_card["name"].winfo_ismapped(),
+        ))
+        canvas.yview_moveto(0)
+        window._gallery_card_click("entity", visible[0], app.SimpleNamespace(state=0))
+        canvas.focus_force()
+        canvas.event_generate("<End>")
+        self.root.update()
+        self.assertEqual(window._encyclopedia_collection.selection(), (visible[-1],))
+        self.assertGreater(canvas.yview()[0], 0)
+        with patch.object(window, "show_texture_inspector") as inspect:
+            canvas.event_generate("<Return>")
+            inspect.assert_called_once_with(texture_id=visible[-1])
+
+        contents = window._encyclopedia_gallery_contents
+        with patch.object(contents, "winfo_width", return_value=1800):
+            window._gallery_parent_configured(None, "entity", contents, canvas)
+        self.assertEqual(contents.columnconfigure(5)["weight"], 1)
+        with patch.object(contents, "winfo_width", return_value=300):
+            window._gallery_parent_configured(None, "entity", contents, canvas)
+        self.assertEqual(contents.columnconfigure(5)["weight"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

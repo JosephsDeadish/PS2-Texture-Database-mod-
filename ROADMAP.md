@@ -23,6 +23,23 @@ separately.
 
 ## Current checkpoint follow-up
 
+- Inspector version choices now foreground original/replacement and
+  classification status; pagination, comparison controls and documentation
+  actions reflow more compactly. Thirty inspector and comparison tests passed
+  under Linux/Xvfb. Captures at 680×480, 900×650 and 1400×900 were inspected
+  in both themes; native Windows/DPI and real-catalog acceptance remain open.
+- Encyclopedia hierarchy browsing now offers horizontal scrolling and an
+  optional compact local example, with clearer category actions and no stale
+  entity detail after selecting a game, release or category. Canceled related
+  and parent navigation resets its picker. Six focused rendered tests passed
+  under Linux/Xvfb; populated game, category, entity and location captures
+  were inspected at 900×650 and 1280×900 in both themes. Native Windows/DPI
+  and real-catalog acceptance remain open.
+- Encyclopedia texture cards now scroll when the pointer is over the card,
+  reflow cleanly after narrowing, and support arrow/Home/End selection and
+  Enter to inspect within the current bounded page. Four focused review and
+  gallery navigation tests passed under Linux/Xvfb. Native Windows/DPI and
+  real-catalog acceptance remain open.
 - Review Center selections and visual matches now open the existing
   texture workspace with navigation history, and selected local images can
   open directly in the inspector. Texture navigation retains exact release

@@ -2,6 +2,7 @@ import time
 import tkinter as tk
 import unittest
 from tkinter import ttk
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from PIL import Image
@@ -101,8 +102,7 @@ class InspectorUxTests(unittest.TestCase):
 
     def test_narrow_controls_and_documentation_actions(self):
         inspector = self.inspector
-        self.assertTrue(inspector._controls_wrapped)
-        self.assertGreater(inspector.canvas.winfo_height(), 60)
+        self.assertGreater(inspector.canvas.winfo_height(), 90)
         for widget in (
             inspector.version_picker, inspector.compare_picker, inspector.compare_button,
             inspector.previous_version_page_button, inspector.next_version_page_button,
@@ -222,9 +222,72 @@ class InspectorUxTests(unittest.TestCase):
         self.button("Fit").invoke()
         inspector.window.geometry("680x480")
         self.root.update()
+        inspector._layout_controls(SimpleNamespace(width=200))
         self.assertTrue(inspector._controls_wrapped)
+        inspector._layout_controls(SimpleNamespace(width=inspector.window.winfo_width()))
+        self.root.update()
+        self.assertFalse(inspector._controls_wrapped)
         self.assertLessEqual(inspector.image_box[2], inspector.canvas.winfo_width())
         self.assertLessEqual(inspector.image_box[3], inspector.canvas.winfo_height())
+
+    def test_long_version_names_keep_identity_and_navigation_visible(self):
+        style = ttk.Style(self.root)
+        style.theme_use("clam")
+        long_name = "texture-" + "very-long-name-" * 35 + ".png"
+        versions = [
+            dict(self.version, local_path=long_name, classification_status="confirmed"),
+            dict(self.version, id="version-2", local_path="replacement.png",
+                 classification="replacement", classification_status="suggested"),
+        ]
+        inspector = TextureInspectorWindow(
+            self.root, versions, on_document=lambda: None,
+            on_review_lod=lambda: None, on_review_versions=lambda: None,
+            on_refresh_documentation=lambda: {}, on_annotate=lambda _version: None,
+        )
+        try:
+            self.wait_for(lambda: inspector.image is not None)
+            self.assertTrue(inspector.version.get().startswith("Original · Classification confirmed"))
+            self.assertTrue(inspector.compare_version.get().startswith(
+                "Replacement · Classification suggested"
+            ))
+            inspector.pin_version_button.invoke()
+            self.assertIn(long_name, inspector.compare_version.get())
+            inspector.version_picker.current(1)
+            inspector._version_changed()
+            for background, foreground in (("#ffffff", "#111111"), ("#252e3a", "#e8edf5")):
+                style.configure("TEntry", fieldbackground=background, foreground=foreground)
+                for geometry in ("680x480", "900x650", "1400x900"):
+                    with self.subTest(background=background, geometry=geometry):
+                        inspector.window.geometry(geometry)
+                        self.root.update()
+                        for widget in (
+                            inspector.version_picker, inspector.compare_picker,
+                            inspector.compare_button, inspector.pin_version_button,
+                            inspector.previous_version_page_button,
+                            inspector.next_version_page_button, inspector.pin_hint_label,
+                            inspector.documentation_text, inspector.canvas,
+                        ):
+                            self.assertTrue(widget.winfo_ismapped())
+                            self.assertLessEqual(
+                                widget.winfo_rootx() + widget.winfo_width(),
+                                inspector.window.winfo_rootx() + inspector.window.winfo_width(),
+                            )
+                            self.assertLessEqual(
+                                widget.winfo_rooty() + widget.winfo_height(),
+                                inspector.window.winfo_rooty() + inspector.window.winfo_height(),
+                            )
+                        self.assertGreater(inspector.canvas.winfo_height(), 90)
+                        self.assertGreaterEqual(
+                            inspector.pin_hint_label.winfo_width(),
+                            inspector.pin_hint_label.winfo_reqwidth(),
+                        )
+                        if geometry == "900x650":
+                            self.assertGreater(inspector.version_picker.winfo_width(), 400)
+            with patch("texture_inspector.TextureComparisonWindow") as compare:
+                inspector.compare_button.invoke()
+            self.assertEqual(compare.call_args.args[1:3], (versions[0], versions[1]))
+        finally:
+            inspector.close()
 
     def test_comparison_rendered_controls_blend_and_keyboard_at_sizes_and_themes(self):
         other = dict(self.version, id="version-2", local_path="other.png",

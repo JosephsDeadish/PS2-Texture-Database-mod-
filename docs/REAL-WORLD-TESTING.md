@@ -7,6 +7,28 @@ scope, not release readiness.
 
 ## Current checkpoint follow-up
 
+Inspector version labels now foreground original/replacement and
+classification status, while pagination, comparison and documentation actions
+use a more compact layout. Thirty inspector and comparison tests passed under
+Linux/Xvfb. Light and dark captures were inspected at 680×480, 900×650 and
+1400×900; the pinned compact preview measured 148 pixels high. Native
+Windows/DPI and real-catalog behavior remain unverified.
+
+Encyclopedia hierarchy browsing now has horizontal scrolling, an optional
+compact local example and clearer category actions. Selecting a game, release
+or category clears stale entity detail while retaining draft protection and
+back navigation; canceled related and parent navigation resets its picker.
+Six focused rendered tests passed under Linux/Xvfb. Populated game, category,
+entity and location captures were inspected at 900×650 and 1280×900 in both
+themes. Native Windows/DPI and real-catalog acceptance remain open.
+
+Encyclopedia cards now scroll under the pointer and discard obsolete column
+weights when narrowed. Linked texture galleries support arrow/Home/End
+selection and Enter to inspect on the current bounded page. Four focused
+review and gallery navigation tests passed under Linux/Xvfb, including actual
+wheel and keyboard events. Native Windows/DPI and real-catalog behavior
+remain unverified.
+
 Review Center selections and visual matches now open the texture workspace
 with navigation history, while selected local images can open directly in the
 inspector. Texture navigation retains exact release scope and reveals the

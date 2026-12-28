@@ -1,4 +1,5 @@
 import gc
+import os
 import time
 import tkinter.font
 import unittest
@@ -1207,6 +1208,211 @@ class GameLibraryUXTests(unittest.TestCase):
                     self.assertGreater(card.winfo_height(), 0)
                     self.assertEqual(self.root.winfo_width(), width)
                     self.assertEqual(self.root.winfo_height(), height)
+
+    def test_populated_encyclopedia_hierarchy_and_location_navigation(self):
+        catalog = self.window.sqlite_catalog
+        image = str(app.Path("assets/panda-icon.png").resolve())
+        catalog.import_records([{
+            "id": "location-local-example", "game": "Navigation Test Game",
+            "game_serial": "SLUS-12345", "path": image,
+            "file_name": "panda-icon.png", "related": [],
+        }])
+        release_id = catalog.get_texture("location-local-example")["game_id"]
+        identity = ("serial", "SLUS-12345")
+        parent = catalog.create_entity(
+            "Old Mill", "Location", description="A documented mill and its rooms.",
+            game_identity=identity,
+        )
+        child = catalog.create_entity(
+            "Boiler Room", "Room", game_identity=identity,
+        )
+        catalog.add_entity_relationship(child, parent, "part of")
+        catalog.associate_texture("location-local-example", child, role="Wall")
+        category = catalog.add_category("Buildings")
+        nested_category = catalog.add_category("Rooms", parent_id=category)
+        catalog.assign_entity_category(parent, category)
+        catalog.assign_entity_category(child, nested_category)
+        self.window.open_game_encyclopedia(release_id)
+        if self.window._workspace_inspector_visible:
+            self.window._encyclopedia_inspector_toggle_button.invoke()
+        self.window._encyclopedia_toggle_hierarchy()
+        tree = self.window._encyclopedia_hierarchy_tree
+        game_iid = tree.get_children()[0]
+        self.window._encyclopedia_hierarchy_load_releases(game_iid, 0)
+        tree.item(game_iid, open=True)
+        release_iid = tree.get_children(game_iid)[0]
+        self.window._encyclopedia_hierarchy_load_categories(release_iid, 0)
+        tree.item(release_iid, open=True)
+        category_iid = next(
+            iid for iid in tree.get_children(release_iid)
+            if self.window._encyclopedia_hierarchy_nodes[iid].get("category_id") == category
+        )
+        self.window._encyclopedia_hierarchy_load_category_contents(category_iid, 0)
+        tree.item(category_iid, open=True)
+        parent_iid = next(
+            iid for iid in tree.get_children(category_iid)
+            if self.window._encyclopedia_hierarchy_iids.get(iid) == parent
+        )
+        self.window._encyclopedia_hierarchy_load_children(parent_iid, 0)
+        tree.item(parent_iid, open=True)
+        child_iid = next(
+            iid for iid in tree.get_children(parent_iid)
+            if self.window._encyclopedia_hierarchy_iids.get(iid) == child
+        )
+        screenshots = os.environ.get("PS2TDB_ACCEPTANCE_SCREENSHOTS")
+        for width, height in ((900, 650), (1280, 900)):
+            self.root.geometry(f"{width}x{height}+0+0")
+            for dark in (False, True):
+                self.window.dark_mode.set(dark)
+                self.window._apply_theme()
+                for page, iid in (
+                    ("game", game_iid), ("category", category_iid),
+                    ("entity", parent_iid), ("location", child_iid),
+                ):
+                    with self.subTest(width=width, dark=dark, page=page):
+                        tree.selection_set(iid)
+                        self.window._encyclopedia_hierarchy_select()
+                        self.root.update()
+                        self.assertTrue(tree.winfo_ismapped())
+                        if screenshots:
+                            from PIL import ImageGrab
+                            with ImageGrab.grab() as screenshot:
+                                screenshot.save(
+                                    app.Path(screenshots)
+                                    / f"encyclopedia-{page}-{width}-{'dark' if dark else 'light'}.png"
+                                )
+        self.root.geometry("900x650+0+0")
+        tree.selection_set(child_iid)
+        self.window._encyclopedia_hierarchy_select()
+        self.window._encyclopedia_example_toggle_button.invoke()
+        self._pump_until(
+            lambda: self.window._encyclopedia_hierarchy_preview_image is not None,
+        )
+        self.assertEqual(
+            self.window._encyclopedia_hierarchy_preview_id, "location-local-example",
+        )
+        self.assertTrue(tree.winfo_ismapped())
+        self.assertGreater(tree.winfo_height(), 40)
+        if screenshots:
+            from PIL import ImageGrab
+            with ImageGrab.grab() as screenshot:
+                screenshot.save(app.Path(screenshots) / "encyclopedia-example-900.png")
+        with patch.object(self.window, "open_texture_by_id") as open_texture:
+            self.window._encyclopedia_example_open_button.invoke()
+            open_texture.assert_called_once_with("location-local-example")
+        self.window._encyclopedia_example_toggle_button.invoke()
+        tree.selection_set(category_iid)
+        self.window._encyclopedia_hierarchy_select()
+        self.assertEqual(
+            str(self.window._encyclopedia_category_cards_button.cget("state")), "normal",
+        )
+        self.window._encyclopedia_category_cards_button.invoke()
+        self.assertEqual(
+            self.window._encyclopedia_category_cards_scope,
+            (release_id, category),
+        )
+        self.assertEqual(self.window._encyclopedia_category_cards_total, 1)
+        self.window._encyclopedia_toggle_hierarchy()
+        self.window._encyclopedia_open_entity(parent)
+        self.assertEqual(self.window._encyclopedia_collection_total, 0)
+        self.window._encyclopedia_nested_toggle.invoke()
+        self.assertEqual(self.window._encyclopedia_collection_total, 1)
+        self.window._encyclopedia_toggle_navigation()
+        self.window._encyclopedia_related_list.current(0)
+        with patch.object(
+            self.window, "_encyclopedia_confirm_editor_changes", return_value=False,
+        ):
+            self.window._encyclopedia_open_related()
+        self.assertEqual(self.window._encyclopedia_entity_id, parent)
+        self.assertEqual(self.window._encyclopedia_related_list.get(), "")
+        self.window._encyclopedia_related_list.current(0)
+        self.window._encyclopedia_open_related()
+        self.assertEqual(self.window._encyclopedia_entity_id, child)
+        self.window._encyclopedia_parent_picker.current(0)
+        with patch.object(
+            self.window, "_encyclopedia_confirm_editor_changes", return_value=False,
+        ):
+            self.window._encyclopedia_open_selected_parent()
+        self.assertEqual(self.window._encyclopedia_entity_id, child)
+        self.assertEqual(self.window._encyclopedia_parent_picker.get(), "")
+        self.window._encyclopedia_go_back()
+        self.assertEqual(self.window._encyclopedia_entity_id, parent)
+
+    def test_hierarchy_browse_clears_entity_and_preserves_canceled_draft(self):
+        catalog = self.window.sqlite_catalog
+        release_id = catalog.get_texture("library-ux-texture")["game_id"]
+        entity_id = catalog.create_entity(
+            "Draft room", "Room", game_identity=("serial", "SLUS-12345"),
+        )
+        category = catalog.add_category("Draft room category")
+        catalog.assign_entity_category(entity_id, category)
+        catalog.associate_texture("library-ux-texture", entity_id, role="Wall")
+        self.window.open_game_encyclopedia(release_id)
+        self.window._encyclopedia_toggle_hierarchy()
+        tree = self.window._encyclopedia_hierarchy_tree
+        game_iid = tree.get_children()[0]
+        self.window._encyclopedia_hierarchy_load_releases(game_iid, 0)
+        release_iid = tree.get_children(game_iid)[0]
+        self.window._encyclopedia_hierarchy_load_categories(release_iid, 0)
+        category_iid = next(
+            iid for iid in tree.get_children(release_iid)
+            if self.window._encyclopedia_hierarchy_nodes[iid].get("category_id") == category
+        )
+        self.window._encyclopedia_hierarchy_load_category_contents(category_iid, 0)
+        entity_iid = next(
+            iid for iid in tree.get_children(category_iid)
+            if self.window._encyclopedia_hierarchy_iids.get(iid) == entity_id
+        )
+        tree.item(game_iid, open=True)
+        tree.item(release_iid, open=True)
+        tree.item(category_iid, open=True)
+        tree.selection_set(entity_iid)
+        self.window._encyclopedia_hierarchy_select()
+        self.root.update()
+        self.assertEqual(self.window._encyclopedia_collection_total, 1)
+        self.window._encyclopedia_inspector_active = True
+        with patch.object(self.window, "_confirm_detail_draft", return_value=False):
+            tree.selection_set(game_iid)
+            self.window._encyclopedia_hierarchy_select()
+            self.root.update()
+        self.assertEqual(self.window._encyclopedia_entity_id, entity_id)
+        self.assertEqual(tree.selection(), (entity_iid,))
+        self.window._encyclopedia_inspector_active = False
+        self.window._encyclopedia_description.set("Unsaved location draft")
+        previous_filter = self.window._encyclopedia_category_filter.get()
+        with patch.object(
+            self.window, "_encyclopedia_confirm_editor_changes", return_value=False,
+        ):
+            tree.selection_set(category_iid)
+            self.window._encyclopedia_hierarchy_select()
+            self.root.update()
+        self.assertEqual(self.window._encyclopedia_entity_id, entity_id)
+        self.assertEqual(tree.selection(), (entity_iid,))
+        self.assertEqual(self.window._encyclopedia_description.get(), "Unsaved location draft")
+        self.assertEqual(self.window._encyclopedia_category_filter.get(), previous_filter)
+
+        with patch.object(
+            self.window, "_encyclopedia_confirm_editor_changes", return_value=True,
+        ):
+            tree.selection_set(category_iid)
+            self.window._encyclopedia_hierarchy_select()
+            self.root.update()
+        self.assertIsNone(self.window._encyclopedia_entity_id)
+        self.assertEqual(self.window._encyclopedia_collection_total, 0)
+        self.assertFalse(self.window._encyclopedia_collection.get_children())
+        self.assertIsNone(self.window._encyclopedia_evidence_texture_id)
+        self.assertFalse(self.window._encyclopedia_breadcrumbs.winfo_children())
+        self.assertEqual(self.window._encyclopedia_description.get(), "")
+        self.assertTrue(tree.winfo_ismapped())
+
+        for iid in (game_iid, release_iid, category_iid):
+            self.window._encyclopedia_open_entity(entity_id, search_if_missing=False)
+            tree.selection_set(iid)
+            self.window._encyclopedia_hierarchy_select()
+            self.assertIsNone(self.window._encyclopedia_entity_id)
+            self.assertIn("Choose a category", self.window._encyclopedia_summary.get())
+        self.window._encyclopedia_go_back()
+        self.assertEqual(self.window._encyclopedia_entity_id, entity_id)
 
 
 if __name__ == "__main__":

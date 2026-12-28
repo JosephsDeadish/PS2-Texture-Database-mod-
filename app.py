@@ -3837,15 +3837,17 @@ class TextureDatabaseApp:
                 or context in ("entity", "entity-cards")
             ) and role_line:
                 role_label.pack(fill="x")
+            description_label = None
             if context == "entity-cards":
                 description = str(row.get("entity_description") or "").strip()
                 if description:
                     if len(description) > 220:
                         description = description[:217].rstrip() + "…"
-                    ttk.Label(
+                    description_label = ttk.Label(
                         frame, text=description, anchor="center", justify="center",
                         wraplength=size + 32, style="GalleryHint.TLabel",
-                    ).pack(fill="x", pady=(2, 0))
+                    )
+                    description_label.pack(fill="x", pady=(2, 0))
             has_local_file = Path(str(row.get("path") or "")).is_file()
             doc_status = row.get("documentation_status") or documentation_status(
                 row,
@@ -3889,7 +3891,26 @@ class TextureDatabaseApp:
             for widget in (
                 frame, image_canvas, name_label, file_label, source, info, role_label, status,
                 *([workflow_label] if workflow_label else []),
+                *([description_label] if description_label else []),
             ):
+                if context in ("main", "entity", "entity-cards"):
+                    wheel_canvas = (
+                        self.main_gallery_canvas if context == "main" else
+                        self._encyclopedia_gallery_canvas if context == "entity" else
+                        self._encyclopedia_entity_cards_canvas
+                    )
+                    widget.bind(
+                        "<MouseWheel>",
+                        lambda event, target=wheel_canvas: self._gallery_mousewheel(event, target),
+                    )
+                    widget.bind(
+                        "<Button-4>",
+                        lambda _event, target=wheel_canvas: target.yview_scroll(-1, "units"),
+                    )
+                    widget.bind(
+                        "<Button-5>",
+                        lambda _event, target=wheel_canvas: target.yview_scroll(1, "units"),
+                    )
                 if context == "entity-cards":
                     if category_card:
                         widget.bind(
@@ -3914,16 +3935,6 @@ class TextureDatabaseApp:
                         lambda _event, item=texture_id: self._encyclopedia_open_entity(item),
                     )
                     continue
-                if context == "main":
-                    widget.bind("<MouseWheel>", self._gallery_mousewheel)
-                    widget.bind(
-                        "<Button-4>",
-                        lambda _event: self.main_gallery_canvas.yview_scroll(-1, "units"),
-                    )
-                    widget.bind(
-                        "<Button-5>",
-                        lambda _event: self.main_gallery_canvas.yview_scroll(1, "units"),
-                    )
                 widget.bind(
                     "<Button-1>",
                     lambda event, item=texture_id, view=context: self._gallery_card_click(
@@ -3960,8 +3971,8 @@ class TextureDatabaseApp:
         elif context != "main":
             self._schedule_gallery_thumbnail_visibility(context)
         if context != "main":
-            for column in range(columns):
-                parent.columnconfigure(column, weight=1)
+            for column in range(6):
+                parent.columnconfigure(column, weight=1 if column < columns else 0)
 
     def _layout_main_gallery(self) -> None:
         layout = getattr(self, "_main_gallery_layout", None)
@@ -4039,8 +4050,8 @@ class TextureDatabaseApp:
         entries = self._gallery_entries.get(context, {})
         columns = max(1, min(6, max(parent.winfo_width(), 1) //
                              (self.thumbnail_size + 42)))
-        for column in range(columns):
-            parent.columnconfigure(column, weight=1)
+        for column in range(6):
+            parent.columnconfigure(column, weight=1 if column < columns else 0)
         for index, texture_id in enumerate(entries):
             card = self._gallery_cards.get((context, texture_id))
             if card:
@@ -4120,6 +4131,7 @@ class TextureDatabaseApp:
                 self._encyclopedia_last_selected_id = texture_id
                 self._encyclopedia_collection.focus(texture_id)
                 self._encyclopedia_texture_selected()
+                self._encyclopedia_gallery_canvas.focus_set()
             return
         if context == "coverage":
             self._set_current_main_selection((texture_id,))
@@ -4158,6 +4170,53 @@ class TextureDatabaseApp:
                 self._style_gallery_card(card, item in self._gallery_selection)
         self.main_gallery_canvas.focus_set()
         self.on_select()
+
+    def _encyclopedia_gallery_move_selection(self, event: Any) -> str:
+        visible = list(self._gallery_entries.get("entity", {}))
+        if not visible:
+            return "break"
+        selected = getattr(self, "_encyclopedia_last_selected_id", None)
+        index = visible.index(selected) if selected in visible else 0
+        columns = max(1, min(
+            6, max(self._encyclopedia_gallery_contents.winfo_width(), 1)
+            // (self.thumbnail_size + 42),
+        ))
+        delta = {"Left": -1, "Right": 1, "Up": -columns, "Down": columns}
+        if selected not in visible:
+            target = 0
+        elif event.keysym == "Home":
+            target = 0
+        elif event.keysym == "End":
+            target = len(visible) - 1
+        else:
+            target = max(0, min(len(visible) - 1, index + delta.get(event.keysym, 0)))
+        texture_id = visible[target]
+        self._gallery_card_click("entity", texture_id, SimpleNamespace(
+            state=getattr(event, "state", 0) & 0x0001,
+        ))
+        card = self._gallery_cards.get(("entity", texture_id))
+        canvas = self._encyclopedia_gallery_canvas
+        if card and texture_id in self._encyclopedia_collection.selection():
+            canvas.update_idletasks()
+            top = canvas.canvasy(0)
+            height = max(1, canvas.winfo_height())
+            card_top = card["frame"].winfo_y()
+            card_bottom = card_top + card["frame"].winfo_height()
+            region = canvas.bbox("all")
+            if region and region[3] > region[1]:
+                desired = (
+                    card_top if card_top < top or card_bottom - card_top > height
+                    else card_bottom - height if card_bottom > top + height
+                    else top
+                )
+                canvas.yview_moveto(max(0, (desired - region[1]) / (region[3] - region[1])))
+        return "break"
+
+    def _encyclopedia_gallery_inspect_selected(self, _event: Any = None) -> str:
+        texture_id = self._encyclopedia_selected_texture_id()
+        if texture_id:
+            self.show_texture_inspector(texture_id=texture_id)
+        return "break"
 
     def _encyclopedia_toggle_gallery(self) -> None:
         if (
@@ -16340,27 +16399,29 @@ class TextureDatabaseApp:
             listing_heading, textvariable=self._encyclopedia_results_count,
             style="Hint.TLabel",
         ).pack(side="right")
+        listing_actions = ttk.Frame(listing)
+        listing_actions.pack(fill="x", pady=(0, 3))
         self._encyclopedia_browse_mode = "search"
         self._encyclopedia_entity_cards_visible = False
         self._encyclopedia_browse_mode_button = ttk.Button(
-            listing_heading, text="Hierarchy",
+            listing_actions, text="Hierarchy",
             command=self._encyclopedia_toggle_hierarchy,
         )
-        self._encyclopedia_browse_mode_button.pack(side="right", padx=(0, 8))
+        self._encyclopedia_browse_mode_button.pack(side="left")
         self._encyclopedia_entity_cards_button = ttk.Button(
-            listing_heading, text="Cards",
+            listing_actions, text="Cards",
             command=self._encyclopedia_toggle_entity_cards,
         )
-        self._encyclopedia_entity_cards_button.pack(side="right", padx=(0, 4))
+        self._encyclopedia_entity_cards_button.pack(side="left", padx=(4, 0))
         self._encyclopedia_card_size_value = tk.StringVar(
             value=f"{self.thumbnail_size}px",
         )
         self._encyclopedia_card_size_label = ttk.Label(
-            listing_heading, textvariable=self._encyclopedia_card_size_value,
+            listing_actions, textvariable=self._encyclopedia_card_size_value,
             style="Hint.TLabel",
         )
         self._encyclopedia_card_size_scale = ttk.Scale(
-            listing_heading, from_=min(THUMBNAIL_SIZE_OPTIONS),
+            listing_actions, from_=min(THUMBNAIL_SIZE_OPTIONS),
             to=max(THUMBNAIL_SIZE_OPTIONS),
             command=self._encyclopedia_change_card_size, length=86,
         )
@@ -16482,23 +16543,27 @@ class TextureDatabaseApp:
             "<Button-5>", lambda _event: entity_cards_canvas.yview_scroll(1, "units"),
         )
         self._encyclopedia_hierarchy_frame = ttk.Frame(listing)
+        hierarchy_actions = ttk.Frame(self._encyclopedia_hierarchy_frame)
+        hierarchy_actions.pack(side="bottom", fill="x", pady=(4, 0))
         hierarchy_preview_frame = ttk.LabelFrame(
             self._encyclopedia_hierarchy_frame, text="Local example",
         )
-        hierarchy_preview_frame.pack(side="bottom", fill="x", pady=(6, 0))
+        self._encyclopedia_hierarchy_preview_frame = hierarchy_preview_frame
         self._encyclopedia_category_cards_active = False
         self._encyclopedia_category_cards_scope = None
         self._encyclopedia_category_cards_offset = 0
         self._encyclopedia_hierarchy_preview = tk.Canvas(
-            hierarchy_preview_frame, width=180, height=160, highlightthickness=0,
+            hierarchy_preview_frame, width=80, height=80, highlightthickness=0,
             takefocus=True,
         )
-        self._encyclopedia_hierarchy_preview.pack(fill="x", padx=4, pady=4)
+        self._encyclopedia_hierarchy_preview.pack(side="left", padx=4, pady=4)
         self._encyclopedia_hierarchy_preview_note = tk.StringVar(
             value="Select a category or entity in a release."
         )
+        hierarchy_preview_details = ttk.Frame(hierarchy_preview_frame)
+        hierarchy_preview_details.pack(side="left", fill="both", expand=True)
         hierarchy_note = ttk.Label(
-            hierarchy_preview_frame, textvariable=self._encyclopedia_hierarchy_preview_note,
+            hierarchy_preview_details, textvariable=self._encyclopedia_hierarchy_preview_note,
             wraplength=300, style="Hint.TLabel",
         )
         hierarchy_note.pack(fill="x", padx=4)
@@ -16506,13 +16571,16 @@ class TextureDatabaseApp:
             "<Configure>",
             lambda event: hierarchy_note.configure(wraplength=max(1, event.width - 8)),
         )
-        hierarchy_actions = ttk.Frame(hierarchy_preview_frame)
-        hierarchy_actions.pack(fill="x", padx=4, pady=4)
+        self._encyclopedia_example_toggle_button = ttk.Button(
+            hierarchy_actions, text="Show example",
+            command=self._encyclopedia_toggle_hierarchy_preview,
+        )
+        self._encyclopedia_example_toggle_button.pack(side="left")
         self._encyclopedia_example_open_button = ttk.Button(
-            hierarchy_actions, text="Open example texture",
+            hierarchy_preview_details, text="Open texture",
             state="disabled", command=self._encyclopedia_open_hierarchy_example,
         )
-        self._encyclopedia_example_open_button.pack(side="left")
+        self._encyclopedia_example_open_button.pack(fill="x", padx=4, pady=4)
         self._encyclopedia_hierarchy_preview.bind(
             "<Return>", lambda _event: self._encyclopedia_open_hierarchy_example(),
         )
@@ -16525,10 +16593,10 @@ class TextureDatabaseApp:
         )
         self._encyclopedia_category_cards_button = ttk.Button(
             hierarchy_actions, text="Category cards…",
-            command=self._encyclopedia_show_category_cards,
+            command=self._encyclopedia_show_category_cards, state="disabled",
         )
         self._encyclopedia_category_cards_button.pack(side="right", padx=4)
-        self._bind_responsive_toolbar(hierarchy_actions, minimum_cell_width=150)
+        self._bind_responsive_toolbar(hierarchy_actions, minimum_cell_width=110)
         self._attach_tooltip(
             self._encyclopedia_category_cards_button,
             "Browse representative cards for categories in the selected release or nested collection.",
@@ -16540,8 +16608,11 @@ class TextureDatabaseApp:
             lambda event: self._preview_canvas_resized(event, "hierarchy-detail"),
         )
         self._set_preview_canvas_text(self._encyclopedia_hierarchy_preview, "No preview")
+        hierarchy_tree_frame = ttk.Frame(self._encyclopedia_hierarchy_frame)
+        self._encyclopedia_hierarchy_tree_frame = hierarchy_tree_frame
+        hierarchy_tree_frame.pack(fill="both", expand=True)
         self._encyclopedia_hierarchy_tree = ttk.Treeview(
-            self._encyclopedia_hierarchy_frame,
+            hierarchy_tree_frame,
             columns=("type", "textures", "context"),
             show="tree headings",
             selectmode="browse",
@@ -16561,12 +16632,21 @@ class TextureDatabaseApp:
             "context", width=150, minwidth=80, stretch=True,
         )
         hierarchy_scroll = ttk.Scrollbar(
-            self._encyclopedia_hierarchy_frame,
+            hierarchy_tree_frame,
             orient="vertical", command=self._encyclopedia_hierarchy_tree.yview,
         )
-        self._encyclopedia_hierarchy_tree.configure(yscrollcommand=hierarchy_scroll.set)
-        self._encyclopedia_hierarchy_tree.pack(side="left", fill="both", expand=True)
-        hierarchy_scroll.pack(side="right", fill="y")
+        hierarchy_horizontal = ttk.Scrollbar(
+            hierarchy_tree_frame, orient="horizontal",
+            command=self._encyclopedia_hierarchy_tree.xview,
+        )
+        self._encyclopedia_hierarchy_tree.configure(
+            yscrollcommand=hierarchy_scroll.set, xscrollcommand=hierarchy_horizontal.set,
+        )
+        hierarchy_tree_frame.rowconfigure(0, weight=1)
+        hierarchy_tree_frame.columnconfigure(0, weight=1)
+        self._encyclopedia_hierarchy_tree.grid(row=0, column=0, sticky="nsew")
+        hierarchy_scroll.grid(row=0, column=1, sticky="ns")
+        hierarchy_horizontal.grid(row=1, column=0, sticky="ew")
         self._encyclopedia_hierarchy_tree.bind(
             "<<TreeviewOpen>>", self._encyclopedia_hierarchy_open,
         )
@@ -16578,6 +16658,7 @@ class TextureDatabaseApp:
         self._encyclopedia_hierarchy_loaded: set[str] = set()
         self._encyclopedia_hierarchy_nodes: dict[str, dict[str, Any]] = {}
         self._encyclopedia_hierarchy_counter = 0
+        self._encyclopedia_hierarchy_last_selection = None
 
         summary = ttk.Frame(right)
         summary.pack(fill="x")
@@ -16586,8 +16667,14 @@ class TextureDatabaseApp:
             summary, text="Edit entity", command=self._encyclopedia_toggle_edit
         )
         self._encyclopedia_edit_button.pack(side="right", padx=(4, 0))
-        ttk.Label(summary, textvariable=self._encyclopedia_summary, wraplength=680).pack(
-            side="left", fill="x", expand=True
+        summary_label = ttk.Label(
+            summary, textvariable=self._encyclopedia_summary, wraplength=680,
+        )
+        summary_label.pack(side="left", fill="x", expand=True)
+        summary_label.bind(
+            "<Configure>",
+            lambda event: summary_label.configure(wraplength=max(1, event.width)),
+            add="+",
         )
         self._encyclopedia_editing = False
 
@@ -16880,7 +16967,8 @@ class TextureDatabaseApp:
         self._encyclopedia_collection_view_button.pack(side="left")
         self._attach_tooltip(
             self._encyclopedia_collection_view_button,
-            "Switch linked textures between the table and thumbnail gallery.",
+            "Switch linked textures between the table and thumbnail gallery. "
+            "In the gallery, use arrow keys or Home/End to select and Enter to inspect.",
         )
         self._encyclopedia_document_button = ttk.Button(
             collection_toolbar_navigation,
@@ -17108,6 +17196,11 @@ class TextureDatabaseApp:
         entity_gallery_canvas.bind(
             "<Button-5>", lambda _event: entity_gallery_canvas.yview_scroll(1, "units")
         )
+        for key in ("Left", "Right", "Up", "Down", "Home", "End"):
+            entity_gallery_canvas.bind(
+                f"<{key}>", self._encyclopedia_gallery_move_selection
+            )
+        entity_gallery_canvas.bind("<Return>", self._encyclopedia_gallery_inspect_selected)
         preview_frame = ttk.LabelFrame(collection_pane, text="Preview", padding=5)
         self._encyclopedia_preview_frame = preview_frame
         self._encyclopedia_preview = tk.Canvas(
@@ -17490,6 +17583,18 @@ class TextureDatabaseApp:
             )
             self._encyclopedia_navigation_toggle.configure(text="Hide navigation")
 
+    def _encyclopedia_toggle_hierarchy_preview(self) -> None:
+        frame = self._encyclopedia_hierarchy_preview_frame
+        if frame.winfo_manager():
+            frame.pack_forget()
+            self._encyclopedia_example_toggle_button.configure(text="Show example")
+        else:
+            frame.pack(
+                side="bottom", fill="x", pady=(4, 0),
+                before=self._encyclopedia_hierarchy_tree_frame,
+            )
+            self._encyclopedia_example_toggle_button.configure(text="Hide example")
+
     def _encyclopedia_toggle_collection_filters(self) -> None:
         filters = self._encyclopedia_collection_filters
         if filters.winfo_manager():
@@ -17811,6 +17916,7 @@ class TextureDatabaseApp:
         )
         if parent_id is not None:
             self._encyclopedia_open_entity(parent_id)
+        self._encyclopedia_parent_picker.set("")
 
     def _encyclopedia_visit_history(self, index: int) -> None:
         if not 0 <= index < len(self._encyclopedia_navigation):
@@ -18073,7 +18179,7 @@ class TextureDatabaseApp:
             self._cancel_thumbnail_requests("hierarchy-detail")
             self._encyclopedia_hierarchy_frame.pack_forget()
             self._encyclopedia_entity_cards_button.pack(
-                side="right", padx=(0, 4),
+                side="left", padx=(4, 0),
             )
             if self._encyclopedia_entity_cards_visible:
                 self._encyclopedia_entity_cards_frame.pack(fill="both", expand=True)
@@ -18202,6 +18308,7 @@ class TextureDatabaseApp:
         )
         self._set_preview_canvas_text(self._encyclopedia_hierarchy_preview, "No preview")
         tree.delete(*tree.get_children())
+        self._encyclopedia_hierarchy_last_selection = None
         self._encyclopedia_hierarchy_iids.clear()
         self._encyclopedia_hierarchy_more.clear()
         self._encyclopedia_hierarchy_loaded.clear()
@@ -18644,10 +18751,30 @@ class TextureDatabaseApp:
     def _encyclopedia_hierarchy_select(self, _event: Any = None) -> None:
         selected = self._encyclopedia_hierarchy_tree.selection()
         if not selected:
+            self._encyclopedia_category_cards_button.configure(
+                text="Category cards…", state="disabled",
+            )
             self._encyclopedia_hierarchy_show_example("", {})
             return
         item_iid = selected[0]
         node = self._encyclopedia_hierarchy_nodes.get(item_iid, {})
+        kind = node.get("kind")
+        if kind in ("game", "release", "category", "uncategorized"):
+            if not self._encyclopedia_clear_browse_entity():
+                tree = self._encyclopedia_hierarchy_tree
+                previous = self._encyclopedia_hierarchy_last_selection
+                if previous and tree.exists(previous):
+                    tree.selection_set(previous)
+                    tree.focus(previous)
+                else:
+                    tree.selection_remove(*tree.selection())
+                return
+        if kind not in ("more", "entity"):
+            self._encyclopedia_hierarchy_last_selection = item_iid
+        self._encyclopedia_category_cards_button.configure(
+            text="Nested categories…" if kind == "category" else "Category cards…",
+            state="normal" if kind in ("release", "category") else "disabled",
+        )
         self._encyclopedia_hierarchy_show_example(item_iid, node)
         if node.get("kind") == "more":
             tree = self._encyclopedia_hierarchy_tree
@@ -18720,6 +18847,93 @@ class TextureDatabaseApp:
             self._encyclopedia_open_entity(
                 entity_id, search_if_missing=False,
             )
+            if self._encyclopedia_entity_id == entity_id:
+                self._encyclopedia_hierarchy_last_selection = item_iid
+            else:
+                previous = self._encyclopedia_hierarchy_last_selection
+                if previous and self._encyclopedia_hierarchy_tree.exists(previous):
+                    self._encyclopedia_hierarchy_tree.selection_set(previous)
+                else:
+                    self._encyclopedia_hierarchy_tree.selection_remove(item_iid)
+
+    def _encyclopedia_clear_browse_entity(self) -> bool:
+        if (
+            getattr(self, "_encyclopedia_inspector_active", False)
+            and not self._confirm_detail_draft()
+        ):
+            return False
+        if not self._encyclopedia_confirm_editor_changes():
+            return False
+        entity_id = self._encyclopedia_entity_id
+        if entity_id is not None:
+            context = getattr(
+                self, "_encyclopedia_current_navigation_context",
+                self._encyclopedia_capture_navigation_context(),
+            )
+            self._encyclopedia_navigation.append(entity_id)
+            self._encyclopedia_navigation_queries.append(
+                context.get("query", self._encyclopedia_search_var.get().strip()),
+            )
+            self._encyclopedia_navigation_contexts.append(context)
+            del self._encyclopedia_navigation[:-100]
+            del self._encyclopedia_navigation_queries[:-100]
+            del self._encyclopedia_navigation_contexts[:-100]
+            self._encyclopedia_forward_navigation.clear()
+            self._encyclopedia_forward_queries.clear()
+            self._encyclopedia_forward_contexts.clear()
+            self._encyclopedia_update_navigation_buttons()
+        self._encyclopedia_entity_id = None
+        self._encyclopedia_sync_entity_selection(None)
+        if self._encyclopedia_editing:
+            self._encyclopedia_toggle_edit()
+        self._encyclopedia_name.set("")
+        self._encyclopedia_type.set("Other")
+        self._encyclopedia_description.set("")
+        self._encyclopedia_aliases.set("")
+        self._encyclopedia_game.set("(No game association)")
+        self._encyclopedia_confirmation.set("unverified")
+        self._encyclopedia_clean_editor_state = self._encyclopedia_editor_state()
+        self._encyclopedia_summary.set("Choose a category or entity to browse.")
+        self._encyclopedia_entity_info.set("Select an entity.")
+        self._encyclopedia_set_entity_details(None)
+        self._encyclopedia_related_rows = []
+        self._encyclopedia_related_list.configure(values=())
+        self._encyclopedia_related_list.set("")
+        self._encyclopedia_related_status.set("No related entities")
+        self._encyclopedia_related_previous.configure(state="disabled")
+        self._encyclopedia_related_next.configure(state="disabled")
+        self._encyclopedia_related_offset = 0
+        self._encyclopedia_related_total = 0
+        self._encyclopedia_parent_picker_ids = {}
+        self._encyclopedia_parent_picker.configure(values=())
+        self._encyclopedia_parent_picker.set("")
+        self._encyclopedia_parent_status.set("No hierarchical parent")
+        self._encyclopedia_parent_previous.configure(state="disabled")
+        self._encyclopedia_parent_next.configure(state="disabled")
+        self._encyclopedia_parent_page_offset = 0
+        self._encyclopedia_collection.delete(*self._encyclopedia_collection.get_children())
+        self._encyclopedia_collection_rows = {}
+        self._encyclopedia_collection_total = 0
+        self._encyclopedia_collection_offset = 0
+        self._encyclopedia_collection_status.set("Select an entity to see its textures.")
+        self._encyclopedia_collection_previous.configure(state="disabled")
+        self._encyclopedia_collection_next.configure(state="disabled")
+        self._encyclopedia_document_button.configure(state="disabled")
+        self._cancel_thumbnail_requests("entity")
+        self._cancel_thumbnail_requests("entity-detail")
+        for key in [key for key in self._gallery_cards if key[0] == "entity"]:
+            self._gallery_cards.pop(key, None)
+        self._gallery_entries["entity"] = {}
+        for child in self._encyclopedia_gallery_contents.winfo_children():
+            child.destroy()
+        self._encyclopedia_preview_image = None
+        self._set_preview_canvas_text(self._encyclopedia_preview, "Select a linked texture.")
+        self._encyclopedia_set_evidence_texture(None)
+        if self._encyclopedia_inspector_active:
+            self._encyclopedia_inspector_active = False
+            self.clear_details()
+        self._encyclopedia_update_breadcrumbs()
+        return True
 
     def _encyclopedia_hierarchy_show_example(
         self, item_iid: str, node: dict[str, Any],
@@ -18767,34 +18981,20 @@ class TextureDatabaseApp:
             )
             self._set_preview_canvas_text(canvas, "No preview")
             return
-        if kind == "category":
-            label = node.get("category_name", "Category")
-            counts = (
-                f"{node.get('texture_count', 0):,} direct textures · "
-                f"{node.get('entity_count', 0):,} entities · "
-                f"{node.get('child_count', 0):,} nested categories"
-            )
-            self._encyclopedia_hierarchy_preview_note.set(
-                f"{label} · {counts}\nRepresentative local example; not an identity decision."
-            )
-        else:
-            self._encyclopedia_hierarchy_preview_note.set(
-                "Representative local example from this entity or a nested location; "
-                "not an identity decision."
-            )
+        self._encyclopedia_hierarchy_preview_note.set(
+            "Local example, not proof of identity."
+        )
         self._encyclopedia_hierarchy_preview_id = example["id"]
         record = database.get_texture(example["id"])
         if record:
+            title = record.get("display_name") or record.get("file_name") or "Texture"
             self._encyclopedia_hierarchy_preview_note.set(
                 self._encyclopedia_hierarchy_preview_note.get()
-                + f"\n{record.get('display_name') or record.get('file_name') or 'Texture'}"
-                + f" · {record.get('width') or '?'} × {record.get('height') or '?'}"
-                + f" · {record.get('source_kind') or 'unknown source'}"
-                + f"\nTarget: {record.get('pcsx2_identifier') or 'unknown'}"
+                + f"\n{title[:40]}{'…' if len(title) > 40 else ''}"
             )
         self._encyclopedia_example_open_button.configure(state="normal")
         self._queue_local_preview(
-            "hierarchy-detail", example["id"], Path(example["local_path"]), 160,
+            "hierarchy-detail", example["id"], Path(example["local_path"]), 80,
         )
 
     def _encyclopedia_open_hierarchy_example(self) -> None:
@@ -24198,6 +24398,7 @@ class TextureDatabaseApp:
         rows = getattr(self, "_encyclopedia_related_rows", [])
         if 0 <= index < len(rows):
             self._encyclopedia_open_entity(rows[index]["entity_id"])
+        self._encyclopedia_related_list.set("")
 
     def _encyclopedia_go_back(self) -> None:
         if not self._encyclopedia_navigation:

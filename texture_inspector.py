@@ -122,7 +122,7 @@ class CollapsibleSection(ttk.Frame):
         super().__init__(parent)
         self.title = title
         self.expanded = expanded
-        ttk.Style(self).configure("InspectorSection.TButton", anchor="w")
+        ttk.Style(self).configure("InspectorSection.TButton", anchor="w", padding=(4, 0))
         self.toggle_button = ttk.Button(
             self, style="InspectorSection.TButton", command=self.toggle,
         )
@@ -237,6 +237,7 @@ class TextureInspectorWindow:
         versions = ttk.LabelFrame(self.window, text="Local versions", padding=6)
         versions.grid(row=0, column=0, sticky="ew", padx=8, pady=(8, 2))
         versions.columnconfigure(1, weight=1)
+        ttk.Style(self.window).configure("InspectorCompact.TButton", padding=(4, 0))
         ttk.Label(versions, text="Inspect").grid(row=0, column=0, sticky="w", padx=(0, 6))
         self.version_picker = ttk.Combobox(
             versions, textvariable=self.version, state="readonly",
@@ -245,22 +246,25 @@ class TextureInspectorWindow:
         self.version_picker.grid(row=0, column=1, sticky="ew")
         self.version_picker.bind("<<ComboboxSelected>>", self._version_changed)
         page_controls = ttk.Frame(versions)
-        page_controls.grid(row=0, column=2, sticky="e", padx=(6, 0))
+        page_controls.grid(row=2, column=1, columnspan=2, sticky="w", pady=(4, 0))
         self.previous_version_page_button = ttk.Button(
-            page_controls, text="◀", width=3, command=lambda: self._navigate_version_page(-1),
+            page_controls, text="◀", width=3, style="InspectorCompact.TButton",
+            command=lambda: self._navigate_version_page(-1),
         )
         self.previous_version_page_button.pack(side="left")
         self.version_page_label = tk.StringVar(value="Page 1 of 1")
         ttk.Label(page_controls, textvariable=self.version_page_label).pack(side="left", padx=4)
         self.next_version_page_button = ttk.Button(
-            page_controls, text="▶", width=3, command=lambda: self._navigate_version_page(1),
+            page_controls, text="▶", width=3, style="InspectorCompact.TButton",
+            command=lambda: self._navigate_version_page(1),
         )
         self.next_version_page_button.pack(side="left")
         self.pin_version_button = ttk.Button(
             versions, text="Pin for comparison", width=18,
+            style="InspectorCompact.TButton",
             command=self._toggle_pinned_version,
         )
-        self.pin_version_button.grid(row=0, column=3, sticky="e", padx=(8, 0))
+        self.pin_version_button.grid(row=0, column=2, sticky="e", padx=(8, 0))
         ttk.Label(versions, text="Compare with").grid(
             row=1, column=0, sticky="w", padx=(0, 6), pady=(4, 0),
         )
@@ -268,37 +272,45 @@ class TextureInspectorWindow:
             versions, textvariable=self.compare_version, state="readonly",
         )
         self.compare_picker.grid(row=1, column=1, sticky="ew", pady=(4, 0))
-        self.compare_button = ttk.Button(versions, text="Compare versions", command=self.compare)
-        self.compare_button.grid(row=1, column=2, padx=(6, 0), pady=(4, 0))
-        self.pin_hint_label = ttk.Label(versions, textvariable=self.pin_hint)
-        self.pin_hint_label.grid(
-            row=2, column=1, columnspan=3, sticky="w", pady=(3, 0),
+        self.compare_button = ttk.Button(
+            versions, text="Compare versions", style="InspectorCompact.TButton",
+            command=self.compare,
         )
-        self.pin_hint_label.grid_remove()
+        self.compare_button.grid(row=1, column=2, sticky="e", padx=(8, 0), pady=(4, 0))
+        self.pin_hint_label = ttk.Label(page_controls, textvariable=self.pin_hint)
 
         controls = ttk.Frame(self.window, padding=(8, 4))
         controls.grid(row=1, column=0, sticky="ew")
         view_label = ttk.Label(controls, text="View")
         self.mode_picker = ttk.Combobox(
-            controls, textvariable=self.mode, state="readonly", width=9,
+            controls, textvariable=self.mode, state="readonly", width=7,
             values=INSPECTION_MODES,
         )
         self.mode_picker.bind("<<ComboboxSelected>>", lambda _event: self._draw())
         background_label = ttk.Label(controls, text="Background")
         self.background_picker = ttk.Combobox(
-            controls, textvariable=self.background, state="readonly", width=13,
+            controls, textvariable=self.background, state="readonly", width=12,
             values=("Checkerboard", "Black", "White", "Custom…"),
         )
         self.background_picker.bind("<<ComboboxSelected>>", self._background_changed)
-        fit_button = ttk.Button(controls, text="Fit", command=self.fit_to_view)
-        actual_button = ttk.Button(controls, text="100%", command=self.actual_size)
+        fit_button = ttk.Button(
+            controls, text="Fit", width=5, style="InspectorCompact.TButton",
+            command=self.fit_to_view,
+        )
+        actual_button = ttk.Button(
+            controls, text="100%", width=5, style="InspectorCompact.TButton",
+            command=self.actual_size,
+        )
         self._control_widgets = [
             view_label, self.mode_picker, background_label, self.background_picker,
             fit_button, actual_button,
         ]
         if self.on_annotate:
             self._control_widgets.append(
-                ttk.Button(controls, text="Atlas regions", command=self._annotate)
+                ttk.Button(
+                    controls, text="Atlas regions", width=12,
+                    style="InspectorCompact.TButton", command=self._annotate,
+                )
             )
         self._controls_wrapped = None
         controls.bind("<Configure>", self._layout_controls)
@@ -351,26 +363,19 @@ class TextureInspectorWindow:
         self.documentation_text.pack(side="left", fill="both", expand=True)
         documentation_actions = ttk.Frame(self.documentation_panel)
         documentation_actions.pack(side="right", padx=(8, 0))
-        if self.on_document:
+        actions = (
+            ("Edit documentation…", self.on_document),
+            ("Refresh", self._refresh_documentation if self.on_refresh_documentation else None),
+            ("Review LOD family…", self.on_review_lod),
+            ("Review local versions…", self.on_review_versions),
+        )
+        for index, (text, command) in enumerate(
+            (action for action in actions if action[1])
+        ):
             ttk.Button(
-                documentation_actions, text="Edit documentation…",
-                command=self.on_document,
-            ).pack(anchor="e")
-        if self.on_refresh_documentation:
-            ttk.Button(
-                documentation_actions, text="Refresh",
-                command=self._refresh_documentation,
-            ).pack(anchor="e", pady=(4, 0))
-        if self.on_review_lod:
-            ttk.Button(
-                documentation_actions, text="Review LOD family…",
-                command=self.on_review_lod,
-            ).pack(anchor="e", pady=(4, 0))
-        if self.on_review_versions:
-            ttk.Button(
-                documentation_actions, text="Review local versions…",
-                command=self.on_review_versions,
-            ).pack(anchor="e", pady=(4, 0))
+                documentation_actions, text=text, command=command,
+                style="InspectorCompact.TButton",
+            ).grid(row=index // 2, column=index % 2, sticky="ew", padx=2, pady=2)
         documentation_text_frame.pack(side="left", fill="both", expand=True)
         self._refresh_documentation(fetch=False)
 
@@ -506,7 +511,17 @@ class TextureInspectorWindow:
             )
 
     def _version_label(self, index: int) -> str:
-        return f"{_label(self.versions[index])} · #{index + 1}"
+        version = self.versions[index]
+        role = str(version.get("classification") or "unknown").capitalize()
+        status = str(version.get("classification_status") or "unverified")
+        availability = "Unavailable · " if not version.get("available") else ""
+        dimensions = f"{version.get('width') or '?'}×{version.get('height') or '?'}"
+        preferred = " · Preferred preview" if version.get("is_preferred") else ""
+        return (
+            f"{availability}{role} · Classification {status}{preferred} · "
+            f"{local_file_name(version['local_path'])} · {_recorded_workflow(version)} · "
+            f"{dimensions} · #{index + 1}"
+        )
 
     def _load_version_page(self, offset: int, selected_id: str | None = None) -> None:
         try:
@@ -587,8 +602,8 @@ class TextureInspectorWindow:
         current = self.versions[selected] if 0 <= selected < len(self.versions) else None
         if self._pinned_version is not None:
             name = local_file_name(self._pinned_version.get("local_path") or "")
-            self.pin_hint.set(f"Pinned: {name} · Select a different version, including on another page.")
-            self.pin_hint_label.grid()
+            self.pin_hint.set("Select another version.")
+            self.pin_hint_label.pack(side="left", padx=(8, 0))
             self.compare_version.set(f"Pinned: {name}")
             self.compare_picker.configure(state="disabled")
             self.compare_button.configure(
@@ -597,7 +612,7 @@ class TextureInspectorWindow:
             )
         else:
             self.pin_hint.set("Choose a version on this page, or pin one to compare across pages.")
-            self.pin_hint_label.grid_remove()
+            self.pin_hint_label.pack_forget()
             self.compare_picker.configure(state="readonly" if self._compare_indices else "disabled")
             if self._compare_indices and self.compare_picker.current() < 0:
                 self.compare_picker.current(0)
