@@ -3302,6 +3302,100 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
         self.assertEqual(self.window.view_mode, "gallery")
         self.assertEqual(self.window.detail_vars["description"].get(), "Unsaved description")
 
+    def test_encyclopedia_inspector_width_and_browse_mode_preferences_restore(self):
+        self.root.geometry("1280x720")
+        self.window.open_encyclopedia()
+        self.root.update()
+
+        self.window._set_encyclopedia_inspector_width(460)
+        self.root.geometry("800x720")
+        self.root.update()
+        self.assertLess(int(self.window._workspace_pane.cget("width")), 460)
+        self.assertEqual(self.window._workspace_inspector_width, 460)
+
+        self.root.geometry("1280x720")
+        self.root.update()
+        self.assertEqual(int(self.window._workspace_pane.cget("width")), 460)
+        handle = self.window._encyclopedia_inspector_resize_handle
+        self.window.dark_mode.set(True)
+        self.window._apply_theme()
+        self.assertEqual(handle.cget("background"), "#364252")
+        self.window.dark_mode.set(False)
+        self.window._apply_theme()
+        self.assertEqual(handle.cget("background"), "#dce2eb")
+
+        self.window._encyclopedia_toggle_hierarchy()
+        preferences = app._read_workspace_preferences()
+        self.assertEqual(preferences["encyclopedia_browse_mode"], "hierarchy")
+        self.window._encyclopedia_window.destroy()
+        self.root.update()
+        self.window.open_encyclopedia()
+        self.root.update()
+        self.assertEqual(self.window._encyclopedia_browse_mode, "hierarchy")
+        self.assertEqual(
+            app._read_workspace_preferences()["inspector_width"], 460,
+        )
+
+    def test_leaving_encyclopedia_hides_its_inspector_resize_handle(self):
+        self.window.open_encyclopedia()
+        self.root.update()
+        handle = self.window._encyclopedia_inspector_resize_handle
+        destinations = (
+            self.window._open_workspace_overview,
+            self.window._show_game_overview_workspace,
+            self.window._show_universal_search_workspace,
+            self.window._open_review_center,
+            self.window._show_texture_workspace,
+        )
+        for destination in destinations:
+            self.window.open_encyclopedia()
+            self.root.update()
+            self.assertTrue(handle.winfo_manager())
+            destination()
+            self.root.update()
+            self.assertFalse(self.window._workspace_showing_encyclopedia)
+            self.assertFalse(handle.winfo_manager())
+
+    def test_adaptively_hidden_results_reopen_with_one_click(self):
+        self.root.geometry("900x700")
+        self.window.open_encyclopedia()
+        self.root.update()
+        listing = str(self.window._encyclopedia_listing_frame)
+        panes = self.window._encyclopedia_panes
+        button = self.window._encyclopedia_results_toggle_button
+        self.assertTrue(self.window._encyclopedia_results_adaptive_hidden)
+        self.assertNotIn(listing, panes.panes())
+        self.assertEqual(button.cget("text"), "Show results")
+
+        button.invoke()
+        self.root.update()
+        self.assertIn(listing, panes.panes())
+        self.assertTrue(self.window._encyclopedia_results_visible)
+        self.assertEqual(button.cget("text"), "Hide results")
+        self.root.geometry("920x700")
+        self.root.update()
+        self.assertIn(listing, panes.panes())
+
+        self.root.geometry("1280x800")
+        self.root.update()
+        self.assertIn(listing, panes.panes())
+        self.assertFalse(self.window._encyclopedia_results_adaptive_override)
+        self.root.geometry("900x700")
+        self.root.update()
+        self.assertNotIn(listing, panes.panes())
+        self.assertTrue(self.window._encyclopedia_results_adaptive_hidden)
+        button.invoke()
+        self.root.update()
+        self.assertIn(listing, panes.panes())
+
+        button.invoke()
+        self.root.update()
+        self.assertNotIn(listing, panes.panes())
+        self.assertFalse(self.window._encyclopedia_results_visible)
+        self.root.geometry("1280x800")
+        self.root.update()
+        self.assertNotIn(listing, panes.panes())
+
     def test_game_library_renders_release_cards_from_the_current_sqlite_page(self):
         self.window.sqlite_catalog.import_records([
             self.record(id="library-release-texture", related=[]),
@@ -8518,6 +8612,30 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
                     self.assertIn(expected, workflow)
                 self.assertIn(target["file_name"], card["file_label"].cget("text"))
 
+    def test_entity_gallery_shows_bounded_local_version_evidence(self):
+        texture_id = self._import_gallery_records(1, png_ids={0})[0]
+        database = self.window.sqlite_catalog
+        target = database.get_texture(texture_id)
+        path = Path(self.temporary.name) / "replacements" / "backups" / "backup.png"
+        write_test_png(path)
+        database.attach_file_versions([(texture_id, {
+            **target,
+            "path": str(path),
+            "source_kind": "replacement",
+            "file_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        })])
+        entity_id = database.create_entity("Test building", "Building")
+        database.associate_texture(texture_id, entity_id, role="Exterior wall")
+        self.window.open_encyclopedia()
+        self.window._encyclopedia_open_entity(entity_id)
+        if not self.window._gallery_entity_view:
+            self.window._encyclopedia_toggle_gallery()
+        self._pump_until(lambda: ("entity", texture_id) in self.window._gallery_cards)
+        card = self.window._gallery_cards[("entity", texture_id)]
+        self.assertIn("Replacement · backup · suggested", card["workflow"].cget("text"))
+        self.assertEqual(card["name"].cget("text"), app._texture_display_title(target))
+        self.assertTrue(card["source"].cget("text"))
+
     def test_entity_collection_gallery_keeps_shared_uses_and_context_filters(self):
         records = self._import_gallery_records(2, png_ids={0, 1})
         database = self.window.sqlite_catalog
@@ -8743,10 +8861,18 @@ class SQLiteWorkingGuiIntegrationTests(unittest.TestCase):
                         )
                     if width == 1280:
                         canvas = self.window._encyclopedia_breadcrumb_canvas
+                        canvas.pack_configure(fill="none", anchor="w")
+                        canvas.configure(width=240)
+                        self.root.update()
+                        self.assertGreater(
+                            canvas.bbox("all")[2], canvas.winfo_width(),
+                        )
                         self.assertLess(canvas.xview()[1], 1)
                         canvas.xview_moveto(1)
                         self.assertGreater(canvas.xview()[0], 0)
                         canvas.xview_moveto(0)
+                        canvas.pack_configure(fill="x")
+                        self.root.update()
                     self._acceptance_screenshot(
                         f"entity-{width}-{'dark' if dark else 'light'}",
                     )

@@ -7,6 +7,28 @@ scope, not release readiness.
 
 ## Current checkpoint follow-up
 
+The encyclopedia now presents its existing contextual inspector beside the
+hierarchy/search and entity collection, with an adjustable divider and
+collapsible panels. Entity headers surface a short description; entity details
+show verification, categories and game associations. Existing relationship and
+texture-review tools remain available. Native Windows/DPI and populated
+real-catalog acceptance are still required. An intermediate 900×650 light-theme
+capture of a synthetic building showed the gallery remains cramped with the
+results panel open; it does not establish acceptance of the final layout.
+Subsequent captures at 860×700 in both themes showed a location in table view
+with side panels hidden; 1600×1000 captures were clipped by the 1280×1024
+virtual display. They do not verify a populated three-panel gallery, character,
+or arbitrary-size LOD-family workflow. Agents reported nine focused GUI tests
+passing for the entity page and six for panel behavior and navigation, including
+the connected layout and manually reopened narrow-screen results.
+
+Entity texture-gallery cards now display the existing page-bounded local-version
+workflow evidence. A rendered Linux/Xvfb regression passed for a linked building
+texture with a backup replacement; this is synthetic evidence, not native
+Windows or real-catalog acceptance. The separate long-metadata card fixture
+errored because it renders an entity card without creating the encyclopedia
+canvas; the canvas access was already present before this checkpoint.
+
 The inspector now places source/workflow hints and image dimensions/transparency
 before the preview, keeps documentation, LOD, and local-version actions
 available when details are collapsed, and opens documentation/usage collapsed

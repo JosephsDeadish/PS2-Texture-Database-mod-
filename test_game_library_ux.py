@@ -55,6 +55,87 @@ class GameLibraryUXTests(unittest.TestCase):
             time.sleep(0.005)
         self.fail("Timed out waiting for the game library UI.")
 
+    def test_entity_page_header_tracks_navigation_save_and_view_choice(self):
+        catalog = self.window.sqlite_catalog
+        first = catalog.create_entity(
+            "The Mill", "Building", description="A landmark beside the river.",
+            game_identity=("serial", "SLUS-12345"),
+        )
+        second = catalog.create_entity("Mill room", "Room")
+        catalog.add_entity_relationship(second, first, "part of")
+        catalog.associate_texture("library-ux-texture", second, role="Wall")
+        self.window._gallery_entity_view = False
+        self.window.open_encyclopedia()
+        self.window._encyclopedia_open_entity(first)
+        self.root.update()
+        self.assertFalse(self.window._gallery_entity_view)
+        self.assertIn("The Mill", self.window._encyclopedia_summary.get())
+        self.assertEqual(
+            self.window._encyclopedia_header_description.get(),
+            "A landmark beside the river.",
+        )
+        self.assertTrue(
+            self.window._encyclopedia_header_description_label.winfo_manager(),
+        )
+        self.assertIn(
+            "Documentation status: unverified",
+            self.window._encyclopedia_entity_details.get("1.0", "end"),
+        )
+        self.assertIn(
+            "SLUS-12345", self.window._encyclopedia_entity_details.get("1.0", "end"),
+        )
+        self.assertEqual(self.window._encyclopedia_related_status.get(), "1–1 of 1")
+        self.window._encyclopedia_description.set("Edited documentation")
+        with patch("app.messagebox.askyesnocancel", return_value=None):
+            self.window._encyclopedia_open_entity(second)
+        self.assertEqual(self.window._encyclopedia_entity_id, first)
+        self.assertEqual(
+            self.window._encyclopedia_header_description.get(),
+            "A landmark beside the river.",
+        )
+        self.window._encyclopedia_game.set("(Keep existing associations)")
+        with patch("app.messagebox.showerror") as showerror:
+            saved = self.window._encyclopedia_save()
+        self.assertTrue(saved, showerror.call_args)
+        self.assertEqual(
+            self.window._encyclopedia_header_description.get(), "Edited documentation",
+        )
+        self.window._encyclopedia_open_entity(second)
+        self.assertEqual(
+            self.window._encyclopedia_header_description.get(), "No description recorded.",
+        )
+        self.assertFalse(
+            self.window._encyclopedia_header_description_label.winfo_manager(),
+        )
+        self.window._encyclopedia_go_back()
+        self.assertEqual(
+            self.window._encyclopedia_header_description.get(), "Edited documentation",
+        )
+        self.assertTrue(
+            self.window._encyclopedia_header_description_label.winfo_manager(),
+        )
+        self.window._encyclopedia_toggle_gallery()
+        self.root.update()
+        self.assertTrue(self.window._encyclopedia_gallery_canvas.winfo_ismapped())
+        self.window.open_encyclopedia()
+        self.assertTrue(self.window._gallery_entity_view)
+
+    def test_entity_page_long_description_keeps_header_compact(self):
+        self.root.geometry("900x650")
+        description = ("A path through the old mill and its surrounding fields. " * 8).strip()
+        entity = self.window.sqlite_catalog.create_entity(
+            "The long-documented mill", "Building", description=description,
+        )
+        self.window.open_encyclopedia()
+        self.window._encyclopedia_open_entity(entity)
+        self.root.update()
+        label = self.window._encyclopedia_header_description_label
+        self.assertTrue(label.winfo_ismapped())
+        self.assertLess(label.winfo_height(), 30)
+        self.assertIn(
+            description, self.window._encyclopedia_entity_details.get("1.0", "end"),
+        )
+
     def test_selected_release_opens_from_button_or_enter_with_contextual_route(self):
         table = self.window._game_library_table
         release_id = table.get_children()[0]

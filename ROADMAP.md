@@ -23,6 +23,19 @@ separately.
 
 ## Current checkpoint follow-up
 
+- Encyclopedia browsing now places the existing inspector alongside the
+  hierarchy/search and entity collection, with a draggable inspector divider
+  and controls to hide panels. The entity header surfaces its description;
+  details include verification, categories and game associations, while related
+  entries remain reachable through existing navigation. Native Windows/DPI and
+  real-catalog acceptance remain outstanding; further compact-layout and visual
+  refinement is still needed. Focused agent-run GUI regressions passed for
+  entity navigation, gallery scrolling, evidence sizing, panel preferences and
+  workspace transitions.
+- Entity texture-gallery cards now use the existing page-bounded local-version
+  workflow summaries, identifying recorded dump and replacement states without
+  loading the full collection. A focused rendered backup-version card regression
+  passed under Linux/Xvfb.
 - Inspector version choices now foreground original/replacement and
   classification status; pagination, comparison controls and documentation
   actions reflow more compactly. Thirty inspector and comparison tests passed

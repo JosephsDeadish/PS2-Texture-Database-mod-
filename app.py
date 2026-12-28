@@ -604,6 +604,8 @@ def _read_workspace_preferences() -> dict[str, Any]:
         preferences["inspector_visible"] = payload["inspector_visible"]
     if type(payload.get("entity_results_visible")) is bool:
         preferences["entity_results_visible"] = payload["entity_results_visible"]
+    if payload.get("encyclopedia_browse_mode") in {"search", "hierarchy"}:
+        preferences["encyclopedia_browse_mode"] = payload["encyclopedia_browse_mode"]
     if type(payload.get("texture_filters_visible")) is bool:
         preferences["texture_filters_visible"] = payload["texture_filters_visible"]
     if type(payload.get("toolbar_options_visible")) is bool:
@@ -2070,6 +2072,12 @@ class TextureDatabaseApp:
         )
         self._workspace_inspector_visible = self._workspace_preferences.get(
             "inspector_visible", True
+        )
+        self._workspace_inspector_width = self._workspace_preferences.get(
+            "inspector_width", 390
+        )
+        self._encyclopedia_browse_mode_preference = self._workspace_preferences.get(
+            "encyclopedia_browse_mode", "search",
         )
         self._encyclopedia_results_visible = self._workspace_preferences.get(
             "entity_results_visible", True
@@ -3566,6 +3574,10 @@ class TextureDatabaseApp:
         database = self._active_sqlite_catalog()
         if database and rows:
             ids = [row["id"] for row in rows]
+            workflow_summaries = (
+                database.texture_file_workflow_summaries(ids)
+                if context == "entity" else {}
+            )
             variants = set()
             confirmed_associations = set()
             suggested_associations = set()
@@ -3617,6 +3629,10 @@ class TextureDatabaseApp:
                     "gallery_suggested_association": row["id"] in suggested_associations,
                     "gallery_confirmed_category": row["id"] in confirmed_categories,
                     "gallery_suggested_category": row["id"] in suggested_categories,
+                    **(
+                        {"local_version_workflows": workflow_summaries.get(row["id"], [])}
+                        if context == "entity" else {}
+                    ),
                 }
                 for row in rows
             ]
@@ -8089,12 +8105,36 @@ class TextureDatabaseApp:
     def _toggle_workspace_inspector(self) -> None:
         if self._workspace_inspector_visible:
             self._workspace_pane.forget(self._workspace_inspector)
+            if getattr(self, "_workspace_showing_encyclopedia", False):
+                self._workspace_pane.pack_forget()
+                handle = getattr(self, "_encyclopedia_inspector_resize_handle", None)
+                if handle is not None:
+                    handle.pack_forget()
             self._workspace_inspector_visible = False
             self.inspector_toggle_button.configure(text="Show inspector")
+            encyclopedia_button = getattr(
+                self, "_encyclopedia_inspector_toggle_button", None,
+            )
+            if encyclopedia_button is not None:
+                encyclopedia_button.configure(text="Show inspector")
         else:
-            self._workspace_pane.add(self._workspace_inspector, weight=1)
+            if str(self._workspace_inspector) not in self._workspace_pane.panes():
+                self._workspace_pane.add(self._workspace_inspector, weight=1)
             self._workspace_inspector_visible = True
             self.inspector_toggle_button.configure(text="Hide inspector")
+            encyclopedia_button = getattr(
+                self, "_encyclopedia_inspector_toggle_button", None,
+            )
+            if encyclopedia_button is not None:
+                encyclopedia_button.configure(text="Hide inspector")
+            if getattr(self, "_workspace_showing_encyclopedia", False):
+                self._set_encyclopedia_inspector_width(
+                    getattr(self, "_workspace_inspector_width", 390),
+                )
+                self._workspace_pane.pack(
+                    side="right", fill="y", before=self.status_label,
+                )
+                self._ensure_encyclopedia_inspector_resize_handle()
             self.root.update_idletasks()
             self._restore_workspace_split()
             self._save_workspace_preferences()
@@ -8131,15 +8171,142 @@ class TextureDatabaseApp:
         if self._gallery_entity_view and getattr(self, "_encyclopedia_entity_id", None):
             self._encyclopedia_load_collection(reset=True)
 
+    def _set_encyclopedia_inspector_width(
+        self, width: int, *, remember: bool = True,
+    ) -> None:
+        width = max(240, min(600, int(width)))
+        if remember:
+            self._workspace_inspector_width = width
+        if int(self._workspace_pane.cget("width")) != width:
+            self._workspace_pane.configure(width=width)
+        if not getattr(self, "_encyclopedia_inspector_propagation_disabled", False):
+            self._workspace_pane.pack_propagate(False)
+            self._encyclopedia_inspector_propagation_disabled = True
+
+    def _ensure_encyclopedia_inspector_resize_handle(self) -> None:
+        handle = getattr(self, "_encyclopedia_inspector_resize_handle", None)
+        if handle is None or not handle.winfo_exists():
+            handle = tk.Frame(
+                self.root, width=5, cursor="sb_h_double_arrow",
+                background="#364252" if self.dark_mode.get() else "#dce2eb",
+            )
+            self._encyclopedia_inspector_resize_handle = handle
+            handle.bind(
+                "<ButtonPress-1>", self._start_encyclopedia_inspector_resize,
+            )
+            handle.bind(
+                "<B1-Motion>", self._resize_encyclopedia_inspector,
+            )
+            handle.bind(
+                "<ButtonRelease-1>", self._finish_encyclopedia_inspector_resize,
+            )
+        if not handle.winfo_manager():
+            handle.pack(side="right", fill="y", before=self.status_label)
+
+    def _encyclopedia_workspace_resized(self, event: Any) -> None:
+        if (
+            event.widget is not getattr(self, "_encyclopedia_window", None)
+            or not getattr(self, "_workspace_showing_encyclopedia", False)
+        ):
+            return
+        compact = event.height < 700
+        if compact != getattr(self, "_encyclopedia_workspace_compact", None):
+            self._encyclopedia_workspace_compact = compact
+            self._encyclopedia_searchbar.configure(
+                padding=(8, 4) if compact else 8,
+            )
+            self._encyclopedia_game_filters_frame.configure(
+                padding=(8, 0, 8, 2) if compact else (8, 0, 8, 6),
+            )
+            self._encyclopedia_panes.pack_configure(
+                pady=(0, 4) if compact else (0, 8),
+            )
+        dimensions = (self.root.winfo_width(), event.width, event.height)
+        if dimensions == getattr(self, "_encyclopedia_workspace_dimensions", None):
+            return
+        self._encyclopedia_workspace_dimensions = dimensions
+        self._restore_workspace_split()
+        self._adapt_encyclopedia_results_visibility(dimensions[0])
+        if (
+            getattr(self, "_encyclopedia_results_visible", False)
+            and not getattr(self, "_encyclopedia_results_adaptive_hidden", False)
+        ):
+            _schedule_owned_callback(
+                self.root, 0, self._restore_entity_results_split,
+            )
+
+    def _adapt_encyclopedia_results_visibility(self, root_width: int) -> None:
+        panes = getattr(self, "_encyclopedia_panes", None)
+        listing = getattr(self, "_encyclopedia_listing_frame", None)
+        button = getattr(self, "_encyclopedia_results_toggle_button", None)
+        if panes is None or listing is None or button is None:
+            return
+        listing_path = str(listing)
+        adaptive_hidden = getattr(
+            self, "_encyclopedia_results_adaptive_hidden", False,
+        )
+        if root_width < 1000:
+            if (
+                self._encyclopedia_results_visible
+                and not adaptive_hidden
+                and not getattr(self, "_encyclopedia_results_adaptive_override", False)
+                and listing_path in panes.panes()
+            ):
+                panes.forget(listing)
+                self._encyclopedia_results_adaptive_hidden = True
+                button.configure(text="Show results")
+        else:
+            self._encyclopedia_results_adaptive_override = False
+            if adaptive_hidden:
+                self._encyclopedia_results_adaptive_hidden = False
+                if (
+                    self._encyclopedia_results_visible
+                    and listing_path not in panes.panes()
+                ):
+                    panes.insert(0, listing, weight=1)
+                    button.configure(text="Hide results")
+                    _schedule_owned_callback(
+                        self.root, 0, self._restore_entity_results_split,
+                    )
+
+    def _start_encyclopedia_inspector_resize(self, event: Any) -> None:
+        self._encyclopedia_inspector_resize_origin = event.x_root
+        self._encyclopedia_inspector_resize_width = getattr(
+            self, "_workspace_inspector_width",
+            self._workspace_preferences.get("inspector_width", 390),
+        )
+
+    def _resize_encyclopedia_inspector(self, event: Any) -> None:
+        delta = event.x_root - getattr(
+            self, "_encyclopedia_inspector_resize_origin", event.x_root,
+        )
+        width = getattr(
+            self, "_encyclopedia_inspector_resize_width",
+            self._workspace_preferences.get("inspector_width", 390),
+        ) - delta
+        self._set_encyclopedia_inspector_width(width)
+
+    def _finish_encyclopedia_inspector_resize(self, _event: Any) -> None:
+        self._save_workspace_preferences()
+
     def _save_workspace_preferences(self) -> None:
         try:
             geometry = self.root.geometry()
             if not isinstance(geometry, str):
                 return
             preferences_before_save = getattr(self, "_workspace_preferences", {})
-            inspector_width = preferences_before_save.get("inspector_width", 390)
+            encyclopedia_browse_mode = getattr(
+                self, "_encyclopedia_browse_mode",
+                getattr(self, "_encyclopedia_browse_mode_preference", "search"),
+            )
+            self._encyclopedia_browse_mode_preference = encyclopedia_browse_mode
+            inspector_width = getattr(
+                self, "_workspace_inspector_width",
+                preferences_before_save.get("inspector_width", 390),
+            )
             if (
-                getattr(self, "_workspace_pane", None) is not None
+                not getattr(self, "_workspace_showing_encyclopedia", False)
+                and getattr(self, "_workspace_pane", None) is not None
                 and self._workspace_pane.winfo_exists()
                 and len(self._workspace_pane.panes()) >= 2
             ):
@@ -8147,6 +8314,7 @@ class TextureDatabaseApp:
                 inspector_width = max(
                     120, pane_width - self._workspace_pane.sashpos(0)
                 )
+                self._workspace_inspector_width = inspector_width
             preferences = {
                 "sidebar_visible": getattr(self, "_workspace_sidebar_visible", True),
                 "inspector_visible": getattr(self, "_workspace_inspector_visible", True),
@@ -8164,6 +8332,9 @@ class TextureDatabaseApp:
                 "inspector_width": max(120, min(900, int(inspector_width))),
                 "entity_results_visible": getattr(
                     self, "_encyclopedia_results_visible", True,
+                ),
+                "encyclopedia_browse_mode": getattr(
+                    self, "_encyclopedia_browse_mode_preference", "search",
                 ),
                 "entity_results_width": max(
                     180, min(
@@ -9683,8 +9854,34 @@ class TextureDatabaseApp:
         )
 
     def _restore_workspace_split(self) -> None:
+        if getattr(self, "_workspace_showing_encyclopedia", False):
+            preferred_width = getattr(
+                self, "_workspace_inspector_width",
+                self._workspace_preferences.get("inspector_width", 390),
+            )
+            root_width = max(1, self.root.winfo_width())
+            sidebar_width = (
+                self._workspace_sidebar_width
+                if self._workspace_sidebar_visible else 0
+            )
+            adaptive_maximum = max(
+                240, root_width - sidebar_width - 460,
+            )
+            adaptive_width = min(
+                int(preferred_width), max(
+                    240, min(adaptive_maximum, int(root_width * 0.38)),
+                ),
+            )
+            if self._workspace_inspector_visible:
+                self._set_encyclopedia_inspector_width(
+                    adaptive_width, remember=False,
+                )
         width = self._workspace_preferences.get("inspector_width")
-        if width and self._workspace_inspector_visible and self._workspace_pane.panes():
+        if (
+            not getattr(self, "_workspace_showing_encyclopedia", False)
+            and width and self._workspace_inspector_visible
+            and self._workspace_pane.panes()
+        ):
             available = self._workspace_pane.winfo_width()
             minimum_inspector_width = min(280, available)
             minimum_texture_list_width = min(
@@ -9721,6 +9918,8 @@ class TextureDatabaseApp:
 
     def _workspace_pane_resized(self, event: Any) -> None:
         if event.widget is not self._workspace_pane:
+            return
+        if getattr(self, "_workspace_showing_encyclopedia", False):
             return
         previous_width = self._workspace_pane_configured_width
         self._workspace_pane_configured_width = event.width
@@ -10079,6 +10278,7 @@ class TextureDatabaseApp:
         self.refresh()
 
     def _open_workspace_overview(self) -> None:
+        self._leave_encyclopedia_workspace()
         self._game_overview_frame.pack_forget()
         self._review_center_frame.pack_forget()
         encyclopedia = getattr(self, "_encyclopedia_window", None)
@@ -12733,6 +12933,7 @@ class TextureDatabaseApp:
             self.open_game_overview(release_id)
 
     def _open_review_center(self, *, release_id: str | None = None) -> None:
+        self._leave_encyclopedia_workspace()
         previous_scope = getattr(self, "_review_center_release_id", None)
         self._review_center_set_scope(release_id)
         self._workspace_overview.pack_forget()
@@ -15212,6 +15413,7 @@ class TextureDatabaseApp:
         )
 
     def _show_game_overview_workspace(self) -> None:
+        self._leave_encyclopedia_workspace()
         self._workspace_overview.pack_forget()
         self._review_center_frame.pack_forget()
         self._universal_search_frame.pack_forget()
@@ -16673,6 +16875,7 @@ class TextureDatabaseApp:
         self._encyclopedia_hierarchy_last_selection = None
 
         summary = ttk.Frame(right)
+        self._encyclopedia_header_summary_frame = summary
         summary.pack(fill="x")
         self._encyclopedia_summary = tk.StringVar(value="Select an entity to explore.")
         self._encyclopedia_edit_button = ttk.Button(
@@ -16681,6 +16884,7 @@ class TextureDatabaseApp:
         self._encyclopedia_edit_button.pack(side="right", padx=(4, 0))
         summary_label = ttk.Label(
             summary, textvariable=self._encyclopedia_summary, wraplength=680,
+            font=("TkDefaultFont", 14, "bold"),
         )
         summary_label.pack(side="left", fill="x", expand=True)
         summary_label.bind(
@@ -16689,6 +16893,16 @@ class TextureDatabaseApp:
             add="+",
         )
         self._encyclopedia_editing = False
+        self._encyclopedia_header_description = tk.StringVar()
+        header_description = ttk.Label(
+            right, textvariable=self._encyclopedia_header_description,
+            width=1, anchor="w",
+        )
+        self._encyclopedia_header_description_label = header_description
+        self._attach_tooltip(
+            header_description,
+            "Read the full description in Entity details.",
+        )
 
         fields = ttk.LabelFrame(right, text="Entity", padding=8)
         self._encyclopedia_fields = fields
@@ -16838,6 +17052,10 @@ class TextureDatabaseApp:
         ttk.Label(related_heading, text="Related entities").pack(side="left")
         self._encyclopedia_related_status = tk.StringVar(value="No related entities")
         ttk.Label(
+            history_navigation, textvariable=self._encyclopedia_related_status,
+            style="Hint.TLabel",
+        ).pack(side="left", padx=(6, 0))
+        ttk.Label(
             related_heading, textvariable=self._encyclopedia_related_status,
             style="Hint.TLabel",
         ).pack(side="left", padx=6)
@@ -16931,7 +17149,7 @@ class TextureDatabaseApp:
             "Scroll to see the rest of the path and recent entities.",
         )
 
-        collection_frame = ttk.LabelFrame(right, text="Linked texture collection", padding=8)
+        collection_frame = ttk.LabelFrame(right, text="Linked texture collection", padding=6)
         self._encyclopedia_collection_frame = collection_frame
         collection_frame.pack(fill="both", expand=True, pady=(8, 0))
         collection_toolbar = ttk.Frame(collection_frame)
@@ -17016,7 +17234,7 @@ class TextureDatabaseApp:
             textvariable=self._encyclopedia_collection_status,
         ).pack(side="left", padx=(8, 0))
         self._encyclopedia_filters_button = ttk.Button(
-            collection_paging, text="Filters",
+            collection_paging, text="Filters & nested",
             command=self._encyclopedia_toggle_collection_filters,
         )
         self._encyclopedia_filters_button.pack(side="right")
@@ -17459,6 +17677,7 @@ class TextureDatabaseApp:
         self._restore_entity_results_split()
 
     def _show_encyclopedia_workspace(self) -> None:
+        self._workspace_showing_encyclopedia = True
         self._game_overview_frame.pack_forget()
         self._workspace_overview.pack_forget()
         self._review_center_frame.pack_forget()
@@ -17469,18 +17688,50 @@ class TextureDatabaseApp:
         self._texture_filters_frame.pack_forget()
         if str(self._texture_list_pane) in self._workspace_pane.panes():
             self._workspace_pane.forget(self._texture_list_pane)
-        self._workspace_pane.pack(
-            side="right", fill="y", padx=10, pady=8, before=self.status_label,
-        )
+        self._workspace_pane.pack_forget()
+        handle = getattr(self, "_encyclopedia_inspector_resize_handle", None)
+        if handle is not None:
+            handle.pack_forget()
+        if self._workspace_inspector_visible:
+            if str(self._workspace_inspector) not in self._workspace_pane.panes():
+                self._workspace_pane.add(self._workspace_inspector, weight=1)
+            self._set_encyclopedia_inspector_width(
+                getattr(
+                    self, "_workspace_inspector_width",
+                    self._workspace_preferences.get("inspector_width", 390),
+                ),
+            )
+            self._workspace_pane.pack(
+                side="right", fill="y", padx=(0, 8),
+                before=self.status_label,
+            )
+            self._ensure_encyclopedia_inspector_resize_handle()
+        else:
+            if str(self._workspace_inspector) in self._workspace_pane.panes():
+                self._workspace_pane.forget(self._workspace_inspector)
         self._encyclopedia_window.pack(
             fill="both", expand=True, before=self.status_label,
+        )
+        if not getattr(self, "_encyclopedia_workspace_resize_bound", False):
+            self._encyclopedia_window.bind(
+                "<Configure>", self._encyclopedia_workspace_resized, add="+",
+            )
+            self._encyclopedia_workspace_resize_bound = True
+        self.inspector_toggle_button.configure(
+            text="Hide inspector" if self._workspace_inspector_visible
+            else "Show inspector",
         )
         self.workspace_title.set("Encyclopedia")
         self._update_workspace_nav_selection("Encyclopedia")
         self.status.set("Encyclopedia · browse entities and their associated textures")
         _schedule_owned_callback(self.root, 0, self._restore_entity_results_split)
+        if not getattr(self, "_encyclopedia_browse_mode_restored", False):
+            _schedule_owned_callback(
+                self.root, 0, self._restore_encyclopedia_browse_mode,
+            )
 
     def _show_texture_workspace(self) -> None:
+        self._leave_encyclopedia_workspace()
         self._game_overview_frame.pack_forget()
         self._workspace_overview.pack_forget()
         self._review_center_frame.pack_forget()
@@ -17494,6 +17745,11 @@ class TextureDatabaseApp:
                 self._workspace_pane.insert(0, self._texture_list_pane, weight=3)
             else:
                 self._workspace_pane.add(self._texture_list_pane, weight=3)
+        if self._workspace_inspector_visible:
+            if str(self._workspace_inspector) not in self._workspace_pane.panes():
+                self._workspace_pane.add(self._workspace_inspector, weight=1)
+        elif str(self._workspace_inspector) in self._workspace_pane.panes():
+            self._workspace_pane.forget(self._workspace_inspector)
         self._universal_search_frame.pack_forget()
         if not self._texture_actions_frame.winfo_manager():
             before = (
@@ -17515,6 +17771,7 @@ class TextureDatabaseApp:
         self.status.set(getattr(self, "_texture_workspace_status", "Texture gallery"))
 
     def _show_universal_search_workspace(self) -> None:
+        self._leave_encyclopedia_workspace()
         self._game_overview_frame.pack_forget()
         self._workspace_overview.pack_forget()
         self._review_center_frame.pack_forget()
@@ -17530,18 +17787,67 @@ class TextureDatabaseApp:
             fill="both", expand=True, padx=10, pady=8, before=self.status_label,
         )
 
+    def _leave_encyclopedia_workspace(self) -> None:
+        self._workspace_showing_encyclopedia = False
+        handle = getattr(self, "_encyclopedia_inspector_resize_handle", None)
+        if handle is not None:
+            handle.pack_forget()
+        pane = getattr(self, "_workspace_pane", None)
+        if pane is not None and pane.winfo_exists():
+            pane.pack_propagate(True)
+            pane.pack_forget()
+        self._encyclopedia_inspector_propagation_disabled = False
+
+    def _restore_encyclopedia_browse_mode(self) -> None:
+        if getattr(self, "_encyclopedia_browse_mode_restored", False):
+            return
+        if not hasattr(self, "_encyclopedia_hierarchy_frame"):
+            return
+        self._encyclopedia_browse_mode_restored = True
+        if (
+            self._encyclopedia_browse_mode_preference == "hierarchy"
+            and self._encyclopedia_browse_mode == "search"
+        ):
+            self._encyclopedia_toggle_hierarchy()
+
     def _encyclopedia_set_entity_details(self, entity: dict[str, Any] | None) -> None:
         details = self._encyclopedia_entity_details
+        header_description = self._encyclopedia_header_description_label
         if entity is None:
             text = "Select an entity to read its documentation."
+            self._encyclopedia_header_description.set("")
+            header_description.pack_forget()
         else:
             categories = ", ".join(item["name"] for item in entity["categories"])
             aliases = ", ".join(entity["aliases"])
+            description = " ".join((entity["description"] or "").split())
+            if len(description) > 120:
+                description = description[:117].rstrip() + "…"
+            self._encyclopedia_header_description.set(
+                description or "No description recorded."
+            )
+            if description:
+                if not header_description.winfo_manager():
+                    header_description.pack(
+                        fill="x", after=self._encyclopedia_header_summary_frame,
+                    )
+            else:
+                header_description.pack_forget()
+            games = []
+            for game in entity["games"]:
+                identity = " · ".join(
+                    str(game[key]) for key in
+                    ("title", "disc_serial", "region", "revision", "executable_crc")
+                    if game.get(key)
+                )
+                games.append(identity)
             text = (
                 f"{entity['name']} · {entity['entity_type']}\n\n"
                 f"{entity['description'] or 'No description recorded.'}\n\n"
+                f"Documentation status: {entity['confirmation_status']}\n"
                 f"Aliases: {aliases or 'none'}\n"
-                f"Categories: {categories or 'none'}"
+                f"Categories: {categories or 'none'}\n"
+                f"Game associations: {('; '.join(games) if games else 'none')}"
             )
         details.configure(state="normal")
         details.delete("1.0", "end")
@@ -17639,6 +17945,16 @@ class TextureDatabaseApp:
         if panes is None or listing is None or right is None:
             return
         listing_path = str(listing)
+        if getattr(self, "_encyclopedia_results_adaptive_hidden", False):
+            self._encyclopedia_results_adaptive_hidden = False
+            self._encyclopedia_results_visible = True
+            self._encyclopedia_results_adaptive_override = True
+            if listing_path not in panes.panes():
+                panes.insert(0, listing, weight=1)
+            self._encyclopedia_results_toggle_button.configure(text="Hide results")
+            _schedule_owned_callback(self.root, 0, self._restore_entity_results_split)
+            self._save_workspace_preferences()
+            return
         if self._encyclopedia_results_visible and listing_path in panes.panes():
             if len(panes.panes()) > 1:
                 try:
@@ -17661,13 +17977,21 @@ class TextureDatabaseApp:
         listing = getattr(self, "_encyclopedia_listing_frame", None)
         if (
             panes is None or listing is None or not self._encyclopedia_results_visible
+            or getattr(self, "_encyclopedia_results_adaptive_hidden", False)
             or str(listing) not in panes.panes() or len(panes.panes()) < 2
         ):
             return
         available = panes.winfo_width()
-        if available < 400 and panes.winfo_ismapped():
-            _schedule_owned_callback(self.root, 50, self._restore_entity_results_split)
-            return
+        if available < 180 and panes.winfo_ismapped():
+            attempts = getattr(self, "_encyclopedia_split_restore_attempts", 0) + 1
+            self._encyclopedia_split_restore_attempts = attempts
+            if attempts <= 8:
+                _schedule_owned_callback(
+                    self.root, 50, self._restore_entity_results_split,
+                )
+                return
+        else:
+            self._encyclopedia_split_restore_attempts = 0
         position = max(
             180, min(max(180, available - 360), self._encyclopedia_results_width),
         )
@@ -17977,6 +18301,10 @@ class TextureDatabaseApp:
     def _encyclopedia_window_destroyed(self, event: Any) -> None:
         if event.widget is getattr(self, "_encyclopedia_window", None):
             self._encyclopedia_window = None
+            self._encyclopedia_browse_mode_restored = False
+            self._encyclopedia_workspace_resize_bound = False
+            self._encyclopedia_workspace_dimensions = None
+            self._leave_encyclopedia_workspace()
 
     def _refresh_encyclopedia_release_choices(self) -> None:
         database = self._active_sqlite_catalog()
@@ -18177,6 +18505,7 @@ class TextureDatabaseApp:
             self._encyclopedia_refresh_hierarchy_roots(
                 getattr(self, "_encyclopedia_entities", []),
             )
+            self._save_workspace_preferences()
         else:
             if self._encyclopedia_category_cards_active:
                 self._encyclopedia_entity_cards_frame.pack_forget()
@@ -18216,6 +18545,7 @@ class TextureDatabaseApp:
             if not self._encyclopedia_entity_cards_visible:
                 self._encyclopedia_card_size_scale.pack_forget()
                 self._encyclopedia_card_size_label.pack_forget()
+            self._save_workspace_preferences()
 
     def _encyclopedia_show_category_cards(self) -> None:
         selection = self._encyclopedia_hierarchy_tree.selection()
@@ -25736,6 +26066,13 @@ class TextureDatabaseApp:
 
     def _apply_theme(self) -> None:
         dark = self.dark_mode.get()
+        inspector_handle = getattr(
+            self, "_encyclopedia_inspector_resize_handle", None,
+        )
+        if inspector_handle is not None and inspector_handle.winfo_exists():
+            inspector_handle.configure(
+                background="#364252" if dark else "#dce2eb",
+            )
         self.style.theme_use("clam")
         if dark:
             background, foreground, field = "#171c24", "#e8edf5", "#252e3a"
