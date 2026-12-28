@@ -347,6 +347,32 @@ class MonitoringGuiTests(unittest.TestCase):
         dialog = state["dialog"]
         self.root.update()
         dialog.geometry("900x650")
+        event = MonitorEvent(
+            kind="removed",
+            root=str(Path(self.temporary.name)),
+            path=str(Path(self.temporary.name) / "removed-texture.png"),
+            game_title="Monitor usability test",
+            game_serial="SLUS-12345",
+            detected_at=time.time(),
+        )
+        self.window._monitor_activity.append((event, "File removed; catalog unchanged"))
+        self.window._poll_monitor_workspace()
+        row_id = next(
+            identifier for identifier, item in state["selected_events"].items()
+            if item == event
+        )
+        state["events"].selection_set(row_id)
+        self.window._update_monitor_details()
+        self.assertIn("Monitor usability test", state["details"].cget("text"))
+        self.assertIn("removed-texture.png", state["details"].cget("text"))
+        self.assertTrue(state["preview"].winfo_ismapped())
+        self.assertTrue(state["details"].winfo_ismapped())
+        detail_actions = next(
+            widget for widget in state["dialog"].winfo_children()[2].winfo_children()
+            if isinstance(widget, app.ttk.LabelFrame)
+            and widget.cget("text") == "Selected activity"
+        )
+        self.assertTrue(detail_actions.winfo_ismapped())
         for tree_name in ("directories", "events"):
             tree = state[tree_name]
             tree.insert("", "end", values=("Long release " * 20,) * len(tree["columns"]))

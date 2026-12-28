@@ -96,6 +96,58 @@ class CommunityWorkflowGuiTests(unittest.TestCase):
             for button in buttons
         ))
 
+    def test_hub_keeps_actions_visible_while_guidance_scrolls_at_all_target_sizes(self):
+        self.root.deiconify()
+        self.root.update()
+        TextureDatabaseApp.open_community_databases(self.workflow)
+        window = self.workflow._community_databases_window
+        widgets = self.descendants(window)
+        canvas = next(widget for widget in widgets if isinstance(widget, tk.Canvas))
+        style = ttk.Style(self.root)
+        style.theme_use("clam")
+        buttons = {
+            str(widget.cget("text")): widget
+            for widget in self.descendants(window)
+            if isinstance(widget, ttk.Button)
+        }
+        for width, height in ((520, 320), (900, 650), (1280, 720), (1920, 1080)):
+            window.geometry(f"{width}x{height}+0+0")
+            for dark in (False, True):
+                background = "#171c24" if dark else "#f4f6fa"
+                foreground = "#e8edf5" if dark else "#1c2430"
+                style.configure(".", background=background, foreground=foreground)
+                style.configure("TFrame", background=background)
+                style.configure("TLabel", background=background, foreground=foreground)
+                style.configure(
+                    "TLabelframe", background=background, foreground=foreground,
+                )
+                self.root.configure(background=background)
+                window.configure(background=background)
+                canvas.configure(background=background)
+                window.update()
+                with self.subTest(size=(width, height), dark=dark):
+                    for label in (
+                        "Compare database…", "Import and merge…",
+                        "Export portable contribution…", "Close",
+                    ):
+                        button = buttons[label]
+                        self.assertTrue(button.winfo_ismapped())
+                        self.assertGreaterEqual(button.winfo_rootx(), window.winfo_rootx())
+                        self.assertLessEqual(
+                            button.winfo_rootx() + button.winfo_width(),
+                            window.winfo_rootx() + window.winfo_width(),
+                        )
+                        self.assertLessEqual(
+                            button.winfo_rooty() + button.winfo_height(),
+                            window.winfo_rooty() + window.winfo_height(),
+                        )
+                if (width, height) == (520, 320) and not dark:
+                    first = canvas.yview()[0]
+                    canvas.focus_force()
+                    canvas.event_generate("<Next>")
+                    window.update()
+                    self.assertGreater(canvas.yview()[0], first)
+
     def test_hub_reuses_window_and_reopens_after_destroy(self):
         self.root.deiconify()
         self.root.update()

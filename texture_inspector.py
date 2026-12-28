@@ -2377,26 +2377,29 @@ class AtlasAnnotationWindow:
     def _build(self) -> None:
         toolbar = ttk.Frame(self.window, padding=8)
         toolbar.pack(fill="x")
-        ttk.Button(toolbar, text="Draw region", command=self.start_drawing).pack(side="left")
-        ttk.Button(toolbar, text="Delete region", command=self.delete_selected).pack(
-            side="left", padx=5,
+        action_rows = ttk.Frame(toolbar)
+        action_rows.pack(fill="x")
+        actions = (
+            ("Draw region", self.start_drawing),
+            ("Delete region", self.delete_selected),
+            ("Confirm selected layout", self.confirm_layout),
+            ("Fingerprint selected", self.fingerprint_selected),
+            ("Search image area", self.search_image_area),
         )
-        ttk.Button(toolbar, text="Confirm selected layout", command=self.confirm_layout).pack(
-            side="left", padx=5,
-        )
-        ttk.Button(
-            toolbar, text="Fingerprint selected", command=self.fingerprint_selected,
-        ).pack(side="left", padx=5)
-        ttk.Button(
-            toolbar, text="Search image area", command=self.search_image_area,
-        ).pack(side="left", padx=5)
-        ttk.Label(
-            toolbar,
+        for index, (text, command) in enumerate(actions):
+            ttk.Button(action_rows, text=text, command=command).grid(
+                row=index // 3, column=index % 3, sticky="w",
+                padx=(0, 5), pady=(0, 4),
+            )
+        action_rows.columnconfigure(2, weight=1)
+        reference_label = ttk.Label(
+            action_rows,
             text=f"{self.version.get('classification', 'unknown').capitalize()} reference · "
                  f"{self.version.get('width') or '?'}×{self.version.get('height') or '?'}",
-        ).pack(side="right")
+        )
+        reference_label.grid(row=1, column=2, sticky="e")
         body = ttk.Panedwindow(self.window, orient="horizontal")
-        body.pack(fill="both", expand=True, padx=8)
+        body.pack(fill="both", expand=True, padx=8, pady=(0, 4))
         canvas_frame = ttk.Frame(body)
         self.canvas = tk.Canvas(canvas_frame, background="#262626", highlightthickness=0)
         self.canvas.pack(fill="both", expand=True)
@@ -2405,11 +2408,70 @@ class AtlasAnnotationWindow:
         self.canvas.bind("<B1-Motion>", self._mouse_move)
         self.canvas.bind("<ButtonRelease-1>", self._mouse_up)
         body.add(canvas_frame, weight=3)
-        panel = ttk.Frame(body, padding=(10, 0, 0, 0))
-        body.add(panel, weight=1)
+        panel_frame = ttk.Frame(body)
+        panel_frame.columnconfigure(0, weight=1)
+        panel_frame.rowconfigure(0, weight=1)
+        body.add(panel_frame, weight=1)
+        self.panel_canvas = tk.Canvas(
+            panel_frame, highlightthickness=0, takefocus=True, borderwidth=0,
+        )
+        self.panel_canvas.grid(row=0, column=0, sticky="nsew")
+        panel_scroll = ttk.Scrollbar(
+            panel_frame, orient="vertical", command=self.panel_canvas.yview,
+        )
+        panel_scroll.grid(row=0, column=1, sticky="ns")
+        self.panel_canvas.configure(yscrollcommand=panel_scroll.set)
+        panel = ttk.Frame(self.panel_canvas, padding=(10, 0, 2, 0))
+        panel_window = self.panel_canvas.create_window(
+            (0, 0), window=panel, anchor="nw",
+        )
+
+        def update_panel_scrollregion(_event: Any = None) -> None:
+            self.panel_canvas.configure(scrollregion=self.panel_canvas.bbox("all"))
+
+        def resize_panel(event: Any) -> None:
+            self.panel_canvas.itemconfigure(panel_window, width=event.width)
+
+        def scroll_panel(event: Any) -> str:
+            if not (
+                self.panel_canvas.winfo_rootx() <= event.x_root
+                < self.panel_canvas.winfo_rootx() + self.panel_canvas.winfo_width()
+                and self.panel_canvas.winfo_rooty() <= event.y_root
+                < self.panel_canvas.winfo_rooty() + self.panel_canvas.winfo_height()
+            ):
+                return "break"
+            if getattr(event, "num", None) == 4:
+                amount = -1
+            elif getattr(event, "num", None) == 5:
+                amount = 1
+            else:
+                amount = -1 if event.delta > 0 else 1
+            self.panel_canvas.yview_scroll(amount, "units")
+            return "break"
+
+        panel.bind("<Configure>", update_panel_scrollregion, add="+")
+        self.panel_canvas.bind("<Configure>", resize_panel, add="+")
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.window.bind(sequence, scroll_panel, add="+")
+        for sequence, amount in (("<Up>", -1), ("<Down>", 1),
+                                 ("<Prior>", -5), ("<Next>", 5)):
+            self.panel_canvas.bind(
+                sequence,
+                lambda _event, delta=amount: (
+                    self.panel_canvas.yview_scroll(delta, "units"), "break",
+                )[1],
+            )
         ttk.Label(panel, text="Regions", font=("TkDefaultFont", 11, "bold")).pack(anchor="w")
-        self.region_list = tk.Listbox(panel, height=8, exportselection=False)
-        self.region_list.pack(fill="x", pady=(4, 8))
+        region_frame = ttk.Frame(panel)
+        region_frame.pack(fill="x", pady=(4, 8))
+        region_frame.columnconfigure(0, weight=1)
+        self.region_list = tk.Listbox(region_frame, height=6, exportselection=False)
+        self.region_list.grid(row=0, column=0, sticky="ew")
+        region_scroll = ttk.Scrollbar(
+            region_frame, orient="vertical", command=self.region_list.yview,
+        )
+        region_scroll.grid(row=0, column=1, sticky="ns")
+        self.region_list.configure(yscrollcommand=region_scroll.set)
         self.region_list.bind("<<ListboxSelect>>", self._region_selected)
         ttk.Label(panel, text="Name").pack(anchor="w")
         ttk.Entry(panel, textvariable=self.name).pack(fill="x")
@@ -2429,8 +2491,18 @@ class AtlasAnnotationWindow:
             anchor="w", pady=(5, 0),
         )
         ttk.Label(panel, text="Categories").pack(anchor="w", pady=(6, 0))
-        self.category_list = tk.Listbox(panel, height=5, selectmode="extended", exportselection=False)
-        self.category_list.pack(fill="x")
+        category_frame = ttk.Frame(panel)
+        category_frame.pack(fill="x")
+        category_frame.columnconfigure(0, weight=1)
+        self.category_list = tk.Listbox(
+            category_frame, height=4, selectmode="extended", exportselection=False,
+        )
+        self.category_list.grid(row=0, column=0, sticky="ew")
+        category_scroll = ttk.Scrollbar(
+            category_frame, orient="vertical", command=self.category_list.yview,
+        )
+        category_scroll.grid(row=0, column=1, sticky="ns")
+        self.category_list.configure(yscrollcommand=category_scroll.set)
         for row in self.database.connection.execute(
             "SELECT id,name FROM categories ORDER BY name COLLATE NOCASE"
         ):
@@ -2438,10 +2510,18 @@ class AtlasAnnotationWindow:
             self.category_list.insert("end", row["name"])
         ttk.Label(panel, text="Associated entity").pack(anchor="w", pady=(6, 0))
         self.entity_ids = {}
+        entity_frame = ttk.Frame(panel)
+        entity_frame.pack(fill="x")
+        entity_frame.columnconfigure(0, weight=1)
         self.entity_list = tk.Listbox(
-            panel, height=5, selectmode="extended", exportselection=False,
+            entity_frame, height=4, selectmode="extended", exportselection=False,
         )
-        self.entity_list.pack(fill="x")
+        self.entity_list.grid(row=0, column=0, sticky="ew")
+        entity_scroll = ttk.Scrollbar(
+            entity_frame, orient="vertical", command=self.entity_list.yview,
+        )
+        entity_scroll.grid(row=0, column=1, sticky="ns")
+        self.entity_list.configure(yscrollcommand=entity_scroll.set)
         for row in self.database.connection.execute(
             """SELECT e.id,e.name,et.name AS entity_type FROM entities e
                JOIN entity_types et ON et.id=e.entity_type_id ORDER BY e.name COLLATE NOCASE"""

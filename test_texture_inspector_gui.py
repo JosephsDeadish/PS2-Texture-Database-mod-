@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from PIL import Image
+from tkinter import ttk
 
 from database import SQLiteCatalog
 from texture_inspector import (
@@ -603,6 +604,72 @@ class TextureInspectorGuiTests(unittest.TestCase):
             )
         self.assertIsNone(inspector.image)
         self.assertIn("decoder worker failed", inspector.status.get())
+
+    def test_atlas_controls_remain_reachable_at_requested_sizes_and_themes(self):
+        self.root.geometry("1280x720")
+        self.root.update()
+        version = next(item for item in self.versions if item["classification"] == "original")
+        self.catalog.create_atlas_region(
+            "atlas-target", name="Scrollable panel test", reference_width=96,
+            reference_height=64, x=8, y=8, width=20, height=16,
+            file_version_id=version["id"], layout_sha256=version["file_sha256"] or "",
+        )
+        window = self._track_window(AtlasAnnotationWindow(
+            self.root, self.catalog, "atlas-target", version,
+        ))
+        self._pump_until(lambda: window.image is not None)
+        style = ttk.Style(self.root)
+        style.theme_use("clam")
+        buttons = []
+        pending = [window.window]
+        while pending:
+            widget = pending.pop()
+            if isinstance(widget, ttk.Button):
+                buttons.append(widget)
+            pending.extend(widget.winfo_children())
+        save = next(button for button in buttons if button.cget("text") == "Save region details")
+        panel_canvas = window.panel_canvas
+        self.assertGreater(panel_canvas.bbox("all")[3], panel_canvas.winfo_height())
+
+        for width, height in ((900, 650), (1280, 720), (1920, 1080)):
+            window.window.geometry(f"{width}x{height}+0+0")
+            for dark in (False, True):
+                background = "#171c24" if dark else "#f4f6fa"
+                foreground = "#e8edf5" if dark else "#1c2430"
+                style.configure(".", background=background, foreground=foreground)
+                style.configure("TFrame", background=background)
+                style.configure("TLabel", background=background, foreground=foreground)
+                window.window.configure(background=background)
+                panel_canvas.configure(background=background)
+                self.root.update()
+                with self.subTest(size=(width, height), dark=dark):
+                    self.assertLessEqual(window.window.winfo_width(), width)
+                    self.assertLessEqual(window.window.winfo_height(), height)
+                    self.assertTrue(window.canvas.winfo_ismapped())
+                    self.assertTrue(panel_canvas.winfo_ismapped())
+                    self.assertTrue(window.region_list.winfo_ismapped())
+                    self.assertTrue(window.category_list.winfo_ismapped())
+                    self.assertTrue(window.entity_list.winfo_ismapped())
+                    for button in buttons:
+                        self.assertTrue(button.winfo_ismapped())
+                        self.assertLessEqual(
+                            button.winfo_rootx() + button.winfo_width(),
+                            window.window.winfo_rootx() + window.window.winfo_width(),
+                        )
+            if (width, height) == (900, 650):
+                panel_canvas.yview_moveto(1.0)
+                self.root.update()
+                self.assertGreaterEqual(panel_canvas.yview()[1], 0.99)
+                self.assertGreaterEqual(save.winfo_rooty(), panel_canvas.winfo_rooty())
+                self.assertLessEqual(
+                    save.winfo_rooty() + save.winfo_height(),
+                    panel_canvas.winfo_rooty() + panel_canvas.winfo_height(),
+                )
+                panel_canvas.focus_force()
+                before = panel_canvas.yview()[0]
+                panel_canvas.event_generate("<Prior>")
+                self.root.update()
+                self.assertLessEqual(panel_canvas.yview()[0], before)
 
     def test_atlas_gui_draw_resize_move_visibility_search_and_layout_review(self):
         version = next(item for item in self.versions if item["classification"] == "original")
