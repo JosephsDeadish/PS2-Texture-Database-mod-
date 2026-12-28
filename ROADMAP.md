@@ -848,6 +848,26 @@ real-catalog and application-wide acceptance remain open.
   remain open; these synthetic Linux captures do not establish full
   application-wide acceptance.
 
+### Inspector evidence and Review Center actions (2026-12-28)
+
+- [x] Reorganize the texture inspector around persistent local-version and
+  image/source evidence, a larger responsive preview, always-visible
+  documentation/LOD/version actions, collapsible documentation and usage, and
+  collapsible advanced identifiers. Preserve folder hints and recorded
+  workflow state.
+- [x] Keep Review Center confirm/reject actions disabled for image suggestions
+  whose current status is not `suggested`; the decision handler repeats the
+  eligibility check before opening the confirmation flow.
+- [x] Inspect populated synthetic inspector screens at 680×480 and 1000×760 in
+  simulated light and dark themes. A compact 680×480 preview remains visible
+  with the documentation and advanced sections collapsed.
+- [x] Pass 110 focused inspector, Review Center, version-review, and
+  release-review tests under Linux/Xvfb, including rendered resize/theme and
+  rejected-suggestion cases.
+- [ ] Continue the broader encyclopedia/gallery visual redesign and remaining
+  workspace consistency work; native Windows/DPI and real-catalog acceptance
+  are still outstanding.
+
 - [ ] Establish consistent, accessible visual styles and light/dark themes
   across workspaces, dialogs and classic widgets.
 - [ ] Make navigation, game/release/category/entity browsing, gallery cards,

@@ -167,6 +167,22 @@ class ReviewCenterCorrectionTests(unittest.TestCase):
         window._review_center_selection_changed()
         window._review_center_open_button.configure.assert_called_with(state="disabled")
 
+        window._review_center_rows["a"] = dict(
+            rows[0], review_source="image_content", status="suggested",
+        )
+        window._review_center_table.selection.return_value = ("a",)
+        window._review_center_selection_changed()
+        window._review_center_confirm_button.configure.assert_called_with(state="normal")
+        window._review_center_reject_button.configure.assert_called_with(state="normal")
+
+        window._review_center_rows["a"]["status"] = "rejected"
+        window._review_center_selection_changed()
+        window._review_center_confirm_button.configure.assert_called_with(state="disabled")
+        window._review_center_reject_button.configure.assert_called_with(state="disabled")
+        with patch("app.messagebox.askyesno") as confirm:
+            window._review_center_apply_semantic_decision("confirm")
+        confirm.assert_not_called()
+
     def test_version_availability_counts_use_bounded_target_scoped_queries(self):
         self.catalog.connection.executemany(
             """INSERT INTO texture_file_versions(

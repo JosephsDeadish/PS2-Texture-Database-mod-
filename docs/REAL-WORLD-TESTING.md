@@ -7,6 +7,17 @@ scope, not release readiness.
 
 ## Current checkpoint follow-up
 
+The inspector now places source/workflow hints and image dimensions/transparency
+before the preview, keeps documentation, LOD, and local-version actions
+available when details are collapsed, and opens documentation/usage collapsed
+by default. Populated synthetic layouts were inspected at 680×480 and 1000×760
+in simulated light and dark themes; the compact preview remains visible. Review
+Center confirm/reject controls now require every selected image suggestion to
+remain pending, with the same check repeated before the decision prompt. The
+focused inspector, Review Center, version-review, and release-review suites
+passed 110 tests under Linux/Xvfb. These synthetic captures do not validate
+native Windows DPI behavior or copied real-user catalogs.
+
 Inspector version labels now foreground original/replacement and
 classification status, while pagination, comparison and documentation actions
 use a more compact layout. Thirty inspector and comparison tests passed under

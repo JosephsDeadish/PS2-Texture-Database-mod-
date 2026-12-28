@@ -11152,6 +11152,12 @@ class TextureDatabaseApp:
             bool(selected_rows)
             and len({item["review_source"] for item in selected_rows}) == 1
             and selected_rows[0]["review_source"] in ("semantic", "image_content")
+            and all(
+                item.get("status") in (None, "suggested")
+                if item["review_source"] == "semantic"
+                else item.get("status") == "suggested"
+                for item in selected_rows
+            )
         )
         self._review_center_confirm_button.configure(
             state="normal" if semantic_batch else "disabled",
@@ -11947,6 +11953,12 @@ class TextureDatabaseApp:
             or not suggestions
             or source not in ("semantic", "image_content")
             or any(item["review_source"] != source for item in suggestions)
+            or any(
+                item.get("status") not in (None, "suggested")
+                if source == "semantic"
+                else item.get("status") != "suggested"
+                for item in suggestions
+            )
             or (source == "semantic" and release_id and any(
                 item.get("game_id") != release_id for item in suggestions
             ))

@@ -279,7 +279,7 @@ class TextureInspectorWindow:
         self.compare_button.grid(row=1, column=2, sticky="e", padx=(8, 0), pady=(4, 0))
         self.pin_hint_label = ttk.Label(page_controls, textvariable=self.pin_hint)
 
-        controls = ttk.Frame(self.window, padding=(8, 4))
+        controls = ttk.Frame(self.window, padding=(8, 2))
         controls.grid(row=1, column=0, sticky="ew")
         view_label = ttk.Label(controls, text="View")
         self.mode_picker = ttk.Combobox(
@@ -335,7 +335,7 @@ class TextureInspectorWindow:
             self.window, background="#777777", highlightthickness=1, borderwidth=0,
             takefocus=1,
         )
-        self.canvas.grid(row=3, column=0, sticky="nsew", padx=8, pady=4)
+        self.canvas.grid(row=3, column=0, sticky="nsew", padx=8, pady=2)
         self.canvas.bind("<Configure>", self._canvas_resized)
         self.canvas.bind("<Button-1>", self._focus_pixel)
         self.canvas.bind("<ButtonPress-2>", self._pan_start)
@@ -360,9 +360,7 @@ class TextureInspectorWindow:
         self.documentation_section = CollapsibleSection(
             self.window, "Documentation, usage and classification", expanded=False,
         )
-        self.review_actions = ttk.LabelFrame(
-            self.window, text="Documentation and review actions", padding=(4, 2),
-        )
+        self.review_actions = ttk.Frame(self.window, padding=(4, 0))
         self.review_actions.grid(row=4, column=0, sticky="ew", padx=8, pady=(2, 0))
         actions = (
             ("Edit documentation…", self.on_document),
@@ -409,11 +407,11 @@ class TextureInspectorWindow:
 
         status = ttk.Frame(self.window)
         status.grid(row=6, column=0, sticky="ew")
-        ttk.Label(status, textvariable=self.status, anchor="w", padding=(8, 2)).pack(fill="x")
+        ttk.Label(status, textvariable=self.status, anchor="w", padding=(8, 0)).pack(fill="x")
         self.advanced_section = CollapsibleSection(
             status, "Advanced identifiers and image fingerprints (wheel / ↑↓ / PgUp/PgDn)",
         )
-        self.advanced_section.pack(fill="x", padx=8, pady=(0, 6))
+        self.advanced_section.pack(fill="x", padx=8, pady=(0, 2))
         advanced_view = tk.Canvas(
             self.advanced_section.content, height=60, highlightthickness=1,
             borderwidth=0, takefocus=1,
@@ -857,10 +855,8 @@ class TextureInspectorWindow:
             if self.metadata["has_alpha"] else " · no alpha"
         )
         self.image_info.set(
-            f"{version.get('classification', 'unknown').capitalize()} · "
-            f"{_recorded_workflow(version)} · Folder: "
-            f"{_folder_location_evidence(version['local_path'], version.get('source_kind'))} "
-            "· "
+            f"{_recorded_workflow(version)} · Folder hint: "
+            f"{_folder_location_evidence(version['local_path'], version.get('source_kind'))} · "
             f"{self.metadata['width']} × {self.metadata['height']} · "
             f"{self.metadata['format']}{transparency}"
         )

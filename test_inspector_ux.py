@@ -68,6 +68,7 @@ class InspectorUxTests(unittest.TestCase):
 
     def assert_visible(self, widget):
         self.assertTrue(widget.winfo_ismapped())
+        boundary = widget.winfo_toplevel()
         parent = widget.master
         while parent is not None:
             self.assertGreaterEqual(widget.winfo_rootx(), parent.winfo_rootx())
@@ -80,7 +81,7 @@ class InspectorUxTests(unittest.TestCase):
                 widget.winfo_rooty() + widget.winfo_height(),
                 parent.winfo_rooty() + parent.winfo_height(),
             )
-            if parent == self.inspector.window:
+            if parent == boundary:
                 break
             parent = parent.master
 
@@ -130,6 +131,68 @@ class InspectorUxTests(unittest.TestCase):
         self.root.update()
         self.assert_visible(inspector.review_actions)
         self.assertEqual(self.actions, ["edit", "lod", "versions", ("atlas", self.version)])
+
+    def test_populated_evidence_keeps_compact_preview_usable_in_both_themes(self):
+        self.decode_mock.side_effect = lambda _path: (
+            Image.new("RGBA", (128, 96), (1, 2, 3, 255)),
+            {
+                "width": 128, "height": 96, "format": "PNG",
+                "has_alpha": True, "transparent_pixels": 128,
+            },
+        )
+        version = dict(
+            self.version, local_path="C:/Textures/Original/Dumps/organized/wood.png",
+            source_kind="dump", dump_organization="organized",
+            workflow_status="confirmed", classification_status="confirmed",
+            is_preferred=True,
+        )
+        inspector = TextureInspectorWindow(
+            self.root, [version],
+            texture={
+                "id": "wood", "display_name": "Oak Wood",
+                "description": "A documented wood texture used for tree trunks.",
+                "entity_associations": [{
+                    "name": "Ancient Oak", "role": "Trunk", "usage_context": "Forest",
+                }],
+            },
+            on_document=lambda: None, on_refresh_documentation=lambda: {},
+            on_review_lod=lambda: None, on_review_versions=lambda: None,
+        )
+        try:
+            self.wait_for(lambda: inspector.image is not None)
+            style = ttk.Style(inspector.window)
+            style.theme_use("clam")
+            for theme, background, foreground, field in (
+                ("light", "#f5f6f8", "#17212d", "#ffffff"),
+                ("dark", "#252e3a", "#e8edf5", "#303b49"),
+            ):
+                style.configure("TFrame", background=background)
+                style.configure("TLabel", background=background, foreground=foreground)
+                style.configure("TLabelframe", background=background)
+                style.configure(
+                    "TLabelframe.Label", background=background, foreground=foreground,
+                )
+                style.configure("TButton", background=background, foreground=foreground)
+                style.configure(
+                    "TCombobox", fieldbackground=field, foreground=foreground,
+                )
+                for geometry in ("680x480", "1000x760"):
+                    with self.subTest(theme=theme, geometry=geometry):
+                        inspector.window.geometry(geometry)
+                        self.root.update()
+                        self.assertGreater(inspector.canvas.winfo_height(), 90)
+                        self.assertIn("Folder hint: organized", inspector.image_info.get())
+                        self.assertIn("Source: dump", inspector.status.get())
+                        self.assertIn("128 × 96 · PNG", inspector.image_info.get())
+                        self.assertFalse(inspector.documentation_text.winfo_ismapped())
+                        for button in inspector.review_action_buttons:
+                            self.assert_visible(button)
+            inspector.documentation_section.toggle()
+            self.root.update()
+            self.assert_visible(inspector.documentation_text)
+            self.assert_visible(inspector.review_actions)
+        finally:
+            inspector.close()
 
     def test_keyboard_focus_and_scroll_advanced_identifiers(self):
         inspector = self.inspector
