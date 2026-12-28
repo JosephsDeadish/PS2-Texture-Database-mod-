@@ -16884,7 +16884,8 @@ class TextureDatabaseApp:
         )
         self._encyclopedia_document_button = ttk.Button(
             collection_toolbar_navigation,
-            text="Document selected…",
+            text="Document…",
+            width=11,
             command=self._encyclopedia_document_selected_texture,
             state="disabled",
         )
@@ -16914,19 +16915,6 @@ class TextureDatabaseApp:
             collection_paging,
             textvariable=self._encyclopedia_collection_status,
         ).pack(side="left", padx=(8, 0))
-        texture_actions = ttk.Menubutton(
-            collection_toolbar_navigation, text="Texture actions", width=13,
-        )
-        texture_actions.pack(side="left", padx=(4, 0))
-        texture_actions_menu = tk.Menu(texture_actions, tearoff=False)
-        self._theme_menus = (*self._theme_menus, texture_actions_menu)
-        texture_actions_menu.add_command(
-            label="Review versions…", command=self._encyclopedia_review_selected_versions,
-        )
-        texture_actions_menu.add_command(
-            label="Compare LODs…", command=self._encyclopedia_compare_selected_lods,
-        )
-        texture_actions.configure(menu=texture_actions_menu)
         self._encyclopedia_filters_button = ttk.Button(
             collection_paging, text="Filters",
             command=self._encyclopedia_toggle_collection_filters,

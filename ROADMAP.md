@@ -39,6 +39,13 @@ separately.
   passed under Linux/Xvfb. At 900×650, inspected light and dark captures showed
   the focused gallery viewport grow from 100 to 276 pixels. Native Windows/DPI
   and real-catalog acceptance remain open.
+- Linked-texture collections now expose a direct, selection-aware Document
+  action rather than hiding quick documentation in a generic actions menu.
+  Version and LOD review remain in the dedicated Evidence & linking tab.
+  Five populated encyclopedia/gallery regressions passed after keeping the
+  responsive toolbar at its prior row count; the original file-backed gallery
+  navigation regression also passed all three tests. Native Windows/DPI and
+  real-catalog acceptance remain open.
 - Before these changes, populated synthetic character, building, location and
   LOD-family journeys passed at 900×650 and 1600×1000 under Linux/Xvfb.
   Inspection showed that the unfocused compact gallery remained cramped; the

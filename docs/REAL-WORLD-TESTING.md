@@ -23,6 +23,16 @@ results. Eight focused rendered tests passed under Linux/Xvfb. Inspected
 900×650 captures in both themes showed the focused gallery viewport grow from
 100 to 276 pixels. Native Windows/DPI and real-catalog use remain unverified.
 
+The linked-texture collection now puts quick documentation on a direct,
+selection-aware Document button; version and LOD review stay in the dedicated
+Evidence & linking tab. A populated rendered regression verifies that the
+button starts disabled, enables for the selected texture, and opens
+documentation for that exact texture. Five focused encyclopedia/gallery tests
+passed under Linux/Xvfb after preserving the toolbar's compact row count. The
+original file-backed gallery navigation regression passed all three tests.
+No new native Windows/DPI or real-catalog inspection was performed for this
+change.
+
 Before these changes, populated synthetic character, building, location and
 LOD-family journeys passed at 900×650 and 1600×1000 under Linux/Xvfb. The
 unfocused compact gallery was visibly cramped; focus improves the viewport but
