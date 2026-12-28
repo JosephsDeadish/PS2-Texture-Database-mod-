@@ -506,6 +506,31 @@ class GameLibraryUXTests(unittest.TestCase):
                         self.window._game_library_table_toggle.invoke()
                     self.root.update()
                     self.assertEqual(self.window._game_library_table_mode, expected_mode)
+                    if width == 900:
+                        self.assertEqual(
+                            len({
+                                int(button.grid_info()["column"])
+                                for button in actions.winfo_children()
+                            }),
+                            3,
+                        )
+                    if expected_mode and width == 900:
+                        scrollbar = self.window._game_library_table_xscrollbar
+                        self.assertTrue(scrollbar.winfo_viewable())
+                        self.assertLessEqual(
+                            scrollbar.winfo_rooty() + scrollbar.winfo_height(),
+                            self.root.winfo_rooty() + self.root.winfo_height(),
+                        )
+                        self.window._game_library_table.xview_moveto(1)
+                        self.root.update()
+                        self.assertGreater(
+                            self.window._game_library_table.xview()[0], 0,
+                        )
+                        self.window._game_library_table.xview_moveto(0)
+                    if expected_mode and width == 1920:
+                        self.assertFalse(
+                            self.window._game_library_table_xscrollbar.winfo_viewable(),
+                        )
                     for button in actions.winfo_children():
                         with self.subTest(
                             width=width, height=height, dark=dark,

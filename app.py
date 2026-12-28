@@ -6565,7 +6565,7 @@ class TextureDatabaseApp:
         game_library_actions.bind(
             "<Configure>", self._resize_game_library_action_labels, add="+",
         )
-        self._bind_responsive_toolbar(game_library_actions, minimum_cell_width=250)
+        self._bind_responsive_toolbar(game_library_actions, minimum_cell_width=220)
         for button, text in (
             (self._game_library_table_toggle, "Switch between the gallery and table views."),
             (self._game_library_cover_folder_button, "Choose the PCSX2 cover-art folder."),
@@ -6602,6 +6602,30 @@ class TextureDatabaseApp:
             columns=("title", "serial", "region", "textures", "documented"),
             show="headings", selectmode="extended",
         )
+        self._game_library_table_xscrollbar = ttk.Scrollbar(
+            self._game_library_frame, orient="horizontal",
+            command=self._game_library_table.xview,
+        )
+
+        def update_game_library_table_xscroll(first: str, last: str) -> None:
+            self._game_library_table_xscrollbar.set(first, last)
+            overflowing = float(first) > 0 or float(last) < 1
+            if overflowing and self._game_library_table_mode:
+                if not self._game_library_table_xscrollbar.winfo_manager():
+                    if self._game_library_table.winfo_manager():
+                        self._game_library_table.pack_forget()
+                    self._game_library_table_xscrollbar.pack(
+                        side="bottom", fill="x",
+                    )
+                    self._game_library_table.pack(
+                        side="top", fill="both", expand=True,
+                    )
+            elif self._game_library_table_xscrollbar.winfo_manager():
+                self._game_library_table_xscrollbar.pack_forget()
+
+        self._game_library_table.configure(
+            xscrollcommand=update_game_library_table_xscroll,
+        )
         for column, heading, width in (
             ("title", "Game", 360), ("serial", "Serial", 140),
             ("region", "Region", 120), ("textures", "Known textures", 130),
@@ -6611,7 +6635,9 @@ class TextureDatabaseApp:
                 column, text=heading,
                 command=lambda selected=column: self._sort_game_library_table(selected),
             )
-            self._game_library_table.column(column, width=width, minwidth=80)
+            self._game_library_table.column(
+                column, width=width, minwidth=80, stretch=False,
+            )
         self._game_library_table.bind(
             "<Double-1>", lambda _event: self._open_selected_game_library_row(),
         )
@@ -13468,6 +13494,7 @@ class TextureDatabaseApp:
                 )
             return
         self._game_library_table.pack_forget()
+        self._game_library_table_xscrollbar.pack_forget()
         self._game_library_scrollbar.pack(side="right", fill="y")
         self._game_library_canvas.pack(side="left", fill="both", expand=True)
         if not games:
