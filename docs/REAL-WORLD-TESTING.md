@@ -22,6 +22,12 @@ or arbitrary-size LOD-family workflow. Agents reported nine focused GUI tests
 passing for the entity page and six for panel behavior and navigation, including
 the connected layout and manually reopened narrow-screen results.
 
+An entity-save regression exposed an invalid game-query alias and a risk of
+expanding an unchanged release association to every matching game identity.
+The save path now retains unchanged associations and fixes the alias; native
+Windows and real-catalog verification remain outstanding. Eight focused
+agent-run tests passed.
+
 Entity texture-gallery cards now display the existing page-bounded local-version
 workflow evidence. A rendered Linux/Xvfb regression passed for a linked building
 texture with a backup replacement; this is synthetic evidence, not native

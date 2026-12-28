@@ -3704,6 +3704,42 @@ class SQLiteCatalogTests(unittest.TestCase):
             self.assertEqual(after, before)
             self.assertIsNone(target.get_texture("source-c"))
 
+    def test_set_entity_game_identity_resolves_serial_and_name_and_can_clear(self):
+        with SQLiteCatalog(self.path) as catalog:
+            catalog.import_records([
+                self.record(id="release-one", related=[]),
+                self.record(
+                    id="release-two", executable_crc="CD34EF56", revision="1.02",
+                    related=[],
+                ),
+                self.record(
+                    id="named-game", game="Unnamed serial game", game_serial="",
+                    executable_crc="", region="", revision="", related=[],
+                ),
+            ])
+            entity = catalog.create_entity("Entity", "Character")
+            self.assertTrue(catalog.set_entity_game_identity(
+                entity, ("serial", "SLUS-12345"),
+            ))
+            games = catalog.get_entity(entity)["games"]
+            self.assertEqual(len(games), 2)
+            self.assertEqual({game["revision"] for game in games}, {"1.01", "1.02"})
+            self.assertFalse(catalog.set_entity_game_identity(
+                entity, ("serial", "SLUS-12345"),
+            ))
+            with self.assertRaisesRegex(ValueError, "no longer in this catalog"):
+                catalog.set_entity_game_identity(entity, ("serial", "SLUS-99999"))
+            self.assertEqual(len(catalog.get_entity(entity)["games"]), 2)
+            self.assertTrue(catalog.set_entity_game_identity(
+                entity, ("name", "Unnamed serial game"),
+            ))
+            self.assertEqual(
+                [game["title"] for game in catalog.get_entity(entity)["games"]],
+                ["Unnamed serial game"],
+            )
+            self.assertTrue(catalog.set_entity_game_identity(entity, None))
+            self.assertEqual(catalog.get_entity(entity)["games"], [])
+
     def test_entity_collections_categories_relationships_and_manifest_round_trip(self):
         manifest = Path(self.temporary.name) / "encyclopedia.json"
         with SQLiteCatalog(self.path) as catalog:

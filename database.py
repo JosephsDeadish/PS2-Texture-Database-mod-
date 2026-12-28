@@ -11083,7 +11083,7 @@ class SQLiteCatalog:
             clause, parameters = self._game_identity_where(game_identity)
             game_ids = [
                 row["id"] for row in self.connection.execute(
-                    f"SELECT id FROM games WHERE {clause} ORDER BY id", parameters
+                    f"SELECT g.id FROM games g WHERE {clause} ORDER BY g.id", parameters
                 )
             ]
             if not game_ids:

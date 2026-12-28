@@ -32,6 +32,10 @@ separately.
   refinement is still needed. Focused agent-run GUI regressions passed for
   entity navigation, gallery scrolling, evidence sizing, panel preferences and
   workspace transitions.
+- Saving an entity without changing its game selection now retains its exact
+  release associations; explicitly changing the game uses the existing
+  game-identity selection. The underlying association query now uses the
+  expected SQLite alias. Eight focused agent-run tests passed.
 - Entity texture-gallery cards now use the existing page-bounded local-version
   workflow summaries, identifying recorded dump and replacement states without
   loading the full collection. A focused rendered backup-version card regression

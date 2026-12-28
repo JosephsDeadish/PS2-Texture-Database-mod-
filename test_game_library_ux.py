@@ -93,10 +93,17 @@ class GameLibraryUXTests(unittest.TestCase):
             self.window._encyclopedia_header_description.get(),
             "A landmark beside the river.",
         )
-        self.window._encyclopedia_game.set("(Keep existing associations)")
+        self.assertEqual(
+            self.window._encyclopedia_selected_game_identity(),
+            ("serial", "SLUS-12345"),
+        )
         with patch("app.messagebox.showerror") as showerror:
             saved = self.window._encyclopedia_save()
         self.assertTrue(saved, showerror.call_args)
+        self.assertEqual(
+            [game["disc_serial"] for game in catalog.get_entity(first)["games"]],
+            ["SLUS-12345"],
+        )
         self.assertEqual(
             self.window._encyclopedia_header_description.get(), "Edited documentation",
         )
@@ -119,6 +126,61 @@ class GameLibraryUXTests(unittest.TestCase):
         self.assertTrue(self.window._encyclopedia_gallery_canvas.winfo_ismapped())
         self.window.open_encyclopedia()
         self.assertTrue(self.window._gallery_entity_view)
+
+    def test_entity_save_preserves_exact_release_until_game_is_changed(self):
+        catalog = self.window.sqlite_catalog
+        catalog.import_records([
+            {
+                "id": "other-revision", "game": "Navigation Test Game",
+                "game_serial": "SLUS-12345", "revision": "1.01",
+                "path": "other-revision.png", "file_name": "other-revision.png",
+                "related": [],
+            },
+            {
+                "id": "other-game", "game": "Different Game",
+                "game_serial": "SLES-54321", "path": "other-game.png",
+                "file_name": "other-game.png", "related": [],
+            },
+        ])
+        original_game = catalog.get_texture("library-ux-texture")["game_id"]
+        other_game = catalog.get_texture("other-game")["game_id"]
+        entity = catalog.create_entity(
+            "Release-specific", "Character", game_id=original_game,
+        )
+        self.window.open_encyclopedia()
+        self.window._encyclopedia_open_entity(entity)
+        self.assertEqual(
+            self.window._encyclopedia_selected_game_identity(),
+            ("serial", "SLUS-12345"),
+        )
+        self.window._encyclopedia_description.set("Updated documentation")
+        with patch("app.messagebox.showerror") as showerror:
+            saved = self.window._encyclopedia_save()
+        self.assertTrue(saved, showerror.call_args)
+        self.assertEqual(
+            [game["id"] for game in catalog.get_entity(entity)["games"]],
+            [original_game],
+        )
+        self.assertEqual(
+            catalog.get_entity(entity)["description"], "Updated documentation",
+        )
+        label = next(
+            label for label, identity in self.window._encyclopedia_game_choices
+            if identity == ("serial", "SLES-54321")
+        )
+        self.window._encyclopedia_game.set(label)
+        with patch("app.messagebox.showerror") as showerror:
+            saved = self.window._encyclopedia_save()
+        self.assertTrue(saved, showerror.call_args)
+        self.assertEqual(
+            [game["id"] for game in catalog.get_entity(entity)["games"]],
+            [other_game],
+        )
+        self.window._encyclopedia_game.set("(No game association)")
+        with patch("app.messagebox.showerror") as showerror:
+            saved = self.window._encyclopedia_save()
+        self.assertTrue(saved, showerror.call_args)
+        self.assertEqual(catalog.get_entity(entity)["games"], [])
 
     def test_entity_page_long_description_keeps_header_compact(self):
         self.root.geometry("900x650")

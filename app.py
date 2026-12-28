@@ -19510,6 +19510,7 @@ class TextureDatabaseApp:
             )
             if label:
                 self._encyclopedia_game.set(label)
+        self._encyclopedia_initial_game_choice = self._encyclopedia_game.get()
         category_names = ", ".join(item["name"] for item in entity["categories"])
         self._encyclopedia_summary.set(
             f"{entity['name']} · {entity['entity_type']}"
@@ -24829,6 +24830,7 @@ class TextureDatabaseApp:
         self._encyclopedia_aliases.set("")
         self._encyclopedia_confirmation.set("unverified")
         self._encyclopedia_game.set("(No game association)")
+        self._encyclopedia_initial_game_choice = self._encyclopedia_game.get()
         self._encyclopedia_entity_info.set("New entity · no metadata saved yet.")
         self._encyclopedia_related_rows = []
         self._encyclopedia_related_list["values"] = []
@@ -24884,7 +24886,13 @@ class TextureDatabaseApp:
                         confirmation_status=self._encyclopedia_confirmation.get(),
                     )
                     choice = self._encyclopedia_game.get()
-                    if choice != "(Keep existing associations)":
+                    # A displayed game group may contain more releases than the entity.
+                    if (
+                        choice != "(Keep existing associations)"
+                        and choice != getattr(
+                            self, "_encyclopedia_initial_game_choice", None,
+                        )
+                    ):
                         database.set_entity_game_identity(entity_id, identity)
             self._push_sqlite_catalog_capture("Save entity", token)
             self._encyclopedia_search(reset=True)
@@ -24899,6 +24907,7 @@ class TextureDatabaseApp:
             )
             self._encyclopedia_load_collection(reset=True)
             self.refresh()
+            self._encyclopedia_initial_game_choice = self._encyclopedia_game.get()
             self._encyclopedia_clean_editor_state = self._encyclopedia_editor_state()
             return True
         except (ValueError, sqlite3.Error) as error:
