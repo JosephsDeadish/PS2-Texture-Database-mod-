@@ -233,7 +233,7 @@ class TextureInspectorWindow:
 
     def _build(self) -> None:
         self.window.columnconfigure(0, weight=1)
-        self.window.rowconfigure(2, weight=1)
+        self.window.rowconfigure(3, weight=1)
         versions = ttk.LabelFrame(self.window, text="Local versions", padding=6)
         versions.grid(row=0, column=0, sticky="ew", padx=8, pady=(8, 2))
         versions.columnconfigure(1, weight=1)
@@ -315,11 +315,27 @@ class TextureInspectorWindow:
         self._controls_wrapped = None
         controls.bind("<Configure>", self._layout_controls)
         self._layout_controls()
+        self.evidence_section = ttk.LabelFrame(
+            self.window, text="Source and image evidence", padding=(6, 3),
+        )
+        self.evidence_section.grid(row=2, column=0, sticky="ew", padx=8, pady=(0, 2))
+        self.evidence_section.columnconfigure(0, weight=1)
+        self.evidence_label = ttk.Label(
+            self.evidence_section, textvariable=self.image_info, anchor="w",
+            justify="left", wraplength=640,
+        )
+        self.evidence_label.grid(row=0, column=0, sticky="ew")
+        self.evidence_section.bind(
+            "<Configure>",
+            lambda event: self.evidence_label.configure(
+                wraplength=max(120, event.width - 18),
+            ),
+        )
         self.canvas = tk.Canvas(
             self.window, background="#777777", highlightthickness=1, borderwidth=0,
             takefocus=1,
         )
-        self.canvas.grid(row=2, column=0, sticky="nsew", padx=8, pady=4)
+        self.canvas.grid(row=3, column=0, sticky="nsew", padx=8, pady=4)
         self.canvas.bind("<Configure>", self._canvas_resized)
         self.canvas.bind("<Button-1>", self._focus_pixel)
         self.canvas.bind("<ButtonPress-2>", self._pan_start)
@@ -342,9 +358,36 @@ class TextureInspectorWindow:
                 lambda _event, dx=dx, dy=dy: self._keyboard_pan(dx, dy),
             )
         self.documentation_section = CollapsibleSection(
-            self.window, "Documentation and classification", expanded=True,
+            self.window, "Documentation, usage and classification", expanded=False,
         )
-        self.documentation_section.grid(row=3, column=0, sticky="ew", padx=8, pady=(2, 0))
+        self.review_actions = ttk.LabelFrame(
+            self.window, text="Documentation and review actions", padding=(4, 2),
+        )
+        self.review_actions.grid(row=4, column=0, sticky="ew", padx=8, pady=(2, 0))
+        actions = (
+            ("Edit documentation…", self.on_document),
+            ("Refresh", self._refresh_documentation if self.on_refresh_documentation else None),
+            ("Review LOD family…", self.on_review_lod),
+            ("Review local versions…", self.on_review_versions),
+        )
+        self.review_action_buttons = []
+        for index, (text, command) in enumerate(
+            (action for action in actions if action[1])
+        ):
+            button = ttk.Button(
+                self.review_actions, text=text, command=command,
+                style="InspectorCompact.TButton",
+            )
+            button.grid(
+                row=index // 2, column=index % 2, sticky="ew", padx=2, pady=2,
+            )
+            self.review_action_buttons.append(button)
+        self._review_actions_columns = 0
+        self.review_actions.bind("<Configure>", self._layout_review_actions)
+        self._layout_review_actions()
+        self.documentation_section.grid(
+            row=5, column=0, sticky="ew", padx=8, pady=(2, 0),
+        )
         self.documentation_panel = self.documentation_section.content
         documentation_text_frame = ttk.Frame(self.documentation_panel)
         self.documentation_text = tk.Text(
@@ -361,27 +404,11 @@ class TextureInspectorWindow:
         self._theme_documentation()
         self.documentation_scrollbar.pack(side="right", fill="y")
         self.documentation_text.pack(side="left", fill="both", expand=True)
-        documentation_actions = ttk.Frame(self.documentation_panel)
-        documentation_actions.pack(side="right", padx=(8, 0))
-        actions = (
-            ("Edit documentation…", self.on_document),
-            ("Refresh", self._refresh_documentation if self.on_refresh_documentation else None),
-            ("Review LOD family…", self.on_review_lod),
-            ("Review local versions…", self.on_review_versions),
-        )
-        for index, (text, command) in enumerate(
-            (action for action in actions if action[1])
-        ):
-            ttk.Button(
-                documentation_actions, text=text, command=command,
-                style="InspectorCompact.TButton",
-            ).grid(row=index // 2, column=index % 2, sticky="ew", padx=2, pady=2)
         documentation_text_frame.pack(side="left", fill="both", expand=True)
         self._refresh_documentation(fetch=False)
 
         status = ttk.Frame(self.window)
-        status.grid(row=4, column=0, sticky="ew")
-        ttk.Label(status, textvariable=self.image_info, anchor="w", padding=(8, 2)).pack(fill="x")
+        status.grid(row=6, column=0, sticky="ew")
         ttk.Label(status, textvariable=self.status, anchor="w", padding=(8, 2)).pack(fill="x")
         self.advanced_section = CollapsibleSection(
             status, "Advanced identifiers and image fingerprints (wheel / ↑↓ / PgUp/PgDn)",
@@ -485,6 +512,28 @@ class TextureInspectorWindow:
             row = 1 if wrapped and index >= 4 else 0
             column = index - 4 if row else index
             widget.grid(row=row, column=column, sticky="w", padx=3, pady=(0, 2))
+
+    def _layout_review_actions(self, event: Any = None) -> None:
+        width = event.width if event is not None else self.review_actions.winfo_width()
+        buttons = self.review_action_buttons
+        if width < 2 or not buttons:
+            return
+        needed = sum(button.winfo_reqwidth() + 4 for button in buttons) + 16
+        columns = len(buttons) if width >= needed else 2
+        if columns == self._review_actions_columns:
+            return
+        for button in buttons:
+            button.grid_forget()
+        for column in range(max(len(buttons), self._review_actions_columns)):
+            self.review_actions.columnconfigure(column, weight=0)
+        for column in range(columns):
+            self.review_actions.columnconfigure(column, weight=1)
+        for index, button in enumerate(buttons):
+            button.grid(
+                row=index // columns, column=index % columns,
+                sticky="ew", padx=2, pady=2,
+            )
+        self._review_actions_columns = columns
 
     def _theme_documentation(self, _event: Any = None) -> None:
         style = ttk.Style(self.window)
@@ -804,12 +853,12 @@ class TextureInspectorWindow:
         self.image, self.metadata = result[0]
         version = self.versions[self.version_picker.current()]
         transparency = (
-            f" · {self.metadata['transparent_pixels']:,} non-opaque pixels"
-            if self.metadata["has_alpha"] else " · no alpha channel"
+            f" · {self.metadata['transparent_pixels']:,} transparent px"
+            if self.metadata["has_alpha"] else " · no alpha"
         )
         self.image_info.set(
             f"{version.get('classification', 'unknown').capitalize()} · "
-            f"{_recorded_workflow(version)} · Folder hint: "
+            f"{_recorded_workflow(version)} · Folder: "
             f"{_folder_location_evidence(version['local_path'], version.get('source_kind'))} "
             "· "
             f"{self.metadata['width']} × {self.metadata['height']} · "

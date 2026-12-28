@@ -107,19 +107,28 @@ class InspectorUxTests(unittest.TestCase):
             inspector.version_picker, inspector.compare_picker, inspector.compare_button,
             inspector.previous_version_page_button, inspector.next_version_page_button,
             inspector.pin_version_button,
-            inspector.mode_picker, inspector.background_picker, inspector.documentation_text,
+            inspector.mode_picker, inspector.background_picker, inspector.evidence_label,
+            inspector.review_actions, inspector.documentation_section.toggle_button,
             *(self.button(text) for text in (
                 "Fit", "100%", "Atlas regions", "Edit documentation…",
                 "Refresh", "Review LOD family…", "Review local versions…",
             )),
         ):
             self.assert_visible(widget)
+        self.assertFalse(inspector.documentation_text.winfo_ismapped())
         self.button("Edit documentation…").invoke()
         self.button("Refresh").invoke()
         self.button("Review LOD family…").invoke()
         self.button("Review local versions…").invoke()
         self.button("Atlas regions").invoke()
         self.assertIn("Refreshed notes", inspector.documentation_text.get("1.0", "end"))
+        self.assertFalse(inspector.documentation_text.winfo_ismapped())
+        inspector.documentation_section.toggle()
+        self.root.update()
+        self.assert_visible(inspector.documentation_text)
+        inspector.documentation_section.toggle()
+        self.root.update()
+        self.assert_visible(inspector.review_actions)
         self.assertEqual(self.actions, ["edit", "lod", "versions", ("atlas", self.version)])
 
     def test_keyboard_focus_and_scroll_advanced_identifiers(self):
@@ -170,16 +179,10 @@ class InspectorUxTests(unittest.TestCase):
             inspector._version_changed()
             self.assertIn("Classification suggested", inspector.version.get())
             self.assertEqual(inspector._advanced_values["Local version ID"].get(), "version-2")
-            button = next(
-                child for child in inspector.documentation_panel.winfo_children()
-                if child.winfo_class() == "TFrame" and any(
-                    item.winfo_class() == "TButton"
-                    and item.cget("text") == "Review local versions…"
-                    for item in child.winfo_children()
-                )
-            )
-            next(item for item in button.winfo_children()
-                 if item.cget("text") == "Review local versions…").invoke()
+            next(
+                button for button in inspector.review_action_buttons
+                if button.cget("text") == "Review local versions…"
+            ).invoke()
             self.assertEqual(self.actions, ["versions"])
         finally:
             inspector.close()
@@ -265,7 +268,9 @@ class InspectorUxTests(unittest.TestCase):
                             inspector.compare_button, inspector.pin_version_button,
                             inspector.previous_version_page_button,
                             inspector.next_version_page_button, inspector.pin_hint_label,
-                            inspector.documentation_text, inspector.canvas,
+                            inspector.documentation_section.toggle_button,
+                            inspector.evidence_label, inspector.review_actions,
+                            inspector.canvas,
                         ):
                             self.assertTrue(widget.winfo_ismapped())
                             self.assertLessEqual(
