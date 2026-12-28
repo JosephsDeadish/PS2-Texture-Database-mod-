@@ -347,6 +347,7 @@ class MonitoringGuiTests(unittest.TestCase):
         dialog = state["dialog"]
         self.root.update()
         dialog.geometry("900x650")
+        self.assertEqual(state["directories"].heading("kind", "text"), "Content type")
         event = MonitorEvent(
             kind="removed",
             root=str(Path(self.temporary.name)),

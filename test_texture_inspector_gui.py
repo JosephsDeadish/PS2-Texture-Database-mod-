@@ -636,11 +636,30 @@ class TextureInspectorGuiTests(unittest.TestCase):
             for dark in (False, True):
                 background = "#171c24" if dark else "#f4f6fa"
                 foreground = "#e8edf5" if dark else "#1c2430"
+                field = "#252e3a" if dark else "#ffffff"
                 style.configure(".", background=background, foreground=foreground)
                 style.configure("TFrame", background=background)
                 style.configure("TLabel", background=background, foreground=foreground)
+                style.configure(
+                    "TEntry", fieldbackground=field, foreground=foreground,
+                )
+                style.configure(
+                    "TCombobox", fieldbackground=field, foreground=foreground,
+                )
                 window.window.configure(background=background)
                 panel_canvas.configure(background=background)
+                pending = [window.window]
+                while pending:
+                    widget = pending.pop()
+                    pending.extend(widget.winfo_children())
+                    if isinstance(widget, self.tk.Listbox):
+                        widget.configure(
+                            background=field, foreground=foreground,
+                            selectbackground="#314a66" if dark else "#dce9fa",
+                            selectforeground=foreground,
+                        )
+                    elif isinstance(widget, self.tk.Text):
+                        widget.configure(background=field, foreground=foreground)
                 self.root.update()
                 with self.subTest(size=(width, height), dark=dark):
                     self.assertLessEqual(window.window.winfo_width(), width)

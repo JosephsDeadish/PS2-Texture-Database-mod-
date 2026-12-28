@@ -18765,7 +18765,7 @@ class TextureDatabaseApp:
         )
         for column, title, width in (
             ("release", "Game / release", 300),
-            ("kind", "Directory content", 130),
+            ("kind", "Content type", 130),
             ("root", "Local directory", 540),
         ):
             directories.heading(column, text=title)
